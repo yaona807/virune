@@ -14,7 +14,7 @@ JavaScriptやnpmの値は`extern js`を通じてViruneへ入ります。通常�
 ## `[ffi.unknown-provenance]` 安全な`Unknown`の由来
 互換性のため、Runtime ABI v2の既存の`{ kind: 'unknown' }`型記述子は、値をそのまま通す形式として維持します。一方、コンパイラーが生成する安全な境界では、変更していないRuntime ABI v2の記述子を、別のバージョン付き`virune-safe-ffi/v1`境界エンベロープで包みます。この安全な境界の内側だけで、入れ子の値も含め、すべての`unknown`について値の由来を扱います。
 
-JavaScriptから安全な`Unknown`として取り込んだ、同一性を持つ値は、元のオブジェクトの同一性を維持します。後からTypeScriptの`unknown` / `any`へ戻せるのは、Runtimeがその値を外部由来だと実際に確認した場合だけです。
+JavaScriptから安全な`Unknown`として取り込んだ、同一性を持つ値は、元のオブジェクトの同一性を維持します。後から安全な境界を通じてTypeScript側の`unknown` / `any`へ渡せるのは、Runtimeがその値を外部由来だと実際に確認した場合だけです。
 
 Virune側で作成した`record`、コレクション、関数、リソース、ケイパビリティなど、同一性を持つVirune固有の値は、`Unknown`へ型を隠しただけでは生のJavaScript値として渡せません。安全な外向けのエンコード処理で拒否します。
 
@@ -25,7 +25,7 @@ Safe boundary envelopeはコンパイラーが内部で使うメタデータで�
 ## `[interop.ecmascript-canonical-identity]` ECMAScriptの標準identity
 現在の直接相互運用（Direct Interop）でJavaScriptの標準的な概念の同一性が必要な場合、TypeScriptプロバイダーが固定されたProgramスナップショット内で意味上の同一性を証明できたときに限り、コンパイラーが管理する決定的な同一性を記録します。このバージョンで提供する同一性は、ECMAScriptのグローバルな`Promise`そのものを表す`ecmascript:Promise`だけです。同じ`Promise`が`lib.es`、Web / DOM、Node、npmの宣言群を経由して参照されても、同一性は変わりません。
 
-標準的な同一性を判断するときは、パッケージ名、宣言ファイル名や絶対パス、TypeScript内部のオブジェクトID、表示用の`typeToString()`だけを根拠にしてはいけません。構造が似ているだけのthenableや、未対応・型が不明な値を`ecmascript:Promise`と推測することもできません。
+標準的な同一性を判断するときは、パッケージ名、宣言ファイル名や絶対パス、TypeScript内部のオブジェクトID、表示用の`typeToString()`だけを根拠にしてはいけません。構造が似ているだけのthenableや、未対応の型、不明な型を`ecmascript:Promise`と推測することもできません。
 
 Provider内部の検証結果は、安定したコンパイラーの証拠へ定数の同一性として取り込みます。古いProviderへの参照は、従来どおり無効です。
 
