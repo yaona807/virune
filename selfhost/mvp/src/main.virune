@@ -25,7 +25,7 @@ import { buildFrontendSymbolScopeJson } from "./frontend-symbol-scope.virune"
 import { checkFrontendTypeOperationsJson } from "./frontend-type-operations.virune"
 import { lexMvpJson } from "./lexer.virune"
 import { parseMvpJson } from "./parser.virune"
-import { compileProjectFrontendCanonicalJson, compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
+import { compileProjectCheckedCanonicalJson, compileProjectFrontendCanonicalJson, compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
 import { projectCompilerCapabilityJson } from "./project-compiler-contract.virune"
 
 @jsExport
@@ -49,6 +49,11 @@ pub fn compileProjectMvp(request: String) -> Result<String, List<JsonError>> {
 @jsExport
 pub fn compileProjectFrontendV1(request: String) -> Result<String, List<JsonError>> {
 	return compileProjectFrontendCanonicalJson(request)
+}
+
+@jsExport
+pub fn compileProjectCheckedV1(request: String) -> Result<String, List<JsonError>> {
+	return compileProjectCheckedCanonicalJson(request)
 }
 
 @jsExport

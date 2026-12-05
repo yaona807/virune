@@ -110,6 +110,7 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		await other.dispose();
 
 		const projectSession = materialized.openProjectFrontendSession();
+		const checkedSession = materialized.openCheckedProjectSession();
 		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value() }\n' };
 		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x }\n' };
 		const signatureEntry = { ...linkedEntry, text: linkedEntry.text.replace('value()', 'value(7)') };
@@ -125,6 +126,11 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			{ sources: [signatureEntry, malformed], parsed: 1, reused: 1, accepted: false },
 			{ sources: [signatureEntry, changedSignature], parsed: 1, reused: 1, accepted: true },
 		];
+		const checkCounts = [
+			[2, 0], [0, 2], [1, 1], [2, 0], [1, 1],
+			[1, 2], [0, 2], [0, 0], [2, 0],
+		];
+		const invalidated = [0, 0, 1, 2, 1, 0, 0, 0, 0];
 		for (const [index, revision] of revisions.entries()) {
 			const request = input(revision.sources);
 			const fresh = await materialized.compiler.compile(request);
@@ -142,6 +148,16 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 					reusedParsedModules: fresh.stats.reusedParsedModules,
 				},
 			}, fresh, `incremental and fresh products diverged at revision ${index}`);
+			const checked = checkedSession.compile(request);
+			assert.deepEqual(
+				[checked.stats.checkedModules, checked.stats.reusedCheckedModules],
+				checkCounts[index],
+				`checker work at revision ${index}`,
+			);
+			assert.equal(checked.stats.invalidatedModules, invalidated[index]);
+			assert.equal(checked.stats.reusedEmittedModules, 0);
+			assert.equal(checked.stats.emittedModules, fresh.stats.emittedModules);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, `checked and fresh products diverged at revision ${index}`);
 		}
 		const candidate = await import(pathToFileURL(join(materialized.root, materialized.entryModulePath)).href);
 		const rawFrontend = candidate.compileProjectFrontendV1 as (request: string) => { $tag: string; $values: readonly [string] };
@@ -165,6 +181,7 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		assert.throws(() => projectSession.compile(danglingImport), /resolvedPath must identify a request source/u);
 		assert.equal(projectSession.compile(input([signatureEntry, changedSignature])).accepted, true);
 		assert.throws(() => projectSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
+		assert.throws(() => checkedSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
 
 		await materialized.dispose();
 		assert.throws(() => session.parseRevision(input()), /compiler has been disposed/u);

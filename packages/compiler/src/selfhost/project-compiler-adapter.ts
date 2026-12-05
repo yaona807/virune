@@ -141,6 +141,31 @@ function projectCompilerRequest(input: KernelInputV1) {
 	};
 }
 
+function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
+	const revision = parseSession.parseRevision(input);
+	const request = projectCompilerRequest(input);
+	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
+	const packets = request.sources.map(source => {
+		const parseJson = packetsByPath.get(source.path);
+		if (parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
+		return { ...source, parseJson };
+	});
+	return {
+		schema: 'virune.selfhost.project-frontend.v1',
+		request,
+		packets,
+		parsedModules: revision.parsedModules,
+	};
+}
+
+function validateFrontendCounts(frontend: ReturnType<typeof prepareFrontend>, result: ProjectCompilerResultV1) {
+	if (result.stats.parsedModules !== frontend.parsedModules
+		|| result.stats.reusedParsedModules !== frontend.packets.length - frontend.parsedModules
+		|| result.stats.reusedEmittedModules !== 0) {
+		throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
+	}
+}
+
 export function createProjectFrontendSession(
 	parseSession: FrontendParseSession,
 	compilePrepared: (request: string) => ViruneResultValue<string>,
@@ -148,29 +173,87 @@ export function createProjectFrontendSession(
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const input = validateProjectCompilerInput(value);
-			const revision = parseSession.parseRevision(input);
-			const request = projectCompilerRequest(input);
-			const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
-			const packets = request.sources.map(source => {
-				const parseJson = packetsByPath.get(source.path);
-				if (parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
-				return { ...source, parseJson };
-			});
-			const encoded = unwrapResult(compilePrepared(JSON.stringify({
-				schema: 'virune.selfhost.project-frontend.v1',
-				request,
-				packets,
-				parsedModules: revision.parsedModules,
-			})), 'Virune prepared frontend build failed');
+			const frontend = prepareFrontend(input, parseSession);
+			const encoded = unwrapResult(compilePrepared(JSON.stringify(frontend)), 'Virune prepared frontend build failed');
 			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
-			if (result.stats.parsedModules !== revision.parsedModules
-				|| result.stats.reusedParsedModules !== revision.reusedParsedModules
-				|| result.stats.reusedCheckedModules !== 0 || result.stats.reusedEmittedModules !== 0) {
-				throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
+			validateFrontendCounts(frontend, result);
+			if (result.stats.reusedCheckedModules !== 0) {
+				throw new SelfhostMvpError('Frontend-only builds cannot report checked module reuse');
 			}
 			return result;
 		},
 	};
+}
+
+interface CheckedPacket {
+	readonly path: string;
+	readonly text: string;
+	readonly externalJson: string;
+	readonly checkedJson: string;
+}
+
+/** The checked transport stays private to the Host session and its verified compiler module. */
+export function createCheckedProjectSession(
+	parseSession: FrontendParseSession,
+	compileChecked: (request: string) => ViruneResultValue<string>,
+) {
+	let previous: readonly CheckedPacket[] = [];
+	return {
+		compile(value: unknown): ProjectCompilerResultV1 {
+			const input = validateProjectCompilerInput(value);
+			const frontend = prepareFrontend(input, parseSession);
+			const encoded = unwrapResult(compileChecked(JSON.stringify({
+				schema: 'virune.selfhost.project-checked.v1',
+				frontend,
+				checks: previous,
+			})), 'Virune checked project build failed');
+			const reply = object(JSON.parse(encoded) as unknown, '$');
+			exactKeys(reply, ['resultJson', 'checks'], '$');
+			const result = validateProjectCompilerResult(JSON.parse(text(reply.resultJson, '$.resultJson')) as unknown, input);
+			validateFrontendCounts(frontend, result);
+			const sources = new Map(input.sources.map(source => [source.path, source.text]));
+			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, index));
+			assertCanonical(checks, packet => packet.path, '$.checks');
+			const prior = new Map(previous.map(packet => [packet.path, packet]));
+			let reused = 0;
+			let invalidatedModules = 0;
+			for (const packet of checks) {
+				const cached = prior.get(packet.path);
+				if (cached === undefined) continue;
+				if (cached.text !== packet.text || cached.externalJson !== packet.externalJson) {
+					invalidatedModules++;
+					continue;
+				}
+				if (cached.checkedJson !== packet.checkedJson) throw new SelfhostMvpError('Checked packet changed for identical checker inputs');
+				reused++;
+			}
+			const { checkedModules, reusedCheckedModules } = result.stats;
+			if (reused !== reusedCheckedModules
+				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
+				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
+			}
+			previous = checks;
+			return { ...result, stats: { ...result.stats, invalidatedModules } };
+		},
+	};
+}
+
+function readCheckedPacket(value: unknown, sources: ReadonlyMap<string, string>, index: number): CheckedPacket {
+	const at = `$.checks[${index}]`;
+	const raw = object(value, at);
+	exactKeys(raw, ['path', 'text', 'externalJson', 'checkedJson'], at);
+	const path = string(raw.path, `${at}.path`);
+	const source = string(raw.text, `${at}.text`);
+	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
+	const externalJson = string(raw.externalJson, `${at}.externalJson`);
+	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
+	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
+	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
+	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
+	if (checked.hirModule !== null) object(checked.hirModule, `${at}.checkedJson.hirModule`);
+	array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
+	array(checked.exports, `${at}.checkedJson.exports`);
+	return { path, text: source, externalJson, checkedJson };
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {
