@@ -459,6 +459,15 @@ function validateRunExtension(parent: PromotionHistoryRunV2, child: PromotionHis
 function effectiveRun(run: PromotionHistoryRunV2, path: string): PromotionHistoryEffectiveRunV2 {
 	const effectiveAttempts = run.attempts.slice(0, run.promotionEffectiveAttemptCount);
 	if (effectiveAttempts.length === 0) {
+		// An overlapping initial failure is not a late rerun. A gap would lose
+		// the known Subject failure; projecting the report could reorder history.
+		const initialObservation = run.attempts[0]?.artifact?.observation;
+		if (initialObservation?.outcome === 'product-failed') {
+			throw new PromotionHistoryLedgerError(
+				`${path}.attempts[0]`,
+				'overlapping initial product failure cannot be projected as an incomplete observation',
+			);
+		}
 		return {
 			kind: 'gap', runId: run.runId, sequenceAt: run.sequenceAt, executionCommit: run.executionCommit,
 			freezeBoundary: run.freezeBoundary, reason: 'observation-attempt-incomplete', providerConclusion: null, artifactState: null,

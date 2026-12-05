@@ -170,6 +170,36 @@ test('attempt completing exactly at freeze time is audit-only, not promotion-eff
 	assert.equal(effectivePromotionHistoryRunsV2(value.ledger)[0]?.kind, 'observation');
 });
 
+test('overlapping initial product failure must not disappear as a gap', () => {
+	const second = run('200', '2026-08-02T18:47:00.000Z', commitB, [
+		validAttempt(1, '200', commitB, '2026-08-02T18:47:01.000Z', '2026-08-02T18:55:00.000Z'),
+	]);
+	const first = run('100', '2026-08-01T18:47:00.000Z', commitA, [
+		validAttempt(1, '100', commitA, '2026-08-01T18:47:01.000Z', '2026-08-02T19:00:00.000Z', 'product-failed'),
+	], boundary(second.runId, second.sequenceAt));
+
+	assert.equal(first.promotionEffectiveAttemptCount, 0);
+	assert.throws(
+		() => parsePromotionHistoryLedgerV2(ledger([first, second])),
+		/overlapping initial product failure cannot be projected as an incomplete observation/u,
+	);
+});
+
+test('a product failure from a late rerun remains audit-only after freeze', () => {
+	const second = run('200', '2026-08-02T18:47:00.000Z', commitB, [
+		validAttempt(1, '200', commitB, '2026-08-02T18:47:01.000Z', '2026-08-02T18:50:00.000Z'),
+	]);
+	const first = run('100', '2026-08-01T18:47:00.000Z', commitA, [
+		validAttempt(1, '100', commitA, '2026-08-01T18:47:01.000Z', '2026-08-01T18:50:00.000Z'),
+		validAttempt(2, '100', commitA, '2026-08-02T18:48:00.000Z', '2026-08-02T18:51:00.000Z', 'product-failed'),
+	], boundary(second.runId, second.sequenceAt));
+
+	const result = parsePromotionHistoryLedgerV2(ledger([first, second]));
+	assert.equal(result.ledger.runs[0]?.attempts[1]?.artifact?.observation.outcome, 'product-failed');
+	const effective = effectivePromotionHistoryRunsV2(result.ledger)[0];
+	assert.equal(effective?.kind === 'observation' ? effective.observation.outcome : null, 'passed');
+});
+
 test('unfrozen evidence gap can be resolved by a later valid pass', () => {
 	const effective = effectivePromotionHistoryRunsV2(parsePromotionHistoryLedgerV2(ledger([
 		run('100', '2026-08-01T18:47:00.000Z', commitA, [
