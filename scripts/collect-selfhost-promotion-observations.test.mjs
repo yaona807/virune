@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { collectSelfhostPromotionObservations } from './collect-selfhost-promotion-observations.mjs';
+import { collectObservationAssemblyBounds, collectSelfhostPromotionObservations } from './collect-selfhost-promotion-observations.mjs';
 
 const workflowPath = '.github/workflows/selfhost-promotion-observation.yml';
 const repo = { id: 1306100028, full_name: 'yaona807/virune', fork: false };
@@ -64,7 +64,11 @@ function fixture({ runs = [run(201)], attempts, artifacts = {}, override } = {})
 		const list = artifacts[artifactMatch[1]] ?? [];
 		return json({ total_count: list.length, artifacts: list });
 	};
-	return { calls, collect: () => collectSelfhostPromotionObservations({ fetchImpl, token: 'test-only-token' }) };
+	return {
+		calls,
+		collect: () => collectSelfhostPromotionObservations({ fetchImpl, token: 'test-only-token' }),
+		collectAssembly: bounds => collectObservationAssemblyBounds({ ...bounds, fetchImpl, token: 'test-only-token' }),
+	};
 }
 
 test('sorts formal runs, fetches every exact attempt, and retains workflow failure separately from artifact metadata', async () => {
@@ -221,4 +225,44 @@ test('rejects a changed run inventory after reading attempts', async () => {
 		},
 	});
 	await assert.rejects(collect, { kind: 'incomplete-inventory' });
+});
+
+const bounds = { runId: '201', attempt: 1, executionCommit: headSha };
+const assembled = {
+	id: 501, run_id: 201, head_sha: headSha, name: 'Assemble canonical observation',
+	status: 'completed', conclusion: 'success',
+	started_at: '2026-12-05T18:53:00Z', completed_at: '2026-12-05T18:54:00Z',
+};
+
+test('binds the exact attempt to its successful assembly interval, not last update', async () => {
+	const { collectAssembly, calls } = fixture({
+		override: path => path === 'runs/201/attempts/1/jobs' ? json({ total_count: 1, jobs: [assembled] }) : undefined,
+	});
+	assert.deepEqual(await collectAssembly(bounds), {
+		...bounds, jobId: '501', startedAt: '2026-12-05T18:53:00.000Z', completedAt: '2026-12-05T18:54:00.000Z',
+	});
+	assert.ok(calls.includes('runs/201/attempts/1/jobs?per_page=100&page=1'));
+});
+
+test('rejects missing, duplicate, failed, wrong-attempt and wrong-commit assembly jobs', async () => {
+	for (const jobs of [
+		[],
+		[assembled, { ...assembled, id: 502 }],
+		[{ ...assembled, conclusion: 'failure' }],
+		[{ ...assembled, run_attempt: 2 }],
+		[{ ...assembled, head_sha: 'b'.repeat(40) }],
+		[{ ...assembled, completed_at: '2026-12-05T18:56:00Z' }],
+	]) {
+		const { collectAssembly } = fixture({
+			override: path => path.endsWith('/jobs') ? json({ total_count: jobs.length, jobs }) : undefined,
+		});
+		await assert.rejects(collectAssembly(bounds), { name: 'ObservationCollectionError' });
+	}
+});
+
+test('assembly provider errors stay unknown and cannot be interpreted as a missing report', async () => {
+	const { collectAssembly } = fixture({
+		override: path => path.endsWith('/jobs') ? new Response(null, { status: 404 }) : undefined,
+	});
+	await assert.rejects(collectAssembly(bounds), { kind: 'provider-unknown' });
 });
