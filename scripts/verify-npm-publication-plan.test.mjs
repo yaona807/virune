@@ -38,14 +38,14 @@ const postPublicationRequirements = [
 const dependencySections = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const runtimeDependencySections = ['dependencies', 'peerDependencies', 'optionalDependencies'];
 
-test('current repository has the reviewed npm publication candidate plan', () => {
+test('current repository has the reviewed stable npm publication candidate plan', () => {
 	const result = verifyNpmPublicationPlan(repositoryRoot);
 	assert.deepEqual(result, {
 		schemaVersion: 1,
-		stage: 'publication-candidate',
+		stage: 'stable-candidate',
 		publicationReady: true,
 		unresolvedRequirements: postPublicationRequirements,
-		currentVersion: '1.1.0-rc.6',
+		currentVersion: '1.1.0',
 		forbidRegistryPublishThroughVersion: '1.0.0',
 		firstStableRegistryRelease: '1.1.0',
 		distTagPolicy: {
@@ -403,13 +403,28 @@ test('bootstrap and publication candidates are restricted to the first v1.1 rc l
 	}
 });
 
+test('stable candidate requires the exact first stable version, readiness, and post-publication verification', () => {
+	for (const [version, publicationReady, unresolved, error] of [
+		['1.0.0', true, postPublicationRequirements, /stable candidate must use exactly 1\.1\.0/u],
+		['1.1.0-rc.6', true, postPublicationRequirements, /stable candidate must use exactly 1\.1\.0/u],
+		['1.1.1', true, postPublicationRequirements, /stable candidate must use exactly 1\.1\.0/u],
+		['1.1.0', false, postPublicationRequirements, /stable candidate must explicitly enable/u],
+		['1.1.0', true, [], /expected unresolved stable-candidate requirements/u],
+	]) {
+		withFixture(root => {
+			configureReleaseState(root, { version, stage: 'stable-candidate', publicationReady, unresolved });
+			assert.throws(() => verifyNpmPublicationPlan(root), error);
+		});
+	}
+});
+
 test('unknown publication stages and partial release version transitions fail closed', () => {
 	withFixture(root => {
 		const planPath = resolve(root, '.github/release/npm-publication-v1.json');
 		const plan = readJson(planPath);
 		plan.stage = 'bootstrap-ready';
 		writeJson(planPath, plan);
-		assert.throws(() => verifyNpmPublicationPlan(root), /stage: expected one of prepublication-audit, bootstrap-candidate, publication-candidate/u);
+		assert.throws(() => verifyNpmPublicationPlan(root), /stage: expected one of prepublication-audit, bootstrap-candidate, publication-candidate, stable-candidate/u);
 	});
 	withFixture(root => {
 		configureReleaseState(root, {

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "stage": "publication-candidate",
+  "stage": "stable-candidate",
   "publicationReady": true,
   "unresolvedRequirements": [
     "clean-registry-install-smoke",
