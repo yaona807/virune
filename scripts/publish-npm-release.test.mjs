@@ -20,6 +20,7 @@ import {
 	validateTrustedPublishingProvenance,
 	verifyCandidateTarballAtWriteBoundary,
 	verifyTrustedPublishingToolchain,
+	waitForVerifiedNpmProvenance,
 } from './publish-npm-release.mjs';
 
 const COMMIT = 'a'.repeat(40);
@@ -595,6 +596,63 @@ test('verified npm provenance must bind repository, workflow and exact reviewed 
 	]) {
 		const altered = provenanceAudit(COMMIT, mutate);
 		assert.throws(() => validateTrustedPublishingProvenance(altered, { registryName: '@virune/runtime', version: VERSION, expectedCommit: COMMIT }));
+	}
+});
+
+const provenanceIdentity = { registryName: '@virune/runtime', version: VERSION, expectedCommit: COMMIT };
+
+function auditResult(report, status = 0) {
+	return { status, stdout: JSON.stringify(report) };
+}
+
+test('provenance audit retries transient registry errors and not-yet-visible exact versions', async () => {
+	const results = [
+		auditResult({ error: { code: 'E404' } }, 1),
+		auditResult({ invalid: [], missing: [], verified: [{ name: '@virune/runtime', version: '1.0.0' }] }),
+		auditResult(provenanceAudit(COMMIT)),
+	];
+	const sleeps = [];
+	await waitForVerifiedNpmProvenance(provenanceIdentity, {
+		audit: () => results.shift(),
+		sleep: async ms => sleeps.push(ms),
+	});
+	assert.equal(results.length, 0);
+	assert.deepEqual(sleeps, [5_000, 15_000]);
+});
+
+test('provenance audit stops after five reads if the exact version remains unverified', async () => {
+	let auditCalls = 0;
+	const sleeps = [];
+	await assert.rejects(() => waitForVerifiedNpmProvenance(provenanceIdentity, {
+		audit: () => {
+			auditCalls += 1;
+			return auditResult({ error: { code: 'E503' } }, 1);
+		},
+		sleep: async ms => sleeps.push(ms),
+	}), /did not become verifiable after 5 audits.*E503/u);
+	assert.equal(auditCalls, 5);
+	assert.deepEqual(sleeps, [5_000, 15_000, 30_000, 45_000]);
+});
+
+test('provenance audit does not retry signature failures, wrong commits or unexpected results', async () => {
+	const target = { name: '@virune/runtime', version: VERSION };
+	const cases = [
+		[auditResult({ invalid: [target], missing: [] }, 1), /verification \(invalid\)/u],
+		[auditResult({ invalid: [], missing: [target], verified: [] }, 1), /verification \(missing\)/u],
+		[auditResult(provenanceAudit('b'.repeat(40))), /expected exact source commit/u],
+		[auditResult({ error: { code: 'EATTESTATIONVERIFY' } }, 1), /EATTESTATIONVERIFY/u],
+		[auditResult({ error: { code: 'E404' }, invalid: [target] }, 1), /verification \(invalid\)/u],
+		[auditResult(provenanceAudit(COMMIT), 1), /exited with 1/u],
+		[auditResult({ invalid: [], missing: [] }), /verified: expected an array/u],
+		[{ status: 1, stdout: 'not-json' }, /malformed JSON/u],
+	];
+	for (const [result, reason] of cases) {
+		let auditCalls = 0;
+		await assert.rejects(() => waitForVerifiedNpmProvenance(provenanceIdentity, {
+			audit: () => { auditCalls += 1; return result; },
+			sleep: async () => assert.fail('permanent failure must not wait'),
+		}), reason);
+		assert.equal(auditCalls, 1);
 	}
 });
 

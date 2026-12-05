@@ -16,6 +16,8 @@ const MINIMUM_NPM = [11, 12, 0];
 const SLSA_V1 = 'https://slsa.dev/provenance/v1';
 const INTOTO_V1 = 'https://in-toto.io/Statement/v1';
 const GITHUB_BUILD_TYPE = 'https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1';
+const PROVENANCE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 45_000];
+const PROVENANCE_RETRYABLE_CODES = new Set(['E404', 'E429', 'E500', 'E502', 'E503', 'E504', 'ECONNRESET', 'ETIMEDOUT']);
 const GITHUB_BUILDER = 'https://github.com/actions/runner/github-hosted';
 
 export const POST_PUBLISH_CONVERGENCE_OBSERVATIONS = 21;
@@ -348,17 +350,62 @@ async function verifyExistingNpmProvenance(registryName, version, expectedCommit
 		writeFileSync(resolve(root, 'package.json'), `${JSON.stringify({ name: 'virune-provenance-check', version: '0.0.0', private: true, dependencies: { [registryName]: version } }, null, 2)}\n`);
 		const install = runNpm(['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${PUBLIC_REGISTRY}`], { cwd: root, env, encoding: 'utf8' });
 		assertCommandSuccess(install, `npm install ${registryName}@${version}`);
-		const audit = runNpm(['audit', 'signatures', '--json', '--include-attestations', `--registry=${PUBLIC_REGISTRY}`], { cwd: root, env, encoding: 'utf8' });
-		let report;
-		try {
-			report = JSON.parse(audit.stdout ?? '');
-		} catch (error) {
-			throw new Error(`npm audit signatures returned malformed JSON for ${registryName}@${version}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		validateTrustedPublishingProvenance(report, { registryName, version, expectedCommit });
+		await waitForVerifiedNpmProvenance({ registryName, version, expectedCommit }, {
+			audit: () => runNpm([
+				'audit', 'signatures', '--json', '--include-attestations', '--prefer-online',
+				'--fetch-retries=0', '--fetch-timeout=15000', `--registry=${PUBLIC_REGISTRY}`,
+			], { cwd: root, env, encoding: 'utf8', timeout: 45_000 }),
+		});
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+}
+
+// Only repeat the read-only audit, never the publication or dependency install.
+export async function waitForVerifiedNpmProvenance(identity, { audit, sleep = delay }) {
+	const { registryName, version } = identity;
+	const packageVersion = `${registryName}@${version}`;
+	for (let attempt = 0; ; attempt += 1) {
+		const pendingReason = readNpmProvenanceAudit(audit(), identity);
+		if (pendingReason === null) return;
+		assert(attempt < PROVENANCE_RETRY_DELAYS_MS.length, '$.audit',
+			`npm provenance for ${packageVersion} did not become verifiable after ${attempt + 1} audits (${pendingReason}); stop before publishing any further packages`);
+		await sleep(PROVENANCE_RETRY_DELAYS_MS[attempt]);
+	}
+}
+
+function readNpmProvenanceAudit(result, identity) {
+	const { registryName, version } = identity;
+	const packageVersion = `${registryName}@${version}`;
+	if (result.error?.code === 'ETIMEDOUT') return 'npm audit timed out';
+	assert(result.error === undefined, '$.audit', `could not run npm audit signatures for ${packageVersion}`);
+
+	let report;
+	try {
+		report = JSON.parse(result.stdout ?? '');
+	} catch {
+		throw new Error(`npm audit signatures returned malformed JSON for ${packageVersion} (exit ${result.status ?? 'unknown'})`);
+	}
+	record(report, '$.audit');
+	const isTarget = item => item?.name === registryName && item?.version === version;
+	for (const field of ['invalid', 'missing']) {
+		const failures = report[field] === undefined ? [] : array(report[field], `$.audit.${field}`);
+		assert(!failures.some(isTarget), '$.audit', `${packageVersion} failed npm signature/provenance verification (${field})`);
+	}
+	if (Object.hasOwn(report, 'error')) {
+		const { code } = record(report.error, '$.audit.error');
+		// Prefer an explicit verification failure over a retryable service error.
+		assert(report.verified === undefined && !report.invalid?.length && !report.missing?.length,
+			'$.audit', `unexpected mixed audit results for ${packageVersion}`);
+		if (PROVENANCE_RETRYABLE_CODES.has(code)) return `npm audit returned ${code}`;
+		const errorCode = typeof code === 'string' && /^E[A-Z0-9_]+$/u.test(code) ? ` (${code})` : '';
+		throw new Error(`npm audit signatures failed for ${packageVersion}${errorCode}`);
+	}
+	assert(result.status === 0, '$.audit', `npm audit signatures exited with ${result.status ?? 'unknown'} for ${packageVersion}`);
+	const verified = array(report.verified, '$.audit.verified');
+	if (!verified.some(isTarget)) return 'npm audit did not yet list the exact package version';
+	validateTrustedPublishingProvenance(report, identity);
+	return null;
 }
 
 function publishCandidate(candidate, _version, distTag, releaseDirectory, { runNpm, env, cwd }) {
