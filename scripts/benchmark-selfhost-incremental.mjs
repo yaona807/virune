@@ -6,24 +6,57 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const workloadVersion = 'linked-module-edits-v1';
+const workloads = Object.freeze({
+	linked: 'linked-module-edits-v1',
+	chain: 'transitive-module-edits-v1',
+});
 const paths = ['src/helper.virune', 'src/main.virune'];
 const main = 'import { value } from "./helper.virune"\npub fn main() -> Unit {\n\tlet result = value()\n\treturn Unit\n}\n';
 const initial = 'pub fn value() -> Int {\n\treturn 2\n}\n';
 const implementation = 'pub fn value() -> Int {\n\treturn 42\n}\n';
 const signature = 'pub fn value(x: Int) -> Int {\n\treturn x\n}\n';
 
-function request(helper, entry = main) {
+function requestSources(sources) {
 	return {
 		contractVersion: '1', languageVersion: '1.0', platform: 'node',
-		entryPath: paths[1],
-		sources: [{ path: paths[0], text: helper }, { path: paths[1], text: entry }],
+		entryPath: paths[1], sources,
 		interopManifest: { version: '1', modules: [] },
 		emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
 	};
 }
 
-export function benchmarkRevisions() {
+function request(helper, entry = main) {
+	return requestSources([{ path: paths[0], text: helper }, { path: paths[1], text: entry }]);
+}
+
+function chainRequest(leaf, middle, entry) {
+	return requestSources([
+		{ path: 'src/adapter.virune', text: middle },
+		{ path: paths[0], text: leaf },
+		{ path: paths[1], text: entry },
+	]);
+}
+
+function chainRevisions() {
+	const first = 'import { value } from "./helper.virune"\npub fn adapted() -> Int {\n\treturn value()\n}\n';
+	const middleRepair = first.replace('value()', 'value(7)');
+	const changedMiddle = middleRepair.replace('adapted()', 'adapted(x: Int)').replace('value(7)', 'value(x)');
+	const top = main.replace('./helper.virune', './adapter.virune').replaceAll('value', 'adapted');
+	const topRepair = top.replace('adapted()', 'adapted(7)');
+	return [
+		{ name: 'cold', accepted: true, input: chainRequest(initial, first, top) },
+		{ name: 'unchanged', accepted: true, input: chainRequest(initial, first, top) },
+		{ name: 'implementation-edit', accepted: true, input: chainRequest(implementation, first, top) },
+		{ name: 'leaf-signature-break', accepted: false, input: chainRequest(signature, first, top) },
+		{ name: 'middle-repairs-leaf', accepted: true, input: chainRequest(signature, middleRepair, top) },
+		{ name: 'middle-signature-break', accepted: false, input: chainRequest(signature, changedMiddle, top) },
+		{ name: 'entry-repairs-middle', accepted: true, input: chainRequest(signature, changedMiddle, topRepair) },
+	];
+}
+
+export function benchmarkRevisions(workload = 'linked') {
+	assert(Object.hasOwn(workloads, workload), 'unknown benchmark workload');
+	if (workload === 'chain') return chainRevisions();
 	return [
 		{ name: 'cold', accepted: true, input: request(initial) },
 		{ name: 'unchanged', accepted: true, input: request(initial) },
@@ -148,8 +181,10 @@ function compareMeasurements(records) {
 	});
 }
 
-export async function runIncrementalBenchmark({ samples = 3, parseOnly = false } = {}) {
+export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, workload = 'linked' } = {}) {
 	assert(Number.isSafeInteger(samples) && samples >= 1 && samples <= 10, 'samples must be 1–10');
+	const revisions = benchmarkRevisions(workload);
+	const workloadVersion = workloads[workload];
 	const c = await loadCompiler();
 	const build = await c.buildProject(join(root, 'selfhost/mvp'), { write: false });
 	const compiler = await c.compileWithLegacyKernel(c.kernelInputFromProjectBuild(build));
@@ -174,7 +209,7 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false }
 				const legacy = new c.IncrementalProjectBuilder();
 				const selfhost = open();
 				const runLegacy = async () => measureRevisions({
-					mode: 'legacy',
+					mode: 'legacy', revisions,
 					incremental: async input => {
 						const result = await legacy.build(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
 						return { product: legacyProduct(result), stats: result.stats };
@@ -185,7 +220,7 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false }
 					},
 				});
 				const runSelfhost = async () => measureRevisions({
-					mode,
+					mode, revisions,
 					incremental: async input => selfhostProduct(await selfhost.compile(input)),
 					fresh: async input => selfhostProduct(await loaded.compiler.compile(input)),
 				});
@@ -227,12 +262,15 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false }
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const args = process.argv.slice(2);
 	const sampleFlags = args.filter(arg => /^--samples=\d+$/u.test(arg));
-	if (args.some(arg => arg !== '--parse-only' && !/^--samples=\d+$/u.test(arg)) || sampleFlags.length > 1) {
-		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--parse-only]');
+	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain)$/u.test(arg));
+	if (args.some(arg => arg !== '--parse-only' && !sampleFlags.includes(arg) && !workloadFlags.includes(arg))
+		|| sampleFlags.length > 1 || workloadFlags.length > 1 || args.filter(arg => arg === '--parse-only').length > 1) {
+		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain] [--parse-only]');
 	}
 	const result = await runIncrementalBenchmark({
 		samples: sampleFlags.length ? Number(sampleFlags[0].slice('--samples='.length)) : 3,
 		parseOnly: args.includes('--parse-only'),
+		workload: workloadFlags[0]?.slice('--workload='.length) ?? 'linked',
 	});
 	console.log(JSON.stringify(result, null, 2));
 }
