@@ -8,6 +8,8 @@ import {
 	ParserSpan,
 } from "./frontend-parser-model.virune"
 import {
+	ProjectCheckedReplyV1,
+	compileProjectCheckedFrontend,
 	compileProjectFrontendJson,
 	compileProjectMvpJson,
 } from "./project-compiler-contract.virune"
@@ -212,4 +214,12 @@ pub fn compileProjectMvpCanonicalJson(request: String) -> Result<String, List<Js
 
 pub fn compileProjectFrontendCanonicalJson(request: String) -> Result<String, List<JsonError>> {
 	return canonicalizeProjectCompilerResultJson(compileProjectFrontendJson(request)?)
+}
+
+pub fn compileProjectCheckedCanonicalJson(request: String) -> Result<String, List<JsonError>> {
+	let output = compileProjectCheckedFrontend(request)?
+	return Json.encode<ProjectCheckedReplyV1>(ProjectCheckedReplyV1 {
+		resultJson: canonicalizeProjectCompilerResultJson(output.resultJson)?,
+		checks: output.checks,
+	})
 }

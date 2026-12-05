@@ -95,6 +95,24 @@ record ProjectFrontendBuildV1 derives Json {
 	parsedModules: Int
 }
 
+pub record ProjectCheckPacketV1 derives Json {
+	path: String
+	text: String
+	externalJson: String
+	checkedJson: String
+}
+
+record ProjectCheckedFrontendBuildV1 derives Json {
+	schema: String
+	frontend: ProjectFrontendBuildV1
+	checks: List<ProjectCheckPacketV1>
+}
+
+pub record ProjectCheckedReplyV1 derives Json {
+	resultJson: String
+	checks: List<ProjectCheckPacketV1>
+}
+
 record ProjectParseCounts {
 	parsed: Int
 	reused: Int
@@ -175,6 +193,8 @@ record ProjectLoweringSummary {
 	diagnostics: List<ProjectCompilerDiagnosticV1>
 	modules: List<ProjectEmitterModule>
 	checkedModules: Int
+	reusedCheckedModules: Int
+	checks: List<ProjectCheckPacketV1>
 }
 
 record MvpParseTransport derives Json {
@@ -184,6 +204,7 @@ record MvpParseTransport derives Json {
 
 record ParsedMvpProjectSource {
 	path: String
+	text: String
 	parsedEncoded: String
 	moduleValue: MvpModule
 }
@@ -311,12 +332,12 @@ fn semanticDiagnostic(value: ProjectSemanticDiagnostic) -> ProjectCompilerDiagno
 	}
 }
 
-fn stats(counts: ProjectParseCounts, checkedModules: Int, emittedModules: Int) -> ProjectCompilerStatsV1 {
+fn stats(counts: ProjectParseCounts, checkedModules: Int, reusedCheckedModules: Int, emittedModules: Int) -> ProjectCompilerStatsV1 {
 	return ProjectCompilerStatsV1 {
 		parsedModules: counts.parsed,
 		reusedParsedModules: counts.reused,
 		checkedModules: checkedModules,
-		reusedCheckedModules: 0,
+		reusedCheckedModules: reusedCheckedModules,
 		emittedModules: emittedModules,
 		reusedEmittedModules: 0,
 		invalidatedModules: 0,
@@ -422,6 +443,7 @@ fn appendParsedMvpProjectSource(
 	return match parsedModule {
 		Some(moduleValue) => List.append(values, ParsedMvpProjectSource {
 			path: source.path,
+			text: source.text,
 			parsedEncoded: parsedEncoded,
 			moduleValue: moduleValue,
 		})
@@ -495,6 +517,7 @@ fn importedSignatures(
 				Some(value) => value
 				None => ParsedMvpProjectSource {
 					path: "",
+					text: "",
 					parsedEncoded: "",
 					moduleValue: MvpModule { imports: [], functions: [] },
 				}
@@ -532,12 +555,9 @@ fn importedSignatures(
 }
 
 fn compileMvpSource(
-	source: ParsedMvpProjectSource,
-	externalSignatures: List<ProjectExternalSignature>,
+	checkedJson: String,
 ) -> Result<MvpCompilation, List<JsonError>> {
-	let externalEncoded = Json.encode<List<ProjectExternalSignature>>(externalSignatures)?
-	let checked = checkMvpProjectJson(source.parsedEncoded, externalEncoded)?
-	let emitted = emitMvpJson(checked)?
+	let emitted = emitMvpJson(checkedJson)?
 	let raw = Json.parse(emitted)?
 	return Json.decode<MvpCompilation>(raw)
 }
@@ -603,6 +623,7 @@ fn functionImportLine(
 		Some(value) => value
 		None => ParsedMvpProjectSource {
 			path: "",
+			text: "",
 			parsedEncoded: "",
 			moduleValue: MvpModule { imports: [], functions: [] },
 		}
@@ -650,12 +671,29 @@ fn rejectedLowering(diagnostics: List<ProjectCompilerDiagnosticV1>) -> ProjectLo
 		diagnostics: diagnostics,
 		modules: modules,
 		checkedModules: 0,
+		reusedCheckedModules: 0,
+		checks: [],
 	}
+}
+
+fn hasCheckedPacket(
+	oldChecks: List<ProjectCheckPacketV1>,
+	source: ParsedMvpProjectSource,
+	externalJson: String,
+) -> String? {
+	for packet in oldChecks {
+		if packet.path == source.path && packet.text == source.text && packet.externalJson == externalJson {
+			return Some(packet.checkedJson)
+		}
+	}
+	return None
 }
 
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	dependencies: List<ProjectLinkDependency>,
+	cacheChecks: Bool,
+	oldChecks: List<ProjectCheckPacketV1>,
 ) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
@@ -691,12 +729,31 @@ fn lowerProjectSources(
 
 	let mut modules: List<ProjectEmitterModule> = []
 	let mut checkedModules = 0
+	let mut reusedCheckedModules = 0
+	let mut checks: List<ProjectCheckPacketV1> = []
 	for source in parsedSources {
-		let compilation = compileMvpSource(
-			source,
-			importedSignatures(source, parsedSources, dependencies),
-		)?
-		checkedModules = checkedModules + 1
+		let signatures = importedSignatures(source, parsedSources, dependencies)
+		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
+		let cached = hasCheckedPacket(oldChecks, source, externalJson)
+		let reused = match cached { Some(_) => true, None => false }
+		if reused {
+			reusedCheckedModules = reusedCheckedModules + 1
+		} else {
+			checkedModules = checkedModules + 1
+		}
+		let checkedJson = match cached {
+			Some(value) => value
+			None => checkMvpProjectJson(source.parsedEncoded, externalJson)?
+		}
+		if cacheChecks {
+			checks = List.append(checks, ProjectCheckPacketV1 {
+				path: source.path,
+				text: source.text,
+				externalJson: externalJson,
+				checkedJson: checkedJson,
+			})
+		}
+		let compilation = compileMvpSource(checkedJson)?
 		for value in compilation.diagnostics {
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
@@ -714,6 +771,8 @@ fn lowerProjectSources(
 		diagnostics: diagnostics,
 		modules: modules,
 		checkedModules: checkedModules,
+		reusedCheckedModules: reusedCheckedModules,
+		checks: checks,
 	})
 }
 
@@ -843,6 +902,7 @@ fn encodeResult(
 	exportedSymbols: List<ProjectCompilerExportedSymbolV1>,
 	counts: ProjectParseCounts,
 	checkedModules: Int,
+	reusedCheckedModules: Int,
 ) -> Result<String, List<JsonError>> {
 	return Json.encode<ProjectCompilerResultV1>(ProjectCompilerResultV1 {
 		contractVersion: "1",
@@ -854,7 +914,7 @@ fn encodeResult(
 		emittedModules: emittedModules,
 		dependencies: dependencies,
 		exportedSymbols: exportedSymbols,
-		stats: stats(counts, checkedModules, List.length(emittedModules)),
+		stats: stats(counts, checkedModules, reusedCheckedModules, List.length(emittedModules)),
 	})
 }
 
@@ -865,6 +925,7 @@ fn rejectedResult(
 	exportedSymbols: List<ProjectCompilerExportedSymbolV1>,
 	counts: ProjectParseCounts,
 	checkedModules: Int,
+	reusedCheckedModules: Int,
 ) -> Result<String, List<JsonError>> {
 	return encodeResult(
 		request,
@@ -875,6 +936,7 @@ fn rejectedResult(
 		exportedSymbols,
 		counts,
 		checkedModules,
+		reusedCheckedModules,
 	)
 }
 
@@ -893,11 +955,12 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 	let request = Json.decode<ProjectCompilerRequestV1>(raw)?
 	let requestDiagnostics = validateRequest(request)
 	if !List.isEmpty(requestDiagnostics) {
-		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
+		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0, 0)
 	}
 
 	let parsed = parseProjectSources(request.sources)?
-	return compileProjectWithFrontend(request, parsed)
+	let result = compileProjectWithFrontend(request, parsed, false, [])?
+	return Ok(result.resultJson)
 }
 
 // Internal data-only continuation. Only the Host's artifact-bound parser session
@@ -905,15 +968,44 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 pub fn compileProjectFrontendJson(encoded: String) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let build = Json.decode<ProjectFrontendBuildV1>(raw)?
+	let result = compilePreparedFrontend(build, false, [])?
+	return Ok(result.resultJson)
+}
+
+pub fn compileProjectCheckedFrontend(encoded: String) -> Result<ProjectCheckedReplyV1, List<JsonError>> {
+	let raw = Json.parse(encoded)?
+	let build = Json.decode<ProjectCheckedFrontendBuildV1>(raw)?
+	if build.schema != "virune.selfhost.project-checked.v1" || !validCheckPacketOrder(build.checks) {
+		return checkedReply(rejectedFrontendBuild(build.frontend.request)?, [])
+	}
+	return compilePreparedFrontend(build.frontend, true, build.checks)
+}
+
+fn validCheckPacketOrder(checks: List<ProjectCheckPacketV1>) -> Bool {
+	let mut previousPath = ""
+	for packet in checks {
+		if packet.path <= previousPath {
+			return false
+		}
+		previousPath = packet.path
+	}
+	return true
+}
+
+fn compilePreparedFrontend(
+	build: ProjectFrontendBuildV1,
+	cacheChecks: Bool,
+	oldChecks: List<ProjectCheckPacketV1>,
+) -> Result<ProjectCheckedReplyV1, List<JsonError>> {
 	let request = build.request
 	let requestDiagnostics = validateRequest(request)
 	let sourceCount = List.length(request.sources)
 	if !List.isEmpty(requestDiagnostics) {
-		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
+		return checkedReply(rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0, 0)?, [])
 	}
 	if build.schema != "virune.selfhost.project-frontend.v1" || List.length(build.packets) != sourceCount
 		|| build.parsedModules < 0 || build.parsedModules > sourceCount {
-		return rejectedFrontendBuild(request)
+		return checkedReply(rejectedFrontendBuild(request)?, [])
 	}
 
 	let mut modules: List<ProjectLinkModulePayload> = []
@@ -925,12 +1017,12 @@ pub fn compileProjectFrontendJson(encoded: String) -> Result<String, List<JsonEr
 			None => ProjectFrontendPacketV1 { path: "", text: "", parseJson: "" }
 		}
 		if packet.path != source.path || packet.text != source.text {
-			return rejectedFrontendBuild(request)
+			return checkedReply(rejectedFrontendBuild(request)?, [])
 		}
 		let parseRaw = Json.parse(packet.parseJson)?
 		let parsed = Json.decode<FrontendParseResult>(parseRaw)?
 		if parsed.accepted != List.isEmpty(parsed.diagnostics) {
-			return rejectedFrontendBuild(request)
+			return checkedReply(rejectedFrontendBuild(request)?, [])
 		}
 		for value in parsed.diagnostics {
 			diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, value))
@@ -946,20 +1038,22 @@ pub fn compileProjectFrontendJson(encoded: String) -> Result<String, List<JsonEr
 		diagnostics: diagnostics,
 		modules: modules,
 		counts: ProjectParseCounts { parsed: build.parsedModules, reused: sourceCount - build.parsedModules },
-	})
+	}, cacheChecks, oldChecks)
 }
 
 fn rejectedFrontendBuild(request: ProjectCompilerRequestV1) -> Result<String, List<JsonError>> {
 	return rejectedResult(request, [diagnostic("SHP1013", "Invalid prepared frontend packet set")],
-		emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
+		emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0, 0)
 }
 
 fn compileProjectWithFrontend(
 	request: ProjectCompilerRequestV1,
 	parsed: ProjectParseSummary,
-) -> Result<String, List<JsonError>> {
+	cacheChecks: Bool,
+	oldChecks: List<ProjectCheckPacketV1>,
+) -> Result<ProjectCheckedReplyV1, List<JsonError>> {
 	if !List.isEmpty(parsed.diagnostics) {
-		return rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0)
+		return checkedReply(rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
 	}
 
 	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
@@ -972,38 +1066,41 @@ fn compileProjectWithFrontend(
 	let dependencies = compilerDependencies(linked.dependencies)
 	let exportedSymbols = compilerExports(linked.exportedSymbols)
 	if !linked.accepted {
-		return rejectedResult(
+		return checkedReply(rejectedResult(
 			request,
 			appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics),
 			dependencies,
 			exportedSymbols,
 			parsed.counts,
 			0,
-		)
+			0,
+		)?, [])
 	}
 
 	let semantics: ProjectSemanticResult = checkProjectSemantics(semanticRequest(parsed.modules, linked.exportedSymbols))
 	if !semantics.accepted {
-		return rejectedResult(
+		return checkedReply(rejectedResult(
 			request,
 			appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics),
 			dependencies,
 			exportedSymbols,
 			parsed.counts,
 			semantics.checkedModules,
-		)
+			0,
+		)?, [])
 	}
 
-	let lowered = lowerProjectSources(request.sources, linked.dependencies)?
+	let lowered = lowerProjectSources(request.sources, linked.dependencies, cacheChecks, oldChecks)?
 	if !List.isEmpty(lowered.diagnostics) {
-		return rejectedResult(
+		return checkedReply(rejectedResult(
 			request,
 			lowered.diagnostics,
 			dependencies,
 			exportedSymbols,
 			parsed.counts,
 			lowered.checkedModules,
-		)
+			lowered.reusedCheckedModules,
+		)?, lowered.checks)
 	}
 
 	let emitted: ProjectEmitterResult = emitProject(ProjectEmitterRequest {
@@ -1013,17 +1110,18 @@ fn compileProjectWithFrontend(
 		exportedSymbols: emitterExports(linked.exportedSymbols),
 	})
 	if !emitted.accepted {
-		return rejectedResult(
+		return checkedReply(rejectedResult(
 			request,
 			[diagnostic("SHP4000", "Deterministic project emission rejected the normalized module set")],
 			dependencies,
 			exportedSymbols,
 			parsed.counts,
 			lowered.checkedModules,
-		)
+			lowered.reusedCheckedModules,
+		)?, lowered.checks)
 	}
 
-	return encodeResult(
+	return checkedReply(encodeResult(
 		request,
 		true,
 		emptyCompilerDiagnostics(),
@@ -1032,5 +1130,10 @@ fn compileProjectWithFrontend(
 		exportedSymbols,
 		parsed.counts,
 		lowered.checkedModules,
-	)
+		lowered.reusedCheckedModules,
+	)?, lowered.checks)
+}
+
+fn checkedReply(resultJson: String, checks: List<ProjectCheckPacketV1>) -> Result<ProjectCheckedReplyV1, List<JsonError>> {
+	return Ok(ProjectCheckedReplyV1 { resultJson: resultJson, checks: checks })
 }
