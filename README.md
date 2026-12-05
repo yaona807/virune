@@ -148,6 +148,13 @@ npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0
 virune --version
 ```
 
+The public Virune 1.1.0-rc.4 prerelease is available from npm:
+
+```bash
+npm install --global @virune/cli@1.1.0-rc.4
+virune --version
+```
+
 After installation, create and run a project with:
 
 ```bash
@@ -178,9 +185,9 @@ Changes and proposals are generally developed publicly through Issues and Pull R
 
 ## Releases
 
-Published stable, prerelease, and nightly builds are available from [GitHub Releases](https://github.com/yaona807/virune/releases).
+Stable, prerelease, and nightly release artifacts are available from [GitHub Releases](https://github.com/yaona807/virune/releases). For v1.0.x, the CLI remains installable from its GitHub Release tarball. Starting with v1.1.0, the npm Registry is the canonical package installation channel; the CLI package is `@virune/cli`.
 
-GitHub Releases are an official distribution channel, and published artifacts are not later replaced with different contents. Release eligibility is verified by repository-owned machine-readable policy and CI.
+GitHub Releases remain the source for release archives and verification artifacts. Published artifacts are not later replaced with different contents, and release eligibility is verified by repository-owned machine-readable policy and CI.
 
 ## License
 
