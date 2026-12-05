@@ -83,3 +83,17 @@ test('entries must be single, named exactly, regular and bounded', async () => {
 		await assert.rejects(readSelfhostObservationArchive(archive, metadata(archive)), failure);
 	}
 });
+
+
+test('a local header must describe the same report and format as its directory entry', async () => {
+	for (const alter of [
+		bytes => bytes.write('x', 30, 'utf8'),
+		bytes => bytes.writeUInt16LE(0, 8),
+		bytes => bytes.writeUInt16LE(8, 6),
+		bytes => bytes.writeUInt32LE(1, 22),
+	]) {
+		const archive = zipFixture([{}]);
+		alter(archive);
+		await assert.rejects(readSelfhostObservationArchive(archive, metadata(archive)), /local header/u);
+	}
+});

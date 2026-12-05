@@ -43,6 +43,22 @@ function validateEntry(entry) {
 	}
 }
 
+async function validateLocalHeader(zip, entry) {
+	const local = await zip.readLocalFileHeaderPromise(entry);
+	if (!local.fileName.equals(entry.fileName) || local.compressionMethod !== entry.compressionMethod
+		|| local.generalPurposeBitFlag !== entry.generalPurposeBitFlag) {
+		invalid('local header disagrees with the central entry');
+	}
+	// Streaming ZIPs can leave these fields to a data descriptor. Otherwise
+	// the bounded non-ZIP64 observation sizes and CRC must agree in both places.
+	if ((entry.generalPurposeBitFlag & 0x8) === 0 && (
+		local.crc32 !== entry.crc32 || local.compressedSize !== entry.compressedSize
+		|| local.uncompressedSize !== entry.uncompressedSize
+	)) {
+		invalid('local header sizes or CRC disagree with the central entry');
+	}
+}
+
 async function readReport(zip, entry) {
 	const chunks = [];
 	let count = 0;
@@ -60,7 +76,7 @@ async function readReport(zip, entry) {
 
 /**
  * Validate an already bounded in-memory ZIP against provider metadata and
- * return one root report. This function does not fetch, verify provider
+ * return the one declared root report without extracting anything to disk. This function does not fetch, verify provider
  * authentication, validate the report identity, or grant promotion credit.
  */
 export async function readSelfhostObservationArchive(archive, metadata) {
@@ -74,6 +90,7 @@ export async function readSelfhostObservationArchive(archive, metadata) {
 		for await (const entry of zip.eachEntry()) {
 			if (reportBytes !== undefined) invalid('extra archive entry');
 			validateEntry(entry);
+			await validateLocalHeader(zip, entry);
 			reportBytes = await readReport(zip, entry);
 		}
 		if (reportBytes === undefined) invalid('observation entry was not found');
