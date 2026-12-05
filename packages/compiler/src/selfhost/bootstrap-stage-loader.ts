@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { normalizeKernelPath, type KernelInputV1 } from './contract.js';
 import {
 	compileWithProjectCompilerBoundary,
+	createCheckedProjectSession,
 	createProjectFrontendSession,
 	hasSelfhostProjectCompilerExports,
 	readProjectCompilerCapability,
@@ -26,6 +27,7 @@ export interface MaterializedBootstrapStageCompiler {
 	readonly capability: ProjectCompilerCapabilityV1;
 	readonly compiler: BootstrapStageCompiler;
 	readonly openFrontendParseSession: () => FrontendParseSession;
+	readonly openCheckedProjectSession: () => { readonly compile: (input: unknown) => ProjectCompilerResultV1 };
 	readonly openProjectFrontendSession: () => { readonly compile: (input: unknown) => ProjectCompilerResultV1 };
 	readonly dispose: () => Promise<void>;
 }
@@ -105,8 +107,9 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		let disposed = false;
-		const { parseFrontendContract, compileProjectFrontendV1 } = loaded as {
+		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1 } = loaded as {
 			readonly parseFrontendContract?: (source: string) => ViruneResultValue<string>;
+			readonly compileProjectCheckedV1?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
 		};
 		const assertActive = () => {
@@ -125,6 +128,13 @@ export async function materializeBootstrapStageCompiler(
 				compile: input => compileWithProjectCompilerBoundary(candidate, input),
 			},
 			openFrontendParseSession,
+			openCheckedProjectSession: () => {
+				assertActive();
+				if (typeof compileProjectCheckedV1 !== 'function') {
+					throw new Error('Self-host artifact has no checked project build export');
+				}
+				return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV1);
+			},
 			openProjectFrontendSession: () => {
 				assertActive();
 				if (typeof compileProjectFrontendV1 !== 'function') {
