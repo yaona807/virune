@@ -6,7 +6,7 @@ Virune aims to avoid breaking code and tools simply because a user upgrades to a
 
 At the same time, not every experimental feature or internal implementation detail carries the same compatibility guarantee.
 
-This document defines which parts of Virune are kept compatible and what kinds of changes are treated as incompatible changes.
+This policy explains what remains compatible across releases and what counts as a breaking change.
 
 ## Three compatibility classes
 
@@ -16,7 +16,7 @@ Virune uses three compatibility classes:
 - **Experimental**: still under evaluation and may change or be removed
 - **Internal**: used only inside Virune and not covered by compatibility guarantees
 
-When making a change, first identify which class the affected surface belongs to.
+Before making a change, identify the compatibility class of the part you are changing.
 
 ## Stable surfaces
 

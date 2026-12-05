@@ -4,9 +4,9 @@
 
 ## Scope
 
-`[entry.run-only]` The entry-point contract is validated only for `virune run`.
+`[entry.run-only]` Only `virune run` validates the entry-point requirements.
 
-`[entry.module]` The configured `entry` file in `virune.json` is the only module searched for the executable entry point.
+`[entry.module]` The search for the executable entry point is limited to the file specified by `entry` in `virune.json`.
 
 ## Declaration
 

@@ -14,7 +14,7 @@ A native Virune callable MAY satisfy a supported JavaScript callback position on
 
 Named imports from a CommonJS runtime are rejected. Runtime module resolution used by a browser or bundler remains the bundler's responsibility.
 
-Source checking MAY retain a build-stage `runtime-resolution` obligation as pending; a diagnostic-clean check is not execution authorization. Before `virune run` or `virune test` starts emitted JavaScript, every runtime module load in the executed module closure MUST have provider-independent runtime-resolution evidence discharged for that exact build. Pending, unresolved, missing, invalid, or contradictory evidence MUST fail closed without starting Node.
+Source checking MAY leave a build-stage `runtime-resolution` obligation pending. A check with no diagnostics does not authorize execution. Before `virune run` or `virune test` starts generated JavaScript, provider-independent runtime-resolution evidence for that exact build MUST discharge the obligation for every runtime module load in the set of executed modules and their dependencies. If the evidence is pending, unresolved, missing, invalid, or contradictory, the command MUST fail closed without starting Node.
 
 A TypeScript `any` import is rejected by the direct facade. TypeScript `unknown` remains an unknown foreign value and can cross to Virune `Unknown` without asserting a narrower type.
 
@@ -54,7 +54,7 @@ Stable projection evidence MUST identify the generated `callable-shim` mechanism
 
 ## `[interop.foreign-values]` Foreign values
 
-Foreign values remain JavaScript-side values and preserve JavaScript identity, prototype, method receiver, Promise behavior, and module binding semantics. They may be forwarded to another foreign call. Virune arithmetic, comparison, pattern matching, collection semantics, and native methods require a prior bridge to a native Virune type.
+Foreign values remain JavaScript values. They keep their identity, prototype, method receiver, Promise behavior, and module binding semantics. You may pass them directly to another foreign call. To use Virune arithmetic, comparison, pattern matching, collection semantics, or native methods, first bridge the value to a native Virune type.
 
 Foreign values MUST NOT appear in public Virune signatures. External handles are exposed through a Virune `newtype` type.
 

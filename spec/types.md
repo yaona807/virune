@@ -6,7 +6,7 @@
 Virune is statically typed. Every expression has a compile-time type, and the compiler rejects implicit numeric, string, nullable, foreign, and aggregate conversions.
 
 ## `[type.nominal-identity]` Nominal identity
-Records, enums, and `newtype` declarations are identified by package, module, and declaration identity—not spelling. Equally named declarations in different modules are distinct. Import aliases and public re-exports preserve the original identity.
+The identity of a record, enum, or `newtype` declaration depends on its package, module, and declaration, not on how its name is spelled. Declarations with the same name in different modules are distinct. Import aliases and public re-exports preserve the original identity.
 
 ## `[type.alias]` Type aliases and newtypes
 `type` is a transparent alias and creates no new identity. A `newtype` creates a nominal identity while erasing to its underlying JavaScript representation. Construction is available only in the declaring module; public checked constructors are ordinary functions.
