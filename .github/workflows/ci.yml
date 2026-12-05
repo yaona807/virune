@@ -373,9 +373,9 @@ jobs:
             os: windows-2025
             node: 24
             experimental: true
-          - id: macos-14-node-24
-            label: macOS 14 / Node.js 24
-            os: macos-14
+          - id: macos-15-node-24
+            label: macOS 15 / Node.js 24
+            os: macos-15
             node: 24
             experimental: false
           - id: ubuntu-24.04-node-26
