@@ -1,0 +1,106 @@
+import { createHash } from 'node:crypto';
+import { constants, closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { buildDemoIdentity, snapshotDemoSource } from './demo-semantic-evidence.mjs';
+
+const SOURCE_BYTES_LIMIT = 64 * 1024;
+const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file>';
+
+function parseArguments(args) {
+	const paths = {};
+	for (let index = 0; index < args.length; index += 2) {
+		const option = args[index];
+		const path = args[index + 1];
+		if ((option !== '--base' && option !== '--head') || Object.hasOwn(paths, option)
+			|| path === undefined || path.length === 0 || path.startsWith('--')) {
+			throw new Error(USAGE);
+		}
+		paths[option] = path;
+	}
+	if (paths['--base'] === undefined || paths['--head'] === undefined) throw new Error(USAGE);
+	return { basePath: paths['--base'], headPath: paths['--head'] };
+}
+
+function readSource(path) {
+	const handle = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+	try {
+		const stats = fstatSync(handle);
+		if (!stats.isFile()) throw new Error('Expected a regular source file.');
+		const sizeError = `Source exceeds the ${SOURCE_BYTES_LIMIT}-byte limit.`;
+		if (stats.size > SOURCE_BYTES_LIMIT) throw new Error(sizeError);
+		const bytes = Buffer.alloc(SOURCE_BYTES_LIMIT + 1);
+		let size = 0;
+		while (size < bytes.length) {
+			const read = readSync(handle, bytes, size, bytes.length - size, null);
+			if (read === 0) break;
+			size += read;
+		}
+		if (size > SOURCE_BYTES_LIMIT) throw new Error(sizeError);
+		try {
+			return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, size));
+		} catch {
+			throw new Error('Expected a valid UTF-8 source file.');
+		}
+	} finally {
+		closeSync(handle);
+	}
+}
+
+function buildSnapshot(path, label, identity) {
+	try {
+		return snapshotDemoSource(readSource(path), identity);
+	} catch (error) {
+		throw new Error(`${label}: ${error.message}`);
+	}
+}
+
+function difference(left, right) {
+	return left.filter(value => !right.includes(value));
+}
+
+function compare(before, after) {
+	const [base] = before.roots;
+	const [head] = after.roots;
+	const baseSignature = base.publicAbi[0].signature;
+	const headSignature = head.publicAbi[0].signature;
+	const dimensions = Object.keys(base.dimensions).map(dimension => ({
+		dimension,
+		base: base.dimensions[dimension].coverage,
+		head: head.dimensions[dimension].coverage,
+	}));
+	return {
+		sourceChanged: base.implementationSha256 !== head.implementationSha256,
+		checkedSignature: { changed: baseSignature !== headSignature, base: baseSignature, head: headSignature },
+		checkedCallRequirements: {
+			observedInBase: base.directEffects,
+			observedInHead: head.directEffects,
+			// A negative observation is only meaningful with modeled coverage on that side.
+			observedAdded: base.dimensions.directEffects.coverage === 'modeled' ? difference(head.directEffects, base.directEffects) : null,
+			observedRemoved: head.dimensions.directEffects.coverage === 'modeled' ? difference(base.directEffects, head.directEffects) : null,
+		},
+		coverage: dimensions,
+	};
+}
+
+function run(args) {
+	const { basePath, headPath } = parseArguments(args);
+	const identity = buildDemoIdentity();
+	const base = buildSnapshot(basePath, 'Base', identity);
+	const head = buildSnapshot(headPath, 'Head', identity);
+	return {
+		schemaVersion: 1,
+		experimental: true,
+		reporterSha256: createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),
+		scope: 'Local single-file analysis only. Source and external imports are not executed. Dependency identity is the lockfile, not installed-byte attestation. No equivalence or runtime behavior claim.',
+		unknownDelta: 'null means absence could not be checked with modeled coverage; an empty list only means no delta observed in the reported scope.',
+		comparison: compare(base, head),
+		base,
+		head,
+	};
+}
+
+try {
+	process.stdout.write(`${JSON.stringify(run(process.argv.slice(2)), null, 2)}\n`);
+} catch (error) {
+	process.stderr.write(`${error.message}\n`);
+	process.exitCode = 1;
+}
