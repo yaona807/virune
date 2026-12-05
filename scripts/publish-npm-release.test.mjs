@@ -706,3 +706,77 @@ function response(status, json) {
 		async json() { return json; },
 	};
 }
+
+function publicationWithDelayedTarball(statuses, { alreadyPublished = false, wrongBytes = false } = {}) {
+	const candidate = candidates[0];
+	const tarball = 'https://registry.npmjs.org/@virune/runtime/-/runtime-1.1.0-rc.1.tgz';
+	const bytes = Buffer.from('Registry tarball content');
+	const dist = {
+		tarball,
+		integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
+		shasum: createHash('sha1').update(bytes).digest('hex'),
+	};
+	const reviewed = {
+		...candidate,
+		sha256: wrongBytes ? candidate.sha256 : createHash('sha256').update(bytes).digest('hex'),
+		bytes: bytes.length,
+	};
+	const published = new Set(alreadyPublished ? [candidate.registryName] : []);
+	const writes = [];
+	const sleeps = [];
+	const audits = [];
+	let tarballReads = 0;
+	const result = executePublication({ version: VERSION }, [reviewed, ...candidates.slice(1)], {
+		observe: pkg => {
+			if (pkg !== reviewed) return { state: published.has(pkg.registryName) ? 'exact' : 'missing' };
+			return observeRegistryCandidate(pkg, VERSION, 'next', {
+				fetchImpl: async url => {
+					if (!published.has(pkg.registryName)) return response(404, null);
+					if (url === tarball) return new Response(bytes, { status: statuses[tarballReads++] ?? 200 });
+					const name = pkg.registryName;
+					return response(200, url.endsWith(VERSION)
+						? { name, version: VERSION, dist }
+						: { name, versions: { [VERSION]: {} }, 'dist-tags': { next: VERSION } });
+				},
+			});
+		},
+		publish: async pkg => {
+			writes.push(pkg.registryName);
+			published.add(pkg.registryName);
+		},
+		verifyProvenance: async pkg => audits.push(pkg.registryName),
+		sleep: async milliseconds => sleeps.push(milliseconds),
+	});
+	return { result, writes, sleeps, audits, tarballReads: () => tarballReads };
+}
+
+test('post-publish tarball 404 uses the existing read-only wait, then verifies and continues', async () => {
+	const run = publicationWithDelayedTarball([404, 404, 200]);
+	assert.deepEqual((await run.result).published, NPM_PUBLICATION_ORDER);
+	assert.deepEqual(run.writes, NPM_PUBLICATION_ORDER);
+	assert.deepEqual(run.sleeps, [POST_PUBLISH_CONVERGENCE_DELAY_MS, POST_PUBLISH_CONVERGENCE_DELAY_MS]);
+	assert.equal(run.audits[0], '@virune/runtime');
+});
+
+test('persistent post-publish tarball 404 stops before any further write or audit', async () => {
+	const run = publicationWithDelayedTarball(Array(POST_PUBLISH_CONVERGENCE_OBSERVATIONS).fill(404));
+	await assert.rejects(run.result, /Do not republish this version/u);
+	assert.equal(run.tarballReads(), POST_PUBLISH_CONVERGENCE_OBSERVATIONS);
+	assert.equal(run.sleeps.length, POST_PUBLISH_CONVERGENCE_OBSERVATIONS - 1);
+	assert.deepEqual(run.writes, ['@virune/runtime']);
+	assert.deepEqual(run.audits, []);
+});
+
+test('initial tarball 404, other HTTP failures, and byte mismatches are not retried', async () => {
+	for (const [statuses, options, error, writes, sleeps] of [
+		[[404], { alreadyPublished: true }, /tarball request failed.*HTTP 404/u, [], []],
+		[[503], {}, /tarball request failed.*HTTP 503/u, ['@virune/runtime'], []],
+		[[404, 200], { wrongBytes: true }, /does not match reviewed PUBLICATION-MANIFEST identity/u, ['@virune/runtime'], [POST_PUBLISH_CONVERGENCE_DELAY_MS]],
+	]) {
+		const run = publicationWithDelayedTarball(statuses, options);
+		await assert.rejects(run.result, error);
+		assert.deepEqual(run.writes, writes);
+		assert.deepEqual(run.sleeps, sleeps);
+		assert.deepEqual(run.audits, []);
+	}
+});
