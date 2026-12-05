@@ -1,6 +1,6 @@
 {
 	"name": "@virune/formatter",
-	"version": "1.1.0-rc.4",
+	"version": "1.1.0-rc.5",
 	"private": true,
 	"repository": {
 		"type": "git",
@@ -24,7 +24,7 @@
 		"dist/src"
 	],
 	"dependencies": {
-		"@virune/compiler": "1.1.0-rc.4"
+		"@virune/compiler": "1.1.0-rc.5"
 	},
 	"scripts": {
 		"build": "tsc -b",
