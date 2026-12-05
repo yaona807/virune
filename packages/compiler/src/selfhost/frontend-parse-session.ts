@@ -96,7 +96,7 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 		const node = exactRecord(value, ['id', 'kind', 'text', 'span', 'children', 'documentation']);
 		if (node.id !== index || typeof node.kind !== 'string' || node.kind.length === 0
 			|| (index === record.root && node.kind !== 'Module') || typeof node.text !== 'string'
-			|| !Array.isArray(node.children) || !node.children.every(child => integer(child) && child < index)
+			|| !Array.isArray(node.children) || !validChildren(node.children, index, node.kind, record.accepted)
 			|| !Array.isArray(node.documentation) || !node.documentation.every(line => typeof line === 'string')) {
 			throw new Error('Malformed Self-host frontend AST node');
 		}
@@ -115,6 +115,14 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 		throw new Error('Self-host frontend acceptance contradicts its diagnostics');
 	}
 	return parseJson;
+}
+
+function validChildren(children: readonly unknown[], nodeIndex: number, kind: string, accepted: boolean): boolean {
+	return children.every((child, index) => {
+		if (integer(child) && child < nodeIndex) return true;
+		// The verified parser uses -1 for a missing return type during editor recovery.
+		return !accepted && kind === 'FunctionTypeReference' && index === children.length - 1 && child === -1;
+	});
 }
 
 function validateSpan(value: unknown): void {
