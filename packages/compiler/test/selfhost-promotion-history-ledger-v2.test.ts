@@ -6,6 +6,7 @@ import {
 	effectivePromotionHistoryRunsV2,
 	parsePromotionHistoryLedgerV2,
 	promotionHistoryMigrationV2,
+	validatePromotionObservationReportV2,
 	type PromotionHistoryAttemptInputV2,
 	type PromotionHistoryFreezeBoundaryV2,
 	type PromotionHistoryLedgerInputV2,
@@ -44,9 +45,9 @@ function observation(
 	};
 }
 
-function observationReportSha256(value: ReturnType<typeof observation>): string {
+function observationReportBytes(value: ReturnType<typeof observation>): Buffer {
 	const observationSerialized = JSON.stringify(value);
-	return sha256(JSON.stringify({
+	return Buffer.from(JSON.stringify({
 		schemaVersion: 1,
 		claim: 'required-selfhost-promotion-observation',
 		productionEligible: false,
@@ -54,6 +55,44 @@ function observationReportSha256(value: ReturnType<typeof observation>): string 
 		observation: value,
 	}));
 }
+
+function observationReportSha256(value: ReturnType<typeof observation>): string {
+	return createHash('sha256').update(observationReportBytes(value)).digest('hex');
+}
+
+const attemptBinding = {
+	runId: '100', executionCommit: commitA,
+	startedAt: '2026-08-01T18:47:00.000Z',
+	completedAt: '2026-08-01T18:50:00.000Z',
+};
+
+test('valid inner observation bytes retain product failures and report only the inner digest', () => {
+	const observed = observation('100', commitA, '2026-08-01T18:48:00.000Z', 'product-failed');
+	const result = validatePromotionObservationReportV2(observationReportBytes(observed), attemptBinding);
+	assert.deepEqual(result, { observation: observed, bytesSha256: observationReportSha256(observed) });
+	assert.equal(Object.hasOwn(result, 'archiveSha256'), false);
+});
+
+test('inner observation bytes reject a different run, commit or exact attempt interval', () => {
+	const bytes = observationReportBytes(observation('100', commitA, '2026-08-01T18:48:00.000Z', 'passed'));
+	assert.throws(() => validatePromotionObservationReportV2(bytes, { ...attemptBinding, runId: '101' }), /expected 101/u);
+	assert.throws(() => validatePromotionObservationReportV2(bytes, { ...attemptBinding, executionCommit: commitB }), /provider execution commit/u);
+	assert.throws(() => validatePromotionObservationReportV2(bytes, {
+		...attemptBinding, completedAt: '2026-08-01T18:47:59.999Z',
+	}), /provider attempt execution interval/u);
+});
+
+test('inner observation bytes reject altered digests, duplicate fields, extra bytes and invalid UTF-8', () => {
+	const bytes = observationReportBytes(observation('100', commitA, '2026-08-01T18:48:00.000Z', 'passed'));
+	const original = bytes.toString('utf8');
+	const altered = JSON.parse(original);
+	altered.observationSha256 = '0'.repeat(64);
+	assert.throws(() => validatePromotionObservationReportV2(Buffer.from(JSON.stringify(altered)), attemptBinding), /canonical Promotion Observation report/u);
+	assert.throws(() => validatePromotionObservationReportV2(Buffer.from(original.replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1')), attemptBinding), /canonical Promotion Observation report/u);
+	assert.throws(() => validatePromotionObservationReportV2(Buffer.concat([bytes, Buffer.from('\n')]), attemptBinding), /canonical Promotion Observation report/u);
+	assert.throws(() => validatePromotionObservationReportV2(Buffer.from([0xff]), attemptBinding), /UTF-8 JSON/u);
+	assert.throws(() => validatePromotionObservationReportV2(new Uint8Array(65537), attemptBinding), /64 KiB/u);
+});
 
 function validAttempt(
 	attempt: number,
