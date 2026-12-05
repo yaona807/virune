@@ -68,7 +68,8 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const edited = { ...helper, text: helper.text.replace('2', '42') };
 		const malformed = { ...helper, text: 'pub fn value(\n' };
 		const incompleteReturnType = { ...helper, text: 'type Broken = () ->\n' };
-		for (const changed of [edited, malformed, incompleteReturnType, edited]) {
+		const incompleteListType = { ...helper, text: 'type Broken = [\n' };
+		for (const changed of [edited, malformed, incompleteReturnType, incompleteListType, edited]) {
 			const request = input([entry, changed]);
 			const revision = session.parseRevision(request);
 			const fresh = materialized.openFrontendParseSession().parseRevision(request);
