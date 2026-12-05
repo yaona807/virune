@@ -337,6 +337,26 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	current = expectText(current, ")")?
 	current = expectText(current, "->")?
 	let parsedReturn = parseType(current)?
+	let equals = tokenAt(parsedReturn.cursor)
+	let greater = tokenAt(advance(parsedReturn.cursor))
+	if equals.text == "=" && greater.text == ">" && equals.span.end.offset == greater.span.start.offset {
+		let bodyCursor = expectFatArrow(parsedReturn.cursor)?
+		let parsedBody = parseExpression(bodyCursor, [])?
+		let expression = expressionAt(parsedBody.expressions, parsedBody.expressionId, tokenAt(bodyCursor).span)?
+		return Ok(ParsedFunction {
+			cursor: consumeLineEnd(parsedBody.cursor)?,
+			value: MvpFunction {
+				isPublic: isPublic,
+				name: nameToken.text,
+				parameters: parameters,
+				returnType: parsedReturn.value,
+				expressions: parsedBody.expressions,
+				statementIds: [0],
+				statements: [MvpStatement.ReturnValue(parsedBody.expressionId, expression.span)],
+				span: span(startToken.span.start, expression.span.end),
+			},
+		})
+	}
 	current = expectText(parsedReturn.cursor, "{")?
 	current = skipNewLines(current)
 	let mut statementIds: List<Int> = []
