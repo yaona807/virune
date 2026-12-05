@@ -43,6 +43,7 @@ test('current required-selfhost Host contract binds the real project-build runti
 	assert.ok(paths.some(path => path.startsWith('node_modules/chevrotain/')), 'project-build closure must bind Chevrotain runtime bytes');
 	assert.ok(paths.some(path => path.startsWith('node_modules/@jridgewell/gen-mapping/')), 'project-build closure must bind source-map runtime bytes');
 	assert.equal(paths.some(path => path.startsWith('scripts/')), false, 'promotion tooling must not become self-referential product identity');
+	assert.ok(result.manifest.imports.some(item => item.importer === 'selfhost/bootstrap-stage-loader.js' && item.binding === 'fixed:selfhost/frontend-parse-session.js'));
 	assert.ok(result.manifest.imports.some(item => item.importer === 'selfhost/bootstrap-stage-runner.js' && item.binding === 'closure:project-build'));
 	assert.ok(result.manifest.imports.some(item => item.importer === 'selfhost/bootstrap-execution-probe.js' && item.binding === 'closure:project-build'));
 	assert.ok(result.manifest.imports.some(item => item.importer === 'selfhost/compiler-facade.js' && item.specifier === './legacy-adapter.js' && item.binding === 'fixed:selfhost/legacy-adapter.js'));
