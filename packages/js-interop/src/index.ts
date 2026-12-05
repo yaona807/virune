@@ -6,17 +6,36 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
 import ts from 'typescript';
 import type {
+	CanonicalForeignTypeIdentity,
+	ContextualCallablePrimitiveKind,
+	ContextualCallableResult,
 	ForeignCallResolution,
+	ForeignIndexResolution,
+	ForeignJsxCallbackResolution,
+	ForeignObjectResolution,
 	ForeignPrimitiveKind,
 	ForeignTypeRef,
 	ForeignTypeSnapshot,
+	ForeignWriteResolution,
 	InteropArgumentType,
+	InteropCallableArgumentResolution,
+	InteropCallTarget,
 	InteropCallUsage,
+	InteropIndexUsage,
+	InteropJsxCallbackUsage,
+	InteropObjectArgumentResolution,
+	InteropObjectUsage,
+	InteropWriteUsage,
 	JsImportRequest,
 	JsImportResolution,
 	JsInteropProvider,
 	ModuleResolutionWitness,
+	NativeCallablePrimitiveKind,
+	NativeCallableTypeTemplate,
 } from '@virune/compiler/experimental';
+
+type InteropJsxUsage = Parameters<NonNullable<JsInteropProvider['resolveJsxUsage']>>[0];
+type ForeignJsxResolution = NonNullable<ReturnType<NonNullable<JsInteropProvider['resolveJsxUsage']>>>;
 
 export interface TypeScriptInteropProviderOptions {
 	readonly projectRoot: string;
@@ -67,6 +86,22 @@ interface ProbeWorkspace {
 	projectVersion: number;
 }
 
+interface UsageProbeContext {
+	readonly stored: StoredType;
+	readonly workspace: ProbeWorkspace;
+	readonly directory: string;
+	readonly imports: Set<string>;
+	readonly declarations: string[];
+	target: string;
+	nextValueId: number;
+}
+
+interface UsageProbeResult {
+	readonly checker: ts.TypeChecker;
+	readonly initializer: ts.Expression;
+	readonly virtualFileName: string;
+}
+
 interface RuntimePackageJson {
 	readonly name?: string;
 	readonly type?: string;
@@ -74,13 +109,19 @@ interface RuntimePackageJson {
 	readonly exports?: unknown;
 }
 
+interface ProjectJsxConfiguration {
+	readonly compilerOptions: ts.CompilerOptions;
+	readonly valid: boolean;
+}
+
 const invalidPackageTarget = Symbol('invalid-package-target');
 type PackageTargetResolution = string | null | undefined | typeof invalidPackageTarget;
 
 /**
- * Conservative provider. Whole call usages are resolved by TypeScript itself
- * inside one fixed Program session; the legacy per-parameter resolver remains
- * only for providers/callers that have not adopted the usage contract yet.
+ * Conservative provider. Whole usages are resolved by TypeScript itself inside
+ * one fixed Program session. Legacy per-signature call/construct entry points
+ * remain public only for compatibility with callers that have not adopted the
+ * whole-usage contract.
  */
 export class TypeScriptInteropProvider implements JsInteropProvider {
 	readonly id: string;
@@ -88,15 +129,19 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	readonly generation: number;
 	readonly #projectRoot: string;
 	readonly #compilerOptions: ts.CompilerOptions;
+	readonly #jsxConfigurationValid: boolean;
 	readonly #createLanguageService: (host: ts.LanguageServiceHost) => ts.LanguageService;
 	readonly #workspaces = new Map<JsImportRequest['platform'], ProbeWorkspace>();
 	readonly #types = new Map<string, StoredType>();
+	readonly #references = new Set<ForeignTypeRef>();
 	#nextTypeId = 1;
 
 	public constructor(options: TypeScriptInteropProviderOptions) {
 		this.id = options.providerId ?? 'typescript';
 		this.generation = options.generation ?? 1;
 		this.#projectRoot = resolve(options.projectRoot);
+		const projectJsx = projectJsxCompilerOptions(this.#projectRoot);
+		this.#jsxConfigurationValid = projectJsx.valid || options.compilerOptions?.jsx !== undefined;
 		this.#compilerOptions = {
 			target: ts.ScriptTarget.ES2022,
 			module: ts.ModuleKind.NodeNext,
@@ -111,19 +156,27 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			allowImportingTsExtensions: true,
 			noEmit: true,
 			types: [],
+			...projectJsx.compilerOptions,
 			...options.compilerOptions,
 		};
 		this.#createLanguageService = options.createLanguageService ?? (host => ts.createLanguageService(host));
-		Object.defineProperty(this, 'resolveCallUsage', {
-			value: (reference: ForeignTypeRef, usage: InteropCallUsage): ForeignCallResolution | undefined => this.resolveCallUsageInternal(reference, usage),
-			enumerable: false,
-			configurable: false,
-			writable: false,
-		});
+		for (const [name, value] of [
+			['resolveCallUsage', (reference: ForeignTypeRef, usage: InteropCallUsage) => this.resolveInvocationUsage(reference, usage, false)],
+			['resolveConstructUsage', (reference: ForeignTypeRef, usage: InteropCallUsage) => this.resolveInvocationUsage(reference, usage, true)],
+			['resolveIndexUsage', (reference: ForeignTypeRef, usage: InteropIndexUsage) => this.resolveIndexUsageInternal(reference, usage)],
+			['resolveArrayElement', (reference: ForeignTypeRef) => this.resolveArrayElementInternal(reference)],
+			['resolveWriteUsage', (reference: ForeignTypeRef, usage: InteropWriteUsage) => this.resolveWriteUsageInternal(reference, usage)],
+			['resolveObjectUsage', (reference: ForeignTypeRef, usage: InteropObjectUsage) => this.resolveObjectUsageInternal(reference, usage)],
+			['resolveJsxCallbackUsage', (reference: ForeignTypeRef, usage: InteropJsxCallbackUsage) => this.resolveJsxCallbackUsageInternal(reference, usage)],
+			['resolveJsxUsage', (usage: InteropJsxUsage) => this.resolveJsxUsageInternal(usage)],
+		] as const) {
+			Object.defineProperty(this, name, { value, enumerable: false, configurable: false, writable: false });
+		}
 	}
 
 	public dispose(): void {
 		this.#types.clear();
+		this.#references.clear();
 		for (const workspace of this.#workspaces.values()) workspace.languageService.dispose();
 		this.#workspaces.clear();
 	}
@@ -168,6 +221,10 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		const stored = this.requireType(reference);
 		const property = stored.checker.getPropertyOfType(stored.type, name);
 		if (property === undefined) return undefined;
+		if (property.declarations?.some(declaration => {
+			const modifiers = ts.getCombinedModifierFlags(declaration);
+			return (modifiers & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
+		}) === true) return undefined;
 		const declaration = property.valueDeclaration ?? property.declarations?.[0] ?? stored.location;
 		const propertyName = JSON.stringify(name);
 		const usageProjection = stored.usageProjection === undefined ? undefined : {
@@ -185,101 +242,344 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		);
 	}
 
-	private resolveCallUsageInternal(reference: ForeignTypeRef, usage: InteropCallUsage): ForeignCallResolution | undefined {
-		const callee = this.lookupType(reference);
-		if (callee === undefined) return undefined;
-		const workspace = callee.workspace;
-		const calleeFlags = callee.type.getFlags();
-		if ((calleeFlags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 || callee.type.getCallSignatures().length === 0) return undefined;
+	private resolveArrayElementInternal(reference: ForeignTypeRef): ForeignTypeSnapshot | undefined {
+		const stored = this.requireType(reference);
+		if (!stored.checker.isArrayType(stored.type) || stored.usageProjection === undefined) return undefined;
+		const element = stored.checker.getIndexTypeOfType(stored.type, ts.IndexKind.Number);
+		if (element === undefined || (element.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.TypeParameter)) !== 0) return undefined;
+		if (typeContainsUnresolvedGenericResult(element, stored.checker, stored.location)) return undefined;
+		return this.store(element, stored.checker, stored.location, stored.origin, stored.workspace, {
+			typeExpression: `(${stored.usageProjection.typeExpression})[number]`,
+			directory: stored.usageProjection.directory,
+			...(stored.usageProjection.declaration === undefined ? {} : { declaration: stored.usageProjection.declaration }),
+		});
+	}
 
-		const imports = new Set<string>();
-		const declarations: string[] = ['export {};'];
-		const includeProjection = (projection: UsageProjection): void => {
-			if (projection.declaration !== undefined) imports.add(projection.declaration);
+	private resolveIndexUsageInternal(reference: ForeignTypeRef, usage: InteropIndexUsage): ForeignIndexResolution | undefined {
+		const context = this.createUsageProbeContext(reference);
+		if (context === undefined) return undefined;
+		const literalKey = usage.index.kind === 'native-primitive' && usage.index.literal !== undefined
+			? usage.index.literal.kind === 'String'
+				? usage.index.literal.value
+				: (usage.index.literal.kind === 'Int' || usage.index.literal.kind === 'Float')
+					&& renderInteropLiteral(usage.index.primitive, usage.index.literal) !== undefined
+					? String(usage.index.literal.value)
+					: undefined
+			: undefined;
+		if (literalKey !== undefined) {
+			const property = context.stored.checker.getPropertyOfType(context.stored.type, literalKey);
+			if (property?.declarations?.some(declaration => {
+				const modifiers = ts.getCombinedModifierFlags(declaration);
+				return (modifiers & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
+			}) === true) return undefined;
+		}
+		const index = this.renderUsageValue(usage.index, context, false, false);
+		if (index === undefined) return undefined;
+		const probe = this.runUsageProbe(context, `${context.target}[${index}]`);
+		if (probe === undefined) return undefined;
+		const result = probe.checker.getTypeAtLocation(probe.initializer);
+		if ((result.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return undefined;
+		const resultProjection: UsageProjection = {
+			typeExpression: `(typeof import(${JSON.stringify(`./${probe.virtualFileName}`)}))["__viruneResult"]`,
+			directory: context.directory,
 		};
-		let usageDirectory: string;
-		let callTarget: string;
-		if (usage.target.kind === 'member') {
-			const receiver = this.lookupType(usage.target.receiver);
-			if (
-				receiver === undefined
-				|| receiver.workspace !== workspace
-				|| receiver.usageProjection === undefined
-				|| callee.usageProjection === undefined
-				|| receiver.usageProjection.directory !== callee.usageProjection.directory
-				|| (receiver.type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
-			) return undefined;
-			const property = JSON.stringify(usage.target.property);
-			const expectedCalleeProjection = `(${receiver.usageProjection.typeExpression})[${property}]`;
-			if (callee.usageProjection.typeExpression !== expectedCalleeProjection) return undefined;
-			const expectedCalleeValue = receiver.usageProjection.valueExpression === undefined ? undefined : `(${receiver.usageProjection.valueExpression})[${property}]`;
-			usageDirectory = receiver.usageProjection.directory;
-			includeProjection(receiver.usageProjection);
-			if (receiver.usageProjection.valueExpression !== undefined) {
-				callTarget = expectedCalleeValue!;
-			} else {
-				declarations.push(`declare const __viruneReceiver: ${receiver.usageProjection.typeExpression};`);
-				callTarget = `__viruneReceiver[${property}]`;
+		return { result: this.store(result, probe.checker, probe.initializer, context.stored.origin, context.workspace, resultProjection) };
+	}
+
+	private resolveWriteUsageInternal(reference: ForeignTypeRef, usage: InteropWriteUsage): ForeignWriteResolution | undefined {
+		const context = this.createUsageProbeContext(reference);
+		if (context === undefined) return undefined;
+		let left: string;
+		let value: string | undefined;
+		if (usage.kind === 'property') {
+			left = `${context.target}.${safeTsName(usage.property)}`;
+			value = this.renderUsageValue(usage.value, context, false, true);
+		} else {
+			const literalKey = usage.index.kind === 'native-primitive' && usage.index.literal !== undefined
+				? usage.index.literal.kind === 'String'
+					? usage.index.literal.value
+					: (usage.index.literal.kind === 'Int' || usage.index.literal.kind === 'Float')
+						&& renderInteropLiteral(usage.index.primitive, usage.index.literal) !== undefined
+						? String(usage.index.literal.value)
+						: undefined
+				: undefined;
+			if (literalKey !== undefined) {
+				const property = context.stored.checker.getPropertyOfType(context.stored.type, literalKey);
+				if (property?.declarations?.some(declaration => {
+					const modifiers = ts.getCombinedModifierFlags(declaration);
+					return (modifiers & (ts.ModifierFlags.Private | ts.ModifierFlags.Protected)) !== 0;
+				}) === true) return undefined;
+			}
+			const index = this.renderUsageValue(usage.index, context, false, false);
+			value = this.renderUsageValue(usage.value, context, false, true);
+			if (index === undefined) return undefined;
+			left = `${context.target}[${index}]`;
+		}
+		if (value === undefined) return undefined;
+		const probe = this.runUsageProbe(context, `${left} = ${value}`);
+		if (probe === undefined || !ts.isBinaryExpression(probe.initializer) || probe.initializer.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return undefined;
+		const destination = probe.checker.getTypeAtLocation(probe.initializer.left);
+		if ((destination.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return undefined;
+		if (usage.value.kind !== 'contextual-object') return { accepted: true };
+		const literal = unwrapObjectLiteral(probe.initializer.right);
+		if (literal === undefined) return undefined;
+		const objectValue = this.objectResolutionFromLiteral(literal, usage.value.object, probe.checker, context.workspace);
+		return objectValue === undefined ? undefined : { accepted: true, objectValue };
+	}
+
+	private resolveObjectUsageInternal(reference: ForeignTypeRef, usage: InteropObjectUsage): ForeignObjectResolution | undefined {
+		const context = this.createUsageProbeContext(reference);
+		if (context === undefined || context.stored.usageProjection === undefined) return undefined;
+		const rendered = this.renderUsageValue({ kind: 'contextual-object', object: usage }, context, true, true);
+		if (rendered === undefined) return undefined;
+		const probe = this.runUsageProbe(context, `${rendered} satisfies ${context.stored.usageProjection.typeExpression}`);
+		if (probe === undefined) return undefined;
+		const literal = unwrapObjectLiteral(probe.initializer);
+		return literal === undefined ? undefined : this.objectResolutionFromLiteral(literal, usage, probe.checker, context.workspace);
+	}
+
+	private createUsageProbeContext(reference: ForeignTypeRef): UsageProbeContext | undefined {
+		const stored = this.lookupType(reference);
+		if (stored === undefined || stored.usageProjection === undefined) return undefined;
+		const flags = stored.type.getFlags();
+		if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined;
+		const imports = new Set<string>();
+		if (stored.usageProjection.declaration !== undefined) imports.add(stored.usageProjection.declaration);
+		const declarations = ['export {};'];
+		let target: string;
+		if (stored.usageProjection.valueExpression !== undefined) target = stored.usageProjection.valueExpression;
+		else {
+			declarations.push(`declare const __viruneTarget: ${stored.usageProjection.typeExpression};`);
+			target = '__viruneTarget';
+		}
+		return {
+			stored,
+			workspace: stored.workspace,
+			directory: stored.usageProjection.directory,
+			imports,
+			declarations,
+			target,
+			nextValueId: 0,
+		};
+	}
+
+	private renderUsageValue(argument: InteropArgumentType, context: UsageProbeContext, allowNativeCallable: boolean, allowObject: boolean, depth = 0, preserveForeignEvidence = false): string | undefined {
+		if (depth > 12) return undefined;
+		if (argument.kind === 'unknown') {
+			if (depth !== 0) return undefined;
+			const name = `__viruneValue${context.nextValueId++}`;
+			context.declarations.push(`declare const ${name}: unknown;`);
+			return name;
+		}
+		if (argument.kind === 'contextual-object') {
+			if (!allowObject) return undefined;
+			const seen = new Set<string>();
+			const entries: string[] = [];
+			for (const entry of argument.object.entries) {
+				if (typeof entry.property !== 'string' || entry.property.length === 0 || seen.has(entry.property)) return undefined;
+				seen.add(entry.property);
+				const value = this.renderUsageValue(entry.value, context, true, true, depth + 1, preserveForeignEvidence);
+				if (value === undefined) return undefined;
+				entries.push(`[${JSON.stringify(entry.property)}]: ${value}`);
+			}
+			return `({ ${entries.join(', ')} })`;
+		}
+		if (argument.kind === 'foreign') {
+			const source = this.lookupType(argument.type);
+			if (source === undefined || source.workspace !== context.workspace || source.usageProjection === undefined || source.usageProjection.directory !== context.directory) return undefined;
+			if (source.usageProjection.declaration !== undefined) context.imports.add(source.usageProjection.declaration);
+			const sourceType = preserveForeignEvidence || !foreignTypeRequiresUnknownProjection(source.type, source.checker, source.location)
+				? source.usageProjection.typeExpression
+				: 'unknown';
+			const name = `__viruneValue${context.nextValueId++}`;
+			context.declarations.push(`declare const ${name}: ${sourceType};`);
+			return name;
+		}
+		if (argument.kind === 'contextual-callable') {
+			if (!allowNativeCallable || !Number.isSafeInteger(argument.parameterCount) || argument.parameterCount < 0 || argument.parameterCount > 64 || typeof argument.async !== 'boolean') return undefined;
+			const parameters = Array.from({ length: argument.parameterCount }, (_, index) => `$arg${index}`);
+			const parameterUses = parameters.map(name => `void ${name};`).join(' ');
+			return `${argument.async ? 'async ' : ''}(${parameters.join(', ')}) => { ${parameterUses} throw 0; }`;
+		}
+		if (argument.kind === 'native-callable') {
+			if (!allowNativeCallable) return undefined;
+			const sourceType = this.renderNativeCallableType(argument.callable, context);
+			if (sourceType === undefined) return undefined;
+			const name = `__viruneValue${context.nextValueId++}`;
+			context.declarations.push(`declare const ${name}: ${sourceType};`);
+			return name;
+		}
+		const literal = argument.literal === undefined ? undefined : renderInteropLiteral(argument.primitive, argument.literal);
+		if (argument.literal !== undefined && literal === undefined) return undefined;
+		if (literal !== undefined) return literal;
+		if (argument.primitive === 'Unit') return 'undefined';
+		const name = `__viruneValue${context.nextValueId++}`;
+		context.declarations.push(`declare const ${name}: ${typescriptPrimitiveName(argument.primitive)};`);
+		return name;
+	}
+
+	private renderNativeCallableType(callable: NativeCallableTypeTemplate, context: UsageProbeContext): string | undefined {
+		const parameters: string[] = [];
+		for (let index = 0; index < callable.parameters.length; index++) {
+			const rendered = this.renderNativeCallableValue(callable.parameters[index]!, context, false);
+			if (rendered === undefined) return undefined;
+			parameters.push(`$arg${index}: ${rendered}`);
+		}
+		const result = this.renderNativeCallableValue(callable.result, context, true);
+		if (result === undefined || typeof callable.async !== 'boolean') return undefined;
+		return `(${parameters.join(', ')}) => ${callable.async ? `Promise<${result}>` : result}`;
+	}
+
+	private renderNativeCallableValue(value: NativeCallableTypeTemplate['result'], context: UsageProbeContext, allowNever: boolean): string | undefined {
+		if (value === 'Never') return allowNever ? 'never' : undefined;
+		if (typeof value === 'string') return allowNever ? typescriptCallableResultName(value) : typescriptCallbackParameterName(value);
+		if (value.kind === 'callable') return allowNever ? this.renderNativeCallableType(value.callable, context) : undefined;
+		const source = this.lookupType(value.type);
+		if (source === undefined || source.workspace !== context.workspace || source.usageProjection === undefined || source.usageProjection.directory !== context.directory) return undefined;
+		if (source.usageProjection.declaration !== undefined) context.imports.add(source.usageProjection.declaration);
+		return source.usageProjection.typeExpression;
+	}
+
+	private contextualCallableShape(
+		type: ts.Type,
+		checker: ts.TypeChecker,
+		location: ts.Node,
+		parameterCount: number,
+		callable: NativeCallableTypeTemplate | undefined,
+		workspace: ProbeWorkspace,
+		origin: ForeignTypeSnapshot['origin'],
+		directory: string,
+	): InteropCallableArgumentResolution['target'] | undefined {
+		const signature = contextualCallableSignature(type, checker);
+		if (signature === undefined) return undefined;
+		const parameters = signature.getParameters();
+		if (parameters.length < parameterCount) return undefined;
+		const parameterTypes: InteropCallableArgumentResolution['target']['parameters'][number][] = [];
+		for (let index = 0; index < parameterCount; index++) {
+			const parameter = parameters[index];
+			if (parameter === undefined) return undefined;
+			const parameterType = checker.getTypeOfSymbolAtLocation(parameter, location);
+			const value = this.contextualCallableValue(parameterType, checker, location, workspace, origin, directory);
+			if (value === undefined) return undefined;
+			parameterTypes.push(value);
+		}
+		let result: ContextualCallableResult;
+		if (callable === undefined) result = Object.freeze({ kind: 'deferred' });
+		else if (callable.result === 'Never') result = Object.freeze({ kind: 'external' });
+		else if (typeof callable.result !== 'string') {
+			if (callable.result.kind !== 'callable') result = Object.freeze({ kind: 'external' });
+			else {
+				const nested = contextualNestedPrimitiveCallable(checker.getReturnTypeOfSignature(signature), checker, location, callable.result.callable);
+				if (nested === undefined) return undefined;
+				result = Object.freeze({ kind: 'callable', callable: nested });
 			}
 		} else {
-			if (callee.usageProjection === undefined) return undefined;
-			usageDirectory = callee.usageProjection.directory;
-			includeProjection(callee.usageProjection);
-			if (callee.usageProjection.valueExpression !== undefined) callTarget = callee.usageProjection.valueExpression;
-			else {
-				declarations.push(`declare const __viruneCallee: ${callee.usageProjection.typeExpression};`);
-				callTarget = '__viruneCallee';
-			}
+			const resultType = checker.getReturnTypeOfSignature(signature);
+			const contextual = contextualCallbackResultForNativeCallable(resultType, checker, callable);
+			if (contextual === undefined) return undefined;
+			result = contextual;
 		}
+		return Object.freeze({ parameters: Object.freeze(parameterTypes), result });
+	}
 
-		const argumentExpressions: string[] = [];
-		for (let index = 0; index < usage.arguments.length; index++) {
-			const argument = usage.arguments[index]!;
-			if (argument.kind === 'unknown') return undefined;
-			if (argument.kind === 'foreign') {
-				const source = this.lookupType(argument.type);
-				if (
-					source === undefined
-					|| source.workspace !== workspace
-					|| source.usageProjection === undefined
-					|| source.usageProjection.directory !== usageDirectory
-				) return undefined;
-				includeProjection(source.usageProjection);
-				const sourceType = foreignTypeRequiresUnknownProjection(source.type, source.checker, source.location) ? 'unknown' : source.usageProjection.typeExpression;
-				const name = `__viruneArg${index}`;
-				declarations.push(`declare const ${name}: ${sourceType};`);
-				argumentExpressions.push(name);
-				continue;
+	private contextualCallableValue(type: ts.Type, checker: ts.TypeChecker, location: ts.Node, workspace: ProbeWorkspace, origin: ForeignTypeSnapshot['origin'], directory: string): InteropCallableArgumentResolution['target']['parameters'][number] | undefined {
+		const primitive = contextualPrimitiveKind(type);
+		if (primitive !== undefined) return primitive;
+		const flags = type.getFlags();
+		const unsafeFlags = ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.TypeParameter | ts.TypeFlags.Union;
+		if ((flags & unsafeFlags) !== 0) return undefined;
+		if ((flags & ts.TypeFlags.Intersection) !== 0 && (type as ts.IntersectionType).types.some(item => (item.getFlags() & unsafeFlags) !== 0)) return undefined;
+		const typeExpression = renderContextualTypeExpression(type, checker, location);
+		if (typeExpression === undefined) return undefined;
+		return this.store(type, checker, location, origin, workspace, { typeExpression, directory });
+	}
+
+	private resolveJsxCallbackUsageInternal(reference: ForeignTypeRef, usage: InteropJsxCallbackUsage): ForeignJsxCallbackResolution | undefined {
+		if (!this.#jsxConfigurationValid || usage.async || !Number.isSafeInteger(usage.callbackIndex) || usage.callbackIndex < 0 || usage.callbackIndex >= usage.properties.length) return undefined;
+		if (!Number.isSafeInteger(usage.parameterCount) || usage.parameterCount < 0 || usage.parameterCount > 64) return undefined;
+		const context = this.createUsageProbeContext(reference);
+		if (context === undefined) return undefined;
+		const callSignatures = context.stored.type.getCallSignatures();
+		const constructSignatures = context.stored.type.getConstructSignatures();
+		if (callSignatures.length + constructSignatures.length !== 1) return undefined;
+		const callback = usage.properties[usage.callbackIndex];
+		if (callback?.value.kind !== 'contextual-callable' || callback.value.parameterCount !== usage.parameterCount || callback.value.async !== false) return undefined;
+		const attributes: string[] = [];
+		const seen = new Set<string>();
+		let callbackParameterNames: string[] = [];
+		for (let index = 0; index < usage.properties.length; index++) {
+			const property = usage.properties[index]!;
+			if (!/^[A-Za-z_$][A-Za-z0-9_$-]*(?::[A-Za-z_$][A-Za-z0-9_$-]*)?$/u.test(property.property) || seen.has(property.property)) return undefined;
+			seen.add(property.property);
+			let value: string | undefined;
+			if (index === usage.callbackIndex) {
+				callbackParameterNames = Array.from({ length: usage.parameterCount }, (_, parameterIndex) => `$viruneParam${parameterIndex}`);
+				const parameterUses = callbackParameterNames.map(name => `void ${name};`).join(' ');
+				value = `(${callbackParameterNames.join(', ')}) => { ${parameterUses} throw 0; }`;
+			} else {
+				value = this.renderUsageValue(property.value, context, true, true);
 			}
-			const literal = argument.literal === undefined ? undefined : renderInteropLiteral(argument.primitive, argument.literal);
-			if (argument.literal !== undefined && literal === undefined) return undefined;
-			if (literal !== undefined) {
-				argumentExpressions.push(literal);
-				continue;
-			}
-			if (argument.primitive === 'Unit') {
-				argumentExpressions.push('undefined');
-				continue;
-			}
-			const name = `__viruneArg${index}`;
-			declarations.push(`declare const ${name}: ${typescriptPrimitiveName(argument.primitive)};`);
-			argumentExpressions.push(name);
+			if (value === undefined) return undefined;
+			attributes.push(`${property.property}={${value}}`);
 		}
+		context.declarations.push(`const __ViruneJsxTarget = ${context.target};`);
+		const importText = [...context.imports].sort().join('\n');
+		const sourceText = `${importText.length === 0 ? '' : `${importText}\n`}${context.declarations.join('\n')}\nexport const __viruneResult = <__ViruneJsxTarget${attributes.length === 0 ? '' : ` ${attributes.join(' ')}`} />;\n`;
+		const virtualFileName = `.virune-interop-jsx-callback-${hash(sourceText)}.tsx`;
+		const virtualPath = join(context.directory, virtualFileName);
+		const virtualKey = canonicalFilePath(virtualPath);
+		const existing = context.workspace.virtualFiles.get(virtualKey);
+		if (existing === undefined) {
+			context.workspace.virtualFiles.set(virtualKey, { path: virtualPath, text: sourceText, version: 1 });
+			context.workspace.projectVersion++;
+		} else if (existing.text !== sourceText) return undefined;
+		const program = context.workspace.languageService.getProgram();
+		if (program === undefined) return undefined;
+		const diagnostics = [
+			...context.workspace.languageService.getCompilerOptionsDiagnostics(),
+			...context.workspace.languageService.getSyntacticDiagnostics(virtualPath),
+			...context.workspace.languageService.getSemanticDiagnostics(virtualPath),
+		];
+		if (diagnostics.some(item => item.category === ts.DiagnosticCategory.Error)) return undefined;
+		const sourceFile = program.getSourceFile(virtualPath)
+			?? program.getSourceFiles().find(item => canonicalFilePath(item.fileName) === virtualKey);
+		if (sourceFile === undefined || sourceFile.languageVariant !== ts.LanguageVariant.JSX) return undefined;
+		const declaration = sourceFile.statements
+			.filter(ts.isVariableStatement)
+			.flatMap(statement => [...statement.declarationList.declarations])
+			.find(item => ts.isIdentifier(item.name) && item.name.text === '__viruneResult');
+		const initializer = declaration?.initializer;
+		if (initializer === undefined || !ts.isJsxSelfClosingElement(initializer)) return undefined;
+		const attribute = initializer.attributes.properties[usage.callbackIndex];
+		if (attribute === undefined || !ts.isJsxAttribute(attribute) || attribute.initializer === undefined || !ts.isJsxExpression(attribute.initializer)) return undefined;
+		const expression = attribute.initializer.expression;
+		if (expression === undefined || !ts.isArrowFunction(expression) || expression.parameters.length !== usage.parameterCount) return undefined;
+		const checker = program.getTypeChecker();
+		const contextual = checker.getContextualType(expression);
+		if (contextual === undefined) return undefined;
+		const target = this.contextualCallableShape(contextual, checker, expression, usage.parameterCount, undefined, context.workspace, context.stored.origin, context.directory);
+		if (target === undefined || target.result.kind !== 'deferred' || target.parameters.length !== usage.parameterCount) return undefined;
+		const parameters: ForeignTypeSnapshot[] = [];
+		for (const parameter of target.parameters) {
+			if (typeof parameter === 'string' || parameter.category !== 'object') return undefined;
+			parameters.push(parameter);
+		}
+		return Object.freeze({ parameters: Object.freeze(parameters) });
+	}
 
-		const callText = `${callTarget}(${argumentExpressions.join(', ')})`;
-		const importText = [...imports].sort().join('\n');
-		const sourceText = `${importText.length === 0 ? '' : `${importText}\n`}${declarations.join('\n')}\nexport const __viruneResult = ${callText};\n`;
-		const virtualFileExtension = workspace.platform === 'node' ? 'mts' : 'ts';
-		const virtualFileName = `.virune-interop-usage-${workspace.platform}-${hash(sourceText)}.${virtualFileExtension}`;
-		const virtualPath = join(usageDirectory, virtualFileName);
+	private resolveJsxUsageInternal(usage: InteropJsxUsage): ForeignJsxResolution | undefined {
+		if (usage.platform !== 'node' && usage.platform !== 'browser' && usage.platform !== 'neutral') return undefined;
+		if (usage.sourceText.trim().length === 0 || !this.#jsxConfigurationValid) return undefined;
+		const workspace = this.probeWorkspace(usage.platform);
+		const sourceText = `${usage.sourceText}\nexport {};\n`;
+		const virtualFileName = `.virune-interop-jsx-${usage.platform}-${hash(sourceText)}.tsx`;
+		const virtualPath = join(dirname(resolve(usage.containingFile)), virtualFileName);
 		const virtualKey = canonicalFilePath(virtualPath);
 		const existing = workspace.virtualFiles.get(virtualKey);
 		if (existing === undefined) {
 			workspace.virtualFiles.set(virtualKey, { path: virtualPath, text: sourceText, version: 1 });
 			workspace.projectVersion++;
-		} else if (existing.text !== sourceText) {
-			return undefined;
-		}
+		} else if (existing.text !== sourceText) return undefined;
 		const program = workspace.languageService.getProgram();
 		if (program === undefined) return undefined;
 		const diagnostics = [
@@ -290,26 +590,140 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		if (diagnostics.some(item => item.category === ts.DiagnosticCategory.Error)) return undefined;
 		const sourceFile = program.getSourceFile(virtualPath)
 			?? program.getSourceFiles().find(item => canonicalFilePath(item.fileName) === virtualKey);
-		const resultDeclaration = sourceFile?.statements
+		if (sourceFile === undefined || sourceFile.languageVariant !== ts.LanguageVariant.JSX || !sourceFileContainsJsx(sourceFile)) return undefined;
+		if (sourceFileContainsUnsafeJsxValueTag(sourceFile, program.getTypeChecker())) return undefined;
+		return Object.freeze({ accepted: true });
+	}
+
+	private runUsageProbe(context: UsageProbeContext, expression: string): UsageProbeResult | undefined {
+		const importText = [...context.imports].sort().join('\n');
+		const sourceText = `${importText.length === 0 ? '' : `${importText}\n`}${context.declarations.join('\n')}\nexport const __viruneResult = ${expression};\n`;
+		const extension = context.workspace.platform === 'node' ? 'mts' : 'ts';
+		const virtualFileName = `.virune-interop-operation-${context.workspace.platform}-${hash(sourceText)}.${extension}`;
+		const virtualPath = join(context.directory, virtualFileName);
+		const virtualKey = canonicalFilePath(virtualPath);
+		const existing = context.workspace.virtualFiles.get(virtualKey);
+		if (existing === undefined) {
+			context.workspace.virtualFiles.set(virtualKey, { path: virtualPath, text: sourceText, version: 1 });
+			context.workspace.projectVersion++;
+		} else if (existing.text !== sourceText) return undefined;
+		const program = context.workspace.languageService.getProgram();
+		if (program === undefined) return undefined;
+		const diagnostics = [
+			...context.workspace.languageService.getCompilerOptionsDiagnostics(),
+			...context.workspace.languageService.getSyntacticDiagnostics(virtualPath),
+			...context.workspace.languageService.getSemanticDiagnostics(virtualPath),
+		];
+		if (diagnostics.some(item => item.category === ts.DiagnosticCategory.Error)) return undefined;
+		const sourceFile = program.getSourceFile(virtualPath)
+			?? program.getSourceFiles().find(item => canonicalFilePath(item.fileName) === virtualKey);
+		const declaration = sourceFile?.statements
 			.filter(ts.isVariableStatement)
 			.flatMap(statement => [...statement.declarationList.declarations])
-			.find(declaration => ts.isIdentifier(declaration.name) && declaration.name.text === '__viruneResult');
-		const call = resultDeclaration?.initializer;
-		if (call === undefined || !ts.isCallExpression(call)) return undefined;
-		const checker = program.getTypeChecker();
-		const signature = checker.getResolvedSignature(call);
+			.find(item => ts.isIdentifier(item.name) && item.name.text === '__viruneResult');
+		if (declaration?.initializer === undefined) return undefined;
+		return { checker: program.getTypeChecker(), initializer: declaration.initializer, virtualFileName };
+	}
+
+	private resolveInvocationUsage(reference: ForeignTypeRef, usage: InteropCallUsage, construct: boolean): ForeignCallResolution | undefined {
+		const stored = this.lookupType(reference);
+		if (stored === undefined || (stored.type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined;
+		const callSignatures = stored.type.getCallSignatures();
+		const constructSignatures = stored.type.getConstructSignatures();
+		if (construct) {
+			if (constructSignatures.length === 0 || callSignatures.length !== 0) return undefined;
+		} else if (callSignatures.length === 0) return undefined;
+		if (usage.arguments.some(argument => argument.kind === 'native-callable' || hasContextualCallable(argument)) && this.#compilerOptions.strictNullChecks !== true) return undefined;
+		const context = this.createUsageProbeContext(reference);
+		if (context === undefined) return undefined;
+		if (!construct) {
+			if (usage.target.kind === 'member') {
+				const receiver = this.lookupType(usage.target.receiver);
+				if (receiver === undefined || receiver.workspace !== context.workspace || receiver.usageProjection === undefined || receiver.usageProjection.directory !== context.directory) return undefined;
+				if ((receiver.type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined;
+				if (receiver.usageProjection.declaration !== undefined) context.imports.add(receiver.usageProjection.declaration);
+				const property = JSON.stringify(usage.target.property);
+				const expectedType = `(${receiver.usageProjection.typeExpression})[${property}]`;
+				if (stored.usageProjection?.typeExpression !== expectedType) return undefined;
+				if (receiver.usageProjection.valueExpression !== undefined) context.target = `(${receiver.usageProjection.valueExpression})[${property}]`;
+				else {
+					context.declarations.push(`declare const __viruneReceiver: ${receiver.usageProjection.typeExpression};`);
+					context.target = `__viruneReceiver[${property}]`;
+				}
+			} else if (usage.target.kind === 'indexed-member') {
+				const receiver = this.lookupType(usage.target.receiver);
+				if (receiver === undefined || receiver.workspace !== context.workspace || receiver.usageProjection === undefined || receiver.usageProjection.directory !== context.directory) return undefined;
+				if ((receiver.type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return undefined;
+				if (receiver.usageProjection.declaration !== undefined) context.imports.add(receiver.usageProjection.declaration);
+				const index = this.renderUsageValue(usage.target.index, context, false, false);
+				if (index === undefined) return undefined;
+				if (receiver.usageProjection.valueExpression !== undefined) context.target = `(${receiver.usageProjection.valueExpression})[${index}]`;
+				else {
+					context.declarations.push(`declare const __viruneReceiver: ${receiver.usageProjection.typeExpression};`);
+					context.target = `__viruneReceiver[${index}]`;
+				}
+			}
+		}
+		const argumentExpressions: string[] = [];
+		for (const argument of usage.arguments) {
+			const rendered = this.renderUsageValue(argument, context, true, true, 0, !construct);
+			if (rendered === undefined) return undefined;
+			argumentExpressions.push(rendered);
+		}
+		const invocationText = construct
+			? `new (${context.target})(${argumentExpressions.join(', ')})`
+			: `${context.target}(${argumentExpressions.join(', ')})`;
+		const probe = this.runUsageProbe(context, invocationText);
+		if (probe === undefined) return undefined;
+		const invocation = probe.initializer;
+		if (construct ? !ts.isNewExpression(invocation) : !ts.isCallExpression(invocation)) return undefined;
+		const signature = probe.checker.getResolvedSignature(invocation as ts.CallLikeExpression);
 		if (signature === undefined) return undefined;
-		const result = checker.getReturnTypeOfSignature(signature);
-		if ((result.getFlags() & ts.TypeFlags.Any) !== 0) return undefined;
-		const selectedGeneric = (signature.declaration?.typeParameters?.length ?? 0) > 0;
-		if (selectedGeneric && (result.getFlags() & ts.TypeFlags.Unknown) !== 0) return undefined;
+		const resolvedResult = probe.checker.getReturnTypeOfSignature(signature);
+		const provisionalSyncContext = !construct && usage.arguments.some(hasSyncContextualCallable);
+		if (!provisionalSyncContext) {
+			if ((resolvedResult.getFlags() & (ts.TypeFlags.Any | (construct ? ts.TypeFlags.Unknown : ts.TypeFlags.Never))) !== 0) return undefined;
+			if (!resolvedGenericResultIsConcrete(signature, probe.checker, invocation)) return undefined;
+		}
+		const result = resolvedResult;
+		const invocationArguments = ts.isCallExpression(invocation)
+			? invocation.arguments
+			: ts.isNewExpression(invocation)
+				? invocation.arguments ?? ts.factory.createNodeArray<ts.Expression>()
+				: ts.factory.createNodeArray<ts.Expression>();
 		const parameters = signature.getParameters();
+		const callableArguments: InteropCallableArgumentResolution[] = [];
+		const contextualCallableArguments: InteropCallableArgumentResolution[] = [];
+		const objectArguments: InteropObjectArgumentResolution[] = [];
+		for (let index = 0; index < usage.arguments.length; index++) {
+			const argument = usage.arguments[index]!;
+			const node = invocationArguments[index];
+			if (node === undefined) return undefined;
+			if (!construct && !this.callArgumentPreservesAnySafety(argument, node, probe.checker)) return undefined;
+			if (argument.kind === 'native-callable' || argument.kind === 'contextual-callable') {
+				const contextual = probe.checker.getContextualType(node);
+				if (contextual === undefined) return undefined;
+				const callable = argument.kind === 'native-callable' ? argument.callable : undefined;
+				const parameterCount = argument.kind === 'native-callable' ? argument.callable.parameters.length : argument.parameterCount;
+				const target = this.contextualCallableShape(contextual, probe.checker, node, parameterCount, callable, context.workspace, stored.origin, context.directory);
+				if (target === undefined) return undefined;
+				const evidence = { index, target };
+				if (argument.kind === 'native-callable') callableArguments.push(evidence);
+				else contextualCallableArguments.push(evidence);
+			} else if (argument.kind === 'contextual-object') {
+				const literal = unwrapObjectLiteral(node);
+				if (literal === undefined) return undefined;
+				const object = this.objectResolutionFromLiteral(literal, argument.object, probe.checker, context.workspace);
+				if (object === undefined) return undefined;
+				objectArguments.push({ index, object });
+			}
+		}
 		const { minimum, optional, rest } = signatureArity(parameters);
 		const resultProjection: UsageProjection = {
-			typeExpression: `(typeof import(${JSON.stringify(`./${virtualFileName}`)}))["__viruneResult"]`,
-			directory: usageDirectory,
+			typeExpression: `(typeof import(${JSON.stringify(`./${probe.virtualFileName}`)}))["__viruneResult"]`,
+			directory: context.directory,
 		};
-		const resultSnapshot = this.store(result, checker, call, callee.origin, workspace, resultProjection);
+		const resultSnapshot = this.store(result, probe.checker, invocation, stored.origin, context.workspace, resultProjection);
 		return {
 			result: resultSnapshot,
 			parameterCount: parameters.length,
@@ -317,8 +731,60 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			minimumArgumentCount: minimum,
 			rest,
 			mayReject: resultSnapshot.category === 'promise',
-			receiverMode: usage.target.kind === 'member' ? 'preserve-this' : 'none',
+			receiverMode: !construct && usage.target.kind !== 'value' ? 'preserve-this' : 'none',
+			...(callableArguments.length === 0 ? {} : { callableArguments: Object.freeze(callableArguments) }),
+			...(contextualCallableArguments.length === 0 ? {} : { contextualCallableArguments: Object.freeze(contextualCallableArguments) }),
+			...(objectArguments.length === 0 ? {} : { objectArguments: Object.freeze(objectArguments) }),
 		};
+	}
+
+	private callArgumentPreservesAnySafety(argument: InteropArgumentType, node: ts.Expression, checker: ts.TypeChecker): boolean {
+		if (argument.kind === 'foreign') {
+			const actual = checker.getTypeAtLocation(node);
+			if (!foreignTypeRequiresUnknownProjection(actual, checker, node)) return true;
+			const contextual = checker.getContextualType(node);
+			return contextual !== undefined && foreignAssignmentPreservesAnySafety(actual, contextual, checker);
+		}
+		if (argument.kind !== 'contextual-object') return true;
+		const literal = unwrapObjectLiteral(node);
+		if (literal === undefined || literal.properties.length !== argument.object.entries.length) return false;
+		for (let index = 0; index < argument.object.entries.length; index++) {
+			const entry = argument.object.entries[index]!;
+			const property = literal.properties[index];
+			if (property === undefined || !ts.isPropertyAssignment(property) || !ts.isComputedPropertyName(property.name) || !ts.isStringLiteral(property.name.expression) || property.name.expression.text !== entry.property) return false;
+			if (!this.callArgumentPreservesAnySafety(entry.value, property.initializer, checker)) return false;
+		}
+		return true;
+	}
+
+	private objectResolutionFromLiteral(literal: ts.ObjectLiteralExpression, usage: InteropObjectUsage, checker: ts.TypeChecker, workspace: ProbeWorkspace): ForeignObjectResolution | undefined {
+		if (literal.properties.length !== usage.entries.length) return undefined;
+		const entries: { readonly index: number; readonly property: string; readonly callable?: InteropCallableArgumentResolution['target']; readonly object?: ForeignObjectResolution }[] = [];
+		for (let index = 0; index < usage.entries.length; index++) {
+			const usageEntry = usage.entries[index]!;
+			const property = literal.properties[index];
+			if (property === undefined || !ts.isPropertyAssignment(property) || !ts.isComputedPropertyName(property.name) || !ts.isStringLiteral(property.name.expression) || property.name.expression.text !== usageEntry.property) return undefined;
+			const contextual = checker.getContextualType(property.initializer);
+			if (contextual === undefined || (contextual.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.TypeParameter)) !== 0) return undefined;
+			if (usageEntry.value.kind === 'contextual-callable') {
+				const callable = this.contextualCallableShape(contextual, checker, property.initializer, usageEntry.value.parameterCount, undefined, workspace, undefined, dirname(property.initializer.getSourceFile().fileName));
+				if (callable === undefined) return undefined;
+				entries.push({ index, property: usageEntry.property, callable });
+			} else if (usageEntry.value.kind === 'native-callable') {
+				const callable = this.contextualCallableShape(contextual, checker, property.initializer, usageEntry.value.callable.parameters.length, usageEntry.value.callable, workspace, undefined, dirname(property.initializer.getSourceFile().fileName));
+				if (callable === undefined) return undefined;
+				entries.push({ index, property: usageEntry.property, callable });
+			} else if (usageEntry.value.kind === 'contextual-object') {
+				const nestedLiteral = unwrapObjectLiteral(property.initializer);
+				if (nestedLiteral === undefined) return undefined;
+				const object = this.objectResolutionFromLiteral(nestedLiteral, usageEntry.value.object, checker, workspace);
+				if (object === undefined) return undefined;
+				entries.push({ index, property: usageEntry.property, object });
+			} else entries.push({ index, property: usageEntry.property });
+		}
+		const result = checker.getTypeAtLocation(literal);
+		if ((result.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.TypeParameter)) !== 0) return undefined;
+		return { result: this.store(result, checker, literal, undefined, workspace), entries: Object.freeze(entries) };
 	}
 
 	public resolveCall(reference: ForeignTypeRef, argumentsList: readonly InteropArgumentType[]): ForeignCallResolution | undefined {
@@ -404,7 +870,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	}
 
 	private argumentCompatible(argument: InteropArgumentType, parameter: ts.Type, checker: ts.TypeChecker): boolean {
-		if (argument.kind === 'unknown') return false;
+		if (argument.kind === 'unknown' || argument.kind === 'native-callable' || argument.kind === 'contextual-callable' || argument.kind === 'contextual-object') return false;
 		const parameterFlags = parameter.getFlags();
 		if (argument.kind === 'foreign') {
 			const source = this.requireType(argument.type);
@@ -417,7 +883,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	}
 
 	private lookupType(reference: ForeignTypeRef): StoredType | undefined {
-		if (reference.providerId !== this.id || reference.generation !== this.generation) return undefined;
+		if (reference.providerId !== this.id || reference.generation !== this.generation || !this.#references.has(reference)) return undefined;
 		return this.#types.get(reference.id);
 	}
 
@@ -530,9 +996,10 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		usageProjection?: UsageProjection,
 	): ForeignTypeSnapshot {
 		const id = String(this.#nextTypeId++);
-		const ref: ForeignTypeRef = { providerId: this.id, generation: this.generation, id };
+		const ref = Object.freeze<ForeignTypeRef>({ providerId: this.id, generation: this.generation, id });
 		const rawDisplay = checker.typeToString(type, location, ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope);
 		const display = stableTypeDisplay(rawDisplay, origin, this.#projectRoot);
+		this.#references.add(ref);
 		this.#types.set(id, { type, checker, location, origin, workspace, display, ...(usageProjection === undefined ? {} : { usageProjection }) });
 		const primitive = primitiveKind(type);
 		const awaited = checker.getAwaitedType(type);
@@ -546,12 +1013,24 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 									: (type.flags & ts.TypeFlags.Any) !== 0 ? 'any'
 										: (type.flags & ts.TypeFlags.Unknown) !== 0 ? 'unknown'
 											: 'object';
-		return { ref, display, category, ...(primitive === undefined ? {} : { primitive }), ...(category === 'promise' ? { mustUse: true } : {}), ...(origin === undefined ? {} : { origin }) };
+		const canonicalIdentity = category === 'promise' ? canonicalForeignTypeIdentity(type, checker) : undefined;
+		return {
+			ref,
+			display,
+			category,
+			...(primitive === undefined ? {} : { primitive }),
+			...(category === 'promise' ? { mustUse: true } : {}),
+			...(canonicalIdentity === undefined ? {} : { canonicalIdentity }),
+			...(origin === undefined ? {} : { origin }),
+		};
 	}
 
 	private requireType(reference: ForeignTypeRef): StoredType {
 		const type = this.lookupType(reference);
-		if (type === undefined) throw new Error(reference.providerId !== this.id || reference.generation !== this.generation ? 'Stale or foreign JavaScript type handle' : 'Unknown JavaScript type handle');
+		if (type === undefined) {
+			const staleOrForeign = reference.providerId !== this.id || reference.generation !== this.generation || this.#types.has(reference.id) && !this.#references.has(reference);
+			throw new Error(staleOrForeign ? 'Stale or foreign JavaScript type handle' : 'Unknown JavaScript type handle');
+		}
 		return type;
 	}
 
@@ -583,9 +1062,97 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	}
 }
 
+function unwrapObjectLiteral(expression: ts.Expression): ts.ObjectLiteralExpression | undefined {
+	let current = expression;
+	while (ts.isParenthesizedExpression(current) || ts.isSatisfiesExpression(current)) current = current.expression;
+	return ts.isObjectLiteralExpression(current) ? current : undefined;
+}
+
+function sourceFileContainsJsx(sourceFile: ts.SourceFile): boolean {
+	let found = false;
+	const visit = (node: ts.Node): void => {
+		if (found) return;
+		if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) {
+			found = true;
+			return;
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+	return found;
+}
+
+function sourceFileContainsUnsafeJsxValueTag(sourceFile: ts.SourceFile, checker: ts.TypeChecker): boolean {
+	let found = false;
+	const visit = (node: ts.Node): void => {
+		if (found) return;
+		if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+			const tagName = node.tagName;
+			const intrinsic = ts.isJsxNamespacedName(tagName)
+				|| ts.isIdentifier(tagName) && (/^[a-z]/u.test(tagName.text) || tagName.text.includes('-'));
+			if (!intrinsic) {
+				const type = jsxValueTagType(tagName, checker);
+				if (type === undefined || (type.getFlags() & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) {
+					found = true;
+					return;
+				}
+			}
+		}
+		ts.forEachChild(node, visit);
+	};
+	visit(sourceFile);
+	return found;
+}
+
+function jsxValueTagType(tagName: ts.JsxTagNameExpression, checker: ts.TypeChecker): ts.Type | undefined {
+	try {
+		const location = ts.isPropertyAccessExpression(tagName) ? tagName.name : tagName;
+		const symbol = checker.getSymbolAtLocation(location);
+		if (symbol === undefined) return undefined;
+		const target = (symbol.flags & ts.SymbolFlags.Alias) === 0 ? symbol : checker.getAliasedSymbol(symbol);
+		const declaration = target.valueDeclaration ?? target.declarations?.[0];
+		if (declaration === undefined) return undefined;
+		return checker.getTypeOfSymbolAtLocation(target, declaration);
+	} catch {
+		return undefined;
+	}
+}
+
 function canonicalFilePath(fileName: string): string {
 	const normalized = resolve(fileName).replaceAll('\\', '/');
 	return ts.sys.useCaseSensitiveFileNames ? normalized : normalized.toLowerCase();
+}
+
+const projectConfigInputOnlyDiagnosticCodes = new Set([18002, 18003]);
+
+function projectJsxCompilerOptions(projectRoot: string): ProjectJsxConfiguration {
+	const configPath = join(projectRoot, 'tsconfig.json');
+	if (!existsSync(configPath)) return { compilerOptions: {}, valid: true };
+	const read = ts.readConfigFile(configPath, ts.sys.readFile);
+	if (read.error !== undefined) return { compilerOptions: {}, valid: false };
+	const parsed = ts.parseJsonConfigFileContent(
+		read.config,
+		ts.sys,
+		projectRoot,
+		undefined,
+		configPath,
+		undefined,
+		[{ extension: '.virune', isMixedContent: false, scriptKind: ts.ScriptKind.Deferred }],
+	);
+	if (parsed.errors.some(diagnostic => diagnostic.category === ts.DiagnosticCategory.Error && !projectConfigInputOnlyDiagnosticCodes.has(diagnostic.code))) {
+		return { compilerOptions: {}, valid: false };
+	}
+	const options = parsed.options;
+	return {
+		valid: true,
+		compilerOptions: {
+			...(options.jsx === undefined ? {} : { jsx: options.jsx }),
+			...(options.jsxFactory === undefined ? {} : { jsxFactory: options.jsxFactory }),
+			...(options.jsxFragmentFactory === undefined ? {} : { jsxFragmentFactory: options.jsxFragmentFactory }),
+			...(options.jsxImportSource === undefined ? {} : { jsxImportSource: options.jsxImportSource }),
+			...(options.reactNamespace === undefined ? {} : { reactNamespace: options.reactNamespace }),
+		},
+	};
 }
 
 function primitiveKind(type: ts.Type): ForeignPrimitiveKind | undefined {
@@ -598,6 +1165,33 @@ function primitiveKind(type: ts.Type): ForeignPrimitiveKind | undefined {
 	if ((flags & ts.TypeFlags.Undefined) !== 0) return 'undefined';
 	if ((flags & ts.TypeFlags.Null) !== 0) return 'null';
 	return undefined;
+}
+
+function canonicalForeignTypeIdentity(type: ts.Type, checker: ts.TypeChecker): CanonicalForeignTypeIdentity | undefined {
+	try {
+		const globalPromise = checker.resolveName('Promise', undefined, ts.SymbolFlags.Type, false);
+		if (globalPromise === undefined) return undefined;
+		const objectType = (type.getFlags() & ts.TypeFlags.Object) === 0 ? undefined : type as ts.ObjectType;
+		const candidate = objectType !== undefined && (objectType.objectFlags & ts.ObjectFlags.Reference) !== 0
+			? (type as ts.TypeReference).target.getSymbol()
+			: type.getSymbol();
+		if (candidate === undefined) return undefined;
+		const expected = (globalPromise.flags & ts.SymbolFlags.Alias) === 0 ? globalPromise : checker.getAliasedSymbol(globalPromise);
+		const actual = (candidate.flags & ts.SymbolFlags.Alias) === 0 ? candidate : checker.getAliasedSymbol(candidate);
+		return actual === expected ? 'ecmascript:Promise' : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function hasContextualCallable(argument: InteropArgumentType): boolean {
+	return argument.kind === 'contextual-callable'
+		|| argument.kind === 'contextual-object' && argument.object.entries.some(entry => hasContextualCallable(entry.value));
+}
+
+function hasSyncContextualCallable(argument: InteropArgumentType): boolean {
+	return argument.kind === 'contextual-callable' ? argument.async === false
+		: argument.kind === 'contextual-object' && argument.object.entries.some(entry => hasSyncContextualCallable(entry.value));
 }
 
 function nativePrimitiveCompatible(argument: Extract<InteropArgumentType, { readonly kind: 'native-primitive' }>, parameter: ts.Type, checker: ts.TypeChecker): boolean {
@@ -697,7 +1291,6 @@ function foreignTypeRequiresUnknownProjection(
 			const returnType = checker.getReturnTypeOfSignature(signature);
 			if (foreignTypeRequiresUnknownProjection(returnType, checker, signatureLocation, seen, budget, depth + 1)) return true;
 		}
-
 		const objectType = type as ts.ObjectType;
 		if ((objectType.objectFlags & ts.ObjectFlags.Reference) !== 0) {
 			const typeArguments = checker.getTypeArguments(type as ts.TypeReference);
@@ -710,6 +1303,268 @@ function foreignTypeRequiresUnknownProjection(
 			const declaration = property.valueDeclaration ?? property.declarations?.[0] ?? location;
 			const propertyType = checker.getTypeOfSymbolAtLocation(property, declaration);
 			if (foreignTypeRequiresUnknownProjection(propertyType, checker, declaration, seen, budget, depth + 1)) return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+function sameForeignTypeIdentity(actual: ts.Type, contextual: ts.Type, checker: ts.TypeChecker): boolean {
+	if (actual === contextual) return true;
+	if (contextual.isUnion()) return contextual.types.some(item => sameForeignTypeIdentity(actual, item, checker));
+	if (actual.isUnion()) {
+		if (!contextual.isUnion() || actual.types.length !== contextual.types.length) return false;
+		return actual.types.every(item => contextual.types.some(candidate => sameForeignTypeIdentity(item, candidate, checker)));
+	}
+	const invalid = ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never | ts.TypeFlags.TypeParameter;
+	if ((actual.getFlags() & invalid) !== 0 || (contextual.getFlags() & invalid) !== 0) return false;
+	if ((actual.getFlags() & ts.TypeFlags.Object) === 0 || (contextual.getFlags() & ts.TypeFlags.Object) === 0) return false;
+	const actualObject = actual as ts.ObjectType;
+	const contextualObject = contextual as ts.ObjectType;
+	const actualReference = (actualObject.objectFlags & ts.ObjectFlags.Reference) !== 0;
+	const contextualReference = (contextualObject.objectFlags & ts.ObjectFlags.Reference) !== 0;
+	if (actualReference !== contextualReference) return false;
+	if (actualReference) {
+		const actualRef = actual as ts.TypeReference;
+		const contextualRef = contextual as ts.TypeReference;
+		if (actualRef.target !== contextualRef.target) return false;
+		const actualArguments = checker.getTypeArguments(actualRef);
+		const contextualArguments = checker.getTypeArguments(contextualRef);
+		return actualArguments.length === contextualArguments.length
+			&& actualArguments.every((item, index) => sameForeignTypeIdentity(item, contextualArguments[index]!, checker));
+	}
+	const actualSymbol = actual.getSymbol();
+	return actualSymbol !== undefined && actualSymbol === contextual.getSymbol();
+}
+
+function foreignAssignmentPreservesAnySafety(
+	actual: ts.Type,
+	contextual: ts.Type,
+	checker: ts.TypeChecker,
+	seen: Map<ts.Type, Set<ts.Type>> = new Map(),
+	budget: { remaining: number } = { remaining: 1024 },
+	depth = 0,
+): boolean {
+	try {
+		if (budget.remaining-- <= 0 || depth > 24) return false;
+		const contextualFlags = contextual.getFlags();
+		if ((contextualFlags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0) return true;
+		const actualFlags = actual.getFlags();
+		if ((actualFlags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return false;
+		if ((contextualFlags & (ts.TypeFlags.Never | ts.TypeFlags.TypeParameter)) !== 0) return false;
+		if ((actualFlags & ts.TypeFlags.TypeParameter) !== 0) {
+			const constraint = checker.getBaseConstraintOfType(actual);
+			return constraint !== undefined && constraint !== actual
+				&& foreignAssignmentPreservesAnySafety(constraint, contextual, checker, seen, budget, depth + 1);
+		}
+		if (!checker.isTypeAssignableTo(actual, contextual)) return false;
+		if (sameForeignTypeIdentity(actual, contextual, checker)) return true;
+		if (actual.isUnion()) {
+			return actual.types.every(item => foreignAssignmentPreservesAnySafety(item, contextual, checker, seen, budget, depth + 1));
+		}
+		if (contextual.isUnion()) {
+			return contextual.types.some(item => {
+				const branchSeen = new Map<ts.Type, Set<ts.Type>>();
+				for (const [source, targets] of seen) branchSeen.set(source, new Set(targets));
+				return foreignAssignmentPreservesAnySafety(actual, item, checker, branchSeen, budget, depth + 1);
+			});
+		}
+		if (primitiveKind(actual) !== undefined || primitiveKind(contextual) !== undefined) return true;
+		if ((contextualFlags & ts.TypeFlags.NonPrimitive) !== 0) return isDefinitelyNonPrimitive(actual, checker);
+		if ((actualFlags & ts.TypeFlags.Object) === 0 || (contextualFlags & ts.TypeFlags.Object) === 0) return false;
+
+		const previous = seen.get(actual);
+		if (previous?.has(contextual) === true) return true;
+		if (previous === undefined) seen.set(actual, new Set([contextual]));
+		else previous.add(contextual);
+
+		const actualObject = actual as ts.ObjectType;
+		const contextualObject = contextual as ts.ObjectType;
+		const actualReference = (actualObject.objectFlags & ts.ObjectFlags.Reference) !== 0;
+		const contextualReference = (contextualObject.objectFlags & ts.ObjectFlags.Reference) !== 0;
+		if (actualReference && contextualReference) {
+			const actualRef = actual as ts.TypeReference;
+			const contextualRef = contextual as ts.TypeReference;
+			if (actualRef.target === contextualRef.target) {
+				const actualArguments = checker.getTypeArguments(actualRef);
+				const contextualArguments = checker.getTypeArguments(contextualRef);
+				return actualArguments.length === contextualArguments.length
+					&& actualArguments.every((item, index) => foreignAssignmentPreservesAnySafety(item, contextualArguments[index]!, checker, seen, budget, depth + 1));
+			}
+		}
+
+		for (const kind of [ts.SignatureKind.Call, ts.SignatureKind.Construct]) {
+			const contextualSignatures = checker.getSignaturesOfType(contextual, kind);
+			if (contextualSignatures.length === 0) continue;
+			const actualSignatures = checker.getSignaturesOfType(actual, kind);
+			if (actualSignatures.length !== 1 || contextualSignatures.length !== 1) return false;
+			const actualSignature = actualSignatures[0]!;
+			const contextualSignature = contextualSignatures[0]!;
+			const actualThis = actualSignature.thisParameter;
+			if (actualThis !== undefined) {
+				const actualThisDeclaration = actualThis.valueDeclaration ?? actualThis.declarations?.[0] ?? actualSignature.declaration;
+				if (actualThisDeclaration === undefined) return false;
+				const actualThisType = checker.getTypeOfSymbolAtLocation(actualThis, actualThisDeclaration);
+				if (foreignTypeRequiresUnknownProjection(actualThisType, checker, actualThisDeclaration)) {
+					const contextualThis = contextualSignature.thisParameter;
+					const contextualThisDeclaration = contextualThis?.valueDeclaration ?? contextualThis?.declarations?.[0] ?? contextualSignature.declaration;
+					if (contextualThis === undefined || contextualThisDeclaration === undefined) return false;
+					const contextualThisType = checker.getTypeOfSymbolAtLocation(contextualThis, contextualThisDeclaration);
+					if (!foreignAssignmentPreservesAnySafety(actualThisType, contextualThisType, checker, seen, budget, depth + 1)) return false;
+				}
+			}
+			const actualParameters = actualSignature.getParameters();
+			const contextualParameters = contextualSignature.getParameters();
+			const parameterCount = Math.min(actualParameters.length, contextualParameters.length);
+			for (let index = 0; index < parameterCount; index++) {
+				const actualParameter = actualParameters[index]!;
+				const actualDeclaration = actualParameter.valueDeclaration ?? actualParameter.declarations?.[0] ?? actualSignature.declaration;
+				if (actualDeclaration === undefined) return false;
+				const actualParameterType = checker.getTypeOfSymbolAtLocation(actualParameter, actualDeclaration);
+				if (!foreignTypeRequiresUnknownProjection(actualParameterType, checker, actualDeclaration)) continue;
+				const contextualParameter = contextualParameters[index]!;
+				const contextualDeclaration = contextualParameter.valueDeclaration ?? contextualParameter.declarations?.[0] ?? contextualSignature.declaration;
+				if (contextualDeclaration === undefined) return false;
+				const contextualParameterType = checker.getTypeOfSymbolAtLocation(contextualParameter, contextualDeclaration);
+				if (!foreignAssignmentPreservesAnySafety(actualParameterType, contextualParameterType, checker, seen, budget, depth + 1)) return false;
+			}
+			const contextualResult = checker.getReturnTypeOfSignature(contextualSignature);
+			if ((contextualResult.getFlags() & ts.TypeFlags.Void) !== 0) continue;
+			const actualResult = checker.getReturnTypeOfSignature(actualSignature);
+			if (!foreignAssignmentPreservesAnySafety(actualResult, contextualResult, checker, seen, budget, depth + 1)) return false;
+		}
+
+		for (const property of checker.getPropertiesOfType(contextual)) {
+			const sourceProperty = checker.getPropertyOfType(actual, property.getName());
+			if (sourceProperty === undefined) {
+				if ((property.flags & ts.SymbolFlags.Optional) !== 0) continue;
+				return false;
+			}
+			const contextualDeclaration = property.valueDeclaration ?? property.declarations?.[0];
+			const actualDeclaration = sourceProperty.valueDeclaration ?? sourceProperty.declarations?.[0];
+			if (contextualDeclaration === undefined || actualDeclaration === undefined) return false;
+			const contextualProperty = checker.getTypeOfSymbolAtLocation(property, contextualDeclaration);
+			const actualProperty = checker.getTypeOfSymbolAtLocation(sourceProperty, actualDeclaration);
+			if (!foreignAssignmentPreservesAnySafety(actualProperty, contextualProperty, checker, seen, budget, depth + 1)) return false;
+		}
+
+		for (const indexInfo of checker.getIndexInfosOfType(contextual)) {
+			const keyFlags = indexInfo.keyType.getFlags();
+			const sourceIndex = (keyFlags & ts.TypeFlags.NumberLike) !== 0
+				? checker.getIndexTypeOfType(actual, ts.IndexKind.Number)
+				: (keyFlags & ts.TypeFlags.StringLike) !== 0
+					? checker.getIndexTypeOfType(actual, ts.IndexKind.String)
+					: undefined;
+			if (sourceIndex === undefined || !foreignAssignmentPreservesAnySafety(sourceIndex, indexInfo.type, checker, seen, budget, depth + 1)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function resolvedGenericResultIsConcrete(signature: ts.Signature, checker: ts.TypeChecker, location: ts.Node): boolean {
+	try {
+		const declaration = signature.declaration;
+		if (declaration === undefined) return (signature.getTypeParameters()?.length ?? 0) === 0;
+		if (declaration.kind === ts.SyntaxKind.JSDocSignature) return false;
+		const original = checker.getSignatureFromDeclaration(declaration);
+		if (original === undefined) return false;
+		const typeParameters = original.getTypeParameters() ?? [];
+		if (typeParameters.length === 0) return true;
+		const originalResult = checker.getReturnTypeOfSignature(original);
+		const inferredArguments = checker.getTypeArgumentsForResolvedSignature(signature);
+		for (let index = 0; index < typeParameters.length; index++) {
+			const typeParameter = typeParameters[index]!;
+			if (!typeParameterOccursInResult(originalResult, typeParameter, checker, location)) continue;
+			const inferred = inferredArguments?.[index];
+			if (inferred === undefined || typeContainsUnresolvedGenericResult(inferred, checker, location)) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function typeParameterOccursInResult(
+	type: ts.Type,
+	target: ts.Type,
+	checker: ts.TypeChecker,
+	location: ts.Node,
+	seen = new Set<ts.Type>(),
+	budget: { remaining: number } = { remaining: 256 },
+	depth = 0,
+): boolean {
+	try {
+		if (type === target) return true;
+		if (budget.remaining-- <= 0 || depth > 16) return true;
+		if (seen.has(type)) return false;
+		seen.add(type);
+		if (type.isUnionOrIntersection() && type.types.some(item => typeParameterOccursInResult(item, target, checker, location, seen, budget, depth + 1))) return true;
+		const flags = type.getFlags();
+		if ((flags & ts.TypeFlags.Object) === 0) return false;
+		const objectType = type as ts.ObjectType;
+		if ((objectType.objectFlags & ts.ObjectFlags.Reference) !== 0) {
+			const typeArguments = checker.getTypeArguments(type as ts.TypeReference);
+			if (typeArguments.some(item => typeParameterOccursInResult(item, target, checker, location, seen, budget, depth + 1))) return true;
+			return false;
+		}
+		for (const signature of [
+			...checker.getSignaturesOfType(type, ts.SignatureKind.Call),
+			...checker.getSignaturesOfType(type, ts.SignatureKind.Construct),
+		]) {
+			const signatureLocation = signature.declaration ?? location;
+			const thisParameter = signature.thisParameter;
+			if (thisParameter !== undefined) {
+				const declaration = thisParameter.valueDeclaration ?? thisParameter.declarations?.[0] ?? signatureLocation;
+				const thisType = checker.getTypeOfSymbolAtLocation(thisParameter, declaration);
+				if (typeParameterOccursInResult(thisType, target, checker, declaration, seen, budget, depth + 1)) return true;
+			}
+			for (const parameter of signature.getParameters()) {
+				const declaration = parameter.valueDeclaration ?? parameter.declarations?.[0];
+				if (declaration === undefined) return true;
+				const parameterType = checker.getTypeOfSymbolAtLocation(parameter, declaration);
+				if (typeParameterOccursInResult(parameterType, target, checker, declaration, seen, budget, depth + 1)) return true;
+			}
+			if (typeParameterOccursInResult(checker.getReturnTypeOfSignature(signature), target, checker, signatureLocation, seen, budget, depth + 1)) return true;
+		}
+		for (const indexInfo of checker.getIndexInfosOfType(type)) {
+			if (typeParameterOccursInResult(indexInfo.type, target, checker, location, seen, budget, depth + 1)) return true;
+		}
+		for (const property of checker.getPropertiesOfType(type)) {
+			const declaration = property.valueDeclaration ?? property.declarations?.[0] ?? location;
+			const propertyType = checker.getTypeOfSymbolAtLocation(property, declaration);
+			if (typeParameterOccursInResult(propertyType, target, checker, declaration, seen, budget, depth + 1)) return true;
+		}
+		return false;
+	} catch {
+		return true;
+	}
+}
+
+function typeContainsUnresolvedGenericResult(
+	type: ts.Type,
+	checker: ts.TypeChecker,
+	location: ts.Node,
+	seen = new Set<ts.Type>(),
+	budget: { remaining: number } = { remaining: 64 },
+	depth = 0,
+): boolean {
+	try {
+		if (budget.remaining-- <= 0 || depth > 12) return true;
+		const flags = type.getFlags();
+		if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.TypeParameter)) !== 0) return true;
+		if ((flags & (ts.TypeFlags.Unknown | ts.TypeFlags.Never)) !== 0) return depth === 0;
+		if (primitiveKind(type) !== undefined || (flags & (ts.TypeFlags.ESSymbol | ts.TypeFlags.UniqueESSymbol)) !== 0) return false;
+		if (seen.has(type)) return false;
+		seen.add(type);
+		if (type.isUnionOrIntersection()) return type.types.some(item => typeContainsUnresolvedGenericResult(item, checker, location, seen, budget, depth + 1));
+		if ((flags & ts.TypeFlags.Object) === 0) return false;
+		const objectType = type as ts.ObjectType;
+		if ((objectType.objectFlags & ts.ObjectFlags.Reference) !== 0) {
+			const typeArguments = checker.getTypeArguments(type as ts.TypeReference);
+			if (typeArguments.some(item => typeContainsUnresolvedGenericResult(item, checker, location, seen, budget, depth + 1))) return true;
 		}
 		return false;
 	} catch {
@@ -739,13 +1594,20 @@ function interopProbeFileName(request: JsImportRequest): string {
 }
 
 function usageProjectionForImport(request: JsImportRequest): UsageProjection | undefined {
-	if (request.kind === 'side-effect' || request.kind === 'type-only') return undefined;
+	if (request.kind === 'side-effect') return undefined;
 	const moduleText = JSON.stringify(request.moduleSpecifier);
 	const binding = `__viruneImport_${hash(`${request.moduleSpecifier}:${request.kind}:${request.importedName ?? ''}`).slice(0, 16)}`;
+	if (request.kind === 'type-only') {
+		if (request.importedName === undefined) return undefined;
+		return {
+			typeExpression: binding,
+			directory: dirname(request.containingFile),
+			declaration: `import type { ${safeTsName(request.importedName)} as ${binding} } from ${moduleText};`,
+		};
+	}
 	const declaration = request.kind === 'named'
 		? `import { ${safeTsName(request.importedName ?? '')} as ${binding} } from ${moduleText};`
-		: request.kind === 'default'
-			? `import ${binding} from ${moduleText};`
+		: request.kind === 'default' ? `import ${binding} from ${moduleText};`
 			: `import * as ${binding} from ${moduleText};`;
 	return {
 		typeExpression: `typeof ${binding}`,
@@ -761,6 +1623,149 @@ function typescriptPrimitiveName(primitive: Extract<InteropArgumentType, { reado
 			: primitive === 'BigInt' ? 'bigint'
 				: primitive === 'Unit' ? 'undefined'
 					: 'number';
+}
+
+function typescriptCallbackParameterName(primitive: NativeCallablePrimitiveKind): string | undefined {
+	if (primitive === 'Int') return undefined;
+	return typescriptCallableResultName(primitive);
+}
+
+function typescriptCallableResultName(primitive: NativeCallablePrimitiveKind): string | undefined {
+	return primitive === 'Bool' ? 'boolean'
+		: primitive === 'String' ? 'string'
+			: primitive === 'BigInt' ? 'bigint'
+				: primitive === 'Unit' ? 'undefined'
+					: primitive === 'Int' || primitive === 'Float' ? 'number'
+						: undefined;
+}
+
+function contextualCallableSignature(type: ts.Type, checker: ts.TypeChecker): ts.Signature | undefined {
+	let callableType = type;
+	if (type.isUnion()) {
+		const candidates = type.types.filter(item => (item.getFlags() & ts.TypeFlags.Undefined) === 0);
+		if (candidates.length !== type.types.length) {
+			if (candidates.length !== 1) return undefined;
+			callableType = candidates[0]!;
+		}
+	}
+	const flags = callableType.getFlags();
+	if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0) return undefined;
+	if (callableType.getConstructSignatures().length !== 0) return undefined;
+	const signatures = callableType.getCallSignatures();
+	if (signatures.length !== 1) return undefined;
+	const requiredProperties = checker.getPropertiesOfType(callableType).filter(property => (property.flags & ts.SymbolFlags.Optional) === 0);
+	if (requiredProperties.length !== 0) return undefined;
+	const signature = signatures[0]!;
+	if ((signature.getTypeParameters()?.length ?? 0) !== 0) return undefined;
+	const parameters = signature.getParameters();
+	const declaration = signature.declaration;
+	if (declaration === undefined
+		|| declaration.parameters.length !== parameters.length + (signature.thisParameter === undefined ? 0 : 1)) return undefined;
+	return signature;
+}
+
+function contextualPrimitiveKind(type: ts.Type): ContextualCallablePrimitiveKind | undefined {
+	const flags = type.getFlags();
+	if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter | ts.TypeFlags.Union | ts.TypeFlags.Intersection)) !== 0) return undefined;
+	if ((flags & ts.TypeFlags.BooleanLike) !== 0) return 'boolean';
+	if ((flags & ts.TypeFlags.StringLike) !== 0) return 'string';
+	if ((flags & ts.TypeFlags.NumberLike) !== 0) return 'number';
+	if ((flags & ts.TypeFlags.BigIntLike) !== 0) return 'bigint';
+	if ((flags & ts.TypeFlags.Undefined) !== 0) return 'undefined';
+	return undefined;
+}
+
+function contextualCallbackResult(type: ts.Type, checker: ts.TypeChecker): ContextualCallableResult | undefined {
+	const flags = type.getFlags();
+	if ((flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0) return undefined;
+	if ((flags & ts.TypeFlags.Void) !== 0) return Object.freeze({ kind: 'void' });
+	const awaited = checker.getAwaitedType(type);
+	if (awaited !== undefined && awaited !== type) {
+		if ((awaited.getFlags() & ts.TypeFlags.Void) !== 0) return Object.freeze({ kind: 'promise', value: 'void' });
+		const value = contextualPrimitiveKind(awaited);
+		return value === undefined ? undefined : Object.freeze({ kind: 'promise', value });
+	}
+	const value = contextualPrimitiveKind(type);
+	return value === undefined ? undefined : Object.freeze({ kind: 'value', value });
+}
+
+function contextualNestedPrimitiveCallable(
+	type: ts.Type,
+	checker: ts.TypeChecker,
+	location: ts.Node,
+	callable: Extract<NativeCallableTypeTemplate['result'], { readonly kind: 'callable' }>['callable'],
+): Extract<ContextualCallableResult, { readonly kind: 'callable' }>['callable'] | undefined {
+	let callableType = type;
+	if (type.isUnion()) {
+		let candidate: ts.Type | undefined;
+		for (const branch of type.types) {
+			const flags = branch.getFlags();
+			if ((flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0) continue;
+			if (candidate !== undefined) return undefined;
+			candidate = branch;
+		}
+		if (candidate === undefined) return undefined;
+		callableType = candidate;
+	}
+	const signatures = callableType.getCallSignatures();
+	if (signatures.length !== 1 || callableType.getConstructSignatures().length !== 0) return undefined;
+	const signature = signatures[0]!;
+	if ((signature.typeParameters?.length ?? 0) !== 0 || signature.parameters.length !== callable.parameters.length || callable.async !== false) return undefined;
+	const parameters: ContextualCallablePrimitiveKind[] = [];
+	for (const parameter of signature.parameters) {
+		const declaration = parameter.valueDeclaration ?? parameter.declarations?.[0] ?? location;
+		const primitive = contextualPrimitiveKind(checker.getTypeOfSymbolAtLocation(parameter, declaration));
+		if (primitive === undefined) return undefined;
+		parameters.push(primitive);
+	}
+	const result = contextualCallbackResultForNativeCallable(checker.getReturnTypeOfSignature(signature), checker, callable);
+	if (result === undefined || (result.kind !== 'void' && result.kind !== 'value')) return undefined;
+	return Object.freeze({ parameters: Object.freeze(parameters), result });
+}
+
+function contextualCallbackResultForNativeCallable(type: ts.Type, checker: ts.TypeChecker, callable: NativeCallableTypeTemplate): ContextualCallableResult | undefined {
+	if ((type.getFlags() & ts.TypeFlags.Any) !== 0) {
+		return !callable.async && callable.result === 'Unit'
+			? Object.freeze({ kind: 'value', value: 'undefined' })
+			: undefined;
+	}
+	if (!type.isUnion() || callable.async || callable.result !== 'Unit') return contextualCallbackResult(type, checker);
+	let synchronous: ContextualCallableResult | undefined;
+	let explicitVoid: ContextualCallableResult | undefined;
+	let hasPromise = false;
+	let hasUnsupported = false;
+	for (const branch of type.types) {
+		const result = contextualCallbackResult(branch, checker);
+		if (result?.kind === 'promise' && (result.value === 'undefined' || result.value === 'void')) {
+			hasPromise = true;
+			continue;
+		}
+		if (result?.kind === 'void') {
+			explicitVoid = result;
+			synchronous = result;
+			continue;
+		}
+		if (result?.kind === 'value' && result.value === 'undefined') {
+			synchronous ??= result;
+			continue;
+		}
+		hasUnsupported = true;
+	}
+	if (hasUnsupported) {
+		return !hasPromise && explicitVoid !== undefined ? explicitVoid : contextualCallbackResult(type, checker);
+	}
+	return hasPromise && synchronous !== undefined ? synchronous : contextualCallbackResult(type, checker);
+}
+
+function renderContextualTypeExpression(type: ts.Type, checker: ts.TypeChecker, location: ts.Node): string | undefined {
+	try {
+		const node = checker.typeToTypeNode(type, location, ts.NodeBuilderFlags.NoTruncation | ts.NodeBuilderFlags.UseFullyQualifiedType);
+		if (node === undefined) return undefined;
+		const text = ts.createPrinter({ removeComments: true }).printNode(ts.EmitHint.Unspecified, node, location.getSourceFile()).trim();
+		return text.length === 0 ? undefined : text;
+	} catch {
+		return undefined;
+	}
 }
 
 function renderInteropLiteral(primitive: Extract<InteropArgumentType, { readonly kind: 'native-primitive' }>['primitive'], literal: NonNullable<Extract<InteropArgumentType, { readonly kind: 'native-primitive' }>['literal']>): string | undefined {
@@ -914,13 +1919,48 @@ function resolveNodeRuntimePath(specifier: string, containingFile: string, nodeI
 }
 
 function resolveLegacyPackageRuntimePath(packageRoot: string, packageJson: RuntimePackageJson, subpath: string): string | undefined {
-	const target = subpath === '.' ? packageJson.main ?? '.' : subpath;
-	if (typeof target !== 'string' || target.length === 0) return undefined;
+	if (subpath !== '.') {
+		const target = resolveLegacyPackageTargetPath(packageRoot, subpath);
+		return target === undefined ? undefined : existingRuntimeFile(target);
+	}
+
+	if (packageJson.main !== undefined && packageJson.main.length > 0) {
+		const main = resolveLegacyPackageTargetPath(packageRoot, packageJson.main);
+		if (main === undefined) return undefined;
+		for (const candidate of [
+			main,
+			`${main}.js`,
+			`${main}.json`,
+			`${main}.node`,
+			join(main, 'index.js'),
+			join(main, 'index.json'),
+			join(main, 'index.node'),
+		]) {
+			const locator = relative(resolve(packageRoot), resolve(candidate)).replaceAll('\\', '/');
+			if (locator === '..' || locator.startsWith('../') || locator.startsWith('/') || /^[A-Za-z]:\//u.test(locator)) continue;
+			const resolved = existingRuntimeFile(candidate);
+			if (resolved !== undefined) return resolved;
+		}
+	}
+
+	for (const candidate of ['index.js', 'index.json', 'index.node']) {
+		const resolved = existingRuntimeFile(join(packageRoot, candidate));
+		if (resolved !== undefined) return resolved;
+	}
+	return undefined;
+}
+
+function resolveLegacyPackageTargetPath(packageRoot: string, target: string): string | undefined {
+	if (target.length === 0) return undefined;
 	try {
-		const packageUrl = pathToFileURL(`${resolve(packageRoot)}/`);
+		const packagePath = resolve(packageRoot);
+		const packageUrl = pathToFileURL(`${packagePath}/`);
 		const url = new URL(target, packageUrl);
 		if (url.protocol !== 'file:' || url.search.length > 0 || url.hash.length > 0) return undefined;
-		return existingRuntimeFile(fileURLToPath(url));
+		const candidate = fileURLToPath(url);
+		const locator = relative(packagePath, candidate).replaceAll('\\', '/');
+		if (locator === '..' || locator.startsWith('../') || locator.startsWith('/') || /^[A-Za-z]:\//u.test(locator)) return undefined;
+		return candidate;
 	} catch {
 		return undefined;
 	}

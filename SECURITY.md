@@ -12,7 +12,7 @@ Older releases are unsupported unless otherwise announced.
 
 If you find a security issue, do not post details in public Issues, GitHub Discussions, Pull Requests, or similar public channels.
 
-Report it through GitHub's [private vulnerability reporting](https://github.com/yaona807/virune/security/advisories/new).
+Use GitHub's [private vulnerability reporting form](https://github.com/yaona807/virune/security/advisories/new).
 
 When possible, include:
 
@@ -35,4 +35,4 @@ Vulnerabilities caused by Virune's compiler, CLI, Visual Studio Code extension, 
 
 Reported issues may be investigated and fixed privately when necessary.
 
-Once disclosure is appropriate, information will be published through a fixed release or another suitable public channel.
+When we can disclose the issue, we will share the information through a release containing the fix or another suitable public channel.

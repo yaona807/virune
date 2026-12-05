@@ -6,6 +6,10 @@ import { checkModule, type SemanticModel } from '../checker/checker.js';
 import { emitJavaScript, type EmitResult } from '../codegen/emitter.js';
 import { DiagnosticBag, type Diagnostic } from '../diagnostics/diagnostic.js';
 import { lowerToHir } from '../hir/lower.js';
+import { validateFrontendComponentEmissionBoundary } from '../interop/frontend-component-emission.js';
+import { validateFrontendJsxUsage } from '../interop/jsx-view-validation.js';
+import { collectIdentityViewRepetitions, discoverRepetitionHostLocator, type RepetitionHostLocator, type RepetitionHostLocatorResolution } from '../interop/repetition-host-locator.js';
+import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-host-usage-validation.js';
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
@@ -61,6 +65,31 @@ interface CachedProjectModule {
 	readonly interfaceHash: string;
 	readonly buildFingerprint: string;
 	readonly built: BuiltModule;
+}
+
+const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
+
+/**
+ * Return the exact modules that can be loaded from the supplied roots by emitted
+ * Virune-to-Virune runtime imports in this ProjectBuildResult. The dependency
+ * sidecar is attached to the same BuiltModule objects that own emitted output,
+ * so execution checks do not need to rebuild or re-read project state.
+ */
+export function projectRuntimeModuleClosure(result: ProjectBuildResult, rootPaths: readonly string[]): readonly BuiltModule[] {
+	const modulesByPath = new Map(result.modules.map(module => [resolve(module.source.path), module]));
+	const reachable = new Set<string>();
+	const visit = (path: string): void => {
+		const normalized = resolve(path);
+		if (reachable.has(normalized)) return;
+		const module = modulesByPath.get(normalized);
+		if (module === undefined) throw new Error(`Project runtime dependency ${normalized} is unavailable in this build result`);
+		const dependencies = runtimeDependencies.get(module);
+		if (dependencies === undefined) throw new Error(`Project runtime dependency evidence is unavailable for ${normalized}`);
+		reachable.add(normalized);
+		for (const dependency of dependencies) visit(dependency);
+	};
+	for (const rootPath of rootPaths) visit(isAbsolute(rootPath) ? rootPath : resolve(result.root, rootPath));
+	return Object.freeze(result.modules.filter(module => reachable.has(resolve(module.source.path))));
 }
 
 /**
@@ -229,7 +258,7 @@ export async function buildProject(
 		const dependencies: string[] = [];
 		if (parsed.ast !== undefined) {
 			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
-			validatePublicApi(parsed.ast, projectDiagnostics);
+			validateSignatureVisibility(parsed.ast, projectDiagnostics);
 			for (const declaration of parsed.ast.imports) {
 				if (declaration.sourceKind === 'javascript') continue;
 				const dependency = await resolveImport(root, normalized, declaration.source, host);
@@ -242,6 +271,13 @@ export async function buildProject(
 	};
 	if (includeConfigEntry) await visit(entry);
 	for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	const repetitionHostLocator = discoverRepetitionHostLocator(
+		order.flatMap(path => {
+			const ast = parsedByPath.get(path)?.ast;
+			return ast === undefined || modulePackageScope(root, path) !== 'project' ? [] : [{ path, ast }];
+		}),
+	);
+	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
 	const interfaceHashes = new Map<string, string>();
 	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path)));
@@ -251,8 +287,11 @@ export async function buildProject(
 	let cloneId = -1;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
-		const dependencySignature = contentHash((dependenciesByPath.get(path) ?? []).map(dependency => `${dependency}:${interfaceHashes.get(dependency) ?? ''}`).sort().join('|'));
-		const buildFingerprint = contentHash(`${sourceHashes.get(path) ?? ''}|${dependencySignature}|${configFingerprint}`);
+		const component = parsed.ast?.declarations.find(declaration => declaration.kind === 'ComponentDeclaration');
+		const identityRepetitions = parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast);
+		const dependencySignature = contentHash((dependenciesByPath.get(path) ?? []).map(dependency => `${dependency}:${interfaceHashes.get(dependency) ?? ''}:${parsedByPath.get(dependency)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true ? 'jsx' : 'js'}`).sort().join('|'));
+		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
+		const buildFingerprint = contentHash(`${sourceHashes.get(path) ?? ''}|${dependencySignature}|${configFingerprint}|${hostResolutionFingerprint}`);
 		const cached = cache?.get(path);
 		if (cached?.buildFingerprint === buildFingerprint) {
 			builtByPath.set(path, cached.built);
@@ -264,27 +303,73 @@ export async function buildProject(
 			continue;
 		}
 		let built: BuiltModule;
+		let moduleRuntimeDependencies: readonly string[] = Object.freeze([]);
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
 			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, projectDiagnostics, cloneId, host);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports } = importModel;
+			moduleRuntimeDependencies = importModel.runtimeDependencies;
 			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
+			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
+			if (!semantic.diagnostics.hasErrors && component !== undefined && inSourceDirectory) {
+				validateFrontendComponentEmissionBoundary(parsed.ast, semantic, semantic.diagnostics);
+			}
+			if (!semantic.diagnostics.hasErrors && identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status !== 'ready') {
+				const message = repetitionHostLocator.status === 'none'
+					? 'Identity-bearing View repetition requires exactly one project @repetitionHost locator'
+					: 'Identity-bearing View repetition cannot emit while the project @repetitionHost locator is ambiguous';
+				for (const repetition of identityRepetitions) semantic.diagnostics.error('L2135', message, repetition.span);
+			}
+			const repetitionHostValidation = identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status === 'ready'
+				? {
+					moduleSpecifier: rebaseRepetitionHostModuleSpecifierForValidation(repetitionHostLocator.locator, path),
+					exportName: repetitionHostLocator.locator.exportName,
+				}
+				: undefined;
+			if (!semantic.diagnostics.hasErrors && repetitionHostValidation !== undefined) {
+				const accepted = validateRepetitionHostTypeScriptUsage({
+					containingFile: path,
+					platform: config.platform,
+					...repetitionHostValidation,
+					...(jsInteropProvider === undefined ? {} : { jsInteropProvider }),
+				});
+				if (!accepted) {
+					for (const repetition of identityRepetitions) semantic.diagnostics.error('L2136', 'TypeScript whole-usage validation rejected the project @repetitionHost export', repetition.span);
+				}
+			}
+			if (!semantic.diagnostics.hasErrors) {
+				validateFrontendJsxUsage(parsed.ast, semantic, {
+					containingFile: path,
+					platform: config.platform,
+					...(jsInteropProvider === undefined ? {} : { jsInteropProvider }),
+					...(repetitionHostValidation === undefined ? {} : { repetitionHost: repetitionHostValidation }),
+				});
+			}
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			if (!diagnostics.some(item => item.severity === 'error') && isWithin(resolve(root, config.sourceDir), path)) {
+			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
-				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, '.js'));
+				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, component === undefined ? '.js' : '.jsx'));
 				const emissionModule: A.ModuleNode = { ...parsed.ast, imports: emissionImports };
-				output = emitJavaScript(lowerToHir(emissionModule, semantic), parsed.source, outputPath, { sourceMap: config.sourceMap, sourcesContent: config.sourcesContent, sourcePath: relative(root, path).replaceAll('\\', '/') });
+				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
+					? { moduleSpecifier: rebaseRepetitionHostModuleSpecifier(repetitionHostLocator.locator, outputPath, root, config), exportName: repetitionHostLocator.locator.exportName }
+					: undefined;
+				output = emitJavaScript(lowerToHir(emissionModule, semantic), parsed.source, outputPath, {
+					sourceMap: config.sourceMap,
+					sourcesContent: config.sourcesContent,
+					sourcePath: relative(root, path).replaceAll('\\', '/'),
+					...(repetitionHost === undefined ? {} : { repetitionHost }),
+				});
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
 			built = { ...parsed, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
+		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
 		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, built });
 	}
@@ -298,24 +383,56 @@ function contentHash(value: string): string {
 	return createHash('sha256').update(value).digest('hex');
 }
 
+function fingerprintRepetitionHostResolution(resolution: RepetitionHostLocatorResolution): string {
+	if (resolution.status === 'none') return contentHash('none');
+	const locatorKey = (locator: RepetitionHostLocator) => `${locator.declarationFile}\u0000${locator.module}\u0000${locator.exportName}\u0000${locator.protocolVersion}`;
+	if (resolution.status === 'ready') return contentHash(`ready\u0000${locatorKey(resolution.locator)}`);
+	return contentHash(`ambiguous\u0000${resolution.locators.map(locatorKey).sort().join('\u0001')}`);
+}
+
+function rebaseRepetitionHostModuleSpecifier(locator: RepetitionHostLocator, outputPath: string, root: string, config: ViruneConfig): string {
+	if (!locator.module.startsWith('.')) return locator.module;
+	const absoluteTarget = resolve(dirname(locator.declarationFile), locator.module);
+	const sourceRoot = resolve(root, config.sourceDir);
+	const emittedTarget = isWithin(sourceRoot, absoluteTarget)
+		? resolve(root, config.outDir, relative(sourceRoot, absoluteTarget))
+		: absoluteTarget;
+	const rebased = relative(dirname(outputPath), emittedTarget).replaceAll('\\', '/');
+	return rebased.startsWith('.') ? rebased : `./${rebased}`;
+}
+
+function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHostLocator, containingFile: string): string {
+	if (!locator.module.startsWith('.')) return locator.module;
+	const absoluteTarget = resolve(dirname(locator.declarationFile), locator.module);
+	const rebased = relative(dirname(containingFile), absoluteTarget).replaceAll('\\', '/');
+	return rebased.startsWith('.') ? rebased : `./${rebased}`;
+}
+
 function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
 		.sort(([left], [right]) => left.localeCompare(right))
-		.map(([name, entry]) => ({ name, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) }));
+		.map(([name, entry]) => ({ name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) }));
 	return contentHash(JSON.stringify(entries));
 }
 
 function publicSignatureAst(declaration: A.Declaration): unknown {
 	switch (declaration.kind) {
 		case 'FunctionDeclaration': {
-			const { body: _body, expressionBody: _expressionBody, attributes: _attributes, ...signature } = declaration;
+			const { body: _body, expressionBody: _expressionBody, attributes, ...signature } = declaration;
+			return attributes.some(attribute => attribute.name === 'jsExport') ? { ...signature, jsExport: true } : signature;
+		}
+		case 'ComponentDeclaration': {
+			const { body: _body, attributes: _attributes, ...signature } = declaration;
 			return signature;
 		}
 		case 'TopLevelLetDeclaration': {
 			const { value: _value, attributes: _attributes, ...signature } = declaration;
 			return signature;
 		}
+		case 'RecordDeclaration':
+		case 'NewtypeDeclaration':
+			return declaration;
 		default: {
 			const { attributes: _attributes, ...signature } = declaration;
 			return signature;
@@ -415,9 +532,31 @@ function isWithin(parent: string, child: string): boolean {
 	return value === '' || (!value.startsWith('..') && !isAbsolute(value));
 }
 
+function modulePackageScope(root: string, path: string): string | undefined {
+	const normalizedRoot = resolve(root);
+	const normalizedPath = resolve(path);
+	if (!isWithin(normalizedRoot, normalizedPath)) return undefined;
+	const segments = relative(normalizedRoot, normalizedPath).replaceAll('\\', '/').split('/');
+	const nodeModulesIndex = segments.lastIndexOf('node_modules');
+	if (nodeModulesIndex < 0) return 'project';
+	const first = segments[nodeModulesIndex + 1];
+	if (first === undefined || first.length === 0) return undefined;
+	const packageEnd = first.startsWith('@') ? nodeModulesIndex + 3 : nodeModulesIndex + 2;
+	if (first.startsWith('@') && (segments[nodeModulesIndex + 2]?.length ?? 0) === 0) return undefined;
+	return `package:${segments.slice(0, packageEnd).join('/')}`;
+}
+
+function samePackageScope(root: string, left: string, right: string): boolean {
+	const leftScope = modulePackageScope(root, left);
+	return leftScope !== undefined && leftScope === modulePackageScope(root, right);
+}
+
 function validateModulePolicy(root: string, config: ViruneConfig, path: string, module: A.ModuleNode, diagnostics: DiagnosticBag): void {
 	const sourceRelative = relative(resolve(root, config.sourceDir), path).replaceAll('\\', '/');
 	const inFfiDirectory = sourceRelative === 'ffi' || sourceRelative.startsWith('ffi/');
+	for (const declaration of module.imports) {
+		if (declaration.internal === true) diagnostics.error('L4019', '`internal` is a declaration visibility modifier and cannot be applied to imports', declaration.span);
+	}
 	for (const declaration of module.declarations) {
 		if (declaration.kind !== 'ExternDeclaration') continue;
 		if (declaration.module.startsWith('node:') && config.platform !== 'node') diagnostics.error('L4006', `Node.js module ${declaration.module} is not available for platform ${config.platform}`, declaration.span);
@@ -428,16 +567,23 @@ function validateModulePolicy(root: string, config: ViruneConfig, path: string, 
 }
 
 function declarationHasRuntimeExport(declaration: A.Declaration): boolean {
-	return declaration.kind === 'FunctionDeclaration' || declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || (declaration.kind === 'TopLevelLetDeclaration' && declaration.public);
+	return declaration.kind === 'FunctionDeclaration' || declaration.kind === 'ComponentDeclaration' || declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || (declaration.kind === 'TopLevelLetDeclaration' && (declaration.public || declaration.internal === true));
 }
+
+type ExportVisibility = 'internal' | 'public';
 
 interface ExportEntry {
 	readonly declaration: A.Declaration;
 	readonly originPath: string;
 	readonly originModule: A.ModuleNode;
+	readonly visibility: ExportVisibility;
 }
 
 interface ModuleInterface { readonly exports: ReadonlyMap<string, ExportEntry>; }
+
+function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry): boolean {
+	return entry.visibility === 'public' || samePackageScope(root, importerPath, entry.originPath);
+}
 
 async function buildModuleInterfaces(
 	root: string,
@@ -452,16 +598,26 @@ async function buildModuleInterfaces(
 		if (module === undefined) continue;
 		const exports = new Map<string, ExportEntry>();
 		for (const declaration of module.declarations) {
-			if (!('name' in declaration) || !('public' in declaration) || declaration.public !== true) continue;
-			exports.set(declaration.name, { declaration, originPath: path, originModule: module });
+			if (!('name' in declaration) || !('public' in declaration)) continue;
+			const visibility: ExportVisibility | undefined = declaration.public ? 'public' : declaration.internal === true ? 'internal' : undefined;
+			if (visibility === undefined) continue;
+			exports.set(declaration.name, { declaration, originPath: path, originModule: module, visibility });
 		}
-		for (const importDeclaration of module.imports.filter(item => item.public && item.sourceKind === 'virune')) {
+		const importedTypeVisibilities = new Map<string, ExportVisibility>();
+		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
 			const dependencyPath = await resolveImport(root, path, importDeclaration.source, host);
 			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
 			if (dependencyInterface === undefined) continue;
 			for (const item of importDeclaration.items) {
 				const exported = dependencyInterface.exports.get(item.imported);
-				if (exported === undefined) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
+				const visible = exported !== undefined && exportVisibleTo(root, path, exported);
+				if (visible && exported !== undefined && isTypeDeclaration(exported.declaration)) {
+					const previous = importedTypeVisibilities.get(item.local);
+					if (previous === undefined || exported.visibility === 'internal') importedTypeVisibilities.set(item.local, exported.visibility);
+				}
+				if (!importDeclaration.public) continue;
+				if (!visible || exported === undefined) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
+				if (exported.visibility === 'internal') { diagnostics.error('L4018', `Public import cannot re-export internal declaration ${item.imported}`, item.span); continue; }
 				if (importDeclaration.typeOnly && !isTypeDeclaration(exported.declaration)) {
 					diagnostics.error('L4015', `Type-only re-export ${item.local} must refer to a type`, item.span);
 					continue;
@@ -470,6 +626,7 @@ async function buildModuleInterfaces(
 				exports.set(item.local, exported);
 			}
 		}
+		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
 		interfaces.set(path, { exports });
 	}
 	return interfaces;
@@ -480,6 +637,7 @@ interface ImportModel {
 	readonly typeOnlyNodeIds: ReadonlySet<number>;
 	readonly importedDeclarations: readonly A.Declaration[];
 	readonly emissionImports: readonly A.ImportDeclaration[];
+	readonly runtimeDependencies: readonly string[];
 	readonly nextId: number;
 }
 
@@ -504,9 +662,11 @@ async function buildImportModel(
 	const typeOnlyNodeIds = new Set<number>();
 	const importedDeclarations: A.Declaration[] = [];
 	const emissionImports: A.ImportDeclaration[] = [];
+	const runtimeDependencyPaths: string[] = [];
 	const emittedTypeDefinitions = new Set<string>();
 
 	for (const importDeclaration of module.imports) {
+		if (importDeclaration.internal === true) continue;
 		if (importDeclaration.sourceKind === 'javascript') { emissionImports.push(importDeclaration); continue; }
 		const dependencyPath = await resolveImport(root, importerPath, importDeclaration.source, host);
 		const dependencyInterface = dependencyPath === undefined ? undefined : moduleInterfaces.get(dependencyPath);
@@ -516,7 +676,8 @@ async function buildImportModel(
 
 		for (const item of importDeclaration.items) {
 			const exported = dependencyInterface.exports.get(item.imported);
-			if (exported === undefined) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
+			if (exported === undefined || !exportVisibleTo(root, importerPath, exported)) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
+			if (importDeclaration.public && exported.visibility === 'internal') continue;
 			const group = groups.get(exported.originPath) ?? { module: exported.originModule, entries: [] };
 			group.entries.push({ item, exported });
 			groups.set(exported.originPath, group);
@@ -563,10 +724,15 @@ async function buildImportModel(
 				importedDeclarations.push(clone);
 			}
 		}
-		if (runtimeItems.length > 0) emissionImports.push({ ...importDeclaration, items: runtimeItems });
+		if (runtimeItems.length > 0) {
+			const componentDependency = parsedByPath.get(dependencyPath)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true;
+			const source = componentDependency && importDeclaration.source.endsWith('.virune') ? `${importDeclaration.source.slice(0, -7)}.jsx` : importDeclaration.source;
+			emissionImports.push({ ...importDeclaration, source, items: runtimeItems });
+			if (importDeclaration.source.endsWith('.virune') && !runtimeDependencyPaths.includes(dependencyPath)) runtimeDependencyPaths.push(dependencyPath);
+		}
 	}
 
-	return { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports, nextId };
+	return { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
 function isTypeDeclaration(declaration: A.Declaration): declaration is A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration {
@@ -605,6 +771,8 @@ function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
 		const parameters = new Set(declaration.typeParameters.map(item => item.name));
 		for (const parameter of declaration.parameters) addReference(parameter.type, parameters);
 		if (declaration.returnType !== undefined) addReference(declaration.returnType, parameters);
+	} else if (declaration.kind === 'ComponentDeclaration') {
+		for (const parameter of declaration.parameters) addReference(parameter.type, new Set());
 	} else if (declaration.kind === 'RecordDeclaration') {
 		const parameters = new Set(declaration.typeParameters.map(item => item.name));
 		for (const field of declaration.fields) addReference(field.type, parameters);
@@ -613,6 +781,7 @@ function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
 		for (const variant of declaration.variants) for (const value of variant.values) addReference(value, parameters);
 	} else if (declaration.kind === 'NewtypeDeclaration') addReference(declaration.underlying, new Set());
 	else if (declaration.kind === 'TypeAliasDeclaration') addReference(declaration.target, new Set(declaration.typeParameters.map(item => item.name)));
+	else if (declaration.kind === 'TopLevelLetDeclaration' && declaration.annotation !== undefined) addReference(declaration.annotation, new Set());
 	return result;
 }
 
@@ -629,6 +798,18 @@ function cloneValueSignature(declaration: A.Declaration, localName: string, rena
 			value: { id: next(), kind: 'LiteralExpression', span: declaration.span, literalKind: 'Bool', value: false },
 		};
 	}
+	if (declaration.kind === 'ComponentDeclaration') {
+		return {
+			...declaration,
+			id: next(),
+			name: localName,
+			public: false,
+			attributes: [],
+			parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneTypeReference(parameter.type, rename, next) })),
+			effects: declaration.effects,
+			body: { id: next(), kind: 'BlockStatement', span: declaration.span, statements: [] },
+		};
+	}
 	if (declaration.kind !== 'FunctionDeclaration') throw new Error(`Declaration ${declaration.kind} cannot be imported as a value signature`);
 	const id = next();
 	return {
@@ -636,7 +817,7 @@ function cloneValueSignature(declaration: A.Declaration, localName: string, rena
 		id,
 		name: localName,
 		public: false,
-		attributes: [],
+		attributes: declaration.attributes.filter(attribute => attribute.name === 'jsExport'),
 		parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneTypeReference(parameter.type, rename, next) })),
 		...(declaration.returnType === undefined ? {} : { returnType: cloneTypeReference(declaration.returnType, rename, next) }),
 		effects: declaration.effects,
@@ -654,9 +835,9 @@ function cloneTypeSignature(
 ): A.Declaration {
 	const id = next();
 	switch (declaration.kind) {
-		case 'RecordDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], fields: declaration.fields.map(field => ({ ...field, type: cloneTypeReference(field.type, rename, next), attributes: [] })) };
+		case 'RecordDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, fields: declaration.fields.map(field => ({ ...field, type: cloneTypeReference(field.type, rename, next), attributes: field.attributes })) };
 		case 'EnumDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], variants: declaration.variants.map(variant => ({ ...variant, values: variant.values.map(value => cloneTypeReference(value, rename, next)) })) };
-		case 'NewtypeDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], underlying: cloneTypeReference(declaration.underlying, rename, next) };
+		case 'NewtypeDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, underlying: cloneTypeReference(declaration.underlying, rename, next) };
 		case 'TypeAliasDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], target: cloneTypeReference(declaration.target, rename, next) };
 	}
 }
@@ -684,17 +865,43 @@ function moduleIdentity(root: string, path: string): string {
 	return relativePath.startsWith('../') ? `external:${createHash('sha256').update(path).digest('hex').slice(0, 16)}` : `project:${relativePath}`;
 }
 
-function validatePublicApi(module: A.ModuleNode, diagnostics: DiagnosticBag): void {
+function declarationVisibilityRank(declaration: A.Declaration): 0 | 1 | 2 {
+	return 'public' in declaration && declaration.public ? 2 : 'internal' in declaration && declaration.internal === true ? 1 : 0;
+}
+
+function validateSignatureVisibility(module: A.ModuleNode, diagnostics: DiagnosticBag): void {
 	const localTypes = new Map(module.declarations.filter(isTypeDeclaration).map(declaration => [declaration.name, declaration]));
 	for (const declaration of module.declarations) {
-		if (!('public' in declaration) || declaration.public !== true || declaration.kind === 'NewtypeDeclaration') continue;
+		const rank = declarationVisibilityRank(declaration);
+		if (rank === 0 || declaration.kind === 'NewtypeDeclaration' || !('name' in declaration)) continue;
 		for (const name of referencedTypeNames(declaration)) {
 			const local = localTypes.get(name);
-			if (local !== undefined && !local.public) diagnostics.error('L4010', `Public declaration ${declaration.name} exposes private type ${name}`, declaration.span);
+			if (local === undefined || declarationVisibilityRank(local) >= rank) continue;
+			const owner = rank === 2 ? 'Public' : 'Internal';
+			const exposed = local.internal === true ? 'internal' : 'private';
+			diagnostics.error('L4010', `${owner} declaration ${declaration.name} exposes ${exposed} type ${name}`, declaration.span);
 		}
 	}
 }
 
+function validateImportedSignatureVisibility(
+	module: A.ModuleNode,
+	importedTypes: ReadonlyMap<string, ExportVisibility>,
+	diagnostics: DiagnosticBag,
+): void {
+	for (const declaration of module.declarations) {
+		const rank = declarationVisibilityRank(declaration);
+		if (rank === 0 || declaration.kind === 'NewtypeDeclaration' || !('name' in declaration)) continue;
+		for (const name of referencedTypeNames(declaration)) {
+			const importedVisibility = importedTypes.get(name);
+			if (importedVisibility === undefined) continue;
+			const importedRank = importedVisibility === 'public' ? 2 : 1;
+			if (importedRank >= rank) continue;
+			const owner = rank === 2 ? 'Public' : 'Internal';
+			diagnostics.error('L4010', `${owner} declaration ${declaration.name} exposes internal type ${name}`, declaration.span);
+		}
+	}
+}
 
 function finitePosition(value: number | undefined, fallback: number): number {
 	return value !== undefined && Number.isFinite(value) ? value : fallback;

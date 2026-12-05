@@ -165,6 +165,44 @@
       ]
     },
     {
+      "id": "valid-call-argument-block-lambda",
+      "tags": [
+        "valid",
+        "expression",
+        "lambda",
+        "call",
+        "newline"
+      ],
+      "source": "pub fn main() -> Unit {\n\tinvoke(\n\t\tfn() -> Unit {\n\t\t\tdiscard nested(\n\t\t\t\t1,\n\t\t\t\t2,\n\t\t\t)\n\t\t\treturn Unit\n\t\t},\n\t)\n\treturn Unit\n}\n",
+      "mutations": []
+    },
+    {
+      "id": "valid-view-callback-lambda",
+      "tags": [
+        "valid",
+        "component",
+        "view",
+        "lambda",
+        "newline"
+      ],
+      "source": "component Page() uses JavaScript {\n\treturn view {\n\t\tExternalList(items: items, children: fn(item) uses JavaScript => view {\n\t\t\tdiv() {\n\t\t\t\t{ item.label }\n\t\t\t}\n\t\t})\n\t}\n}\n",
+      "mutations": []
+    },
+    {
+      "id": "valid-view-repetition",
+      "tags": [
+        "valid",
+        "component",
+        "view",
+        "repetition"
+      ],
+      "source": "component Rows(items: List<Int>) uses JavaScript {\n\treturn view {\n\t\tfor item, index in items by item {\n\t\t\tspan(value: item, position: index)\n\t\t}\n\t}\n}\n",
+      "mutations": [
+        "remove-first-comma",
+        "remove-last-rbrace"
+      ]
+    },
+    {
       "id": "invalid-lex-character",
       "tags": [
         "invalid",
@@ -228,6 +266,19 @@
       ],
       "source": "extern js \"pkg\" {\n\tfn broken(value: Int) -> Int =\n\tfn recovered(value: Int) -> Int = \"ok\"\n}\n",
       "comparePrimaryDiagnostic": false,
+      "mutations": []
+    },
+    {
+      "id": "invalid-view-repetition-missing-identity",
+      "tags": [
+        "invalid",
+        "component",
+        "view",
+        "repetition",
+        "diagnostic"
+      ],
+      "source": "component Rows(items: List<Int>) uses JavaScript {\n\treturn view {\n\t\tfor item in items {\n\t\t\tspan(value: item)\n\t\t}\n\t}\n}\n",
+      "comparePrimaryDiagnostic": true,
       "mutations": []
     }
   ],

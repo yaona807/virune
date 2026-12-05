@@ -12,6 +12,10 @@ const firstToken = (ctx: Ctx, name: string): IToken | undefined => tokens(ctx, n
 const firstNode = (ctx: Ctx, name: string): CstNode | undefined => nodes(ctx, name)[0];
 const tokenText = (ctx: Ctx, name: string, index = 0): string => tokens(ctx, name)[index]?.image ?? '';
 const unquote = (image: string): string => JSON.parse(image) as string;
+const declarationVisibility = (ctx: Ctx): A.DeclarationVisibility => {
+	const image = firstToken(ctx, 'KwPub')?.image;
+	return image === 'pub' ? { public: true } : image === 'internal' ? { public: false, internal: true } : { public: false };
+};
 
 function tokenSpan(fileId: FileId, token: IToken | undefined): SourceSpan {
 	if (token === undefined) return zeroSpan(fileId);
@@ -70,9 +74,10 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const namespace = firstToken(ctx, 'Star') !== undefined;
 		const namedClause = firstToken(ctx, 'LBrace') !== undefined;
 		const sideEffect = !namedClause && !namespace && identifiers.length === 0;
+		const modifier = firstToken(ctx, 'KwPub')?.image;
 		return setSyntaxStart({
 			id: this.id(), kind: 'ImportDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)),
-			public: firstToken(ctx, 'KwPub') !== undefined,
+			public: modifier === 'pub', ...(modifier === 'internal' ? { internal: true as const } : {}),
 			sourceKind: firstToken(ctx, 'KwJs') === undefined ? 'virune' : 'javascript',
 			typeOnly: firstToken(ctx, 'KwType') !== undefined,
 			items: named,
@@ -105,12 +110,22 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const expressionNode = firstNode(ctx, 'expression');
 		return {
 			id: this.id(), kind: 'FunctionDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'),
-			public: firstToken(ctx, 'KwPub') !== undefined, async: firstToken(ctx, 'KwAsync') !== undefined, attributes: [],
+			...declarationVisibility(ctx), async: firstToken(ctx, 'KwAsync') !== undefined, attributes: [],
 			typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode<A.TypeParameterNode[]>(firstNode(ctx, 'typeParameters')),
 			parameters: firstNode(ctx, 'parameterList') === undefined ? [] : this.visitNode<A.ParameterNode[]>(firstNode(ctx, 'parameterList')),
 			...(firstNode(ctx, 'typeReference') === undefined ? {} : { returnType: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }),
 			effects: firstNode(ctx, 'usesClause') === undefined ? [] : this.visitNode<string[]>(firstNode(ctx, 'usesClause')),
 			body: bodyNode === undefined ? this.visitNode<A.Expression>(expressionNode) : this.visitNode<A.BlockStatement>(bodyNode), expressionBody: bodyNode === undefined,
+		};
+	}
+
+	public componentDeclaration(ctx: Ctx): A.ComponentDeclaration {
+		return {
+			id: this.id(), kind: 'ComponentDeclaration', span: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'),
+			...declarationVisibility(ctx), attributes: [],
+			parameters: firstNode(ctx, 'parameterList') === undefined ? [] : this.visitNode<A.ParameterNode[]>(firstNode(ctx, 'parameterList')),
+			effects: this.visitNode<string[]>(firstNode(ctx, 'usesClause')),
+			body: this.visitNode<A.BlockStatement>(firstNode(ctx, 'block')),
 		};
 	}
 
@@ -120,18 +135,18 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public usesClause(ctx: Ctx): string[] { return [...tokens(ctx, 'Identifier'), ...tokens(ctx, 'Star')].sort((left, right) => left.startOffset - right.startOffset).map(token => token.image); }
 
 	public recordDeclaration(ctx: Ctx): A.RecordDeclaration {
-		return { id: this.id(), kind: 'RecordDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), public: firstToken(ctx, 'KwPub') !== undefined, attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), fields: this.visitNodes(nodes(ctx, 'recordField')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) };
+		return { id: this.id(), kind: 'RecordDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), fields: this.visitNodes(nodes(ctx, 'recordField')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) };
 	}
 	public recordField(ctx: Ctx): A.RecordFieldNode { return setSyntaxStart({ name: tokenText(ctx, 'Identifier'), type: this.visitNode(firstNode(ctx, 'typeReference')), attributes: this.visitNodes<A.AttributeNode>(nodes(ctx, 'attribute')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }, contextSpan(this.#fileId, ctx).start.offset); }
 	public derivesClause(ctx: Ctx): string[] { return tokens(ctx, 'Identifier').map(token => token.image); }
-	public enumDeclaration(ctx: Ctx): A.EnumDeclaration { return { id: this.id(), kind: 'EnumDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), public: firstToken(ctx, 'KwPub') !== undefined, attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), variants: this.visitNodes(nodes(ctx, 'enumVariant')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) }; }
+	public enumDeclaration(ctx: Ctx): A.EnumDeclaration { return { id: this.id(), kind: 'EnumDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), variants: this.visitNodes(nodes(ctx, 'enumVariant')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) }; }
 	public enumVariant(ctx: Ctx): A.EnumVariantNode { return setSyntaxStart({ name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'typeReference')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }, contextSpan(this.#fileId, ctx).start.offset); }
-	public newtypeDeclaration(ctx: Ctx): A.NewtypeDeclaration { return { id: this.id(), kind: 'NewtypeDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), public: firstToken(ctx, 'KwPub') !== undefined, attributes: [], underlying: this.visitNode(firstNode(ctx, 'typeReference')) }; }
-	public typeAliasDeclaration(ctx: Ctx): A.TypeAliasDeclaration { return { id: this.id(), kind: 'TypeAliasDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), public: firstToken(ctx, 'KwPub') !== undefined, attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), target: this.visitNode(firstNode(ctx, 'typeReference')) }; }
+	public newtypeDeclaration(ctx: Ctx): A.NewtypeDeclaration { return { id: this.id(), kind: 'NewtypeDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], underlying: this.visitNode(firstNode(ctx, 'typeReference')) }; }
+	public typeAliasDeclaration(ctx: Ctx): A.TypeAliasDeclaration { return { id: this.id(), kind: 'TypeAliasDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), target: this.visitNode(firstNode(ctx, 'typeReference')) }; }
 	public externDeclaration(ctx: Ctx): A.ExternDeclaration { return { id: this.id(), kind: 'ExternDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), module: unquote(tokenText(ctx, 'StringLiteral')), unsafe: firstToken(ctx, 'KwUnsafe') !== undefined, attributes: [], functions: this.visitNodes(nodes(ctx, 'externFunction')) }; }
 	public externFunction(ctx: Ctx): A.ExternFunctionNode { const strings = tokens(ctx, 'StringLiteral'); return setSyntaxStart({ id: this.id(), kind: 'ExternFunction', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), async: firstToken(ctx, 'KwAsync') !== undefined, parameters: firstNode(ctx, 'parameterList') === undefined ? [] : this.visitNode(firstNode(ctx, 'parameterList')), returnType: this.visitNode(firstNode(ctx, 'typeReference')), effects: firstNode(ctx, 'usesClause') === undefined ? [] : this.visitNode<string[]>(firstNode(ctx, 'usesClause')), jsName: unquote(strings[0]?.image ?? '""') }, contextSpan(this.#fileId, ctx).start.offset); }
 	public testDeclaration(ctx: Ctx): A.TestDeclaration { return { id: this.id(), kind: 'TestDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: unquote(tokenText(ctx, 'StringLiteral')), async: firstToken(ctx, 'KwAsync') !== undefined, attributes: [], body: this.visitNode(firstNode(ctx, 'block')) }; }
-	public topLevelLetDeclaration(ctx: Ctx): A.TopLevelLetDeclaration { return { id: this.id(), kind: 'TopLevelLetDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), attributes: [], constant: firstToken(ctx, 'KwConst') !== undefined, public: firstToken(ctx, 'KwPub') !== undefined, ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), value: this.visitNode(firstNode(ctx, 'expression')) }; }
+	public topLevelLetDeclaration(ctx: Ctx): A.TopLevelLetDeclaration { return { id: this.id(), kind: 'TopLevelLetDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), attributes: [], constant: firstToken(ctx, 'KwConst') !== undefined, ...declarationVisibility(ctx), ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), value: this.visitNode(firstNode(ctx, 'expression')) }; }
 
 	public typeReference(ctx: Ctx): A.TypeReferenceNode {
 		const functionType = firstNode(ctx, 'functionTypeReference');
@@ -160,7 +175,15 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public breakStatement(ctx: Ctx): A.BreakStatement { return { id: this.id(), kind: 'BreakStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 	public continueStatement(ctx: Ctx): A.ContinueStatement { return { id: this.id(), kind: 'ContinueStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 	public discardStatement(ctx: Ctx): A.DiscardStatement { return { id: this.id(), kind: 'DiscardStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
-	public assignmentStatement(ctx: Ctx): A.AssignmentStatement { return { id: this.id(), kind: 'AssignmentStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), value: this.visitNode(firstNode(ctx, 'expression')) }; }
+	public assignmentStatement(ctx: Ctx): A.AssignmentStatement | A.MemberAssignmentStatement | A.IndexAssignmentStatement {
+		const target = this.visitNode<A.Expression>(firstNode(ctx, 'postfixExpression'));
+		const value = this.visitNode<A.Expression>(firstNode(ctx, 'expression'));
+		const span = nodeSpan(this.#fileId, this.currentNode(ctx));
+		if (target.kind === 'IdentifierExpression') return { id: this.id(), kind: 'AssignmentStatement', span: value.span, name: target.name, value };
+		if (target.kind === 'FieldExpression') return { id: this.id(), kind: 'MemberAssignmentStatement', span, target: target.target, field: target.field, value };
+		if (target.kind === 'IndexExpression') return { id: this.id(), kind: 'IndexAssignmentStatement', span, target: target.target, index: target.index, value };
+		return { id: this.id(), kind: 'AssignmentStatement', span, name: '', value, invalidTarget: target };
+	}
 	public deferStatement(ctx: Ctx): A.DeferStatement { return { id: this.id(), kind: 'DeferStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
 	public expressionStatement(ctx: Ctx): A.ExpressionStatement { return { id: this.id(), kind: 'ExpressionStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
 	public lineEnd(): undefined { return undefined; }
@@ -190,10 +213,11 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	public postfixExpression(ctx: Ctx): A.Expression {
 		let result = this.visitNode<A.Expression>(firstNode(ctx, 'primaryExpression'));
-		type Event = { offset: number; kind: 'call' | 'field' | 'try' | 'update'; node?: CstNode; token?: IToken };
+		type Event = { offset: number; kind: 'call' | 'field' | 'index' | 'try' | 'update'; node?: CstNode; token?: IToken };
 		const events: Event[] = [];
 		for (const node of nodes(ctx, 'callSuffix')) events.push({ offset: node.location?.startOffset ?? 0, kind: 'call', node });
 		for (const token of tokens(ctx, 'Dot')) events.push({ offset: token.startOffset, kind: 'field', token });
+		for (const node of nodes(ctx, 'indexSuffix')) events.push({ offset: node.location?.startOffset ?? 0, kind: 'index', node });
 		for (const token of tokens(ctx, 'Question')) events.push({ offset: token.startOffset, kind: 'try', token });
 		for (const token of tokens(ctx, 'KwWith')) events.push({ offset: token.startOffset, kind: 'update', token });
 		const updateNodes = nodes(ctx, 'recordFieldBlock');
@@ -209,6 +233,10 @@ export class AstBuilder extends baseCstVisitorConstructor {
 			} else if (event.kind === 'field') {
 				const field = fieldTokens.find(token => token.startOffset > event.offset);
 				result = { id: this.id(), kind: 'FieldExpression', span: this.mergeSpan(result.span, tokenSpan(this.#fileId, field)), target: result, field: field?.image ?? '' };
+			} else if (event.kind === 'index') {
+				const suffix = event.node!;
+				const index = this.visitNode<A.Expression>(firstNode(suffix.children as Ctx, 'expression'));
+				result = { id: this.id(), kind: 'IndexExpression', span: this.mergeSpan(result.span, nodeSpan(this.#fileId, suffix)), target: result, index };
 			} else if (event.kind === 'try') {
 				result = { id: this.id(), kind: 'TryExpression', span: this.mergeSpan(result.span, tokenSpan(this.#fileId, event.token)), operand: result };
 			} else {
@@ -219,22 +247,63 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		return result;
 	}
 
+	public indexSuffix(ctx: Ctx): A.Expression { return this.visitNode(firstNode(ctx, 'expression')); }
 	public typeArguments(ctx: Ctx): A.TypeReferenceNode[] { return this.visitNodes(nodes(ctx, 'typeReference')); }
 
 	public argumentList(ctx: Ctx): A.Expression[] { return this.visitNodes(nodes(ctx, 'expression')); }
 	public primaryExpression(ctx: Ctx): A.Expression {
-		for (const name of ['recordExpression', 'listExpression', 'parenthesizedOrTupleExpression', 'conditionalExpression', 'matchExpression', 'lambdaExpression', 'parallelExpression']) {
+		for (const name of ['viewExpression', 'recordExpression', 'contextualAggregateExpression', 'listExpression', 'parenthesizedOrTupleExpression', 'conditionalExpression', 'matchExpression', 'lambdaExpression', 'parallelExpression']) {
 			const child = firstNode(ctx, name); if (child !== undefined) return this.visitNode(child);
 		}
+		const identifier = firstToken(ctx, 'Identifier');
+		if (identifier !== undefined) return { id: this.id(), kind: 'IdentifierExpression', span: tokenSpan(this.#fileId, identifier), name: identifier.image };
 		const token = Object.values(ctx).flat().filter(isToken).sort((a, b) => a.startOffset - b.startOffset)[0];
 		if (token === undefined) return { id: this.id(), kind: 'WildcardExpression', span: zeroSpan(this.#fileId) };
-		if (token.tokenType.name === 'Identifier') return { id: this.id(), kind: 'IdentifierExpression', span: tokenSpan(this.#fileId, token), name: token.image };
 		if (token.tokenType.name === 'Underscore') return { id: this.id(), kind: 'WildcardExpression', span: tokenSpan(this.#fileId, token) };
 		return this.literal(token);
 	}
+
+	public viewExpression(ctx: Ctx): A.ViewExpression { return { id: this.id(), kind: 'ViewExpression', span: contextSpan(this.#fileId, ctx), body: this.visitNode(firstNode(ctx, 'viewBlock')) }; }
+	public viewBlock(ctx: Ctx): A.ViewBlock { return { id: this.id(), kind: 'ViewBlock', span: contextSpan(this.#fileId, ctx), children: this.visitNodes(nodes(ctx, 'viewChild')) }; }
+	public viewChild(ctx: Ctx): A.ViewChild {
+		for (const name of ['viewElement', 'viewConditional', 'viewRepetition', 'viewTextChild', 'viewExpressionChild', 'viewChildrenSlot']) {
+			const child = firstNode(ctx, name); if (child !== undefined) return this.visitNode(child);
+		}
+		throw new Error('Missing View child during AST construction');
+	}
+	public viewElement(ctx: Ctx): A.ViewElement { const block = firstNode(ctx, 'viewBlock'); return { id: this.id(), kind: 'ViewElement', span: contextSpan(this.#fileId, ctx), tag: this.visitNode(firstNode(ctx, 'viewTag')), properties: firstNode(ctx, 'viewPropertyList') === undefined ? [] : this.visitNode(firstNode(ctx, 'viewPropertyList')), ...(block === undefined ? {} : { children: this.visitNode<A.ViewBlock>(block) }) }; }
+	public viewTag(ctx: Ctx): string[] { return [tokenText(ctx, 'Identifier'), ...tokens(ctx, 'IdentifierName').map(token => token.image)]; }
+	public viewPropertyList(ctx: Ctx): A.ViewProperty[] { return this.visitNodes(nodes(ctx, 'viewProperty')); }
+	public viewProperty(ctx: Ctx): A.ViewProperty {
+		const quotedToken = firstToken(ctx, 'StringLiteral');
+		const nameToken = quotedToken ?? firstToken(ctx, 'IdentifierName');
+		return { name: quotedToken === undefined ? nameToken?.image ?? '' : unquote(quotedToken.image), quoted: quotedToken !== undefined, value: this.visitNode(firstNode(ctx, 'expression')), span: contextSpan(this.#fileId, ctx) };
+	}
+	public viewConditional(ctx: Ctx): A.ViewConditional {
+		const blocks = nodes(ctx, 'viewBlock');
+		const nested = firstNode(ctx, 'viewConditional');
+		return { id: this.id(), kind: 'ViewConditional', span: contextSpan(this.#fileId, ctx), condition: this.visitNode(firstNode(ctx, 'expression')), thenBlock: this.visitNode(blocks[0]), ...(blocks[1] === undefined && nested === undefined ? {} : { elseBranch: blocks[1] === undefined ? this.visitNode<A.ViewConditional>(nested) : this.visitNode<A.ViewBlock>(blocks[1]) }) };
+	}
+	public viewRepetition(ctx: Ctx): A.ViewRepetition {
+		const identifiers = tokens(ctx, 'Identifier');
+		const expressions = nodes(ctx, 'expression');
+		return {
+			id: this.id(), kind: 'ViewRepetition', span: contextSpan(this.#fileId, ctx), itemName: identifiers[0]?.image ?? '',
+			...(firstToken(ctx, 'Comma') === undefined || identifiers[1] === undefined ? {} : { indexName: identifiers[1].image }),
+			source: this.visitNode(expressions[0]),
+			identity: this.visitNode<A.Expression>(expressions[1]),
+			body: this.visitNode(firstNode(ctx, 'viewBlock')),
+		};
+	}
+	public viewTextChild(ctx: Ctx): A.ViewTextChild { const token = firstToken(ctx, 'StringLiteral'); return { id: this.id(), kind: 'ViewTextChild', span: contextSpan(this.#fileId, ctx), value: unquote(token?.image ?? '""') }; }
+	public viewExpressionChild(ctx: Ctx): A.ViewExpressionChild { return { id: this.id(), kind: 'ViewExpressionChild', span: contextSpan(this.#fileId, ctx), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
+	public viewChildrenSlot(ctx: Ctx): A.ViewChildrenSlot { return { id: this.id(), kind: 'ViewChildrenSlot', span: contextSpan(this.#fileId, ctx) }; }
+
 	public recordExpression(ctx: Ctx): A.RecordExpression { const typeArguments = firstNode(ctx, 'typeArguments'); return { id: this.id(), kind: 'RecordExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), typeArguments: typeArguments === undefined ? [] : this.visitNode<A.TypeReferenceNode[]>(typeArguments), entries: this.visitNode<A.RecordEntryNode[]>(firstNode(ctx, 'recordFieldBlock')) }; }
 	public recordFieldBlock(ctx: Ctx): A.RecordEntryNode[] { return this.visitNodes(nodes(ctx, 'recordEntry')); }
 	public recordEntry(ctx: Ctx): A.RecordEntryNode { const name = tokenText(ctx, 'Identifier'); const expression = firstNode(ctx, 'expression'); return { name, value: expression === undefined ? { id: this.id(), kind: 'IdentifierExpression', span: tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')), name } : this.visitNode(expression), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
+	public contextualAggregateExpression(ctx: Ctx): A.ContextualAggregateExpression { return { id: this.id(), kind: 'ContextualAggregateExpression', span: contextSpan(this.#fileId, ctx), entries: this.visitNodes(nodes(ctx, 'contextualAggregateEntry')) }; }
+	public contextualAggregateEntry(ctx: Ctx): A.ContextualAggregateEntryNode { return { name: tokenText(ctx, 'IdentifierName'), value: this.visitNode(firstNode(ctx, 'expression')), span: contextSpan(this.#fileId, ctx) }; }
 	public listExpression(ctx: Ctx): A.ListExpression { return { id: this.id(), kind: 'ListExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes(nodes(ctx, 'expression')) }; }
 	public parenthesizedOrTupleExpression(ctx: Ctx): A.Expression { const values = this.visitNodes<A.Expression>(nodes(ctx, 'expression')); return values.length === 1 ? values[0] as A.Expression : { id: this.id(), kind: 'TupleExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: values }; }
 	public conditionalExpression(ctx: Ctx): A.ConditionalExpression { const expressions = this.visitNodes<A.Expression>(nodes(ctx, 'expression')); return { id: this.id(), kind: 'ConditionalExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), condition: expressions[0]!, thenExpression: expressions[1]!, elseExpression: expressions[2]! }; }
@@ -249,7 +318,8 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		for (const name of ['rangePattern', 'listPattern', 'tuplePattern', 'variantPattern', 'recordPattern']) { const child = firstNode(ctx, name); if (child !== undefined) return this.visitNode(child); }
 		const token = Object.values(ctx).flat().filter(isToken).sort((a, b) => a.startOffset - b.startOffset)[0];
 		if (token?.tokenType.name === 'Underscore') return { id: this.id(), kind: 'WildcardPattern', span: tokenSpan(this.#fileId, token) };
-		if (token?.tokenType.name === 'Identifier') return /^[A-Z]/u.test(token.image) ? { id: this.id(), kind: 'VariantPattern', span: tokenSpan(this.#fileId, token), name: token.image, values: [] } : { id: this.id(), kind: 'BindingPattern', span: tokenSpan(this.#fileId, token), name: token.image };
+		const identifier = firstToken(ctx, 'Identifier');
+		if (identifier !== undefined) return /^[A-Z]/u.test(identifier.image) ? { id: this.id(), kind: 'VariantPattern', span: tokenSpan(this.#fileId, identifier), name: identifier.image, values: [] } : { id: this.id(), kind: 'BindingPattern', span: tokenSpan(this.#fileId, identifier), name: identifier.image };
 		const literal = this.literal(token);
 		return { id: this.id(), kind: 'LiteralPattern', span: literal.span, literalKind: literal.literalKind === 'Bool' ? 'Bool' : literal.literalKind === 'Int' ? 'Int' : 'String', value: literal.value as string | number | boolean };
 	}

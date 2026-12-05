@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { buildProject, compileSource, diagnosticsToJson, loadConfig, renderDiagnostic, validateEntryPoint, type Diagnostic, type SourceFile } from '@virune/compiler/experimental';
+import { buildProject, compileSource, diagnosticsToJson, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider } from '@virune/js-interop';
 import { generateBindings } from './bind.js';
@@ -14,7 +14,7 @@ class InteropAdapterBuildError extends Error {
 	public constructor(readonly diagnostics: readonly string[]) { super('TypeScript interop adapter validation failed'); }
 }
 
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 const args = process.argv.slice(2);
 const command = args[0] ?? 'help';
 
@@ -48,7 +48,7 @@ try {
 async function initProject(root: string): Promise<void> {
 	await mkdir(join(root, 'src'), { recursive: true });
 	await writeFile(join(root, 'virune.json'), JSON.stringify({ languageVersion: '1.0', platform: 'node', sourceDir: 'src', outDir: 'dist', entry: 'src/main.virune', target: 'es2022', sourceMap: true, sourcesContent: true }, null, 2) + '\n', { flag: 'wx' }).catch(ignoreExisting);
-	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Unit uses Console {\n\tConsole.print("Hello from Virune")\n\treturn Unit\n}\n', { flag: 'wx' }).catch(ignoreExisting);
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Unit uses Console {\n\tConsole.print("Hello from Virune")\n}\n', { flag: 'wx' }).catch(ignoreExisting);
 	await writeFile(join(root, 'package.json'), JSON.stringify(buildGeneratedProjectPackageManifest(basename(root), VERSION), null, 2) + '\n', { flag: 'wx' }).catch(ignoreExisting);
 	console.log(`Initialized Virune project in ${root}`);
 }
@@ -67,6 +67,35 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 	await prepareInteropAdapters(root, write);
 	const jsInteropProvider = new TypeScriptInteropProvider({ projectRoot: root });
 	return buildProject(root, { write, additionalEntries, jsInteropProvider });
+}
+
+function requireDirectExecutionReadiness(modules: readonly BuiltModule[]): boolean {
+	let ready = true;
+	for (const module of modules) {
+		if (module.semantic === undefined) continue;
+		const readiness = externalExecutionReadiness(module.semantic);
+		if (readiness.status === 'ready') continue;
+		ready = false;
+		for (const blocker of readiness.blockers) {
+			if (blocker.reason === 'operation-evidence-unavailable') {
+				console.error('error[INTEROP_RUNTIME_RESOLUTION]: External Operation evidence is unavailable; refusing direct execution');
+				continue;
+			}
+			const state = blocker.reason === 'runtime-resolution-pending' ? 'pending' : 'unresolved';
+			console.error(`error[INTEROP_RUNTIME_RESOLUTION]: Runtime resolution for ${JSON.stringify(blocker.moduleSpecifier)} is ${state}; refusing direct execution`);
+		}
+	}
+	return ready;
+}
+
+function requireProjectDirectExecutionReadiness(result: ProjectBuildResult, rootPaths: readonly string[]): boolean {
+	let modules: readonly BuiltModule[];
+	try { modules = projectRuntimeModuleClosure(result, rootPaths); }
+	catch {
+		console.error('error[INTEROP_RUNTIME_RESOLUTION]: Project runtime dependency evidence is unavailable; refusing direct execution');
+		return false;
+	}
+	return requireDirectExecutionReadiness(modules);
 }
 
 async function checkProject(root: string, json: boolean): Promise<number> {
@@ -106,6 +135,7 @@ async function runProject(root: string, programArgs: readonly string[]): Promise
 		console.error('error[L5010]: Entry module was not emitted');
 		return 1;
 	}
+	if (!requireProjectDirectExecutionReadiness(result, [entryModule.source.path])) return 1;
 	const main = validation.main;
 	const invocation = main.parameters.length === 0 ? 'module.main()' : `module.main(${JSON.stringify(programArgs)})`;
 	const runner = join(root, '.virune-cache', 'run-entry.mjs');
@@ -123,8 +153,10 @@ async function testProject(root: string): Promise<number> {
 	printDiagnostics(result.diagnostics, result.modules.map(module => module.source), false);
 	if (result.diagnostics.some(item => item.severity === 'error')) return 1;
 	const testPaths = new Set(testFiles.map(file => resolve(file)));
-	const outputs = result.modules.filter(module => testPaths.has(resolve(module.source.path)) && module.ast?.declarations.some(item => item.kind === 'TestDeclaration')).map(module => module.outputPath).filter((value): value is string => value !== undefined);
+	const executableTestModules = result.modules.filter(module => testPaths.has(resolve(module.source.path)) && module.ast?.declarations.some(item => item.kind === 'TestDeclaration') && module.outputPath !== undefined);
+	const outputs = executableTestModules.map(module => module.outputPath).filter((value): value is string => value !== undefined);
 	if (outputs.length === 0) { console.log('No Virune tests found.'); return 0; }
+	if (!requireProjectDirectExecutionReadiness(result, executableTestModules.map(module => module.source.path))) return 1;
 	return spawnAndWait(process.execPath, ['--test', '--enable-source-maps', ...outputs], root);
 }
 

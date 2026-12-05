@@ -10,6 +10,14 @@ test('formatter is idempotent', () => {
 	assert.equal(second.text, first.text);
 });
 
+test('formatter round-trips the prototype repetition Host locator attribute', () => {
+	const input = '@repetitionHost("render",1)\nextern js "./host.js"{}\n';
+	const first = formatSource(input);
+	assert.deepEqual(first.errors, []);
+	assert.equal(first.text, '@repetitionHost("render", 1)\nextern js "./host.js" {\n}\n');
+	assert.equal(formatSource(first.text).text, first.text);
+});
+
 test('formatter supports newtypes, type aliases, strategy records, loop control, and discard', () => {
 	const source = '@mustUse\nrecord Token{value:String,}\nnewtype TokenId=Int\ntype Display=fn(Token)->String\nrecord TokenDisplay{display:Display,}\nfn run(values:List<Int>,strategy:TokenDisplay)->Unit{for value in values{if value==0{continue\n}\nif value==1{break\n}\n}\ndiscard strategy.display(Token{value:"ok"})\ndiscard Ok<Int,String>(1)\nreturn Unit\n}\n';
 	const first = formatSource(source);
@@ -185,4 +193,59 @@ fn value() -> Int => 1
 		'DocumentationComment',
 		'LineComment',
 	]);
+});
+
+test('formatter preserves contextual aggregate, index, and assignable source forms', () => {
+	const input = `fn update(target: Unknown, key: String) {
+	discard { retry: { count: 3 }, __proto__: 1 }
+	discard target[key].name
+	target.value = 1
+	target[key] = 2
+}
+`;
+	const first = formatSource(input);
+	assert.deepEqual(first.errors, []);
+	assert.match(first.text, /discard \{\n\t\tretry: \{\n\t\t\tcount: 3,/u);
+	assert.match(first.text, /__proto__: 1,/u);
+	assert.match(first.text, /discard target\[key\]\.name/u);
+	assert.match(first.text, /target\.value = 1/u);
+	assert.match(first.text, /target\[key\] = 2/u);
+	const second = formatSource(first.text);
+	assert.deepEqual(second.errors, []);
+	assert.equal(second.text, first.text);
+});
+
+test('formatter round-trips component and View syntax deterministically', () => {
+	const input = `internal component Card(title:String,items:List<String>) uses JavaScript {
+return view {
+Ui.Card("data-title":title) {
+"hello"
+{title}
+{{name:title}}
+if true {
+children
+} else {
+Ui.Empty()
+}
+for item,index in items by item {
+Ui.Row(value:item,position:index)
+}
+}
+}
+}
+`;
+	const first = formatSource(input);
+	const second = formatSource(first.text);
+	assert.deepEqual(first.errors, []);
+	assert.deepEqual(second.errors, []);
+	assert.equal(second.text, first.text);
+	assert.match(first.text, /internal component Card\(title: String, items: List<String>\) uses JavaScript/u);
+	assert.match(first.text, /Ui\.Card\("data-title": title\)/u);
+	assert.match(first.text, /\n\t\t\t"hello"\n\t\t\t\{ title \}\n/u);
+	assert.match(first.text, /\n\t\t\t\{ \{\n\t\t\t\tname: title,\n\t\t\t\} \}\n/u);
+	assert.match(first.text, /\n\t\t\t\tchildren\n/u);
+	assert.match(first.text, /\n\t\t\tfor item, index in items by item \{\n\t\t\t\tUi\.Row\(value: item, position: index\)\n\t\t\t\}\n/u);
+	const rejected = formatSource('component Rejected(value?:String) uses JavaScript {\nreturn view {}\n}\n');
+	assert.deepEqual(rejected.errors, []);
+	assert.match(rejected.text, /component Rejected\(value\?: String\) uses JavaScript/u);
 });

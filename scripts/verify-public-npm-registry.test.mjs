@@ -17,7 +17,7 @@ import {
 
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const publicationPlan = JSON.parse(readFileSync(resolve(repositoryRoot, '.github/release/npm-publication-v1.json'), 'utf8'));
-const version = '1.1.0-rc.1';
+const version = '1.1.0-rc.6';
 const registry = 'https://registry.npmjs.org/';
 const reviewedCommit = 'a'.repeat(40);
 const canonicalGeneratedScripts = Object.freeze({
@@ -109,7 +109,7 @@ function fixture({ commit = reviewedCommit } = {}) {
 		githubReleaseTag: `v${version}`,
 		publishSource: 'reviewed-release-registry-candidate-tarball',
 		bundledCliReleaseAsset: bundledCliReleaseAssetName(version),
-		publicationReady: true,
+		publicationReady: publicationPlan.stage !== 'bootstrap-candidate',
 		registryVersionEligible: true,
 		distTag: 'next',
 		packages,
@@ -163,7 +163,7 @@ function writeGeneratedProject(projectRoot, generatedVersion, generatedScripts) 
 			'@virune/runtime': generatedVersion,
 			'@virune/stdlib': generatedVersion,
 		},
-		devDependencies: { virune: generatedVersion },
+		devDependencies: { '@virune/cli': generatedVersion },
 	}, null, 2)}\n`);
 }
 
@@ -180,7 +180,7 @@ function successfulRunCommand(expectedVersion = version, {
 	return (command, args, options = {}) => {
 		if (command === 'npm') {
 			if (args[0] === 'install' && args.includes('--global')) {
-				assert(args.includes(`virune@${version}`));
+				assert(args.includes(`@virune/cli@${version}`));
 				assert(args.includes(`--registry=${registry}`));
 				inspectInstall?.(args, options);
 				const prefixArgument = args.find(argument => argument.startsWith('--prefix='));
@@ -197,7 +197,7 @@ function successfulRunCommand(expectedVersion = version, {
 				assert(args.includes('--replace-registry-host=never'));
 				const separator = args.indexOf('--');
 				assert(separator >= 0);
-				assert.equal(args[separator + 1], `virune@${version}`);
+				assert.equal(args[separator + 1], `@virune/cli@${version}`);
 				assert.equal(args[separator + 2], 'init');
 				assert.equal(typeof args[separator + 3], 'string');
 				inspectExec?.(args, options);
@@ -250,24 +250,24 @@ test('verifies exact reviewed package bytes, tags and clean CLI consumer workflo
 	assert(report.releaseBinding.publicationManifestBytes > 0);
 	assert.equal(report.packages.length, publicationPlan.packages.length);
 	assert.deepEqual(report.packages.map(item => item.registryName), [...report.packages.map(item => item.registryName)].sort());
-	assert.equal(report.installation.package, `virune@${version}`);
+	assert.equal(report.installation.package, `@virune/cli@${version}`);
 	assert.equal(report.installation.versionOutput, `virune ${version}`);
 	assert.deepEqual(report.installation.generatedProject.scripts, canonicalGeneratedScripts);
 	assert.deepEqual(report.installation.generatedProject.dependencies, {
 		'@virune/runtime': version,
 		'@virune/stdlib': version,
 	});
-	assert.deepEqual(report.installation.generatedProject.devDependencies, { virune: version });
+	assert.deepEqual(report.installation.generatedProject.devDependencies, { '@virune/cli': version });
 	assert.deepEqual(report.installation.generatedProject.commands, ['npm install', 'npm run check', 'npm run build', 'npm run start']);
 	assert.deepEqual(report.installation.npx, {
-		package: `virune@${version}`,
+		package: `@virune/cli@${version}`,
 		registry,
 		acquisition: 'npm-exec',
 		nonInteractive: true,
 		generatedProject: {
 			scripts: canonicalGeneratedScripts,
 			dependencies: { '@virune/runtime': version, '@virune/stdlib': version },
-			devDependencies: { virune: version },
+			devDependencies: { '@virune/cli': version },
 		},
 	});
 });
@@ -296,7 +296,7 @@ test('public Registry verification is bound to finalized exact public-release ev
 		current => { current.publicReleaseReport.passed = false; },
 		current => { current.publicReleaseReport.expectedCommit = 'b'.repeat(40); },
 		current => { current.publicReleaseReport.tagCommit = 'b'.repeat(40); },
-		current => { current.publicReleaseReport.version = '1.1.0-rc.2'; },
+		current => { current.publicReleaseReport.version = '1.1.0-rc.1'; },
 		current => { current.publicReleaseReport.release.draft = true; },
 		current => { current.publicReleaseReport.release.prerelease = false; },
 		current => { delete current.publicReleaseReport.attestations; },
@@ -323,9 +323,12 @@ test('publication manifest validation is exact, unique and fail closed', () => {
 	const good = fixture().publicationManifest;
 	assert.equal(validateReviewedPublicationManifest(good, publicationPlan).packages.length, publicationPlan.packages.length);
 
-	const notReady = structuredClone(good);
-	notReady.publicationReady = false;
-	assert.throws(() => validateReviewedPublicationManifest(notReady, publicationPlan), /publication-ready candidate/u);
+	const wrongReadiness = structuredClone(good);
+	wrongReadiness.publicationReady = !good.publicationReady;
+	assert.throws(
+		() => validateReviewedPublicationManifest(wrongReadiness, publicationPlan),
+		good.publicationReady ? /publication-ready candidate/u : /non-ready bootstrap candidate/u,
+	);
 
 	const ineligible = structuredClone(good);
 	ineligible.registryVersionEligible = false;
@@ -361,14 +364,14 @@ test('Registry observations reject missing, malformed, partial and stale metadat
 		current => current.malformedJson.add(`version:${first}`),
 		current => current.malformedJson.add(`package:${first}`),
 		current => { current.metadata.get(first).name = '@virune/wrong'; },
-		current => { current.metadata.get(first).version = '1.1.0-rc.2'; },
+		current => { current.metadata.get(first).version = '1.1.0-rc.1'; },
 		current => { delete current.metadata.get(first).dist; },
 		current => { current.metadata.get(first).dist.tarball = 'https://example.invalid/package.tgz'; },
 		current => { current.metadata.get(first).dist.integrity = 'sha256-invalid'; },
 		current => { current.metadata.get(first).dist.shasum = '0'.repeat(40); },
 		current => { current.packuments.get(first).name = '@virune/wrong'; },
 		current => { delete current.packuments.get(first)['dist-tags']; },
-		current => { current.packuments.get(first)['dist-tags'].next = '1.1.0-rc.2'; },
+		current => { current.packuments.get(first)['dist-tags'].next = '1.1.0-rc.1'; },
 		current => current.failedTarballs.add(first),
 	]) {
 		const current = fixture();
@@ -463,7 +466,7 @@ test('exact-version npm exec acquisition is noninteractive, public-Registry-boun
 				assert(args.includes('--replace-registry-host=never'));
 				assert(args.some(argument => argument.startsWith('--userconfig=')));
 				const separator = args.indexOf('--');
-				assert.equal(args[separator + 1], `virune@${version}`);
+				assert.equal(args[separator + 1], `@virune/cli@${version}`);
 				assert.equal(args[separator + 2], 'init');
 				assert(!args.some(argument => /(?:@latest|@next|\^|~)/u.test(argument)));
 				assert.equal(options.env.NPM_CONFIG_REGISTRY, registry);
@@ -482,10 +485,10 @@ test('exact-version npm exec acquisition is noninteractive, public-Registry-boun
 test('npm exec generated project fails closed on dependency and script drift independently of global install', async () => {
 	await assert.rejects(
 		() => verifyCleanGlobalCliInstall(version, {
-			runCommand: successfulRunCommand(version, { npxGeneratedVersion: '1.1.0-rc.2' }),
+			runCommand: successfulRunCommand(version, { npxGeneratedVersion: '1.1.0-rc.1' }),
 			platform: 'linux',
 		}),
-		/expected 1\.1\.0-rc\.1/u,
+		/expected 1\.1\.0-rc\.6/u,
 	);
 	await assert.rejects(
 		() => verifyCleanGlobalCliInstall(version, {
@@ -501,10 +504,10 @@ test('npm exec generated project fails closed on dependency and script drift ind
 test('generated project smoke rejects dependency, script, and package.json drift', async () => {
 	await assert.rejects(
 		() => verifyCleanGlobalCliInstall(version, {
-			runCommand: successfulRunCommand(version, { generatedVersion: '1.1.0-rc.2' }),
+			runCommand: successfulRunCommand(version, { generatedVersion: '1.1.0-rc.1' }),
 			platform: 'linux',
 		}),
-		/expected 1\.1\.0-rc\.1/u,
+		/expected 1\.1\.0-rc\.6/u,
 	);
 	await assert.rejects(
 		() => verifyCleanGlobalCliInstall(version, {
@@ -534,7 +537,7 @@ test('clean global install rejects command failure, npm exec failure, and CLI ve
 		/npm exec failed/u,
 	);
 	await assert.rejects(
-		() => verifyCleanGlobalCliInstall(version, { runCommand: successfulRunCommand('1.1.0-rc.2'), platform: 'linux' }),
-		/expected virune 1\.1\.0-rc\.1/u,
+		() => verifyCleanGlobalCliInstall(version, { runCommand: successfulRunCommand('1.1.0-rc.1'), platform: 'linux' }),
+		/expected virune 1\.1\.0-rc\.6/u,
 	);
 });

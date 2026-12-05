@@ -16,19 +16,52 @@ function lowerExpression(expression: A.Expression): A.Expression {
 		}
 		case 'CallExpression': return { ...expression, callee: lowerExpression(expression.callee), arguments: expression.arguments.map(lowerExpression) };
 		case 'FieldExpression': return { ...expression, target: lowerExpression(expression.target) };
+		case 'IndexExpression': return { ...expression, target: lowerExpression(expression.target), index: lowerExpression(expression.index) };
 		case 'BinaryExpression': return { ...expression, left: lowerExpression(expression.left), right: lowerExpression(expression.right) };
 		case 'UnaryExpression': return { ...expression, operand: lowerExpression(expression.operand) };
 		case 'TryExpression': return { ...expression, operand: lowerExpression(expression.operand) };
 		case 'AwaitExpression': return { ...expression, operand: lowerExpression(expression.operand) };
 		case 'RecordExpression': return { ...expression, entries: expression.entries.map(entry => ({ ...entry, value: lowerExpression(entry.value) })) };
 		case 'RecordUpdateExpression': return { ...expression, base: lowerExpression(expression.base), entries: expression.entries.map(entry => ({ ...entry, value: lowerExpression(entry.value) })) };
+		case 'ContextualAggregateExpression': return { ...expression, entries: expression.entries.map(entry => ({ ...entry, value: lowerExpression(entry.value) })) };
 		case 'ListExpression': return { ...expression, items: expression.items.map(lowerExpression) };
 		case 'TupleExpression': return { ...expression, items: expression.items.map(lowerExpression) };
 		case 'ConditionalExpression': return { ...expression, condition: lowerExpression(expression.condition), thenExpression: lowerExpression(expression.thenExpression), elseExpression: lowerExpression(expression.elseExpression) };
 		case 'MatchExpression': return { ...expression, target: lowerExpression(expression.target), arms: expression.arms.map(arm => ({ ...arm, ...(arm.guard === undefined ? {} : { guard: lowerExpression(arm.guard) }), expression: lowerExpression(arm.expression) })) };
 		case 'LambdaExpression': return { ...expression, body: expression.expressionBody ? lowerExpression(expression.body as A.Expression) : lowerBlock(expression.body as A.BlockStatement) };
 		case 'ParallelExpression': return { ...expression, entries: expression.entries.map(entry => ({ ...entry, value: lowerExpression(entry.value) })) };
+		case 'ViewExpression': return { ...expression, body: lowerViewBlock(expression.body) };
 		default: return expression;
+	}
+}
+
+function lowerViewBlock(block: A.ViewBlock): A.ViewBlock {
+	return { ...block, children: block.children.map(lowerViewChild) };
+}
+
+function lowerViewChild(child: A.ViewChild): A.ViewChild {
+	switch (child.kind) {
+		case 'ViewTextChild':
+			return { ...child, value: child.value.replaceAll('{{', '{').replaceAll('}}', '}') };
+		case 'ViewChildrenSlot':
+			return child;
+		case 'ViewExpressionChild':
+			return { ...child, expression: lowerExpression(child.expression) };
+		case 'ViewElement':
+			return {
+				...child,
+				properties: child.properties.map(property => ({ ...property, value: lowerExpression(property.value) })),
+				...(child.children === undefined ? {} : { children: lowerViewBlock(child.children) }),
+			};
+		case 'ViewConditional':
+			return {
+				...child,
+				condition: lowerExpression(child.condition),
+				thenBlock: lowerViewBlock(child.thenBlock),
+				...(child.elseBranch === undefined ? {} : { elseBranch: child.elseBranch.kind === 'ViewBlock' ? lowerViewBlock(child.elseBranch) : lowerViewChild(child.elseBranch) as A.ViewConditional }),
+			};
+		case 'ViewRepetition':
+			return { ...child, source: lowerExpression(child.source), identity: lowerExpression(child.identity), body: lowerViewBlock(child.body) };
 	}
 }
 
@@ -39,7 +72,9 @@ function lowerStatement(statement: A.Statement): A.Statement {
 		case 'IfStatement': return { ...statement, condition: lowerExpression(statement.condition), thenBlock: lowerBlock(statement.thenBlock), ...(statement.elseBranch === undefined ? {} : { elseBranch: statement.elseBranch.kind === 'BlockStatement' ? lowerBlock(statement.elseBranch) : lowerStatement(statement.elseBranch) as A.IfStatement }) };
 		case 'ForStatement': return { ...statement, iterable: lowerExpression(statement.iterable), body: lowerBlock(statement.body) };
 		case 'WhileStatement': return { ...statement, condition: lowerExpression(statement.condition), body: lowerBlock(statement.body) };
-		case 'AssignmentStatement': return { ...statement, value: lowerExpression(statement.value) };
+		case 'AssignmentStatement': return { ...statement, ...(statement.invalidTarget === undefined ? {} : { invalidTarget: lowerExpression(statement.invalidTarget) }), value: lowerExpression(statement.value) };
+		case 'MemberAssignmentStatement': return { ...statement, target: lowerExpression(statement.target), value: lowerExpression(statement.value) };
+		case 'IndexAssignmentStatement': return { ...statement, target: lowerExpression(statement.target), index: lowerExpression(statement.index), value: lowerExpression(statement.value) };
 		case 'DiscardStatement': return { ...statement, expression: lowerExpression(statement.expression) };
 		case 'ExpressionStatement': return { ...statement, expression: lowerExpression(statement.expression) };
 		case 'BreakStatement': case 'ContinueStatement': return statement;
@@ -52,6 +87,7 @@ function lowerBlock(block: A.BlockStatement): A.BlockStatement { return { ...blo
 export function lowerToHir(module: A.ModuleNode, semantic: SemanticModel): HirModule {
 	const declarations = module.declarations.map(declaration => {
 		if (declaration.kind === 'FunctionDeclaration') return { ...declaration, body: declaration.expressionBody ? lowerExpression(declaration.body as A.Expression) : lowerBlock(declaration.body as A.BlockStatement) };
+		if (declaration.kind === 'ComponentDeclaration') return { ...declaration, body: lowerBlock(declaration.body) };
 		if (declaration.kind === 'TopLevelLetDeclaration') return { ...declaration, value: lowerExpression(declaration.value) };
 		if (declaration.kind === 'TestDeclaration') return { ...declaration, body: lowerBlock(declaration.body) };
 		return declaration;

@@ -1,21 +1,32 @@
 import type * as A from '../ast/nodes.js';
 import type { SemanticModel } from '../checker/checker.js';
+import type { NativeCallableBoundaryDescriptor, NativeCallablePrimitiveKind } from '../interop/types.js';
 import type { HirModule } from '../hir/lower.js';
 import type { SourceFile, SymbolId, TypeId } from '../source.js';
-import { escapeTemplate, panicEmitter, safeName } from './helpers.js';
+import { escapeTemplate, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
 import { runtimeImportLines } from './runtime-imports.js';
 import { SourceWriter } from './writer.js';
 
 export interface EmitResult { readonly code: string; readonly map: string; }
-export interface EmitOptions { readonly sourceMap?: boolean; readonly sourcesContent?: boolean; readonly sourcePath?: string; }
+interface RepetitionHostEmitBinding { readonly moduleSpecifier: string; readonly exportName: string; }
+export interface EmitOptions {
+	readonly sourceMap?: boolean;
+	readonly sourcesContent?: boolean;
+	readonly sourcePath?: string;
+	readonly repetitionHost?: RepetitionHostEmitBinding;
+}
 
-
+const nativeChildrenProperty = '$viruneChildren';
 
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
 	readonly #semantic: SemanticModel;
 	readonly #source: SourceFile;
+	readonly #outputFile: string;
 	readonly #symbolNames = new Map<SymbolId, string>();
+	readonly #componentParameterReads = new Map<SymbolId, string>();
+	readonly #repetitionReads = new Map<SymbolId, string>();
+	readonly #repetitionHost: RepetitionHostEmitBinding | undefined;
 	readonly #sourceMap: boolean;
 	#contextName = '$ctx';
 	#temporary = 0;
@@ -25,6 +36,8 @@ export class JavaScriptEmitter {
 	public constructor(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}) {
 		this.#semantic = hir.semantic;
 		this.#source = source;
+		this.#outputFile = outputFile;
+		this.#repetitionHost = options.repetitionHost;
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) this.#symbolNames.set(id, safeName(symbol.name));
@@ -38,7 +51,8 @@ export class JavaScriptEmitter {
 		this.emitHeader(module);
 		for (const declaration of module.imports) this.emitImport(declaration);
 		this.emitExternImports(module.declarations);
-		if (module.imports.length > 0 || module.declarations.some(item => item.kind === 'ExternDeclaration')) this.#writer.line();
+		if (this.#repetitionHost !== undefined) this.#writer.line(`import * as $viruneRepetitionHostModule from ${JSON.stringify(this.#repetitionHost.moduleSpecifier)};`);
+		if (module.imports.length > 0 || module.declarations.some(item => item.kind === 'ExternDeclaration') || this.#repetitionHost !== undefined) this.#writer.line();
 		for (const declaration of module.declarations) {
 			this.emitDeclaration(declaration);
 			this.#writer.line();
@@ -48,10 +62,31 @@ export class JavaScriptEmitter {
 	}
 
 	private emitHeader(module: A.ModuleNode): void {
-		for (const line of runtimeImportLines(module)) this.#writer.line(line);
+		const hasCallableProjection = (this.#semantic.interop.callableProjections?.length ?? 0) > 0 || (this.#semantic.interop.objectCallableProjections?.length ?? 0) > 0 || this.#semantic.frontendCallableProjections.length > 0;
+		for (const line of runtimeImportLines(module, hasCallableProjection)) this.#writer.line(line);
+		if (hasCallableProjection) {
+			this.#writer.line("const $viruneCallableShimCacheKey = '$virune.callable-shim.cache/v1';");
+			this.#writer.line('const $viruneCallableShimObject = ({}).constructor;');
+			this.#writer.line('function $viruneProjectCallable($fn, $descriptor, $factory) {');
+			this.#writer.indent(() => {
+				this.#writer.line('let $cache = $viruneCallableShimObject.getOwnPropertyDescriptor($fn, $viruneCallableShimCacheKey)?.value;');
+				this.#writer.line('if ($cache === undefined) {');
+				this.#writer.indent(() => {
+					this.#writer.line('$cache = [];');
+					this.#writer.line('$viruneCallableShimObject.defineProperty($fn, $viruneCallableShimCacheKey, { value: $cache, enumerable: false, configurable: false, writable: false });');
+				});
+				this.#writer.line('}');
+				this.#writer.line('for (const $entry of $cache) if ($entry[0] === $descriptor) return $entry[1];');
+				this.#writer.line('const $shim = $factory($fn);');
+				this.#writer.line('$cache.push([$descriptor, $shim]);');
+				this.#writer.line('return $shim;');
+			});
+			this.#writer.line('}');
+			this.#writer.line();
+		}
 	}
 
-	private outputMapName(): string { return `${this.#source.path.split(/[\\/]/u).at(-1)?.replace(/\.virune$/u, '.js') ?? 'module.js'}.map`; }
+	private outputMapName(): string { return `${this.#outputFile.split(/[\\/]/u).at(-1) ?? 'module.js'}.map`; }
 
 	private emitImport(declaration: A.ImportDeclaration): void {
 		if (declaration.typeOnly) return;
@@ -90,25 +125,26 @@ export class JavaScriptEmitter {
 		this.#writer.mark(declaration.span, 'name' in declaration ? declaration.name : undefined);
 		switch (declaration.kind) {
 			case 'FunctionDeclaration': this.emitFunction(declaration); break;
+			case 'ComponentDeclaration': this.emitComponent(declaration); break;
 			case 'RecordDeclaration': this.emitRecordDeclaration(declaration); break;
 			case 'EnumDeclaration': this.emitEnumDeclaration(declaration); break;
 			case 'NewtypeDeclaration': this.emitNewtypeDeclaration(declaration); break;
 			case 'TypeAliasDeclaration': this.#writer.line(`// type ${declaration.name} is erased during JavaScript emission.`); break;
 			case 'ExternDeclaration': this.emitExternDeclaration(declaration); break;
 			case 'TestDeclaration': this.emitTest(declaration); break;
-			case 'TopLevelLetDeclaration': this.#writer.line(`${declaration.public ? 'export ' : this.exportPrefix(declaration.attributes)}const ${this.nameOf(declaration.symbolId, declaration.name)} = ${this.expression(declaration.value)};`); break;
+			case 'TopLevelLetDeclaration': this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : this.exportPrefix(declaration.attributes)}const ${this.nameOf(declaration.symbolId, declaration.name)} = ${this.expression(declaration.value)};`); break;
 		}
 	}
 
 	private emitRecordDeclaration(declaration: A.RecordDeclaration): void {
 		this.#writer.line(`// record ${declaration.name}`);
-		if (declaration.public) this.#writer.line(`export const ${safeName(declaration.name)} = Object.freeze({ name: ${JSON.stringify(declaration.name)}, typeId: ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))} });`);
+		if (this.moduleExported(declaration)) this.#writer.line(`export const ${safeName(declaration.name)} = Object.freeze({ name: ${JSON.stringify(declaration.name)}, typeId: ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))} });`);
 	}
 
 	private emitEnumDeclaration(declaration: A.EnumDeclaration): void {
 		this.#writer.line(`// enum ${declaration.name}`);
 		for (const variant of declaration.variants) {
-			const prefix = declaration.public ? 'export ' : '';
+			const prefix = this.moduleExported(declaration) ? 'export ' : '';
 			const name = this.nameOf(variant.symbolId, variant.name);
 			if (variant.values.length === 0) this.#writer.line(`${prefix}const ${name} = Object.freeze(makeVariant(${JSON.stringify(variant.name)}, [], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}));`);
 			else {
@@ -116,17 +152,17 @@ export class JavaScriptEmitter {
 				this.#writer.line(`${prefix}function ${name}(${args}) { return makeVariant(${JSON.stringify(variant.name)}, [${args}], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}); }`);
 			}
 		}
-		this.#writer.line(`${declaration.public ? 'export ' : ''}const ${safeName(declaration.name)} = Object.freeze({ ${declaration.variants.map(variant => safeName(variant.name)).join(', ')} });`);
+		this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : ''}const ${safeName(declaration.name)} = Object.freeze({ ${declaration.variants.map(variant => safeName(variant.name)).join(', ')} });`);
 	}
 
 	private emitNewtypeDeclaration(declaration: A.NewtypeDeclaration): void {
-		const prefix = declaration.public ? 'export ' : '';
+		const prefix = this.moduleExported(declaration) ? 'export ' : '';
 		this.#writer.line(`${prefix}const ${safeName(declaration.name)} = Object.freeze({ create: value => value });`);
 	}
 
 	private emitFunction(declaration: A.FunctionDeclaration): void {
 		const jsExport = declaration.attributes.some(item => item.name === 'jsExport');
-		const prefix = declaration.public && !jsExport ? 'export ' : '';
+		const prefix = this.moduleExported(declaration) && !jsExport ? 'export ' : '';
 		const asyncKeyword = declaration.async ? 'async ' : '';
 		const name = this.nameOf(declaration.symbolId, declaration.name);
 		const parameters = declaration.parameters.map(parameter => this.nameOf(parameter.symbolId, parameter.name));
@@ -155,17 +191,47 @@ export class JavaScriptEmitter {
 		if (jsExport) this.emitJsExportWrapper(declaration, name);
 	}
 
+	private emitComponent(declaration: A.ComponentDeclaration): void {
+		const prefix = this.moduleExported(declaration) ? 'export ' : '';
+		const name = this.nameOf(declaration.symbolId, declaration.name);
+		this.#componentParameterReads.clear();
+		for (const parameter of declaration.parameters) {
+			if (parameter.symbolId === undefined) return panicEmitter(`Component parameter ${parameter.name} reached emission without a symbol`);
+			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${JSON.stringify(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)})`);
+		}
+		const previousAsync = this.#currentAsync;
+		const previousContextName = this.#contextName;
+		this.#currentAsync = false;
+		this.#contextName = '$ctx';
+		this.#writer.line(`${prefix}function ${name}($props) {`);
+		this.#writer.indent(() => {
+			this.#writer.line('const $ctx = rootTaskContext();');
+			this.#writer.line('try {');
+			this.#writer.indent(() => this.emitBlock(declaration.body));
+			this.#writer.line('} catch ($error) {');
+			this.#writer.indent(() => {
+				this.#writer.line('if (isPropagation($error)) return $error.value;');
+				this.#writer.line('throw $error;');
+			});
+			this.#writer.line('}');
+		});
+		this.#writer.line('}');
+		this.#currentAsync = previousAsync;
+		this.#contextName = previousContextName;
+		this.#componentParameterReads.clear();
+	}
+
 	private emitJsExportWrapper(declaration: A.FunctionDeclaration, implementationName: string): void {
 		const rawParameters = declaration.parameters.map(parameter => `$js_${safeName(parameter.name)}`);
 		this.#writer.line(`export ${declaration.async ? 'async ' : ''}function ${safeName(declaration.name)}(${rawParameters.join(', ')}) {`);
 		this.#writer.indent(() => {
 			const validated = declaration.parameters.map((parameter, index) => {
 				const local = `$arg_${safeName(parameter.name)}`;
-				this.#writer.line(`const ${local} = validateFfiValue(${rawParameters[index]}, ${this.typeDescriptor(parameter.type)}, ${JSON.stringify(`$.${parameter.name}`)});`);
+				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)});`);
 				return local;
 			});
 			const call = `${implementationName}(${[...validated, 'rootTaskContext()'].join(', ')})`;
-			this.#writer.line(`return encodeFfiValue(${declaration.async ? `await ${call}` : call}, ${this.typeDescriptor(declaration.returnType)});`);
+			this.#writer.line(`return $viruneEncodeSafeFfiValue(${declaration.async ? `await ${call}` : call}, ${this.safeFfiBoundary(this.typeDescriptor(declaration.returnType))});`);
 		});
 		this.#writer.line('}');
 	}
@@ -176,18 +242,32 @@ export class JavaScriptEmitter {
 			const name = this.nameOf(fn.symbolId, fn.name);
 			const args = fn.parameters.map(parameter => this.nameOf(parameter.symbolId, parameter.name));
 			if (fn.async) args.push('$ctx = rootTaskContext()');
-			const encoded = fn.parameters.map(parameter => `encodeFfiValue(${this.nameOf(parameter.symbolId, parameter.name)}, ${this.typeDescriptor(parameter.type)})`);
+			const encoded = fn.parameters.map(parameter => declaration.unsafe
+				? `encodeFfiValue(${this.nameOf(parameter.symbolId, parameter.name)}, ${this.typeDescriptor(parameter.type)})`
+				: `$viruneEncodeSafeFfiValue(${this.nameOf(parameter.symbolId, parameter.name)}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))})`);
 			const optionalCount = [...fn.parameters].reverse().findIndex(parameter => !parameter.optional);
 			const trailingOptional = optionalCount < 0 ? fn.parameters.length : optionalCount;
-			const invocation = (body: string): string => {
-				if (trailingOptional === 0) return body.replace('$ARGS', encoded.join(', '));
-				const requiredCount = fn.parameters.length - trailingOptional;
-				return `{ const $args = [${encoded.join(', ')}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === undefined) $args.pop(); ${body.replace('$ARGS', '...$args')} }`;
-			};
-			const rawCall = `$ffi${externIndex}[${JSON.stringify(fn.jsName)}]($ARGS)`;
-			if (declaration.unsafe) this.#writer.line(`${fn.async ? 'async ' : ''}function ${name}(${args.join(', ')}) ${invocation(`{ return ${rawCall}; }`)}`);
-			else if (fn.async) { const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined; this.#writer.line(`async function ${name}(${args.join(', ')}) ${invocation(`{ return safeCallAsync(async () => validateFfiValue(await ${rawCall}, ${this.typeDescriptor(success)}, '$')); }`)}`); }
-			else { const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined; this.#writer.line(`function ${name}(${args.join(', ')}) ${invocation(`{ return safeCall(() => validateFfiValue(${rawCall}, ${this.typeDescriptor(success)}, '$')); }`)}`); }
+			const encodedArguments = encoded.join(', ');
+			const requiredCount = fn.parameters.length - trailingOptional;
+			const foreignMember = `$ffi${externIndex}[${javascriptStringLiteral(fn.jsName)}]`;
+			const directCall = `${foreignMember}(${encodedArguments})`;
+			const spreadCall = `${foreignMember}(...$args)`;
+			const argumentSetup = `const $args = [${encodedArguments}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === undefined) $args.pop();`;
+			if (declaration.unsafe) {
+				const body = trailingOptional === 0 ? `{ return ${directCall}; }` : `{ ${argumentSetup} return ${spreadCall}; }`;
+				this.#writer.line(`${fn.async ? 'async ' : ''}function ${name}(${args.join(', ')}) ${body}`);
+			} else if (fn.async) {
+				const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined;
+				const operation = trailingOptional === 0 ? `() => ${directCall}` : `() => { ${argumentSetup} return ${spreadCall}; }`;
+				this.#writer.line(`async function ${name}(${args.join(', ')}) { return safeCallAsync(${operation}, $value => $viruneValidateSafeFfiValue($value, ${this.safeFfiBoundary(this.typeDescriptor(success))}, '$')); }`);
+			} else {
+				const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined;
+				const descriptor = this.safeFfiBoundary(this.typeDescriptor(success));
+				const directValidated = `$viruneValidateSafeFfiValue(${directCall}, ${descriptor}, '$')`;
+				const spreadValidated = `$viruneValidateSafeFfiValue(${spreadCall}, ${descriptor}, '$')`;
+				const operation = trailingOptional === 0 ? `() => ${directValidated}` : `() => { ${argumentSetup} return ${spreadValidated}; }`;
+				this.#writer.line(`function ${name}(${args.join(', ')}) { return safeCall(${operation}); }`);
+			}
 		}
 	}
 
@@ -242,7 +322,18 @@ export class JavaScriptEmitter {
 				this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
 			}
 			case 'WhileStatement': this.#writer.line(`while (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
-			case 'AssignmentStatement': this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`); break;
+			case 'AssignmentStatement':
+				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
+				this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`);
+				break;
+			case 'MemberAssignmentStatement':
+				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
+				this.#writer.line(`${this.expression(statement.target)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value)};`);
+				break;
+			case 'IndexAssignmentStatement':
+				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
+				this.#writer.line(`${this.expression(statement.target)}[${this.expression(statement.index)}] = ${this.expression(statement.value)};`);
+				break;
 			case 'DeferStatement': { const stack = this.#deferStacks.at(-1); if (stack === undefined) throw new Error('defer emitted outside deferred block'); this.#writer.line(`${stack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`); break; }
 			case 'BreakStatement': this.#writer.line('break;'); break;
 			case 'ContinueStatement': this.#writer.line('continue;'); break;
@@ -266,6 +357,7 @@ export class JavaScriptEmitter {
 			case 'float': return `checkForeignFloat(${raw})`;
 			case 'bigint': return `checkForeignBigInt(${raw})`;
 			case 'unit': return `(${raw}, undefined)`;
+			case 'unknown': return `$viruneValidateSafeFfiValue(${raw}, ${this.safeFfiBoundary(`{ kind: 'unknown' }`)})`;
 			default: return raw;
 		}
 	}
@@ -277,26 +369,204 @@ export class JavaScriptEmitter {
 			case 'WildcardExpression': return 'undefined';
 			case 'CallExpression': return this.call(expression, contextName);
 			case 'FieldExpression': return this.field(expression, contextName);
+			case 'IndexExpression':
+				if (expression.foreignIndex !== true) return panicEmitter('IndexExpression reached emission without a checked index facet');
+				return `${this.expression(expression.target, contextName)}[${this.expression(expression.index, contextName)}]`;
 			case 'BinaryExpression': return this.binary(expression, contextName);
 			case 'UnaryExpression': return expression.operator === '-' && expression.inferredTypeId === this.#semantic.arena.int ? `intNegate(${this.expression(expression.operand, contextName)})` : `(${expression.operator}${this.expression(expression.operand, contextName)})`;
 			case 'PipelineExpression': return panicEmitter('PipelineExpression should be lowered before emission');
 			case 'TryExpression': return `propagate(${this.expression(expression.operand, contextName)})`;
 			case 'AwaitExpression': return `(await ${this.expression(expression.operand, contextName)})`;
-			case 'RecordExpression': { const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId); const typeId = type?.kind === 'named' ? type.definitionId : expression.name; return `makeRecord({ ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} }, ${JSON.stringify(typeId)})`; }
+			case 'RecordExpression': { const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId); const typeId = type?.kind === 'named' ? type.definitionId : expression.name; return `makeRecord({ ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} }, ${javascriptStringLiteral(typeId)})`; }
 			case 'RecordUpdateExpression': return `updateRecord(${this.expression(expression.base, contextName)}, { ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} })`;
+			case 'ContextualAggregateExpression': return this.contextualAggregate(expression, contextName);
 			case 'ListExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
 			case 'TupleExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
 			case 'ConditionalExpression': return `(${this.expression(expression.condition, contextName)} ? ${this.expression(expression.thenExpression, contextName)} : ${this.expression(expression.elseExpression, contextName)})`;
 			case 'MatchExpression': return this.match(expression, contextName);
 			case 'LambdaExpression': return this.lambdaExpression(expression, contextName);
 			case 'ParallelExpression': return this.parallelExpression(expression, contextName);
+			case 'ViewExpression': return this.viewBlockExpression(expression.body, contextName);
 		}
 	}
 
-	private lambdaExpression(expression: A.LambdaExpression, outerContextName: string): string {
+	private viewBlockExpression(block: A.ViewBlock, contextName: string): string {
+		if (block.children.length === 1) return this.viewChildExpression(block.children[0]!, contextName);
+		return `<>${block.children.map(child => this.viewChild(child, contextName)).join('')}</>`;
+	}
+
+	private viewBlockContents(block: A.ViewBlock, contextName: string): string {
+		return block.children.map(child => this.viewChild(child, contextName)).join('');
+	}
+
+	private viewChild(child: A.ViewChild, contextName: string): string {
+		switch (child.kind) {
+			case 'ViewTextChild': return `{${javascriptStringLiteral(child.value)}}`;
+			case 'ViewExpressionChild': return `{${this.expression(child.expression, contextName)}}`;
+			case 'ViewChildrenSlot': return `{${this.nativeChildrenSlotExpression()}}`;
+			case 'ViewElement': return this.viewElement(child, contextName);
+			case 'ViewConditional': return `{${this.viewConditionalExpression(child, contextName)}}`;
+			case 'ViewRepetition': return `{${this.viewRepetitionExpression(child)}}`;
+		}
+	}
+
+	private viewChildExpression(child: A.ViewChild, contextName: string): string {
+		switch (child.kind) {
+			case 'ViewTextChild': return javascriptStringLiteral(child.value);
+			case 'ViewExpressionChild': return this.expression(child.expression, contextName);
+			case 'ViewChildrenSlot': return this.nativeChildrenSlotExpression();
+			case 'ViewElement': return this.viewElement(child, contextName);
+			case 'ViewConditional': return `(${this.viewConditionalExpression(child, contextName)})`;
+			case 'ViewRepetition': return this.viewRepetitionExpression(child);
+		}
+	}
+
+	private nativeChildrenSlotExpression(): string {
+		return `(() => { const $slot = $props[${javascriptStringLiteral(nativeChildrenProperty)}]; return $slot === undefined ? <></> : $slot(); })()`;
+	}
+
+	private viewElement(element: A.ViewElement, contextName: string): string {
+		const tag = element.tag.join('.');
+		const root = element.tag[0];
+		const native = element.tag.length === 1 && root !== undefined && this.#semantic.globalScope.lookup(root)?.kind === 'component';
+		const properties = element.properties.map((property, propertyIndex) => `${property.name}={${native ? this.nativeComponentPropertyValue(property.value, contextName) : this.frontendViewPropertyValue(element.id, propertyIndex, property, contextName)}}`);
+		if (native && element.children !== undefined) properties.push(`${nativeChildrenProperty}={() => ${this.viewBlockExpression(element.children, contextName)}}`);
+		const attributes = properties.length === 0 ? '' : ` ${properties.join(' ')}`;
+		if (element.children === undefined || native) return `<${tag}${attributes} />`;
+		return `<${tag}${attributes}>${this.viewBlockContents(element.children, contextName)}</${tag}>`;
+	}
+
+	private frontendViewPropertyValue(elementId: number, propertyIndex: number, property: A.ViewProperty, contextName: string): string {
+		const projection = this.#semantic.frontendCallableProjections.find(item => item.viewElementNodeId === elementId && item.propertyIndex === propertyIndex && item.property === property.name);
+		if (projection?.viewCallback !== undefined) {
+			if (property.value.kind !== 'LambdaExpression' || !property.value.expressionBody || property.value.body.kind !== 'ViewExpression') return panicEmitter('View callback projection reached emission without a direct View lambda');
+			const raw = this.lambdaExpression(property.value, contextName, true);
+			return this.frontendViewCallbackProjection(raw, projection.viewCallback);
+		}
+		const descriptor = projection?.descriptor;
+		const projectedSyncExternal = property.value.kind === 'LambdaExpression' && descriptor?.async === false;
+		const raw = projectedSyncExternal ? this.lambdaExpression(property.value, contextName, true) : this.expression(property.value, contextName);
+		return descriptor === undefined ? raw : this.callableProjection(raw, descriptor);
+	}
+
+	private nativeComponentPropertyValue(expression: A.Expression, contextName: string): string {
+		const value = this.expression(expression, contextName);
+		const typeId = expression.inferredTypeId;
+		if (typeId === undefined) return value;
+		const type = this.#semantic.arena.get(typeId);
+		if (type.kind !== 'named' || type.declarationKind !== 'record') return value;
+		return `encodeFfiValue(${value}, ${this.safeFfiBoundary(this.typeDescriptorFromTypeId(typeId))})`;
+	}
+
+	private viewConditionalExpression(conditional: A.ViewConditional, contextName: string): string {
+		const thenBranch = this.viewBlockExpression(conditional.thenBlock, contextName);
+		const elseBranch = conditional.elseBranch === undefined
+			? '<></>'
+			: conditional.elseBranch.kind === 'ViewBlock'
+				? this.viewBlockExpression(conditional.elseBranch, contextName)
+				: `(${this.viewConditionalExpression(conditional.elseBranch, contextName)})`;
+		return `${this.expression(conditional.condition, contextName)} ? ${thenBranch} : ${elseBranch}`;
+	}
+
+	private checkedViewRepetitionEvidence(repetition: A.ViewRepetition): A.ViewRepetitionEvidence {
+		const evidence = repetition.checkedEvidence;
+		if (evidence === undefined || (repetition.indexName === undefined) !== (evidence.indexSymbolId === undefined)) return panicEmitter('View repetition reached emission without matching checked repetition evidence');
+		return evidence;
+	}
+
+	private viewRepetitionExpression(repetition: A.ViewRepetition): string {
+		this.checkedViewRepetitionEvidence(repetition);
+		if (this.#repetitionHost === undefined) return panicEmitter('View repetition reached emission without a project Repetition Host binding');
+		return this.hostViewRepetitionExpression(repetition);
+	}
+
+	private hostViewRepetitionExpression(repetition: A.ViewRepetition): string {
+		const evidence = this.checkedViewRepetitionEvidence(repetition);
+		const identity = repetition.identity;
+		if (this.#repetitionHost === undefined) return panicEmitter('Host View repetition reached emission without Host binding');
+		const identityType = identity.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(identity.inferredTypeId);
+		if (identityType?.kind !== 'primitive' || (identityType.name !== 'String' && identityType.name !== 'Int')) return panicEmitter('Host View repetition identity reached emission without checked String or Int evidence');
+
+		const sourceName = `$viewSource${this.#temporary++}`;
+		const lengthName = `$viewLength${this.#temporary++}`;
+		const sourceIndexName = `$viewIndex${this.#temporary++}`;
+		const itemName = this.nameOf(evidence.itemSymbolId, repetition.itemName);
+		const indexName = repetition.indexName === undefined ? undefined : this.nameOf(evidence.indexSymbolId, repetition.indexName);
+		const identitySeenName = `$viewIdentitySeen${this.#temporary++}`;
+		const identityName = `$viewIdentity${this.#temporary++}`;
+		const entriesName = `$viewEntries${this.#temporary++}`;
+		const snapshotContextName = `$viewSnapshotCtx${this.#temporary++}`;
+		const readValueName = `$viewReadValue${this.#temporary++}`;
+		const readIndexName = `$viewReadIndex${this.#temporary++}`;
+		const groupIdentityName = `$viewGroupIdentity${this.#temporary++}`;
+		const bodyContextName = `$viewBodyCtx${this.#temporary++}`;
+		const tag = identityType.name === 'String' ? 's:' : 'i:';
+
+		const lines = [
+			`$viruneRepetitionHostModule[${javascriptStringLiteral(this.#repetitionHost.exportName)}](`,
+			'\t() => {',
+			`\t\tconst ${snapshotContextName} = rootTaskContext();`,
+			`\t\tconst ${sourceName} = ${this.expression(repetition.source, snapshotContextName)};`,
+			`\t\tconst ${lengthName} = ${sourceName}.length;`,
+			`\t\tconst ${identitySeenName} = new Set();`,
+			`\t\tconst ${entriesName} = [];`,
+			`\t\tfor (let ${sourceIndexName} = 0; ${sourceIndexName} < ${lengthName}; ${sourceIndexName}++) {`,
+		];
+		if (evidence.sourceKind === 'external-array') lines.push(`\t\t\tif (!Object.prototype.hasOwnProperty.call(${sourceName}, ${sourceIndexName})) continue;`);
+		lines.push(`\t\t\tconst ${itemName} = ${sourceName}[${sourceIndexName}];`);
+		if (indexName !== undefined) lines.push(`\t\t\tconst ${indexName} = ${sourceIndexName};`);
+		lines.push(`\t\t\tconst ${identityName} = ${JSON.stringify(tag)} + (${this.expression(identity, snapshotContextName)});`);
+		lines.push(`\t\t\tif (${identitySeenName}.has(${identityName})) throw new Error('Duplicate View repetition identity');`);
+		lines.push(`\t\t\t${identitySeenName}.add(${identityName});`);
+		lines.push(`\t\t\t${entriesName}.push({ id: ${identityName}, index: ${sourceIndexName}, value: ${itemName} });`);
+		lines.push('\t\t}', `\t\treturn ${entriesName};`, '\t},');
+
+		const previousItem = this.#repetitionReads.get(evidence.itemSymbolId);
+		const hadItem = this.#repetitionReads.has(evidence.itemSymbolId);
+		this.#repetitionReads.set(evidence.itemSymbolId, `${readValueName}()`);
+		let previousIndex: string | undefined;
+		let hadIndex = false;
+		if (evidence.indexSymbolId !== undefined) {
+			previousIndex = this.#repetitionReads.get(evidence.indexSymbolId);
+			hadIndex = this.#repetitionReads.has(evidence.indexSymbolId);
+			this.#repetitionReads.set(evidence.indexSymbolId, `${readIndexName}()`);
+		}
+		const body = this.viewBlockExpression(repetition.body, bodyContextName);
+		if (hadItem) this.#repetitionReads.set(evidence.itemSymbolId, previousItem!);
+		else this.#repetitionReads.delete(evidence.itemSymbolId);
+		if (evidence.indexSymbolId !== undefined) {
+			if (hadIndex) this.#repetitionReads.set(evidence.indexSymbolId, previousIndex!);
+			else this.#repetitionReads.delete(evidence.indexSymbolId);
+		}
+
+		lines.push(
+			`\t(${readValueName}, ${readIndexName}, ${groupIdentityName}) => {`,
+			`\t\tconst ${bodyContextName} = rootTaskContext();`,
+			`\t\treturn ${body};`,
+			'\t},',
+			')',
+		);
+		return lines.join('\n');
+	}
+
+	private contextualAggregate(expression: A.ContextualAggregateExpression, contextName: string): string {
+		if (expression.foreignObject !== true) return panicEmitter('ContextualAggregateExpression reached emission without a checked aggregate facet');
+		const entries = expression.entries.map((entry, index) => {
+			const projection = this.#semantic.interop.objectCallableProjections?.find(item => item.objectNodeId === expression.id && item.entryIndex === index && item.property === entry.name);
+			const projectedSyncExternal = entry.value.kind === 'LambdaExpression' && projection?.descriptor.version === 'virune-callable-shim/v2' && projection.descriptor.async === false;
+			const raw = projectedSyncExternal ? this.lambdaExpression(entry.value, contextName, true) : this.expression(entry.value, contextName);
+			const value = projection === undefined ? raw : this.callableProjection(raw, projection.descriptor);
+			return `[${JSON.stringify(entry.name)}]: ${value}`;
+		});
+		return `({ ${entries.join(', ')} })`;
+	}
+
+	private lambdaExpression(expression: A.LambdaExpression, outerContextName: string, forceProjectedSyncExternal = false): string {
 		const parameters = expression.parameters.map(parameter => this.nameOf(parameter.symbolId, parameter.name));
-		const contextName = expression.async ? `$lambdaCtx${this.#temporary++}` : outerContextName;
-		if (expression.async) parameters.push(`${contextName} = rootTaskContext()`);
+		const projectedSyncExternal = !expression.async && (forceProjectedSyncExternal || this.#semantic.interop.callableProjections?.some(item => item.nodeId === expression.id && item.descriptor.async === false) === true);
+		const ownsContext = expression.async || projectedSyncExternal;
+		const contextName = ownsContext ? `$lambdaCtx${this.#temporary++}` : outerContextName;
+		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
 		if (expression.expressionBody) lines.push(`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`);
 		else lines.push(...this.inlineBlock(expression.body as A.BlockStatement, contextName, expression.async, 2));
@@ -321,7 +591,15 @@ export class JavaScriptEmitter {
 		switch (statement.kind) {
 			case 'LetStatement': return [`${prefix}${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
 			case 'ReturnStatement': return [`${prefix}${statement.value === undefined ? 'return undefined;' : `return ${this.expression(statement.value, contextName)};`}`];
-			case 'AssignmentStatement': return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
+			case 'AssignmentStatement':
+				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
+				return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
+			case 'MemberAssignmentStatement':
+				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
+				return [`${prefix}${this.expression(statement.target, contextName)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value, contextName)};`];
+			case 'IndexAssignmentStatement':
+				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
+				return [`${prefix}${this.expression(statement.target, contextName)}[${this.expression(statement.index, contextName)}] = ${this.expression(statement.value, contextName)};`];
 			case 'BreakStatement': return [`${prefix}break;`];
 			case 'ContinueStatement': return [`${prefix}continue;`];
 			case 'DiscardStatement': return [`${prefix}void ${this.expression(statement.expression, contextName)};`];
@@ -347,12 +625,12 @@ export class JavaScriptEmitter {
 	private literal(expression: A.LiteralExpression): string {
 		if (expression.literalKind === 'String') return this.interpolatedString(expression.value as string);
 		if (expression.literalKind === 'BigInt') return `${String(expression.value)}n`;
-		return JSON.stringify(expression.value);
+		return String(expression.value);
 	}
 
 	private interpolatedString(value: string): string {
 		const placeholder = /(?<!\{)\{([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\}(?!\})/gu;
-		if (!placeholder.test(value)) return JSON.stringify(value.replaceAll('{{', '{').replaceAll('}}', '}'));
+		if (!placeholder.test(value)) return javascriptStringLiteral(value.replaceAll('{{', '{').replaceAll('}}', '}'));
 		placeholder.lastIndex = 0;
 		let result = '`'; let cursor = 0;
 		for (const match of value.matchAll(placeholder)) {
@@ -364,6 +642,12 @@ export class JavaScriptEmitter {
 	}
 
 	private identifier(expression: A.IdentifierExpression): string {
+		if (expression.symbolId !== undefined) {
+			const repetitionRead = this.#repetitionReads.get(expression.symbolId);
+			if (repetitionRead !== undefined) return repetitionRead;
+			const componentRead = this.#componentParameterReads.get(expression.symbolId);
+			if (componentRead !== undefined) return componentRead;
+		}
 		if (expression.name === 'Unit') return 'undefined';
 		if (expression.name === 'expect') return '$viruneExpect';
 		if (['Some', 'None', 'Ok', 'Err', 'panic'].includes(expression.name)) return expression.name;
@@ -371,7 +655,16 @@ export class JavaScriptEmitter {
 	}
 
 	private call(expression: A.CallExpression, contextName: string): string {
-		const args = expression.arguments.map(argument => this.expression(argument, contextName));
+		const foreignInvocation = expression.foreignCall === true || expression.foreignConstruct === true;
+		const args = expression.arguments.map((argument, index) => {
+			const raw = this.expression(argument, contextName);
+			const type = argument.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(argument.inferredTypeId);
+			const guarded = foreignInvocation && type?.kind === 'primitive' && type.name === 'Unknown'
+				? `$viruneEncodeSafeFfiValue(${raw}, ${this.safeFfiBoundary(`{ kind: 'unknown' }`)})`
+				: raw;
+			const projection = this.#semantic.interop.callableProjections?.find(item => item.callNodeId === expression.id && item.argumentIndex === index);
+			return projection === undefined ? guarded : this.callableProjection(guarded, projection.descriptor);
+		});
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression' && expression.callee.target.name === 'Json') {
 			if (expression.callee.field === 'parse') return `parseJson(${args[0] ?? '""'})`;
 			if (expression.callee.field === 'decode') {
@@ -385,9 +678,53 @@ export class JavaScriptEmitter {
 			}
 		}
 		const callee = this.expression(expression.callee, contextName);
+		if (expression.foreignConstruct === true) return `new (${callee})(${args.join(', ')})`;
 		if (expression.foreignCall !== true && this.acceptsTaskContext(expression.callee)) args.push(contextName);
 		if (callee === '$viruneExpect') return `(${args[0] ?? 'false'} ? undefined : panic('Expectation failed'))`;
 		return `${callee}(${args.join(', ')})`;
+	}
+
+	private frontendViewCallbackProjection(callable: string, evidence: { readonly parameterCount: number; readonly effects: readonly string[] }): string {
+		const rawParameters = Array.from({ length: evidence.parameterCount }, (_, index) => `$raw${index}`);
+		const invocation = `$fn(${[...rawParameters, 'rootTaskContext()'].join(', ')})`;
+		const wrapper = `(${rawParameters.join(', ')}) => { try { return ${invocation}; } catch ($error) { throw $viruneExternalizeInteropError($error); } }`;
+		const descriptorKey = JSON.stringify({ version: 'virune-frontend-view-callback/v1', parameterCount: evidence.parameterCount, effects: evidence.effects });
+		return `$viruneProjectCallable(${callable}, ${javascriptStringLiteral(descriptorKey)}, $fn => (${wrapper}))`;
+	}
+
+	private callableProjection(callable: string, descriptor: NativeCallableBoundaryDescriptor): string {
+		const rawParameters = descriptor.parameters.map((_, index) => `$raw${index}`);
+		let body: string;
+		if (descriptor.version === 'virune-callable-shim/v1') {
+			const validated = descriptor.parameters.map((parameter, index) => `validateFfiValue(${rawParameters[index]}, ${this.callableFfiDescriptor(parameter)}, ${javascriptStringLiteral(`$[${index}]`)})`);
+			const invocation = `$fn(${[...validated, 'rootTaskContext()'].join(', ')})`;
+			const result = descriptor.async ? `await ${invocation}` : invocation;
+			body = `return encodeFfiValue(${result}, ${this.callableFfiDescriptor(descriptor.result)});`;
+		} else if (descriptor.version === 'virune-callable-shim/v3') {
+			const validated = descriptor.parameters.map((parameter, index) => `validateFfiValue(${rawParameters[index]}, ${this.callableFfiDescriptor(parameter)}, ${javascriptStringLiteral(`$[${index}]`)})`);
+			const invocation = `$fn(${[...validated, 'rootTaskContext()'].join(', ')})`;
+			body = `const $result = ${invocation}; return ${this.callableProjection('$result', descriptor.result)};`;
+		} else {
+			const invocation = `$fn(${[...rawParameters, 'rootTaskContext()'].join(', ')})`;
+			const result = descriptor.async ? `await ${invocation}` : invocation;
+			body = descriptor.result === 'Never'
+				? `${result}; throw new Error("Virune Never callback returned unexpectedly");`
+				: `return ${result};`;
+		}
+		const wrapper = `${descriptor.async ? 'async ' : ''}(${rawParameters.join(', ')}) => { try { ${body} } catch ($error) { throw $viruneExternalizeInteropError($error); } }`;
+		const descriptorKey = JSON.stringify(descriptor);
+		return `$viruneProjectCallable(${callable}, ${javascriptStringLiteral(descriptorKey)}, $fn => (${wrapper}))`;
+	}
+
+	private callableFfiDescriptor(primitive: NativeCallablePrimitiveKind): string {
+		switch (primitive) {
+			case 'Bool': return `{ kind: 'bool' }`;
+			case 'Int': return `{ kind: 'int' }`;
+			case 'Float': return `{ kind: 'float' }`;
+			case 'BigInt': return `{ kind: 'bigint' }`;
+			case 'String': return `{ kind: 'string' }`;
+			case 'Unit': return `{ kind: 'undefined' }`;
+		}
 	}
 
 	private field(expression: A.FieldExpression, contextName: string): string {
@@ -528,9 +865,9 @@ export class JavaScriptEmitter {
 				if (type.declarationKind === 'record' && type.fields !== undefined) {
 					const declaration = this.#moduleDeclarations.find(item => item.kind === 'RecordDeclaration' && item.name === type.name) as A.RecordDeclaration | undefined;
 					const strict = declaration?.attributes.some(attribute => attribute.name === 'json' && attribute.arguments.some(argument => argument.kind === 'IdentifierExpression' && argument.name === 'strict')) === true;
-					return `{ kind: 'record', name: ${JSON.stringify(type.name)}, typeId: ${JSON.stringify(type.definitionId)}, fields: { ${[...type.fields].map(([name, field]) => `${JSON.stringify(name)}: ${this.recordFieldDescriptor(name, this.typeDescriptorFromTypeId(field, new Set(seen)), declaration)}`).join(', ')} }${strict ? ', strict: true' : ''} }`;
+					return `{ kind: 'record', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, fields: { ${[...type.fields].map(([name, field]) => `[${javascriptStringLiteral(name)}]: ${this.recordFieldDescriptor(name, this.typeDescriptorFromTypeId(field, new Set(seen)), declaration)}`).join(', ')} }${strict ? ', strict: true' : ''} }`;
 				}
-				if (type.declarationKind === 'enum' && type.variants !== undefined) return `{ kind: 'enum', name: ${JSON.stringify(type.name)}, typeId: ${JSON.stringify(type.definitionId)}, variants: { ${[...type.variants].map(([name, values]) => `${JSON.stringify(name)}: [${values.map(value => this.typeDescriptorFromTypeId(value, new Set(seen))).join(', ')}]`).join(', ')} } }`;
+				if (type.declarationKind === 'enum' && type.variants !== undefined) return `{ kind: 'enum', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, variants: { ${[...type.variants].map(([name, values]) => `[${javascriptStringLiteral(name)}]: [${values.map(value => this.typeDescriptorFromTypeId(value, new Set(seen))).join(', ')}]`).join(', ')} } }`;
 				return `{ kind: 'unknown' }`;
 			}
 			default: return `{ kind: 'unknown' }`;
@@ -544,7 +881,7 @@ export class JavaScriptEmitter {
 		const jsOptional = field?.attributes.some(attribute => attribute.name === 'jsOptional') === true;
 		if (jsonName === undefined && jsonDefault === undefined && !jsOptional) return typeDescriptor;
 		const properties = [`type: ${typeDescriptor}`];
-		if (jsonName?.kind === 'LiteralExpression' && jsonName.literalKind === 'String') properties.push(`jsonName: ${JSON.stringify(jsonName.value)}`);
+		if (jsonName?.kind === 'LiteralExpression' && jsonName.literalKind === 'String') properties.push(`jsonName: ${javascriptStringLiteral(jsonName.value as string)}`);
 		if (jsonDefault !== undefined) properties.push(`hasDefault: true`, `defaultValue: ${this.expression(jsonDefault)}`);
 		if (jsOptional) properties.push(`missingAsNone: true`, `omitWhenNone: true`);
 		return `{ ${properties.join(', ')} }`;
@@ -566,13 +903,17 @@ export class JavaScriptEmitter {
 				case 'Result': return `{ kind: 'result', value: ${this.typeDescriptor(type.arguments[0])}, error: ${this.typeDescriptor(type.arguments[1])} }`;
 			}
 			const declaration = this.#moduleDeclarations.find(item => 'name' in item && item.name === type.name);
-			if (declaration?.kind === 'RecordDeclaration') return `{ kind: 'record', name: ${JSON.stringify(type.name)}, typeId: ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? `${this.#source.id}#${declaration.name}`))}, fields: { ${declaration.fields.map(field => `${JSON.stringify(field.name)}: ${this.recordFieldDescriptor(field.name, this.typeDescriptor(field.type), declaration)}`).join(', ')} } }`;
-			if (declaration?.kind === 'EnumDeclaration') return `{ kind: 'enum', name: ${JSON.stringify(type.name)}, typeId: ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? `${this.#source.id}#${declaration.name}`))}, variants: { ${declaration.variants.map(variant => `${JSON.stringify(variant.name)}: [${variant.values.map(value => this.typeDescriptor(value)).join(', ')}]`).join(', ')} } }`;
+			if (declaration?.kind === 'RecordDeclaration') return `{ kind: 'record', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? `${this.#source.id}#${declaration.name}`))}, fields: { ${declaration.fields.map(field => `[${javascriptStringLiteral(field.name)}]: ${this.recordFieldDescriptor(field.name, this.typeDescriptor(field.type), declaration)}`).join(', ')} } }`;
+			if (declaration?.kind === 'EnumDeclaration') return `{ kind: 'enum', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? `${this.#source.id}#${declaration.name}`))}, variants: { ${declaration.variants.map(variant => `[${javascriptStringLiteral(variant.name)}]: [${variant.values.map(value => this.typeDescriptor(value)).join(', ')}]`).join(', ')} } }`;
 			if (declaration?.kind === 'NewtypeDeclaration') return this.typeDescriptor(declaration.underlying);
 			if (declaration?.kind === 'TypeAliasDeclaration') return this.typeDescriptor(declaration.target);
 			return `{ kind: 'unknown' }`;
 		})();
 		return type.optional ? `{ kind: 'option', value: ${base} }` : base;
+	}
+
+	private safeFfiBoundary(typeDescriptor: string): string {
+		return `{ version: 'virune-safe-ffi/v1', type: ${typeDescriptor} }`;
 	}
 
 	private declarationTypeId(symbolId: SymbolId | undefined, fallback: string): string {
@@ -583,6 +924,7 @@ export class JavaScriptEmitter {
 	}
 
 	private nameOf(symbolId: SymbolId | undefined, fallback: string): string { return symbolId === undefined ? safeName(fallback) : this.#symbolNames.get(symbolId) ?? safeName(fallback); }
+	private moduleExported(declaration: A.DeclarationVisibility): boolean { return declaration.public || declaration.internal === true; }
 	private exportPrefix(attributes: readonly A.AttributeNode[]): string { return attributes.some(item => item.name === 'jsExport') ? 'export ' : ''; }
 }
 

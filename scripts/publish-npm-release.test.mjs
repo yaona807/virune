@@ -7,6 +7,8 @@ import test from 'node:test';
 import {
 	NPM_INTERNAL_DEPENDENCIES,
 	NPM_PUBLICATION_ORDER,
+	POST_PUBLISH_CONVERGENCE_DELAY_MS,
+	POST_PUBLISH_CONVERGENCE_OBSERVATIONS,
 	assertNoTraditionalNpmCredentials,
 	assertTrustedPublishingEnvironment,
 	executePublication,
@@ -18,6 +20,7 @@ import {
 	validateTrustedPublishingProvenance,
 	verifyCandidateTarballAtWriteBoundary,
 	verifyTrustedPublishingToolchain,
+	waitForVerifiedNpmProvenance,
 } from './publish-npm-release.mjs';
 
 const COMMIT = 'a'.repeat(40);
@@ -32,7 +35,7 @@ const candidates = NPM_PUBLICATION_ORDER.map(registryName => ({
 test('publication order is the exact dependency-safe package set with CLI last', () => {
 	const shuffled = [...candidates].reverse();
 	assert.deepEqual(orderedPublicationCandidates(shuffled).map(item => item.registryName), NPM_PUBLICATION_ORDER);
-	assert.equal(NPM_PUBLICATION_ORDER.at(-1), 'virune');
+	assert.equal(NPM_PUBLICATION_ORDER.at(-1), '@virune/cli');
 	assert.throws(() => orderedPublicationCandidates(candidates.slice(1)), /unexpected Registry package count/u);
 });
 
@@ -161,7 +164,7 @@ test('exact subset is verified first and only missing candidates are published i
 			state.set(candidate.registryName, 'exact');
 		},
 	});
-	assert.deepEqual(publishes, ['@virune/compiler', '@virune/formatter', '@virune/js-interop', 'virune']);
+	assert.deepEqual(publishes, ['@virune/compiler', '@virune/formatter', '@virune/js-interop', '@virune/cli']);
 	assert.deepEqual(result.skipped, ['@virune/runtime', '@virune/stdlib']);
 	assert.deepEqual(result.published, publishes);
 	assert.deepEqual(provenance, [
@@ -169,6 +172,89 @@ test('exact subset is verified first and only missing candidates are published i
 		...publishes,
 		...NPM_PUBLICATION_ORDER,
 	]);
+});
+
+test('post-publish missing Registry state is retried without republishing until exact', async () => {
+	const state = new Map(NPM_PUBLICATION_ORDER.map(name => [name, 'missing']));
+	const postPublishObservations = new Map();
+	const publishes = [];
+	const sleeps = [];
+	const result = await executePublication({ version: VERSION }, candidates, {
+		observe: async candidate => {
+			if (state.get(candidate.registryName) === 'propagating') {
+				const count = (postPublishObservations.get(candidate.registryName) ?? 0) + 1;
+				postPublishObservations.set(candidate.registryName, count);
+				if (count === 1) return { state: 'pending' };
+				if (count === 2) return { state: 'missing' };
+				state.set(candidate.registryName, 'exact');
+			}
+			return { state: state.get(candidate.registryName) };
+		},
+		verifyProvenance: async () => {},
+		publish: async candidate => {
+			publishes.push(candidate.registryName);
+			state.set(candidate.registryName, candidate.registryName === '@virune/runtime' ? 'propagating' : 'exact');
+		},
+		sleep: async milliseconds => sleeps.push(milliseconds),
+	});
+	assert.deepEqual(publishes, NPM_PUBLICATION_ORDER);
+	assert.equal(publishes.filter(name => name === '@virune/runtime').length, 1);
+	assert.deepEqual(sleeps, [POST_PUBLISH_CONVERGENCE_DELAY_MS, POST_PUBLISH_CONVERGENCE_DELAY_MS]);
+	assert.deepEqual(result.published, NPM_PUBLICATION_ORDER);
+});
+
+test('post-publish pending Registry state reports validation pending after the bounded observation window without republishing', async () => {
+	const state = new Map(NPM_PUBLICATION_ORDER.map(name => [name, 'missing']));
+	const publishes = [];
+	let sleeps = 0;
+	await assert.rejects(
+		executePublication({ version: VERSION }, candidates, {
+			observe: async candidate => ({ state: state.get(candidate.registryName) === 'propagating' ? 'pending' : state.get(candidate.registryName) }),
+			verifyProvenance: async () => {},
+			publish: async candidate => {
+				publishes.push(candidate.registryName);
+				state.set(candidate.registryName, 'propagating');
+			},
+			sleep: async milliseconds => {
+				assert.equal(milliseconds, POST_PUBLISH_CONVERGENCE_DELAY_MS);
+				sleeps += 1;
+			},
+		}),
+		/npm accepted the publish, but .* validation or Registry visibility may still be pending\. Do not republish this version/u,
+	);
+	assert.deepEqual(publishes, ['@virune/runtime']);
+	assert.equal(sleeps, POST_PUBLISH_CONVERGENCE_OBSERVATIONS - 1);
+	assert.equal(
+		sleeps * POST_PUBLISH_CONVERGENCE_DELAY_MS,
+		10 * 60 * 1000,
+	);
+});
+
+test('pre-existing pending target waits for exact visibility and never republishes', async () => {
+	const state = new Map(NPM_PUBLICATION_ORDER.map(name => [name, 'missing']));
+	state.set('@virune/runtime', 'pending');
+	let runtimeObservations = 0;
+	const publishes = [];
+	const sleeps = [];
+	const result = await executePublication({ version: VERSION }, candidates, {
+		observe: async candidate => {
+			if (candidate.registryName === '@virune/runtime') {
+				runtimeObservations += 1;
+				if (runtimeObservations < 3) return { state: 'pending' };
+				state.set(candidate.registryName, 'exact');
+			}
+			return { state: state.get(candidate.registryName) };
+		},
+		verifyProvenance: async () => {},
+		publish: async candidate => {
+			publishes.push(candidate.registryName);
+			state.set(candidate.registryName, 'exact');
+		},
+		sleep: async milliseconds => sleeps.push(milliseconds),
+	});
+	assert.equal(publishes.includes('@virune/runtime'), false);
+	assert.equal(result.skipped.includes('@virune/runtime'), true);
+	assert.deepEqual(sleeps, [POST_PUBLISH_CONVERGENCE_DELAY_MS, POST_PUBLISH_CONVERGENCE_DELAY_MS]);
 });
 
 test('unknown post-publish observation stops before the next package write', async () => {
@@ -191,24 +277,53 @@ test('unknown post-publish observation stops before the next package write', asy
 	assert.deepEqual(publishes, ['@virune/runtime']);
 });
 
-test('final complete-set observation rejects Registry drift before publication completion', async () => {
+test('final complete-set observation waits through transient pending visibility without republishing', async () => {
+	let finalCliObservations = 0;
 	let observations = 0;
+	const publishes = [];
+	const sleeps = [];
+	const result = await executePublication({ version: VERSION }, candidates, {
+		observe: async candidate => {
+			observations += 1;
+			const finalPass = observations > NPM_PUBLICATION_ORDER.length;
+			if (finalPass && candidate.registryName === '@virune/cli') {
+				finalCliObservations += 1;
+				if (finalCliObservations < 3) return { state: 'pending' };
+			}
+			return { state: 'exact' };
+		},
+		verifyProvenance: async () => {},
+		publish: async candidate => publishes.push(candidate.registryName),
+		sleep: async milliseconds => sleeps.push(milliseconds),
+	});
+	assert.deepEqual(publishes, []);
+	assert.deepEqual(sleeps, [POST_PUBLISH_CONVERGENCE_DELAY_MS, POST_PUBLISH_CONVERGENCE_DELAY_MS]);
+	assert.deepEqual(result.skipped, NPM_PUBLICATION_ORDER);
+});
+
+test('final complete-set observation fails closed after pending visibility exhausts the bounded window', async () => {
+	let observations = 0;
+	let sleeps = 0;
 	await assert.rejects(
 		executePublication({ version: VERSION }, candidates, {
 			observe: async candidate => {
 				observations += 1;
 				const finalPass = observations > NPM_PUBLICATION_ORDER.length;
-				return { state: finalPass && candidate.registryName === 'virune' ? 'missing' : 'exact' };
+				return { state: finalPass && candidate.registryName === '@virune/cli' ? 'pending' : 'exact' };
 			},
 			verifyProvenance: async () => {},
 			publish: async () => assert.fail('all packages were initially exact'),
+			sleep: async milliseconds => {
+				assert.equal(milliseconds, POST_PUBLISH_CONVERGENCE_DELAY_MS);
+				sleeps += 1;
+			},
 		}),
-		/final complete-set Registry observation is not exact/u,
+		/npm accepted the publish, but .* validation or Registry visibility may still be pending/u,
 	);
-	assert.equal(observations, NPM_PUBLICATION_ORDER.length * 2);
+	assert.equal(sleeps, POST_PUBLISH_CONVERGENCE_OBSERVATIONS - 1);
 });
 
-test('Registry probing treats 404 as missing but rejects contradictory and unknown states', async () => {
+test('Registry probing treats partial target visibility as pending and rejects contradictory and unknown states', async () => {
 	const candidate = candidates[0];
 	const missing = await observeRegistryCandidate(candidate, VERSION, 'next', {
 		fetchImpl: async url => response(url.includes(encodeURIComponent(VERSION)) ? 404 : 200, url.includes(encodeURIComponent(VERSION)) ? null : {
@@ -219,15 +334,63 @@ test('Registry probing treats 404 as missing but rejects contradictory and unkno
 	});
 	assert.deepEqual(missing, { state: 'missing' });
 
-	await assert.rejects(
-		observeRegistryCandidate(candidate, VERSION, 'next', {
-			fetchImpl: async url => response(url.includes(encodeURIComponent(VERSION)) ? 404 : 200, url.includes(encodeURIComponent(VERSION)) ? null : {
+	const packumentFirst = await observeRegistryCandidate(candidate, VERSION, 'next', {
+		fetchImpl: async url => response(url.includes(encodeURIComponent(VERSION)) ? 404 : 200, url.includes(encodeURIComponent(VERSION)) ? null : {
+			name: candidate.registryName,
+			versions: { [VERSION]: {} },
+			'dist-tags': { next: VERSION },
+		}),
+	});
+	assert.deepEqual(packumentFirst, { state: 'pending' });
+
+	const versionFirst = await observeRegistryCandidate(candidate, VERSION, 'next', {
+		fetchImpl: async url => response(url.includes(encodeURIComponent(VERSION)) ? 200 : 404, url.includes(encodeURIComponent(VERSION))
+			? { name: candidate.registryName, version: VERSION }
+			: null),
+	});
+	assert.deepEqual(versionFirst, { state: 'pending' });
+
+	let verifiedWhileTagPending = 0;
+	const olderTag = await observeRegistryCandidate(candidate, VERSION, 'next', {
+		fetchImpl: async url => response(200, url.includes(encodeURIComponent(VERSION))
+			? { name: candidate.registryName, version: VERSION }
+			: {
+				name: candidate.registryName,
+				versions: { '1.0.0': {}, [VERSION]: {} },
+				'dist-tags': { next: '1.0.0' },
+			}),
+		verifyExisting: async () => {
+			verifiedWhileTagPending += 1;
+			return {};
+		},
+	});
+	assert.deepEqual(olderTag, { state: 'pending' });
+	assert.equal(verifiedWhileTagPending, 0);
+
+	const missingTag = await observeRegistryCandidate(candidate, VERSION, 'next', {
+		fetchImpl: async url => response(200, url.includes(encodeURIComponent(VERSION))
+			? { name: candidate.registryName, version: VERSION }
+			: {
 				name: candidate.registryName,
 				versions: { [VERSION]: {} },
-				'dist-tags': { next: VERSION },
+				'dist-tags': {},
 			}),
+		verifyExisting: async () => assert.fail('missing canonical tag must remain pending'),
+	});
+	assert.deepEqual(missingTag, { state: 'pending' });
+
+	await assert.rejects(
+		observeRegistryCandidate(candidate, VERSION, 'next', {
+			fetchImpl: async url => response(200, url.includes(encodeURIComponent(VERSION))
+				? { name: candidate.registryName, version: VERSION }
+				: {
+					name: candidate.registryName,
+					versions: { [VERSION]: {}, '1.1.0': {} },
+					'dist-tags': { next: '1.1.0' },
+				}),
+			verifyExisting: async () => assert.fail('newer canonical tag must fail before exact verification'),
 		}),
-		/version endpoint is missing while packument contains the target version/u,
+		/canonical tag target 1\.1\.0 is newer than publication target .*; refusing a stale or contradictory tag update/u,
 	);
 
 	await assert.rejects(
@@ -436,6 +599,63 @@ test('verified npm provenance must bind repository, workflow and exact reviewed 
 	}
 });
 
+const provenanceIdentity = { registryName: '@virune/runtime', version: VERSION, expectedCommit: COMMIT };
+
+function auditResult(report, status = 0) {
+	return { status, stdout: JSON.stringify(report) };
+}
+
+test('provenance audit retries transient registry errors and not-yet-visible exact versions', async () => {
+	const results = [
+		auditResult({ error: { code: 'E404' } }, 1),
+		auditResult({ invalid: [], missing: [], verified: [{ name: '@virune/runtime', version: '1.0.0' }] }),
+		auditResult(provenanceAudit(COMMIT)),
+	];
+	const sleeps = [];
+	await waitForVerifiedNpmProvenance(provenanceIdentity, {
+		audit: () => results.shift(),
+		sleep: async ms => sleeps.push(ms),
+	});
+	assert.equal(results.length, 0);
+	assert.deepEqual(sleeps, [5_000, 15_000]);
+});
+
+test('provenance audit stops after five reads if the exact version remains unverified', async () => {
+	let auditCalls = 0;
+	const sleeps = [];
+	await assert.rejects(() => waitForVerifiedNpmProvenance(provenanceIdentity, {
+		audit: () => {
+			auditCalls += 1;
+			return auditResult({ error: { code: 'E503' } }, 1);
+		},
+		sleep: async ms => sleeps.push(ms),
+	}), /did not become verifiable after 5 audits.*E503/u);
+	assert.equal(auditCalls, 5);
+	assert.deepEqual(sleeps, [5_000, 15_000, 30_000, 45_000]);
+});
+
+test('provenance audit does not retry signature failures, wrong commits or unexpected results', async () => {
+	const target = { name: '@virune/runtime', version: VERSION };
+	const cases = [
+		[auditResult({ invalid: [target], missing: [] }, 1), /verification \(invalid\)/u],
+		[auditResult({ invalid: [], missing: [target], verified: [] }, 1), /verification \(missing\)/u],
+		[auditResult(provenanceAudit('b'.repeat(40))), /expected exact source commit/u],
+		[auditResult({ error: { code: 'EATTESTATIONVERIFY' } }, 1), /EATTESTATIONVERIFY/u],
+		[auditResult({ error: { code: 'E404' }, invalid: [target] }, 1), /verification \(invalid\)/u],
+		[auditResult(provenanceAudit(COMMIT), 1), /exited with 1/u],
+		[auditResult({ invalid: [], missing: [] }), /verified: expected an array/u],
+		[{ status: 1, stdout: 'not-json' }, /malformed JSON/u],
+	];
+	for (const [result, reason] of cases) {
+		let auditCalls = 0;
+		await assert.rejects(() => waitForVerifiedNpmProvenance(provenanceIdentity, {
+			audit: () => { auditCalls += 1; return result; },
+			sleep: async () => assert.fail('permanent failure must not wait'),
+		}), reason);
+		assert.equal(auditCalls, 1);
+	}
+});
+
 function trustedPublishingEnvironment() {
 	const ref = 'refs/heads/release-candidate/v1.1.0-rc.1';
 	return {
@@ -486,3 +706,77 @@ function response(status, json) {
 		async json() { return json; },
 	};
 }
+
+function publicationWithDelayedTarball(statuses, { alreadyPublished = false, wrongBytes = false } = {}) {
+	const candidate = candidates[0];
+	const tarball = 'https://registry.npmjs.org/@virune/runtime/-/runtime-1.1.0-rc.1.tgz';
+	const bytes = Buffer.from('Registry tarball content');
+	const dist = {
+		tarball,
+		integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
+		shasum: createHash('sha1').update(bytes).digest('hex'),
+	};
+	const reviewed = {
+		...candidate,
+		sha256: wrongBytes ? candidate.sha256 : createHash('sha256').update(bytes).digest('hex'),
+		bytes: bytes.length,
+	};
+	const published = new Set(alreadyPublished ? [candidate.registryName] : []);
+	const writes = [];
+	const sleeps = [];
+	const audits = [];
+	let tarballReads = 0;
+	const result = executePublication({ version: VERSION }, [reviewed, ...candidates.slice(1)], {
+		observe: pkg => {
+			if (pkg !== reviewed) return { state: published.has(pkg.registryName) ? 'exact' : 'missing' };
+			return observeRegistryCandidate(pkg, VERSION, 'next', {
+				fetchImpl: async url => {
+					if (!published.has(pkg.registryName)) return response(404, null);
+					if (url === tarball) return new Response(bytes, { status: statuses[tarballReads++] ?? 200 });
+					const name = pkg.registryName;
+					return response(200, url.endsWith(VERSION)
+						? { name, version: VERSION, dist }
+						: { name, versions: { [VERSION]: {} }, 'dist-tags': { next: VERSION } });
+				},
+			});
+		},
+		publish: async pkg => {
+			writes.push(pkg.registryName);
+			published.add(pkg.registryName);
+		},
+		verifyProvenance: async pkg => audits.push(pkg.registryName),
+		sleep: async milliseconds => sleeps.push(milliseconds),
+	});
+	return { result, writes, sleeps, audits, tarballReads: () => tarballReads };
+}
+
+test('post-publish tarball 404 uses the existing read-only wait, then verifies and continues', async () => {
+	const run = publicationWithDelayedTarball([404, 404, 200]);
+	assert.deepEqual((await run.result).published, NPM_PUBLICATION_ORDER);
+	assert.deepEqual(run.writes, NPM_PUBLICATION_ORDER);
+	assert.deepEqual(run.sleeps, [POST_PUBLISH_CONVERGENCE_DELAY_MS, POST_PUBLISH_CONVERGENCE_DELAY_MS]);
+	assert.equal(run.audits[0], '@virune/runtime');
+});
+
+test('persistent post-publish tarball 404 stops before any further write or audit', async () => {
+	const run = publicationWithDelayedTarball(Array(POST_PUBLISH_CONVERGENCE_OBSERVATIONS).fill(404));
+	await assert.rejects(run.result, /Do not republish this version/u);
+	assert.equal(run.tarballReads(), POST_PUBLISH_CONVERGENCE_OBSERVATIONS);
+	assert.equal(run.sleeps.length, POST_PUBLISH_CONVERGENCE_OBSERVATIONS - 1);
+	assert.deepEqual(run.writes, ['@virune/runtime']);
+	assert.deepEqual(run.audits, []);
+});
+
+test('initial tarball 404, other HTTP failures, and byte mismatches are not retried', async () => {
+	for (const [statuses, options, error, writes, sleeps] of [
+		[[404], { alreadyPublished: true }, /tarball request failed.*HTTP 404/u, [], []],
+		[[503], {}, /tarball request failed.*HTTP 503/u, ['@virune/runtime'], []],
+		[[404, 200], { wrongBytes: true }, /does not match reviewed PUBLICATION-MANIFEST identity/u, ['@virune/runtime'], [POST_PUBLISH_CONVERGENCE_DELAY_MS]],
+	]) {
+		const run = publicationWithDelayedTarball(statuses, options);
+		await assert.rejects(run.result, error);
+		assert.deepEqual(run.writes, writes);
+		assert.deepEqual(run.sleeps, sleeps);
+		assert.deepEqual(run.audits, []);
+	}
+});

@@ -1,5 +1,5 @@
 import type { SourceFile } from '@virune/compiler';
-import { lex, parseSource, type AttributeNode, type BlockStatement, type Declaration, type Expression, type ImportDeclaration, type MatchArmNode, type ModuleNode, type Pattern, type RecordEntryNode, type Statement, type TypeReferenceNode } from '@virune/compiler/experimental';
+import { lex, parseSource, type AttributeNode, type BlockStatement, type Declaration, type Expression, type ImportDeclaration, type MatchArmNode, type ModuleNode, type Pattern, type RecordEntryNode, type Statement, type TypeReferenceNode, type ViewBlock, type ViewChild, type ViewConditional } from '@virune/compiler/experimental';
 
 export interface FormatResult { readonly text: string; readonly changed: boolean; readonly errors: readonly string[]; }
 
@@ -231,8 +231,12 @@ function printModule(printer: Printer, module: ModuleNode): void {
 	printer.remainingComments();
 }
 
+function visibilityPrefix(declaration: { readonly public: boolean; readonly internal?: true }): string {
+	return declaration.public ? 'pub ' : declaration.internal === true ? 'internal ' : '';
+}
+
 function printImport(printer: Printer, declaration: ImportDeclaration): void {
-	const prefix = `${declaration.public ? 'pub ' : ''}import${declaration.sourceKind === 'javascript' ? ' js' : ''}${declaration.typeOnly ? ' type' : ''}`;
+	const prefix = `${visibilityPrefix(declaration)}import${declaration.sourceKind === 'javascript' ? ' js' : ''}${declaration.typeOnly ? ' type' : ''}`;
 	if (declaration.defaultImport !== undefined) { printer.line(`${prefix} ${declaration.defaultImport} from ${quote(declaration.source)}`); return; }
 	if (declaration.namespaceImport !== undefined) { printer.line(`${prefix} * as ${declaration.namespaceImport} from ${quote(declaration.source)}`); return; }
 	if (declaration.items.length === 0) { printer.line(`${prefix} ${quote(declaration.source)}`); return; }
@@ -248,28 +252,35 @@ function printDeclaration(printer: Printer, declaration: Declaration): void {
 	printAttributes(printer, declaration.attributes);
 	switch (declaration.kind) {
 		case 'FunctionDeclaration': {
-			const prefix = `${declaration.public ? 'pub ' : ''}${declaration.async ? 'async ' : ''}fn ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}`;
+			const prefix = `${visibilityPrefix(declaration)}${declaration.async ? 'async ' : ''}fn ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}`;
 			const parameters = declaration.parameters.map(parameter => `${parameter.name}${parameter.optional ? '?' : ''}: ${printType(parameter.type)}`);
 			const signature = `${prefix}${printDelimited(parameters, '(', ')')} ${declaration.returnType === undefined ? '' : `-> ${printType(declaration.returnType)} `}${printUses(declaration.effects)}`.trimEnd();
 			if (declaration.expressionBody) printer.line(`${signature} => ${printExpression(declaration.body as Expression)}`);
 			else { printer.line(`${signature} {`); printer.indent(() => printBlockContents(printer, declaration.body as BlockStatement)); printer.line('}'); }
 			break;
 		}
+		case 'ComponentDeclaration': {
+			const parameters = declaration.parameters.map(parameter => `${parameter.name}${parameter.optional ? '?' : ''}: ${printType(parameter.type)}`);
+			printer.line(`${visibilityPrefix(declaration)}component ${declaration.name}${printDelimited(parameters, '(', ')')} ${printUses(declaration.effects)} {`);
+			printer.indent(() => printBlockContents(printer, declaration.body));
+			printer.line('}');
+			break;
+		}
 		case 'RecordDeclaration':
-			printer.line(`${declaration.public ? 'pub ' : ''}record ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}${printDerives(declaration.derives)} {`);
+			printer.line(`${visibilityPrefix(declaration)}record ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}${printDerives(declaration.derives)} {`);
 			printer.indent(() => declaration.fields.forEach(field => { printer.commentsBefore(field.span.start.offset); printAttributes(printer, field.attributes); printer.line(`${field.name}: ${printType(field.type)}`); })); printer.line('}'); break;
 		case 'EnumDeclaration':
-			printer.line(`${declaration.public ? 'pub ' : ''}enum ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}${printDerives(declaration.derives)} {`);
+			printer.line(`${visibilityPrefix(declaration)}enum ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))}${printDerives(declaration.derives)} {`);
 			printer.indent(() => declaration.variants.forEach(variant => { printer.commentsBefore(variant.span.start.offset); printer.line(`${variant.name}${variant.values.length === 0 ? '' : `(${variant.values.map(printType).join(', ')})`}`); })); printer.line('}'); break;
-		case 'NewtypeDeclaration': printer.line(`${declaration.public ? 'pub ' : ''}newtype ${declaration.name} = ${printType(declaration.underlying)}`); break;
-		case 'TypeAliasDeclaration': printer.line(`${declaration.public ? 'pub ' : ''}type ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))} = ${printType(declaration.target)}`); break;
+		case 'NewtypeDeclaration': printer.line(`${visibilityPrefix(declaration)}newtype ${declaration.name} = ${printType(declaration.underlying)}`); break;
+		case 'TypeAliasDeclaration': printer.line(`${visibilityPrefix(declaration)}type ${declaration.name}${printTypeParameters(declaration.typeParameters.map(item => item.name))} = ${printType(declaration.target)}`); break;
 		case 'ExternDeclaration':
 			printer.line(`${declaration.unsafe ? 'unsafe ' : ''}extern js ${quote(declaration.module)} {`);
 			printer.indent(() => declaration.functions.forEach(fn => printer.line(`${fn.async ? 'async ' : ''}fn ${fn.name}${printDelimited(fn.parameters.map(parameter => `${parameter.name}${parameter.optional ? '?' : ''}: ${printType(parameter.type)}`), '(', ')')} -> ${printType(fn.returnType)}${fn.effects.length === 0 ? '' : ` uses ${fn.effects.join(', ')}`} = ${quote(fn.jsName)}`)));
 			printer.line('}'); break;
 		case 'TestDeclaration':
 			printer.line(`${declaration.async ? 'async ' : ''}test ${quote(declaration.name)} {`); printer.indent(() => printBlockContents(printer, declaration.body)); printer.line('}'); break;
-		case 'TopLevelLetDeclaration': printer.line(`${declaration.public ? 'pub ' : ''}${declaration.constant ? 'const' : 'let'} ${declaration.name}${declaration.annotation === undefined ? '' : `: ${printType(declaration.annotation)}`} = ${printExpression(declaration.value)}`); break;
+		case 'TopLevelLetDeclaration': printer.line(`${visibilityPrefix(declaration)}${declaration.constant ? 'const' : 'let'} ${declaration.name}${declaration.annotation === undefined ? '' : `: ${printType(declaration.annotation)}`} = ${printExpression(declaration.value)}`); break;
 	}
 }
 
@@ -287,7 +298,9 @@ function printStatement(printer: Printer, statement: Statement): void {
 		case 'BreakStatement': printer.line('break'); break;
 		case 'ContinueStatement': printer.line('continue'); break;
 		case 'DiscardStatement': printer.line(`discard ${printExpression(statement.expression)}`); break;
-		case 'AssignmentStatement': printer.line(`${statement.name} = ${printExpression(statement.value)}`); break;
+		case 'AssignmentStatement': printer.line(`${statement.invalidTarget === undefined ? statement.name : printExpression(statement.invalidTarget)} = ${printExpression(statement.value)}`); break;
+		case 'MemberAssignmentStatement': printer.line(`${printExpression(statement.target, 90)}.${statement.field} = ${printExpression(statement.value)}`); break;
+		case 'IndexAssignmentStatement': printer.line(`${printExpression(statement.target, 90)}[${printExpression(statement.index)}] = ${printExpression(statement.value)}`); break;
 		case 'ExpressionStatement': printer.line(printExpression(statement.expression)); break;
 		case 'DeferStatement': printer.line(`defer ${printExpression(statement.expression)}`); break;
 	}
@@ -312,6 +325,7 @@ function expressionText(expression: Expression): readonly [string, number] {
 		case 'WildcardExpression': return ['_', 100];
 		case 'CallExpression': return [`${printExpression(expression.callee, 90)}${expression.typeArguments.length === 0 ? '' : `<${expression.typeArguments.map(printType).join(', ')}>`}${printDelimited(expression.arguments.map(item => printExpression(item)), '(', ')')}`, 90];
 		case 'FieldExpression': return [`${printExpression(expression.target, 90)}.${expression.field}`, 90];
+		case 'IndexExpression': return [`${printExpression(expression.target, 90)}[${printExpression(expression.index)}]`, 90];
 		case 'TryExpression': return expression.operand.kind === 'AwaitExpression' ? [`await ${printExpression(expression.operand.operand, 80)}?`, 80] : [`${printExpression(expression.operand, 90)}?`, 90];
 		case 'AwaitExpression': return [`await ${printExpression(expression.operand, 80)}`, 80];
 		case 'UnaryExpression': return [`${expression.operator}${printExpression(expression.operand, 80)}`, 80];
@@ -319,6 +333,7 @@ function expressionText(expression: Expression): readonly [string, number] {
 		case 'PipelineExpression': return [`${printExpression(expression.left, 10)} |> ${printExpression(expression.right, 11)}`, 10];
 		case 'RecordExpression': return [printRecordEntries(expression.name, expression.entries), 100];
 		case 'RecordUpdateExpression': return [`${printExpression(expression.base, 90)} with ${printRecordEntries('', expression.entries).trimStart()}`, 90];
+		case 'ContextualAggregateExpression': return [printRecordEntries('', expression.entries), 100];
 		case 'ListExpression': return [`[${expression.items.map(item => printExpression(item)).join(', ')}]`, 100];
 		case 'TupleExpression': return [`(${expression.items.map(item => printExpression(item)).join(', ')})`, 100];
 		case 'ConditionalExpression': return [`if ${printExpression(expression.condition)} then ${printExpression(expression.thenExpression)} else ${printExpression(expression.elseExpression)}`, 5];
@@ -329,12 +344,47 @@ function expressionText(expression: Expression): readonly [string, number] {
 			return [`${signature} {\n${printBlockExpression(expression.body as BlockStatement)}\n}`, 5];
 		}
 		case 'ParallelExpression': return [printParallel(expression.tryMode, expression.entries), 5];
+		case 'ViewExpression': return [`view ${printViewBlock(expression.body)}`, 5];
 	}
+}
+
+function printViewBlock(block: ViewBlock, indent = 0): string {
+	if (block.children.length === 0) return '{}';
+	const prefix = '\t'.repeat(indent);
+	return `{\n${block.children.map(child => printViewChild(child, indent + 1)).join('\n')}\n${prefix}}`;
+}
+
+function printViewChild(child: ViewChild, indent: number): string {
+	const prefix = '\t'.repeat(indent);
+	switch (child.kind) {
+		case 'ViewTextChild': return `${prefix}${quote(child.value)}`;
+		case 'ViewExpressionChild': return `${prefix}{ ${indentContinuation(printExpression(child.expression), indent)} }`;
+		case 'ViewChildrenSlot': return `${prefix}children`;
+		case 'ViewElement': {
+			const properties = child.properties.map(property => `${property.quoted ? quote(property.name) : property.name}: ${printExpression(property.value)}`).join(', ');
+			const head = `${prefix}${child.tag.join('.')}(${properties})`;
+			return child.children === undefined ? head : `${head} ${printViewBlock(child.children, indent)}`;
+		}
+		case 'ViewConditional': return printViewConditional(child, indent);
+		case 'ViewRepetition': return `${prefix}for ${child.itemName}${child.indexName === undefined ? '' : `, ${child.indexName}`} in ${printExpression(child.source)} by ${printExpression(child.identity)} ${printViewBlock(child.body, indent)}`;
+	}
+}
+
+function printViewConditional(conditional: ViewConditional, indent: number): string {
+	const prefix = '\t'.repeat(indent);
+	let text = `${prefix}if ${printExpression(conditional.condition)} ${printViewBlock(conditional.thenBlock, indent)}`;
+	if (conditional.elseBranch === undefined) return text;
+	if (conditional.elseBranch.kind === 'ViewBlock') return `${text} else ${printViewBlock(conditional.elseBranch, indent)}`;
+	return `${text} else ${printViewConditional(conditional.elseBranch, indent).slice(prefix.length)}`;
+}
+
+function indentContinuation(value: string, indent: number): string {
+	return value.replaceAll('\n', `\n${'\t'.repeat(indent)}`);
 }
 
 function printRecordEntries(name: string, entries: readonly RecordEntryNode[]): string {
 	if (entries.length === 0) return `${name}${name.length > 0 ? ' ' : ''}{}`;
-	return `${name}${name.length > 0 ? ' ' : ''}{\n${entries.map(entry => `\t${entry.name}: ${printExpression(entry.value)},`).join('\n')}\n}`;
+	return `${name}${name.length > 0 ? ' ' : ''}{\n${entries.map(entry => `\t${entry.name}: ${printExpression(entry.value).replaceAll('\n', '\n\t')},`).join('\n')}\n}`;
 }
 function printMatch(target: Expression, arms: readonly MatchArmNode[]): string { return `match ${printExpression(target)} {\n${arms.map(arm => `\t${printPattern(arm.pattern)}${arm.guard === undefined ? '' : ` if ${printExpression(arm.guard)}`} => ${printExpression(arm.expression)}`).join('\n')}\n}`; }
 function printParallel(tryMode: boolean, entries: readonly { readonly name: string; readonly value: Expression }[]): string { return `parallel${tryMode ? ' try' : ''} {\n${entries.map(entry => `\t${entry.name}: ${printExpression(entry.value)},`).join('\n')}\n}`; }

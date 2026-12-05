@@ -1,6 +1,6 @@
 # セキュリティポリシー
 
-English: [SECURITY.md](SECURITY.md)
+[英語版](SECURITY.md)
 
 ## サポート対象
 
@@ -12,7 +12,7 @@ English: [SECURITY.md](SECURITY.md)
 
 セキュリティ上の問題を見つけた場合は、公開Issue、GitHub Discussions、Pull Requestなどへ詳細を投稿しないでください。
 
-GitHubの[private vulnerability reporting](https://github.com/yaona807/virune/security/advisories/new)から報告してください。
+GitHubの[非公開の脆弱性報告フォーム](https://github.com/yaona807/virune/security/advisories/new)から報告してください。
 
 可能であれば、次の情報を含めてください。
 
@@ -21,7 +21,7 @@ GitHubの[private vulnerability reporting](https://github.com/yaona807/virune/se
 - 想定される影響
 - 回避方法が分かっている場合はその内容
 
-private vulnerability reportingを利用できない場合でも、脆弱性の詳細を公開Issueへ投稿しないでください。
+非公開の報告機能を利用できない場合でも、脆弱性の詳細を公開Issueへ投稿しないでください。
 
 ## 対象範囲
 
@@ -29,10 +29,10 @@ Viruneはセキュリティサンドボックスではありません。
 
 生成されたJavaScriptは実行環境の権限で動作します。`unsafe`を使用した連携、第三者パッケージ、外部APIなどはVirune自身の安全性保証の対象外です。
 
-Viruneのコンパイラー、CLI、Visual Studio Code拡張、language server、Interopなどに起因する脆弱性は報告対象です。
+Viruneのコンパイラ、CLI、Visual Studio Code拡張、Language Server、Interopなどに起因する脆弱性は報告対象です。
 
 ## 対応
 
 報告された問題は、必要に応じて非公開で調査・修正します。
 
-公開可能になった段階で、修正版などを通じて案内します。
+公開できる段階になったら、修正版などを通じてお知らせします。

@@ -2,10 +2,14 @@ import type * as A from '../ast/nodes.js';
 import type { Diagnostic } from '../diagnostics/diagnostic.js';
 import type { NodeId, SourceSpan } from '../source.js';
 import type {
+	CallableProjectionEvidence,
 	ForeignOrigin,
 	ForeignUsageIR,
 	InteropSemanticModel,
 	ModuleResolutionWitness,
+	NativeCallableBoundaryDescriptor,
+	NativeCallablePrimitiveKind,
+	ObjectCallableProjectionEvidence,
 	PrimitiveBridgeKind,
 	StableForeignTypeSnapshot,
 } from './types.js';
@@ -18,7 +22,12 @@ import {
 export type ExternalOperationKind =
 	| 'module-load'
 	| 'read-property'
+	| 'read-index'
+	| 'write-property'
+	| 'write-index'
+	| 'build-external-object'
 	| 'call'
+	| 'construct'
 	| 'await'
 	| 'bridge-foreign-primitive';
 export type ExternalOperationEffect = 'JavaScript';
@@ -32,6 +41,7 @@ export interface ExternalForeignOrigin {
 
 export interface ExternalForeignValueShape {
 	readonly category: StableForeignTypeSnapshot['category'];
+	readonly canonicalIdentity?: StableForeignTypeSnapshot['canonicalIdentity'];
 	readonly primitive?: StableForeignTypeSnapshot['primitive'];
 	readonly mustUse?: boolean;
 	readonly origin?: ExternalForeignOrigin;
@@ -59,6 +69,21 @@ export interface ExternalSourceSpan {
 	readonly end: ExternalSourcePosition;
 }
 
+export interface ExternalCallableProjectionIR {
+	readonly argumentIndex: number;
+	/** Insertion index in the returned External Operation sequence. Lower indexes execute before the projection; this index and later execute after it. */
+	readonly beforeOperationIndex: number;
+	readonly descriptor: NativeCallableBoundaryDescriptor;
+}
+
+export interface ExternalObjectCallableProjectionIR {
+	readonly entryIndex: number;
+	readonly property: string;
+	/** Insertion index in the returned External Operation sequence. Lower indexes execute before the projection; this index and later execute after it. */
+	readonly beforeOperationIndex: number;
+	readonly descriptor: NativeCallableBoundaryDescriptor;
+}
+
 interface ExternalOperationBase {
 	readonly kind: ExternalOperationKind;
 	readonly nodeId: NodeId;
@@ -78,12 +103,45 @@ export interface ExternalReadPropertyOperationIR extends ExternalOperationBase {
 	readonly result: ExternalForeignValueShape;
 }
 
+export interface ExternalReadIndexOperationIR extends ExternalOperationBase {
+	readonly kind: 'read-index';
+	readonly effect: ExternalOperationEffect;
+	readonly result: ExternalForeignValueShape;
+}
+
+export interface ExternalWritePropertyOperationIR extends ExternalOperationBase {
+	readonly kind: 'write-property';
+	readonly effect: ExternalOperationEffect;
+	readonly target: ExternalForeignValueShape;
+	readonly property: string;
+}
+
+export interface ExternalWriteIndexOperationIR extends ExternalOperationBase {
+	readonly kind: 'write-index';
+	readonly effect: ExternalOperationEffect;
+	readonly target: ExternalForeignValueShape;
+}
+
+export interface ExternalBuildObjectOperationIR extends ExternalOperationBase {
+	readonly kind: 'build-external-object';
+	readonly result: ExternalForeignValueShape;
+	readonly callableProjections?: readonly ExternalObjectCallableProjectionIR[];
+}
+
 export interface ExternalCallOperationIR extends ExternalOperationBase {
 	readonly kind: 'call';
 	readonly effect: ExternalOperationEffect;
 	readonly result: ExternalForeignValueShape;
 	readonly receiverMode: 'none' | 'preserve-this';
 	readonly mayReject: boolean;
+	readonly callableProjections?: readonly ExternalCallableProjectionIR[];
+}
+
+export interface ExternalConstructOperationIR extends ExternalOperationBase {
+	readonly kind: 'construct';
+	readonly effect: ExternalOperationEffect;
+	readonly result: ExternalForeignValueShape;
+	readonly callableProjections?: readonly ExternalCallableProjectionIR[];
 }
 
 export interface ExternalAwaitOperationIR extends ExternalOperationBase {
@@ -102,7 +160,12 @@ export interface ExternalBridgeForeignPrimitiveOperationIR extends ExternalOpera
 export type ExternalOperationIR =
 	| ExternalModuleLoadOperationIR
 	| ExternalReadPropertyOperationIR
+	| ExternalReadIndexOperationIR
+	| ExternalWritePropertyOperationIR
+	| ExternalWriteIndexOperationIR
+	| ExternalBuildObjectOperationIR
 	| ExternalCallOperationIR
+	| ExternalConstructOperationIR
 	| ExternalAwaitOperationIR
 	| ExternalBridgeForeignPrimitiveOperationIR;
 
@@ -112,6 +175,8 @@ const FOREIGN_CATEGORIES: readonly StableForeignTypeSnapshot['category'][] = [
 const FOREIGN_PRIMITIVES: readonly NonNullable<StableForeignTypeSnapshot['primitive']>[] = [
 	'boolean', 'string', 'number', 'bigint', 'void', 'undefined', 'null',
 ];
+const CANONICAL_FOREIGN_IDENTITIES: readonly NonNullable<StableForeignTypeSnapshot['canonicalIdentity']>[] = ['ecmascript:Promise'];
+const CALLABLE_PRIMITIVES: readonly NativeCallablePrimitiveKind[] = ['Bool', 'Int', 'Float', 'BigInt', 'String', 'Unit'];
 const BRIDGES: readonly PrimitiveBridgeKind[] = ['string', 'bool', 'float', 'bigint', 'unit', 'unknown'];
 const RUNTIME_FORMATS: readonly NonNullable<ModuleResolutionWitness['runtimeFormat']>[] = ['esm', 'commonjs', 'builtin', 'bundler', 'unknown'];
 const PLATFORMS: readonly ModuleResolutionWitness['platform'][] = ['node', 'browser', 'neutral'];
@@ -147,16 +212,56 @@ export function buildExternalOperationSequence(input: {
 	}
 	if (witnessIndex !== input.interop.moduleWitnesses.length) throw new Error('External operation evidence contains unconsumed module witnesses');
 
-	for (const usage of input.interop.usageIR) {
-		const operation = externalOperationFromUsage(usage);
+	const callableProjections = groupCallableProjections(input.interop.callableProjections ?? []);
+	const objectCallableProjections = groupObjectCallableProjections(input.interop.objectCallableProjections ?? []);
+	const operationIndexAtUsageBoundary: number[] = [operations.length];
+	for (let usageIndex = 0; usageIndex < input.interop.usageIR.length; usageIndex++) {
+		const usage = input.interop.usageIR[usageIndex]!;
+		const projections = callableProjections.get(usage.nodeId) ?? [];
+		const objectProjections = objectCallableProjections.get(usage.nodeId) ?? [];
+		const invocation = usage.kind === 'call' || usage.kind === 'construct';
+		const objectBuild = usage.kind === 'object';
+		if (invocation && projections.some(projection => projection.beforeUsageIndex > usageIndex)) {
+			throw new Error('External callable projection usage order cannot extend beyond its outer invocation');
+		}
+		if (!invocation && projections.length !== 0) throw new Error('External callable projection evidence must attach to a call or construct usage');
+		if (objectBuild && objectProjections.some(projection => projection.beforeUsageIndex > usageIndex)) {
+			throw new Error('External object callable projection usage order cannot extend beyond its object construction');
+		}
+		if (!objectBuild && objectProjections.length !== 0) throw new Error('External object callable projection evidence must attach to a contextual object usage');
+		const stableProjections = invocation
+			? canonicalCallableProjections(projections, usage.nodeId, operationIndexAtUsageBoundary)
+			: [];
+		const stableObjectProjections = objectBuild
+			? canonicalObjectCallableProjections(objectProjections, usage.nodeId, operationIndexAtUsageBoundary)
+			: [];
+		const operation = externalOperationFromUsageWithCallables(usage, stableProjections, stableObjectProjections);
 		if (operation !== undefined) operations.push(operation);
+		operationIndexAtUsageBoundary[usageIndex + 1] = operations.length;
+		if (invocation) callableProjections.delete(usage.nodeId);
+		if (objectBuild) objectCallableProjections.delete(usage.nodeId);
 	}
+	if (callableProjections.size !== 0) throw new Error('External callable projection evidence does not correspond to a completed call or construct usage');
+	if (objectCallableProjections.size !== 0) throw new Error('External object callable projection evidence does not correspond to a completed contextual object usage');
 	return Object.freeze(operations);
 }
 
 /** Import usages are declaration metadata; one ModuleLoad is emitted per runtime import declaration. */
 export function externalOperationFromUsage(usage: ForeignUsageIR): ExternalOperationIR | undefined {
-	if (usage.kind === 'import') return undefined;
+	return externalOperationFromUsageWithCallables(usage, [], []);
+}
+
+function externalOperationFromUsageWithCallables(
+	usage: ForeignUsageIR,
+	callableProjections: readonly ExternalCallableProjectionIR[],
+	objectCallableProjections: readonly ExternalObjectCallableProjectionIR[],
+): ExternalOperationIR | undefined {
+	if (usage.kind === 'import') {
+		if (callableProjections.length !== 0 || objectCallableProjections.length !== 0) throw new Error('External callable projection evidence cannot attach to an import usage');
+		return undefined;
+	}
+	if (usage.kind !== 'call' && usage.kind !== 'construct' && callableProjections.length !== 0) throw new Error('External callable projection evidence must attach to a call or construct usage');
+	if (usage.kind !== 'object' && objectCallableProjections.length !== 0) throw new Error('External object callable projection evidence must attach to a contextual object usage');
 	const anchor = canonicalOperationAnchor(usage.nodeId, usage.span);
 	switch (usage.kind) {
 		case 'property':
@@ -167,9 +272,44 @@ export function externalOperationFromUsage(usage: ForeignUsageIR): ExternalOpera
 				result: canonicalForeignType(usage.foreignType),
 				decision: directDecision(),
 			});
+		case 'index':
+			return freezeOperation({
+				kind: 'read-index',
+				...anchor,
+				effect: 'JavaScript',
+				result: canonicalForeignType(usage.foreignType),
+				decision: directDecision(),
+			});
+		case 'write-property':
+			if (usage.property === undefined) throw new Error('External WriteProperty operation requires a property name');
+			return freezeOperation({
+				kind: 'write-property',
+				...anchor,
+				effect: 'JavaScript',
+				target: canonicalForeignType(usage.foreignType),
+				property: stableProviderText(usage.property, 'write property name'),
+				decision: directDecision(),
+			});
+		case 'write-index':
+			return freezeOperation({
+				kind: 'write-index',
+				...anchor,
+				effect: 'JavaScript',
+				target: canonicalForeignType(usage.foreignType),
+				decision: directDecision(),
+			});
+		case 'object':
+			return freezeOperation({
+				kind: 'build-external-object',
+				...anchor,
+				result: canonicalForeignType(usage.foreignType),
+				...(objectCallableProjections.length === 0 ? {} : { callableProjections: objectCallableProjections }),
+				decision: objectCallableProjections.length === 0 ? directDecision() : callableShimDecision([]),
+			});
 		case 'call': {
 			if (usage.receiverMode !== 'none' && usage.receiverMode !== 'preserve-this') throw new Error('External Call operation requires a known receiver mode');
 			if (typeof usage.mayReject !== 'boolean') throw new Error('External Call operation requires explicit rejection semantics');
+			const receiverClaims: readonly InteropSafetyClaim[] = usage.receiverMode === 'preserve-this' ? ['receiver-preserved'] : [];
 			return freezeOperation({
 				kind: 'call',
 				...anchor,
@@ -177,9 +317,20 @@ export function externalOperationFromUsage(usage: ForeignUsageIR): ExternalOpera
 				result: canonicalForeignType(usage.foreignType),
 				receiverMode: usage.receiverMode,
 				mayReject: usage.mayReject,
-				decision: directDecision(usage.receiverMode === 'preserve-this' ? ['receiver-preserved'] : []),
+				...(callableProjections.length === 0 ? {} : { callableProjections }),
+				decision: callableProjections.length === 0 ? directDecision(receiverClaims) : callableShimDecision(receiverClaims),
 			});
 		}
+		case 'construct':
+			if (usage.receiverMode !== 'none') throw new Error('External Construct operation requires receiver mode none');
+			return freezeOperation({
+				kind: 'construct',
+				...anchor,
+				effect: 'JavaScript',
+				result: canonicalForeignType(usage.foreignType),
+				...(callableProjections.length === 0 ? {} : { callableProjections }),
+				decision: callableProjections.length === 0 ? directDecision() : callableShimDecision([]),
+			});
 		case 'await':
 			if (typeof usage.mayReject !== 'boolean') throw new Error('External Await operation requires explicit rejection semantics');
 			return freezeOperation({
@@ -243,6 +394,16 @@ function directDecision(claims: readonly InteropSafetyClaim[] = []): InteropDeci
 	return canonicalizeInteropDecision({ status: 'resolved', mechanism: 'direct', authoring: 'none', claims, obligations: [] });
 }
 
+function callableShimDecision(claims: readonly InteropSafetyClaim[]): InteropDecisionIR {
+	return canonicalizeInteropDecision({
+		status: 'resolved',
+		mechanism: 'callable-shim',
+		authoring: 'generated',
+		claims: [...claims, 'type-boundary-safe'],
+		obligations: [],
+	});
+}
+
 function unresolvedDirectDecision(): InteropDecisionIR {
 	return canonicalizeInteropDecision({ status: 'unresolved', mechanism: 'direct', authoring: 'none', claims: [], obligations: [] });
 }
@@ -263,9 +424,150 @@ function runtimeResolutionDecision(witness: ExternalRuntimeResolutionWitness): I
 	return unresolvedDirectDecision();
 }
 
+function groupCallableProjections(projections: readonly CallableProjectionEvidence[]): Map<NodeId, CallableProjectionEvidence[]> {
+	const grouped = new Map<NodeId, CallableProjectionEvidence[]>();
+	for (const projection of projections) {
+		if (!Number.isSafeInteger(projection.callNodeId)) throw new Error('External callable projection call node id must be a safe integer');
+		const current = grouped.get(projection.callNodeId) ?? [];
+		current.push(projection);
+		grouped.set(projection.callNodeId, current);
+	}
+	return grouped;
+}
+
+function groupObjectCallableProjections(projections: readonly ObjectCallableProjectionEvidence[]): Map<NodeId, ObjectCallableProjectionEvidence[]> {
+	const grouped = new Map<NodeId, ObjectCallableProjectionEvidence[]>();
+	for (const projection of projections) {
+		if (!Number.isSafeInteger(projection.objectNodeId)) throw new Error('External object callable projection object node id must be a safe integer');
+		const current = grouped.get(projection.objectNodeId) ?? [];
+		current.push(projection);
+		grouped.set(projection.objectNodeId, current);
+	}
+	return grouped;
+}
+
+function canonicalCallableProjections(
+	projections: readonly CallableProjectionEvidence[],
+	callNodeId: NodeId,
+	operationIndexAtUsageBoundary: readonly number[],
+): readonly ExternalCallableProjectionIR[] {
+	const seenArguments = new Set<number>();
+	const ordered = projections.map(projection => {
+		if (projection.callNodeId !== callNodeId) throw new Error('External callable projection is attached to the wrong call node');
+		if (!Number.isSafeInteger(projection.argumentIndex) || projection.argumentIndex < 0) throw new Error('External callable projection argument index must be a non-negative safe integer');
+		if (!Number.isSafeInteger(projection.beforeUsageIndex) || projection.beforeUsageIndex < 0) throw new Error('External callable projection usage index must be a non-negative safe integer');
+		if (seenArguments.has(projection.argumentIndex)) throw new Error('External callable projection argument index must be unique within a call');
+		seenArguments.add(projection.argumentIndex);
+		const beforeOperationIndex = operationIndexAtUsageBoundary.at(projection.beforeUsageIndex);
+		if (typeof beforeOperationIndex !== 'number' || !Number.isSafeInteger(beforeOperationIndex) || beforeOperationIndex < 0) {
+			throw new Error('External callable projection usage boundary is not represented in the stable operation sequence');
+		}
+		return Object.freeze({
+			argumentIndex: projection.argumentIndex,
+			beforeUsageIndex: projection.beforeUsageIndex,
+			beforeOperationIndex,
+			descriptor: canonicalCallableDescriptor(projection.descriptor),
+		});
+	});
+	ordered.sort((left, right) => left.argumentIndex - right.argumentIndex);
+	for (let index = 1; index < ordered.length; index++) {
+		const current = ordered[index]!;
+		const previous = ordered[index - 1]!;
+		if (current.beforeUsageIndex < previous.beforeUsageIndex || current.beforeOperationIndex < previous.beforeOperationIndex) {
+			throw new Error('External callable projection usage order must follow argument evaluation order');
+		}
+	}
+	return Object.freeze(ordered.map(projection => Object.freeze({
+		argumentIndex: projection.argumentIndex,
+		beforeOperationIndex: projection.beforeOperationIndex,
+		descriptor: projection.descriptor,
+	})));
+}
+
+function canonicalObjectCallableProjections(
+	projections: readonly ObjectCallableProjectionEvidence[],
+	objectNodeId: NodeId,
+	operationIndexAtUsageBoundary: readonly number[],
+): readonly ExternalObjectCallableProjectionIR[] {
+	const seenEntries = new Set<number>();
+	const ordered = projections.map(projection => {
+		if (projection.objectNodeId !== objectNodeId) throw new Error('External object callable projection is attached to the wrong object node');
+		if (!Number.isSafeInteger(projection.entryIndex) || projection.entryIndex < 0) throw new Error('External object callable projection entry index must be a non-negative safe integer');
+		if (!Number.isSafeInteger(projection.beforeUsageIndex) || projection.beforeUsageIndex < 0) throw new Error('External object callable projection usage index must be a non-negative safe integer');
+		if (seenEntries.has(projection.entryIndex)) throw new Error('External object callable projection entry index must be unique within an object');
+		seenEntries.add(projection.entryIndex);
+		const beforeOperationIndex = operationIndexAtUsageBoundary.at(projection.beforeUsageIndex);
+		if (typeof beforeOperationIndex !== 'number' || !Number.isSafeInteger(beforeOperationIndex) || beforeOperationIndex < 0) {
+			throw new Error('External object callable projection usage boundary is not represented in the stable operation sequence');
+		}
+		return Object.freeze({
+			entryIndex: projection.entryIndex,
+			property: stableProviderText(projection.property, 'contextual object property'),
+			beforeUsageIndex: projection.beforeUsageIndex,
+			beforeOperationIndex,
+			descriptor: canonicalCallableDescriptor(projection.descriptor),
+		});
+	});
+	ordered.sort((left, right) => left.entryIndex - right.entryIndex);
+	for (let index = 1; index < ordered.length; index++) {
+		const current = ordered[index]!;
+		const previous = ordered[index - 1]!;
+		if (current.beforeUsageIndex < previous.beforeUsageIndex || current.beforeOperationIndex < previous.beforeOperationIndex) {
+			throw new Error('External object callable projection usage order must follow entry evaluation order');
+		}
+	}
+	return Object.freeze(ordered.map(projection => Object.freeze({
+		entryIndex: projection.entryIndex,
+		property: projection.property,
+		beforeOperationIndex: projection.beforeOperationIndex,
+		descriptor: projection.descriptor,
+	})));
+}
+
+function canonicalCallableDescriptor(descriptor: NativeCallableBoundaryDescriptor): NativeCallableBoundaryDescriptor {
+	if (descriptor.version !== 'virune-callable-shim/v1' && descriptor.version !== 'virune-callable-shim/v2' && descriptor.version !== 'virune-callable-shim/v3') throw new Error('Unknown native callable boundary descriptor version');
+	if (!Array.isArray(descriptor.parameters)) throw new Error('Native callable boundary parameters must be an array');
+	if (typeof descriptor.async !== 'boolean') throw new Error('Native callable boundary async flag must be boolean');
+	if (descriptor.contextMode !== 'root-argument') throw new Error('Native callable boundary requires external-root invocation');
+	if (!Array.isArray(descriptor.effects)) throw new Error('Native callable boundary effects must be an array');
+	const effects = descriptor.effects.map(effect => stableProviderText(effect, 'native callable effect'));
+	if (effects.includes('*')) throw new Error('Open effects cannot become stable native callable boundary evidence');
+	const canonicalEffects = [...new Set(effects)].sort(compareText);
+	if (canonicalEffects.length !== effects.length || canonicalEffects.some((effect, index) => effect !== effects[index])) throw new Error('Native callable boundary effects must be unique and canonically ordered');
+	if (descriptor.version === 'virune-callable-shim/v1') {
+		const parameters = descriptor.parameters.map(parameter => {
+			assertKnown(CALLABLE_PRIMITIVES, parameter, 'native callable primitive');
+			return parameter;
+		});
+		assertKnown(CALLABLE_PRIMITIVES, descriptor.result, 'native callable result primitive');
+		return Object.freeze({ version: 'virune-callable-shim/v1', parameters: Object.freeze(parameters), result: descriptor.result, async: descriptor.async, effects: Object.freeze(canonicalEffects), contextMode: 'root-argument' });
+	}
+	if (descriptor.version === 'virune-callable-shim/v3') {
+		if (descriptor.async !== false) throw new Error('Native callable boundary v3 must be synchronous');
+		const parameters = descriptor.parameters.map(parameter => {
+			assertKnown(CALLABLE_PRIMITIVES, parameter, 'native callable primitive');
+			return parameter;
+		});
+		if (descriptor.result.version !== 'virune-callable-shim/v1' || descriptor.result.async !== false) throw new Error('Native callable boundary v3 result must be a synchronous v1 callable');
+		const result = canonicalCallableDescriptor(descriptor.result);
+		if (result.version !== 'virune-callable-shim/v1' || result.async !== false) throw new Error('Native callable boundary v3 result must canonicalize to a synchronous v1 callable');
+		return Object.freeze({ version: 'virune-callable-shim/v3', parameters: Object.freeze(parameters), result, async: false, effects: Object.freeze(canonicalEffects), contextMode: 'root-argument' });
+	}
+	if (descriptor.parameters.some(parameter => parameter !== 'External') || (descriptor.result !== 'External' && descriptor.result !== 'Never')) {
+		throw new Error('Native callable boundary v2 only supports External callbacks');
+	}
+	return Object.freeze({ version: 'virune-callable-shim/v2', parameters: Object.freeze(descriptor.parameters.map(() => 'External' as const)), result: descriptor.result, async: descriptor.async, effects: Object.freeze(canonicalEffects), contextMode: 'root-argument' });
+}
+
 function canonicalForeignType(snapshot: StableForeignTypeSnapshot): ExternalForeignValueShape {
 	assertKnown(FOREIGN_CATEGORIES, snapshot.category, 'foreign type category');
 	if (snapshot.category === 'any') throw new Error('TypeScript any cannot become successful External operation evidence');
+	if (snapshot.canonicalIdentity !== undefined) {
+		assertKnown(CANONICAL_FOREIGN_IDENTITIES, snapshot.canonicalIdentity, 'canonical foreign type identity');
+		if (snapshot.canonicalIdentity === 'ecmascript:Promise' && snapshot.category !== 'promise') {
+			throw new Error('Canonical ECMAScript Promise identity requires the promise category');
+		}
+	}
 	if (snapshot.primitive !== undefined) {
 		assertKnown(FOREIGN_PRIMITIVES, snapshot.primitive, 'foreign primitive');
 		if (snapshot.category !== 'primitive' && snapshot.category !== 'literal') {
@@ -278,6 +580,7 @@ function canonicalForeignType(snapshot: StableForeignTypeSnapshot): ExternalFore
 	const origin = snapshot.origin === undefined ? undefined : canonicalOrigin(snapshot.origin);
 	return Object.freeze({
 		category: snapshot.category,
+		...(snapshot.canonicalIdentity === undefined ? {} : { canonicalIdentity: snapshot.canonicalIdentity }),
 		...(snapshot.primitive === undefined ? {} : { primitive: snapshot.primitive }),
 		...(snapshot.mustUse === undefined ? {} : { mustUse: snapshot.mustUse }),
 		...(origin === undefined ? {} : { origin }),

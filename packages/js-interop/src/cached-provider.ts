@@ -1,15 +1,26 @@
 import { resolve } from 'node:path';
 import type {
 	ForeignCallResolution,
+	ForeignIndexResolution,
+	ForeignJsxCallbackResolution,
+	ForeignObjectResolution,
 	ForeignTypeRef,
 	ForeignTypeSnapshot,
+	ForeignWriteResolution,
 	InteropArgumentType,
 	InteropCallUsage,
+	InteropIndexUsage,
+	InteropJsxCallbackUsage,
+	InteropObjectUsage,
+	InteropWriteUsage,
 	JsImportRequest,
 	JsImportResolution,
 	JsInteropProvider,
 } from '@virune/compiler/experimental';
 import { TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from './index.js';
+
+type InteropJsxUsage = Parameters<NonNullable<JsInteropProvider['resolveJsxUsage']>>[0];
+type ForeignJsxResolution = NonNullable<ReturnType<NonNullable<JsInteropProvider['resolveJsxUsage']>>>;
 
 export interface CachedTypeScriptInteropProviderOptions extends TypeScriptInteropProviderOptions {
 	readonly createProvider?: (options: TypeScriptInteropProviderOptions) => TypeScriptInteropProvider;
@@ -38,8 +49,62 @@ export class CachedTypeScriptInteropProvider implements JsInteropProvider {
 		this.generation = provider.generation;
 		Object.defineProperty(this, 'resolveCallUsage', {
 			value: (type: ForeignTypeRef, usage: InteropCallUsage): ForeignCallResolution | undefined => {
-				const active = this.#requireProvider() as JsInteropProvider;
+				const active: JsInteropProvider = this.#requireProvider();
 				return active.resolveCallUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveConstructUsage', {
+			value: (type: ForeignTypeRef, usage: InteropCallUsage): ForeignCallResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveConstructUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveIndexUsage', {
+			value: (type: ForeignTypeRef, usage: InteropIndexUsage): ForeignIndexResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveIndexUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveWriteUsage', {
+			value: (type: ForeignTypeRef, usage: InteropWriteUsage): ForeignWriteResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveWriteUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveObjectUsage', {
+			value: (type: ForeignTypeRef, usage: InteropObjectUsage): ForeignObjectResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveObjectUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveJsxCallbackUsage', {
+			value: (type: ForeignTypeRef, usage: InteropJsxCallbackUsage): ForeignJsxCallbackResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveJsxCallbackUsage?.(type, usage);
+			},
+			enumerable: false,
+			configurable: false,
+			writable: false,
+		});
+		Object.defineProperty(this, 'resolveJsxUsage', {
+			value: (usage: InteropJsxUsage): ForeignJsxResolution | undefined => {
+				const active: JsInteropProvider = this.#requireProvider();
+				return active.resolveJsxUsage?.(usage);
 			},
 			enumerable: false,
 			configurable: false,

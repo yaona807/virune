@@ -2,7 +2,22 @@ import type * as A from '../ast/nodes.js';
 import { analyzeControlFlow } from '../analysis/control-flow.js';
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
 import { Scope, SymbolFactory, type SymbolInfo } from '../binder/symbols.js';
-import type { ForeignTypeSnapshot, InteropArgumentType, InteropCallTarget, InteropLiteralValue, InteropSemanticModel, JsImportKind, JsInteropProvider, PrimitiveBridgeKind } from '../interop/types.js';
+import type {
+	ContextualCallablePrimitiveKind,
+	ContextualCallableResult,
+	ForeignTypeSnapshot,
+	InteropArgumentType,
+	InteropCallTarget,
+	InteropCallableArgumentResolution,
+	InteropLiteralValue,
+	InteropObjectUsage,
+	InteropSemanticModel,
+	JsImportKind,
+	JsInteropProvider,
+	NativeCallableBoundaryDescriptor,
+	NativeCallablePrimitiveKind,
+	PrimitiveBridgeKind,
+} from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { builtinMember } from './builtin-members.js';
@@ -10,7 +25,7 @@ import { EffectRegistry } from './effect-registry.js';
 import { TypeOperations } from './type-operations.js';
 
 interface FunctionContext {
-	readonly declaration: A.FunctionDeclaration | A.TestDeclaration | A.LambdaExpression;
+	readonly declaration: A.FunctionDeclaration | A.ComponentDeclaration | A.TestDeclaration | A.LambdaExpression;
 	readonly scope: Scope;
 	readonly async: boolean;
 	returnType?: TypeId;
@@ -19,12 +34,55 @@ interface FunctionContext {
 	readonly effects: ReadonlySet<string>;
 }
 
+interface SemanticPoint {
+	readonly usageIndex: number;
+	readonly order: number;
+}
+
+interface PreparedInteropValue {
+	readonly expression: A.Expression;
+	readonly argument: InteropArgumentType;
+	readonly boundary?: NativeCallableBoundaryDescriptor;
+	readonly object?: PreparedContextualObject;
+	readonly point: SemanticPoint;
+}
+
+interface PreparedContextualObject {
+	readonly expression: A.ContextualAggregateExpression;
+	readonly usage: InteropObjectUsage;
+	readonly entries: readonly PreparedInteropValue[];
+	readonly point: SemanticPoint;
+}
+
+interface ValidatedContextualObject {
+	readonly prepared: PreparedContextualObject;
+	readonly resolution: import('../interop/types.js').ForeignObjectResolution;
+	readonly nested: readonly (ValidatedContextualObject | undefined)[];
+}
+
+interface PendingObjectUsage {
+	readonly point: SemanticPoint;
+	readonly usage: import('../interop/types.js').ForeignUsage;
+}
+
+export interface FrontendCallableProjectionEvidence {
+	readonly viewElementNodeId: number;
+	readonly propertyIndex: number;
+	readonly property: string;
+	readonly descriptor?: Extract<NativeCallableBoundaryDescriptor, { readonly version: 'virune-callable-shim/v1' }>;
+	readonly viewCallback?: {
+		readonly parameterCount: number;
+		readonly effects: readonly string[];
+	};
+}
+
 export interface SemanticModel {
 	readonly arena: TypeArena;
 	readonly diagnostics: DiagnosticBag;
 	readonly globalScope: Scope;
 	readonly symbols: ReadonlyMap<SymbolId, SymbolInfo>;
 	readonly namedTypes: ReadonlyMap<string, TypeId>;
+	readonly frontendCallableProjections: readonly FrontendCallableProjectionEvidence[];
 	readonly interop: InteropSemanticModel;
 }
 
@@ -52,6 +110,7 @@ export class TypeChecker {
 	readonly #variants = new Map<string, { readonly enumType: TypeId; readonly valueTypes: readonly TypeId[]; readonly symbol: SymbolInfo }>();
 	#currentFunction: FunctionContext | undefined;
 	#loopDepth = 0;
+	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
 	readonly #platform: 'node' | 'browser' | 'neutral';
@@ -60,7 +119,11 @@ export class TypeChecker {
 	readonly #jsInteropProvider: JsInteropProvider | undefined;
 	readonly #containingFile: string;
 	readonly #interopUsages: import('../interop/types.js').ForeignUsage[] = [];
+	readonly #callableProjections: import('../interop/types.js').CallableProjectionEvidence[] = [];
+	readonly #objectCallableProjections: import('../interop/types.js').ObjectCallableProjectionEvidence[] = [];
+	readonly #frontendCallableProjections: FrontendCallableProjectionEvidence[] = [];
 	readonly #moduleWitnesses: import('../interop/types.js').ModuleResolutionWitness[] = [];
+	#semanticOrder = 0;
 	#requiresJavaScriptInitialization = false;
 
 	public constructor(options: TypeCheckerOptions = {}) {
@@ -80,7 +143,7 @@ export class TypeChecker {
 		this.finalizeTypes();
 		this.registerValues(module);
 		for (const declaration of module.declarations) this.checkDeclaration(declaration);
-		return { arena: this.arena, diagnostics: this.diagnostics, globalScope: this.globalScope, symbols: this.#symbols, namedTypes: this.#namedTypes, interop: { usages: this.#interopUsages, usageIR: this.#interopUsages.map(stableForeignUsage), moduleWitnesses: this.#moduleWitnesses, requiresJavaScriptInitialization: this.#requiresJavaScriptInitialization } };
+		return { arena: this.arena, diagnostics: this.diagnostics, globalScope: this.globalScope, symbols: this.#symbols, namedTypes: this.#namedTypes, frontendCallableProjections: this.#frontendCallableProjections, interop: { usages: this.#interopUsages, usageIR: this.#interopUsages.map(stableForeignUsage), callableProjections: this.#callableProjections, objectCallableProjections: this.#objectCallableProjections, moduleWitnesses: this.#moduleWitnesses, requiresJavaScriptInitialization: this.#requiresJavaScriptInitialization } };
 	}
 
 	private registerForeignImports(module: A.ModuleNode): void {
@@ -248,6 +311,11 @@ export class TypeChecker {
 				const typeId = this.arena.function(parameters, result, declaration.typeParameters.map(item => item.name), declaration.async, declaration.effects);
 				const symbol = this.defineValue(declaration.name, 'function', typeId, declaration.span, declaration.public, declaration);
 				if (symbol !== undefined) declaration.symbolId = symbol.id;
+			} else if (declaration.kind === 'ComponentDeclaration') {
+				const parameters = declaration.parameters.map(item => this.resolveTypeReference(item.type, new Map()));
+				const typeId = this.arena.function(parameters, this.arena.error, [], false, declaration.effects);
+				const symbol = this.defineValue(declaration.name, 'component', typeId, declaration.span, declaration.public, declaration);
+				if (symbol !== undefined) declaration.symbolId = symbol.id;
 			} else if (declaration.kind === 'TopLevelLetDeclaration') {
 				const typeId = declaration.annotation === undefined ? this.arena.error : this.resolveTypeReference(declaration.annotation, new Map());
 				const symbol = this.defineValue(declaration.name, 'variable', typeId, declaration.span, declaration.public, declaration, declaration.constant);
@@ -287,6 +355,7 @@ export class TypeChecker {
 		this.checkAttributes(declaration);
 		switch (declaration.kind) {
 			case 'FunctionDeclaration': this.checkFunction(declaration); break;
+			case 'ComponentDeclaration': this.checkComponent(declaration); break;
 			case 'TopLevelLetDeclaration': {
 				if (declaration.public && !declaration.constant) this.diagnostics.error('L2080', 'Only const declarations can be public', declaration.span);
 				if (declaration.public && declaration.annotation === undefined) this.diagnostics.error('L2081', 'Public const declarations require an explicit type', declaration.span);
@@ -359,6 +428,37 @@ export class TypeChecker {
 		}
 	}
 
+	private checkComponent(declaration: A.ComponentDeclaration): void {
+		this.validateEffects(declaration.effects, declaration.span);
+		if (declaration.effects.includes('*')) this.diagnostics.error('L2113', 'uses * is allowed only on non-escaping callback parameters', declaration.span);
+		if (declaration.public) this.diagnostics.error('L4301', 'Components cannot be public; use private or internal visibility', declaration.span);
+		if (!declaration.effects.includes('JavaScript')) this.diagnostics.error('L4302', 'Components require an explicit uses JavaScript effect', declaration.span);
+		const scope = new Scope(this.globalScope);
+		for (const parameter of declaration.parameters) {
+			if (parameter.optional) this.diagnostics.error('L2114', 'Optional parameters are supported only in extern js declarations', parameter.span);
+			const typeId = this.resolveTypeReference(parameter.type, new Map());
+			const parameterType = this.arena.get(typeId);
+			if (this.containsOpenEffect(typeId) && !(parameterType.kind === 'function' && parameterType.effects.includes('*'))) this.diagnostics.error('L2113', 'uses * is allowed only on a direct non-escaping callback parameter', parameter.span);
+			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration });
+			if (!scope.define(symbol)) this.diagnostics.error('L1006', `Parameter ${parameter.name} shadows an existing name`, parameter.span);
+			else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
+		}
+		const context: FunctionContext = { declaration, scope, async: false, returnTypes: [], typeParameters: new Map(), effects: new Set(declaration.effects) };
+		const previous = this.#currentFunction;
+		const previousLoopDepth = this.#loopDepth;
+		const previousChildrenSlots = this.#currentComponentChildrenSlots;
+		this.#currentFunction = context;
+		this.#loopDepth = 0;
+		this.#currentComponentChildrenSlots = 0;
+		this.checkBlock(declaration.body, scope);
+		const controlFlow = analyzeControlFlow(declaration.body, this.arena);
+		if (!controlFlow.alwaysTerminates) this.diagnostics.error('L4304', `Component ${declaration.name} must return view on every path`, declaration.span);
+		for (const span of controlFlow.unreachable) this.diagnostics.error('L3006', 'Unreachable statement', span);
+		this.#currentFunction = previous;
+		this.#loopDepth = previousLoopDepth;
+		this.#currentComponentChildrenSlots = previousChildrenSlots;
+	}
+
 	private checkTest(declaration: A.TestDeclaration): void {
 		const scope = new Scope(this.globalScope);
 		const previous = this.#currentFunction; const previousLoopDepth = this.#loopDepth;
@@ -407,6 +507,18 @@ export class TypeChecker {
 				else {
 					if (!strict) this.diagnostics.error('L2057', '@json currently accepts only the strict argument', attribute.span);
 					if (!declaration.derives.includes('Json')) this.diagnostics.error('L2058', '@json(strict) requires derives Json', attribute.span);
+				}
+			} else if (attribute.name === 'repetitionHost') {
+				if (declaration.kind !== 'ExternDeclaration') this.diagnostics.error('L2130', '@repetitionHost can be used only on extern js declarations', attribute.span);
+				else {
+					const exportName = attribute.arguments[0];
+					const version = attribute.arguments[1];
+					const validShape = attribute.arguments.length === 2
+						&& exportName?.kind === 'LiteralExpression' && exportName.literalKind === 'String'
+						&& version?.kind === 'LiteralExpression' && version.literalKind === 'Int';
+					if (!validShape) this.diagnostics.error('L2131', '@repetitionHost requires exactly a String literal export name and Int literal protocol version', attribute.span);
+					else if (version.value !== 1) this.diagnostics.error('L2132', '@repetitionHost currently supports only protocol version 1', attribute.span);
+					if (declaration.unsafe) this.diagnostics.error('L2133', '@repetitionHost cannot target unsafe extern js declarations', attribute.span);
 				}
 			} else this.diagnostics.error('L2059', `Unknown attribute @${attribute.name}`, attribute.span);
 		}
@@ -501,13 +613,21 @@ export class TypeChecker {
 				break;
 			}
 			case 'ReturnStatement': {
+				if (this.#currentFunction?.declaration.kind === 'ComponentDeclaration') {
+					if (statement.value?.kind === 'ViewExpression') this.checkViewExpression(statement.value, scope);
+					else {
+						if (statement.value !== undefined) this.checkExpression(statement.value, scope);
+						this.diagnostics.error('L4303', 'Component returns must directly return view', statement.span);
+					}
+					break;
+				}
 				const typeId = statement.value === undefined ? this.arena.unit : this.checkExpression(statement.value, scope, this.#currentFunction?.returnType);
 				this.#currentFunction?.returnTypes.push(typeId);
 				if (this.#currentFunction?.returnType !== undefined && !this.isAssignable(typeId, this.#currentFunction.returnType)) this.typeMismatch(typeId, this.#currentFunction.returnType, statement.span);
 				break;
 			}
 			case 'IfStatement':
-				this.requireBool(this.checkExpression(statement.condition, scope), statement.condition.span);
+				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
 				this.checkBlock(statement.thenBlock, scope);
 				if (statement.elseBranch?.kind === 'BlockStatement') this.checkBlock(statement.elseBranch, scope);
 				else if (statement.elseBranch !== undefined) this.checkStatement(statement.elseBranch, scope);
@@ -523,24 +643,82 @@ export class TypeChecker {
 				if (!child.define(symbol)) this.diagnostics.error('L1008', `Loop variable ${statement.name} shadows an existing name`, statement.span); else { statement.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 				this.#loopDepth++; this.checkBlock(statement.body, child); this.#loopDepth--; break;
 			}
-			case 'WhileStatement': this.requireBool(this.checkExpression(statement.condition, scope), statement.condition.span); this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--; break;
+			case 'WhileStatement': this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span); this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--; break;
 			case 'BreakStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span); break;
 			case 'ContinueStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2096', 'continue can be used only inside a loop', statement.span); break;
 			case 'DiscardStatement': this.checkExpression(statement.expression, scope); break;
 			case 'AssignmentStatement': {
+				if (statement.invalidTarget !== undefined) {
+					this.checkExpression(statement.invalidTarget, scope);
+					this.checkExpression(statement.value, scope);
+					this.diagnostics.error('L2118', 'Invalid assignment target; expected a mutable name, member, or index target', statement.span);
+					break;
+				}
 				const target = scope.lookup(statement.name);
 				if (target === undefined) this.diagnostics.error('L1009', `Unknown name ${statement.name}`, statement.span);
 				else if (!target.mutable) this.diagnostics.error('L2010', `Cannot assign to immutable name ${statement.name}`, statement.span);
 				else { statement.targetSymbolId = target.id; const valueType = this.checkExpression(statement.value, scope, target.typeId); if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span); if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span); }
 				break;
 			}
-			case 'DeferStatement': {
-					if (this.#currentFunction === undefined) this.diagnostics.error('L2070', 'defer can be used only inside a function or test', statement.span);
-					const deferredType = this.checkExpression(statement.expression, scope);
-					if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
+			case 'MemberAssignmentStatement': {
+				const targetTypeId = this.checkExpression(statement.target, scope);
+				const targetType = this.arena.get(targetTypeId);
+				if (targetType.kind !== 'foreign') {
+					this.checkExpression(statement.value, scope);
+					this.diagnostics.error('L2119', 'Member assignment requires a proven writable facet', statement.span);
 					break;
 				}
-				case 'ExpressionStatement': { const result = this.checkExpression(statement.expression, scope); if (this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span); break; }
+				this.requireEffects(['JavaScript'], statement.span);
+				const prepared = this.prepareInteropValue(statement.value, scope);
+				const provider = this.currentInteropProvider(targetType.snapshot);
+				let resolution: import('../interop/types.js').ForeignWriteResolution | undefined;
+				if (provider !== undefined && prepared.argument.kind !== 'unknown' && provider.resolveWriteUsage !== undefined) {
+					try { resolution = provider.resolveWriteUsage(targetType.ref, { kind: 'property', property: statement.field, value: prepared.argument }); } catch { resolution = undefined; }
+				}
+				const objectEvidence = provider === undefined ? undefined : this.validateWriteEvidence(resolution, prepared, provider);
+				if (objectEvidence === undefined) {
+					this.diagnostics.error('L2119', 'Member assignment requires a proven writable facet', statement.span);
+					break;
+				}
+				if (objectEvidence !== null) this.commitContextualObjects([objectEvidence]);
+				statement.foreignWrite = true;
+				this.#interopUsages.push({ kind: 'write-property', nodeId: statement.id, span: statement.span, foreignType: targetType.snapshot, property: statement.field });
+				break;
+			}
+			case 'IndexAssignmentStatement': {
+				const targetTypeId = this.checkExpression(statement.target, scope);
+				const indexTypeId = this.checkExpression(statement.index, scope);
+				const targetType = this.arena.get(targetTypeId);
+				if (targetType.kind !== 'foreign') {
+					this.checkExpression(statement.value, scope);
+					this.diagnostics.error('L2120', 'Index assignment requires a proven writable facet', statement.span);
+					break;
+				}
+				this.requireEffects(['JavaScript'], statement.span);
+				const provider = this.currentInteropProvider(targetType.snapshot);
+				const index = this.interopArgumentType(indexTypeId, statement.index, statement.index.span);
+				const prepared = this.prepareInteropValue(statement.value, scope);
+				let resolution: import('../interop/types.js').ForeignWriteResolution | undefined;
+				if (provider !== undefined && index.kind !== 'unknown' && prepared.argument.kind !== 'unknown' && provider.resolveWriteUsage !== undefined) {
+					try { resolution = provider.resolveWriteUsage(targetType.ref, { kind: 'index', index, value: prepared.argument }); } catch { resolution = undefined; }
+				}
+				const objectEvidence = provider === undefined ? undefined : this.validateWriteEvidence(resolution, prepared, provider);
+				if (objectEvidence === undefined) {
+					this.diagnostics.error('L2120', 'Index assignment requires a proven writable facet', statement.span);
+					break;
+				}
+				if (objectEvidence !== null) this.commitContextualObjects([objectEvidence]);
+				statement.foreignWrite = true;
+				this.#interopUsages.push({ kind: 'write-index', nodeId: statement.id, span: statement.span, foreignType: targetType.snapshot });
+				break;
+			}
+			case 'DeferStatement': {
+				if (this.#currentFunction === undefined) this.diagnostics.error('L2070', 'defer can be used only inside a function or test', statement.span);
+				const deferredType = this.checkExpression(statement.expression, scope);
+				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
+				break;
+			}
+			case 'ExpressionStatement': { const result = this.checkExpression(statement.expression, scope); if (this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span); break; }
 		}
 	}
 
@@ -553,7 +731,13 @@ export class TypeChecker {
 				const symbol = scope.lookup(expression.name);
 				if (symbol === undefined) { this.diagnostics.error('L1010', `Unknown name ${expression.name}`, expression.span); typeId = this.arena.error; }
 				else {
-					expression.symbolId = symbol.id; typeId = symbol.typeId;
+					expression.symbolId = symbol.id;
+					if (symbol.kind === 'component') {
+						this.diagnostics.error('L4305', `Component ${expression.name} cannot be used as an ordinary Virune value; use it as a View tag`, expression.span);
+						typeId = this.arena.error;
+						break;
+					}
+					typeId = symbol.typeId;
 					if (symbol.typeOnly) this.diagnostics.error('L1012', `Type-only import ${expression.name} cannot be used as a value`, expression.span);
 					if (this.#currentFunction?.declaration.kind === 'LambdaExpression' && this.containsOpenEffect(symbol.typeId) && symbol.declaration !== this.#currentFunction.declaration) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be captured by lambdas', expression.span);
 					if (expected !== undefined && symbol.kind === 'variant') { const substitutions = new Map<string, TypeId>(); this.unify(typeId, expected, substitutions); typeId = this.substitute(typeId, substitutions); }
@@ -563,6 +747,7 @@ export class TypeChecker {
 			case 'WildcardExpression': this.diagnostics.error('L2011', 'Wildcard can only be used in patterns or pipeline placeholders', expression.span); typeId = this.arena.error; break;
 			case 'CallExpression': typeId = this.checkCall(expression, scope, expected); break;
 			case 'FieldExpression': typeId = this.checkField(expression, scope); break;
+			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
 			case 'PipelineExpression': typeId = this.checkPipeline(expression, scope); break;
@@ -570,45 +755,985 @@ export class TypeChecker {
 			case 'AwaitExpression': typeId = this.checkAwait(expression, scope); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected); break;
 			case 'RecordUpdateExpression': typeId = this.checkRecordUpdate(expression, scope); break;
+			case 'ContextualAggregateExpression': typeId = this.checkContextualAggregate(expression, scope, expected); break;
 			case 'ListExpression': typeId = this.checkList(expression, scope, expected); break;
 			case 'TupleExpression': typeId = this.arena.tuple(expression.items.map(item => this.checkExpression(item, scope))); break;
 			case 'ConditionalExpression': {
-				this.requireBool(this.checkExpression(expression.condition, scope), expression.condition.span);
+				this.requireBool(this.checkExpression(expression.condition, scope, this.arena.bool), expression.condition.span);
 				const left = this.checkExpression(expression.thenExpression, scope, expected); const right = this.checkExpression(expression.elseExpression, scope, expected);
 				typeId = this.commonType([left, right], expression.span); break;
 			}
 			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected); break;
 			case 'LambdaExpression': typeId = this.checkLambda(expression, scope, expected); break;
 			case 'ParallelExpression': typeId = this.checkParallel(expression, scope); break;
+			case 'ViewExpression': this.diagnostics.error('L4300', 'view is compiler-controlled and can be used only as a direct component return', expression.span); typeId = this.arena.error; break;
 		}
 		typeId = this.applyExpectedForeignBridge(expression, typeId, expected);
 		expression.inferredTypeId = typeId; return typeId;
 	}
 
+	private checkViewExpression(expression: A.ViewExpression, scope: Scope): void {
+		this.checkViewBlock(expression.body, scope);
+	}
+
+	private checkViewBlock(block: A.ViewBlock, scope: Scope, insideRepetition = false): void {
+		for (const child of block.children) {
+			switch (child.kind) {
+				case 'ViewTextChild': break;
+				case 'ViewExpressionChild': this.checkExpression(child.expression, scope); break;
+				case 'ViewChildrenSlot':
+					if (insideRepetition) {
+						this.diagnostics.error('L4311', 'children cannot appear inside View repetition', child.span);
+						break;
+					}
+					this.#currentComponentChildrenSlots++;
+					if (this.#currentComponentChildrenSlots > 1) this.diagnostics.error('L4306', 'A component may contain at most one children slot', child.span);
+					break;
+				case 'ViewElement': {
+					const root = child.tag[0];
+					const native = child.tag.length === 1 && root !== undefined && this.globalScope.lookup(root)?.kind === 'component';
+					const viewCallbackIndexes: number[] = [];
+					for (let propertyIndex = 0; propertyIndex < child.properties.length; propertyIndex += 1) {
+						const property = child.properties[propertyIndex]!;
+						if (!native && this.isFrontendViewCallback(property.value)) {
+							viewCallbackIndexes.push(propertyIndex);
+							continue;
+						}
+						const typeId = this.checkExpression(property.value, scope);
+						if (native) continue;
+						const boundary = this.nativeCallableBoundary(typeId, property.value, true);
+						if (boundary === undefined || boundary.version !== 'virune-callable-shim/v1' || boundary.parameters.includes('Int')) continue;
+						this.requireEffects(boundary.effects, property.value.span);
+						this.#frontendCallableProjections.push({ viewElementNodeId: child.id, propertyIndex, property: property.name, descriptor: boundary });
+					}
+					for (const propertyIndex of viewCallbackIndexes) this.checkFrontendViewCallback(child, propertyIndex, scope);
+					if (child.children !== undefined) this.checkViewBlock(child.children, scope, insideRepetition);
+					break;
+				}
+				case 'ViewConditional':
+					this.requireBool(this.checkExpression(child.condition, scope, this.arena.bool), child.condition.span);
+					this.checkViewBlock(child.thenBlock, scope, insideRepetition);
+					if (child.elseBranch?.kind === 'ViewBlock') this.checkViewBlock(child.elseBranch, scope, insideRepetition);
+					else if (child.elseBranch !== undefined) this.checkViewConditional(child.elseBranch, scope, insideRepetition);
+					break;
+				case 'ViewRepetition': this.checkViewRepetition(child, scope); break;
+			}
+		}
+	}
+
+	private isFrontendViewCallback(expression: A.Expression): expression is A.LambdaExpression {
+		return expression.kind === 'LambdaExpression' && expression.expressionBody && expression.body.kind === 'ViewExpression';
+	}
+
+	private frontendExternalViewTag(tag: readonly string[]): { readonly ref: import('../interop/types.js').ForeignTypeRef; readonly provider: JsInteropProvider } | undefined {
+		const root = tag[0];
+		if (root === undefined) return undefined;
+		const symbol = this.globalScope.lookup(root);
+		if (symbol === undefined) return undefined;
+		let type = this.arena.get(symbol.typeId);
+		if (type.kind !== 'foreign') return undefined;
+		const provider = this.currentInteropProvider(type.snapshot);
+		if (provider === undefined) return undefined;
+		let snapshot = type.snapshot;
+		for (const property of tag.slice(1)) {
+			let next: ForeignTypeSnapshot | undefined;
+			try { next = provider.getProperty(snapshot.ref, property); } catch { next = undefined; }
+			if (!this.isCurrentForeignSnapshot(next, provider, false)) return undefined;
+			snapshot = next;
+			type = this.arena.get(this.arena.foreign(snapshot));
+		}
+		return { ref: snapshot.ref, provider };
+	}
+
+	private frontendJsxPropertyArgument(element: A.ViewElement, propertyIndex: number): InteropArgumentType | undefined {
+		const property = element.properties[propertyIndex];
+		if (property === undefined) return undefined;
+		if (this.isFrontendViewCallback(property.value)) {
+			return { kind: 'contextual-callable', parameterCount: property.value.parameters.length, async: property.value.async };
+		}
+		const projection = this.#frontendCallableProjections.find(item => item.viewElementNodeId === element.id && item.propertyIndex === propertyIndex && item.property === property.name);
+		if (projection?.descriptor !== undefined) {
+			return {
+				kind: 'native-callable',
+				callable: {
+					parameters: projection.descriptor.parameters,
+					result: projection.descriptor.result,
+					async: projection.descriptor.async,
+				},
+			};
+		}
+		const typeId = property.value.inferredTypeId;
+		if (typeId === undefined) return undefined;
+		const type = this.arena.get(typeId);
+		if (type.kind === 'foreign') {
+			const provider = this.currentInteropProvider(type.snapshot);
+			return provider !== undefined && this.isCurrentForeignSnapshot(type.snapshot, provider, false)
+				? { kind: 'foreign', type: type.ref }
+				: undefined;
+		}
+		if (type.kind !== 'primitive' || !['Bool', 'Int', 'Float', 'BigInt', 'String', 'Unit'].includes(type.name)) return undefined;
+		const primitive = type.name as NativeCallablePrimitiveKind;
+		const literal = this.interopLiteralValue(property.value);
+		return literal === undefined ? { kind: 'native-primitive', primitive } : { kind: 'native-primitive', primitive, literal };
+	}
+
+	private checkFrontendViewCallback(element: A.ViewElement, propertyIndex: number, scope: Scope): void {
+		const property = element.properties[propertyIndex];
+		if (property === undefined || !this.isFrontendViewCallback(property.value)) return;
+		const lambda = property.value;
+		const root = element.tag[0];
+		const rootSymbol = root === undefined ? undefined : this.globalScope.lookup(root);
+		const rootType = rootSymbol === undefined ? undefined : this.arena.get(rootSymbol.typeId);
+		if (rootType?.kind !== 'foreign') {
+			this.checkExpression(lambda, scope);
+			return;
+		}
+		if (lambda.async) {
+			this.diagnostics.error('L4300', 'View-producing External JSX callbacks must be synchronous', lambda.span);
+			return;
+		}
+		if (lambda.parameters.some(parameter => parameter.annotation !== undefined)) {
+			this.diagnostics.error('L4300', 'View-producing External JSX callback parameters must use TypeScript contextual typing', lambda.span);
+			return;
+		}
+		if (lambda.returnType !== undefined) {
+			this.diagnostics.error('L4300', 'View-producing External JSX callbacks cannot declare a Virune return type', lambda.returnType.span);
+			return;
+		}
+		const target = this.frontendExternalViewTag(element.tag);
+		const resolver = target?.provider.resolveJsxCallbackUsage;
+		if (target === undefined || resolver === undefined) {
+			this.diagnostics.error('L4308', `Cannot resolve contextual View callback for External JSX property ${property.name}`, property.span);
+			return;
+		}
+		const properties: import('../interop/types.js').InteropJsxPropertyUsage[] = [];
+		for (let index = 0; index < element.properties.length; index += 1) {
+			const item = element.properties[index]!;
+			const value = this.frontendJsxPropertyArgument(element, index);
+			if (value === undefined) {
+				this.diagnostics.error('L4308', `Cannot prove sibling JSX property ${item.name} while resolving contextual View callback ${property.name}`, item.span);
+				return;
+			}
+			properties.push({ property: item.name, value });
+		}
+		let resolution: import('../interop/types.js').ForeignJsxCallbackResolution | undefined;
+		try {
+			resolution = resolver.call(target.provider, target.ref, {
+				properties: Object.freeze(properties),
+				callbackIndex: propertyIndex,
+				parameterCount: lambda.parameters.length,
+				async: false,
+			});
+		} catch {
+			resolution = undefined;
+		}
+		if (!isRecord(resolution) || !hasExactEnumerableKeys(resolution, ['parameters']) || !Array.isArray(resolution.parameters) || resolution.parameters.length !== lambda.parameters.length) {
+			this.diagnostics.error('L4308', `Cannot prove contextual View callback parameters for External JSX property ${property.name}`, property.span);
+			return;
+		}
+		const parameterTypes: TypeId[] = [];
+		for (const parameter of resolution.parameters) {
+			if (!this.isCurrentForeignSnapshot(parameter, target.provider, false) || parameter.category !== 'object') {
+				this.diagnostics.error('L4308', `Contextual View callback property ${property.name} requires concrete External object parameter evidence`, property.span);
+				return;
+			}
+			parameterTypes.push(this.arena.foreign(parameter));
+		}
+		this.checkFrontendViewLambda(lambda, scope, parameterTypes);
+		const effects = Object.freeze([...new Set(lambda.effects)].sort(compareText));
+		this.requireEffects(effects, lambda.span);
+		this.#frontendCallableProjections.push({
+			viewElementNodeId: element.id,
+			propertyIndex,
+			property: property.name,
+			viewCallback: { parameterCount: lambda.parameters.length, effects },
+		});
+	}
+
+	private checkFrontendViewLambda(expression: A.LambdaExpression, scope: Scope, contextualParameters: readonly TypeId[]): void {
+		const child = new Scope(scope);
+		expression.parameters.forEach((parameter, index) => {
+			const typeId = contextualParameters[index] ?? this.arena.error;
+			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration: expression });
+			if (!child.define(symbol)) this.diagnostics.error('L1012', `Lambda parameter ${parameter.name} shadows an existing name`, parameter.span);
+			else {
+				parameter.symbolId = symbol.id;
+				this.#symbols.set(symbol.id, symbol);
+			}
+		});
+		this.validateEffects(expression.effects, expression.span);
+		const previous = this.#currentFunction;
+		this.#currentFunction = {
+			declaration: expression,
+			scope: child,
+			async: false,
+			returnTypes: [],
+			typeParameters: new Map(),
+			effects: new Set(expression.effects),
+		};
+		this.checkViewExpression(expression.body as A.ViewExpression, child);
+		this.#currentFunction = previous;
+	}
+
+	private checkViewConditional(conditional: A.ViewConditional, scope: Scope, insideRepetition = false): void {
+		this.requireBool(this.checkExpression(conditional.condition, scope, this.arena.bool), conditional.condition.span);
+		this.checkViewBlock(conditional.thenBlock, scope, insideRepetition);
+		if (conditional.elseBranch?.kind === 'ViewBlock') this.checkViewBlock(conditional.elseBranch, scope, insideRepetition);
+		else if (conditional.elseBranch !== undefined) this.checkViewConditional(conditional.elseBranch, scope, insideRepetition);
+	}
+
+	private checkViewRepetition(repetition: A.ViewRepetition, scope: Scope): void {
+		delete repetition.checkedEvidence;
+		const sourceTypeId = this.checkExpression(repetition.source, scope);
+		const sourceType = this.arena.get(sourceTypeId);
+		let sourceKind: A.ViewRepetitionEvidence['sourceKind'] | undefined;
+		let itemType = this.arena.error;
+		if (sourceType.kind === 'list') {
+			sourceKind = 'native-list';
+			itemType = sourceType.element;
+		} else if (sourceType.kind === 'foreign' && sourceType.snapshot.category === 'array') {
+			const provider = this.currentInteropProvider(sourceType.snapshot);
+			let element: ForeignTypeSnapshot | undefined;
+			if (provider?.resolveArrayElement !== undefined) {
+				try { element = provider.resolveArrayElement(sourceType.ref); } catch { element = undefined; }
+			}
+			if (provider !== undefined && this.isCurrentForeignSnapshot(element, provider, false)) {
+				this.requireEffects(['JavaScript'], repetition.span);
+				sourceKind = 'external-array';
+				itemType = this.arena.foreign(element);
+			}
+		}
+		if (sourceKind === undefined) this.diagnostics.error('L4310', 'View repetition requires a native List or proven External Array source', repetition.source.span);
+
+		const childScope = new Scope(scope);
+		const item = this.#factory.create(repetition.itemName, 'variable', itemType, repetition.span, { declaration: repetition });
+		let itemSymbolId: SymbolId | undefined;
+		if (!childScope.define(item)) this.diagnostics.error('L1008', `View repetition item ${repetition.itemName} shadows an existing name`, repetition.span);
+		else { itemSymbolId = item.id; this.#symbols.set(item.id, item); }
+		let indexSymbolId: SymbolId | undefined;
+		if (repetition.indexName !== undefined) {
+			const index = this.#factory.create(repetition.indexName, 'variable', this.arena.int, repetition.span, { declaration: repetition });
+			if (!childScope.define(index)) this.diagnostics.error('L1008', `View repetition index ${repetition.indexName} shadows an existing name`, repetition.span);
+			else { indexSymbolId = index.id; this.#symbols.set(index.id, index); }
+		}
+		const identityTypeId = this.checkExpression(repetition.identity, childScope);
+		const identityType = this.arena.get(identityTypeId);
+		const identityValid = identityTypeId !== this.arena.error && identityType.kind === 'primitive' && (identityType.name === 'String' || identityType.name === 'Int');
+		if (identityTypeId !== this.arena.error && !identityValid) this.diagnostics.error('L4312', `View repetition identity must be String or Int, received ${this.arena.display(identityTypeId)}`, repetition.identity.span);
+		if (identityValid && sourceKind !== undefined && itemSymbolId !== undefined && (repetition.indexName === undefined || indexSymbolId !== undefined)) {
+			repetition.checkedEvidence = { sourceKind, itemSymbolId, indexSymbolId };
+		}
+		this.checkViewBlock(repetition.body, childScope, true);
+	}
+
+	private checkContextualAggregate(expression: A.ContextualAggregateExpression, scope: Scope, expected: TypeId | undefined): TypeId {
+		const prepared = this.prepareContextualObject(expression, scope);
+		const expectedType = expected === undefined ? undefined : this.arena.get(expected);
+		if (expected !== undefined && expectedType?.kind === 'foreign') {
+			const provider = this.currentInteropProvider(expectedType.snapshot);
+			let resolution: import('../interop/types.js').ForeignObjectResolution | undefined;
+			if (provider?.resolveObjectUsage !== undefined) {
+				try { resolution = provider.resolveObjectUsage(expectedType.ref, prepared.usage); } catch { resolution = undefined; }
+			}
+			const validated = provider === undefined ? undefined : this.validateContextualObjectEvidence(resolution, prepared, provider);
+			if (validated !== undefined) {
+				this.commitContextualObjects([validated]);
+				return expected;
+			}
+		}
+		this.diagnostics.error('L2122', 'Contextual aggregate requires a supported expected aggregate facet', expression.span);
+		return this.arena.error;
+	}
+
+	private checkForeignIndex(expression: A.IndexExpression, scope: Scope): TypeId {
+		const targetTypeId = this.checkExpression(expression.target, scope);
+		const indexTypeId = this.checkExpression(expression.index, scope);
+		const targetType = this.arena.get(targetTypeId);
+		if (targetType.kind !== 'foreign') {
+			this.diagnostics.error('L2121', 'Index access requires a proven index facet', expression.span);
+			return this.arena.error;
+		}
+		this.requireEffects(['JavaScript'], expression.span);
+		const provider = this.currentInteropProvider(targetType.snapshot);
+		const index = this.interopArgumentType(indexTypeId, expression.index, expression.index.span);
+		let resolution: import('../interop/types.js').ForeignIndexResolution | undefined;
+		if (provider !== undefined && index.kind !== 'unknown' && provider.resolveIndexUsage !== undefined) {
+			try { resolution = provider.resolveIndexUsage(targetType.ref, { index }); } catch { resolution = undefined; }
+		}
+		if (provider === undefined || !this.isCurrentForeignSnapshot(resolution?.result, provider, false)) {
+			this.diagnostics.error('L2121', 'Index access requires a proven index facet', expression.span);
+			return this.arena.error;
+		}
+		expression.foreignIndex = true;
+		this.#interopUsages.push({ kind: 'index', nodeId: expression.id, span: expression.span, foreignType: resolution.result });
+		return this.arena.foreign(resolution.result);
+	}
+
 	private checkForeignCall(expression: A.CallExpression, scope: Scope, callee: ForeignTypeSnapshot): TypeId {
-		expression.foreignCall = true;
 		this.requireEffects(['JavaScript'], expression.span);
 		if (expression.typeArguments.length > 0) this.diagnostics.error('L4203', 'Explicit Virune type arguments are not supported for JavaScript calls; use a TypeScript interop adapter', expression.span);
-		const argumentTypes = expression.arguments.map(argument => this.checkExpression(argument, scope));
-		const interopArguments = argumentTypes.map((typeId, index) => this.interopArgumentType(typeId, expression.arguments[index]!, expression.arguments[index]!.span));
+		let preparedArguments = expression.arguments.map((argument, index) => this.prepareForeignCallValue(argument, scope, index === expression.arguments.length - 1));
+		let interopArguments = preparedArguments.map(argument => argument.argument);
+		let callableBoundaries = preparedArguments.map(argument => argument.boundary);
 		let target: InteropCallTarget = { kind: 'value' };
 		if (expression.callee.kind === 'FieldExpression') {
 			const receiverTypeId = expression.callee.target.inferredTypeId;
 			const receiver = receiverTypeId === undefined ? undefined : this.arena.get(receiverTypeId);
 			if (receiver?.kind === 'foreign') target = { kind: 'member', receiver: receiver.ref, property: expression.callee.field };
+		} else if (expression.callee.kind === 'IndexExpression') {
+			const receiverTypeId = expression.callee.target.inferredTypeId;
+			const indexTypeId = expression.callee.index.inferredTypeId;
+			const receiver = receiverTypeId === undefined ? undefined : this.arena.get(receiverTypeId);
+			if (receiver?.kind === 'foreign' && indexTypeId !== undefined) {
+				const index = this.interopArgumentType(indexTypeId, expression.callee.index, expression.callee.index.span);
+				if (index.kind !== 'unknown') target = { kind: 'indexed-member', receiver: receiver.ref, index };
+			}
 		}
-		const provider = this.#jsInteropProvider;
-		const resolution = provider?.resolveCallUsage !== undefined
-			? provider.resolveCallUsage(callee.ref, { target, arguments: interopArguments })
-			: provider?.resolveCall(callee.ref, interopArguments);
-		if (resolution === undefined) {
+		const provider = this.currentInteropProvider(callee);
+		if (provider === undefined) {
 			this.diagnostics.error('L4204', `Cannot resolve JavaScript call for ${callee.display}; use a TypeScript interop adapter`, expression.span);
 			return this.arena.error;
 		}
+		let usage: import('../interop/types.js').InteropCallUsage = { target, arguments: interopArguments };
+		if (interopArguments.some(argument => this.interopArgumentHasContextualCallable(argument))) {
+			if (provider.resolveCallUsage === undefined) {
+				this.diagnostics.error('L4204', `Cannot contextually resolve JavaScript callback for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+			let contextualResolution: import('../interop/types.js').ForeignCallResolution | undefined;
+			try { contextualResolution = provider.resolveCallUsage(callee.ref, usage); } catch { contextualResolution = undefined; }
+			if (contextualResolution === undefined || !this.isValidForeignInvocationResolution(contextualResolution, provider, target, false, true)) {
+				this.diagnostics.error('L4204', `Cannot resolve contextual JavaScript callback for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+			const contextualEvidence = this.validateContextualCallableArgumentEvidence(contextualResolution.contextualCallableArguments, interopArguments, provider);
+			if (contextualEvidence === undefined) {
+				this.diagnostics.error('L4204', `Cannot prove contextual JavaScript callback for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+			const evidenceByIndex = new Map(contextualEvidence.map(evidence => [evidence.index, evidence]));
+			const finalized: PreparedInteropValue[] = [];
+			for (let index = 0; index < preparedArguments.length; index++) {
+				const prepared = preparedArguments[index]!;
+				if (prepared.argument.kind !== 'contextual-callable') { finalized.push(prepared); continue; }
+				const argument = expression.arguments[index];
+				const evidence = evidenceByIndex.get(index);
+				if (argument?.kind !== 'LambdaExpression' || evidence === undefined) {
+					this.diagnostics.error('L4204', `Cannot prove contextual JavaScript callback for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+					return this.arena.error;
+				}
+				const parameterTypes = evidence.target.parameters.map(parameter => this.contextualCallableTypeId(parameter, provider));
+				if (parameterTypes.some(parameter => parameter === undefined)) {
+					this.diagnostics.error('L4204', `Cannot safely project contextual JavaScript callback parameters for ${callee.display}`, argument.span);
+					return this.arena.error;
+				}
+				const typeId = this.checkLambda(argument, scope, undefined, parameterTypes as TypeId[]);
+				argument.inferredTypeId = typeId;
+				const projection = this.externalInlineCallableProjection(typeId, argument);
+				if (projection === undefined) {
+					this.diagnostics.error('L4206', `Contextually typed native callback ${this.arena.display(typeId)} cannot cross the generated JavaScript callable boundary`, argument.span);
+					return this.arena.error;
+				}
+				finalized.push({ expression: argument, argument: { kind: 'native-callable', callable: projection.callable }, boundary: projection.boundary, point: prepared.point });
+			}
+			const finalizedObjects = this.finalizeContextualObjectArguments(contextualResolution.objectArguments, finalized, provider, scope);
+			if (finalizedObjects === undefined) {
+				this.diagnostics.error('L4204', `Cannot prove contextual JavaScript object callback for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+			preparedArguments = [...finalizedObjects];
+			interopArguments = preparedArguments.map(argument => argument.argument);
+			callableBoundaries = preparedArguments.map(argument => argument.boundary);
+			usage = { target, arguments: interopArguments };
+		}
+		let resolution: import('../interop/types.js').ForeignCallResolution | undefined;
+		let invocationKind: 'call' | 'construct' = 'call';
+		const wholeUsageResolution = provider.resolveCallUsage !== undefined;
+		try {
+			resolution = wholeUsageResolution
+				? provider.resolveCallUsage!(callee.ref, usage)
+				: provider.resolveCall(callee.ref, interopArguments);
+		} catch {
+			this.diagnostics.error('L4204', `Cannot resolve JavaScript call for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+			return this.arena.error;
+		}
+		if (resolution !== undefined) {
+			if (!this.isValidForeignInvocationResolution(resolution, provider, usage.target, false, wholeUsageResolution)) {
+				this.diagnostics.error('L4204', `Cannot prove JavaScript call for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+		} else if (provider.resolveConstructUsage !== undefined) {
+			let constructResolution: import('../interop/types.js').ForeignCallResolution | undefined;
+			try { constructResolution = provider.resolveConstructUsage(callee.ref, usage); } catch { constructResolution = undefined; }
+			if (constructResolution !== undefined) {
+				if (!this.isValidForeignInvocationResolution(constructResolution, provider, usage.target, true, true)) {
+					this.diagnostics.error('L4204', `Cannot prove JavaScript construct for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+					return this.arena.error;
+				}
+				resolution = constructResolution;
+				invocationKind = 'construct';
+			}
+		}
+		if (resolution === undefined) {
+			this.diagnostics.error('L4204', `Cannot resolve JavaScript call or construct for ${callee.display}; use a TypeScript interop adapter`, expression.span);
+			return this.arena.error;
+		}
+		if (invocationKind === 'construct' && expression.arguments.some((argument, index) => argument.kind === 'LambdaExpression' && argument.parameters.length === 0 && callableBoundaries[index]?.version === 'virune-callable-shim/v1')) {
+			this.diagnostics.error('L4204', `Zero-argument inline generated callbacks are not supported for JavaScript construct ${callee.display}; use a TypeScript interop adapter`, expression.span);
+			return this.arena.error;
+		}
+		if (resolution.contextualCallableArguments !== undefined && resolution.contextualCallableArguments.length !== 0) {
+			this.diagnostics.error('L4204', `Final JavaScript call retained provisional callback evidence for ${callee.display}`, expression.span);
+			return this.arena.error;
+		}
+		const callableEvidence = this.validateCallableArgumentEvidence(resolution.callableArguments, interopArguments, callableBoundaries, provider);
+		const objectEvidence = this.validateObjectArgumentEvidence(resolution.objectArguments, preparedArguments, provider);
+		if (callableEvidence === undefined || objectEvidence === undefined) {
+			this.diagnostics.error('L4204', `Cannot prove generated boundary for JavaScript ${invocationKind} ${callee.display}; use a TypeScript interop adapter`, expression.span);
+			return this.arena.error;
+		}
+		const pendingObjects = this.commitContextualObjects(objectEvidence);
 		const minimum = resolution.minimumArgumentCount ?? Math.max(0, resolution.parameterCount - resolution.optionalParameterCount);
-		if (expression.arguments.length < minimum || (!resolution.rest && expression.arguments.length > resolution.parameterCount)) this.diagnostics.error('L4205', `JavaScript call expects ${minimum}${resolution.rest ? '+' : `..${resolution.parameterCount}`} arguments, received ${expression.arguments.length}`, expression.span);
-		this.#interopUsages.push({ kind: 'call', nodeId: expression.id, span: expression.span, foreignType: resolution.result, receiverMode: resolution.receiverMode, mayReject: resolution.mayReject });
+		if (expression.arguments.length < minimum || (!resolution.rest && expression.arguments.length > resolution.parameterCount)) this.diagnostics.error('L4205', `JavaScript ${invocationKind} expects ${minimum}${resolution.rest ? '+' : `..${resolution.parameterCount}`} arguments, received ${expression.arguments.length}`, expression.span);
+		for (const evidence of callableEvidence) {
+			const argument = expression.arguments.at(evidence.index);
+			const prepared = preparedArguments.at(evidence.index);
+			const boundary = callableBoundaries.at(evidence.index);
+			if (argument === undefined || prepared === undefined || boundary === undefined) {
+				this.diagnostics.error('L4204', `Cannot prove generated callback boundary for JavaScript ${invocationKind} ${callee.display}; use a TypeScript interop adapter`, expression.span);
+				return this.arena.error;
+			}
+			this.requireEffects(boundary.effects, argument.span);
+			if (boundary.version === 'virune-callable-shim/v3') this.requireEffects(boundary.result.effects, argument.span);
+			this.#callableProjections.push({
+				callNodeId: expression.id,
+				argumentIndex: evidence.index,
+				nodeId: argument.id,
+				span: argument.span,
+				beforeUsageIndex: this.adjustedUsageIndex(prepared.point, pendingObjects),
+				descriptor: boundary,
+			});
+		}
+		if (invocationKind === 'call') expression.foreignCall = true;
+		else expression.foreignConstruct = true;
+		this.#interopUsages.push({ kind: invocationKind, nodeId: expression.id, span: expression.span, foreignType: resolution.result, receiverMode: invocationKind === 'call' ? resolution.receiverMode : 'none', ...(invocationKind === 'call' ? { mayReject: resolution.mayReject } : {}) });
 		return this.arena.foreign(resolution.result);
+	}
+
+	private semanticPoint(): SemanticPoint {
+		return { usageIndex: this.#interopUsages.length, order: this.#semanticOrder++ };
+	}
+
+	private interopArgumentHasContextualCallable(argument: InteropArgumentType): boolean {
+		return argument.kind === 'contextual-callable'
+			|| argument.kind === 'contextual-object' && argument.object.entries.some(entry => this.interopArgumentHasContextualCallable(entry.value));
+	}
+
+	private prepareForeignCallValue(expression: A.Expression, scope: Scope, allowContextual: boolean): PreparedInteropValue {
+		if (allowContextual && expression.kind === 'LambdaExpression' && expression.parameters.length > 0 && expression.parameters.every(parameter => parameter.annotation === undefined)) {
+			return { expression, argument: { kind: 'contextual-callable', parameterCount: expression.parameters.length, async: expression.async }, point: this.semanticPoint() };
+		}
+		return this.prepareInteropValue(expression, scope, true);
+	}
+
+	private prepareInteropValue(expression: A.Expression, scope: Scope, allowInlineZeroArgument = false): PreparedInteropValue {
+		if (expression.kind === 'ContextualAggregateExpression') {
+			const object = this.prepareContextualObject(expression, scope);
+			return { expression, argument: { kind: 'contextual-object', object: object.usage }, object, point: this.semanticPoint() };
+		}
+		const typeId = this.checkExpression(expression, scope);
+		const boundary = this.nativeCallableBoundary(typeId, expression, allowInlineZeroArgument);
+		const callable: import('../interop/types.js').NativeCallableTypeTemplate | undefined = boundary === undefined
+			? undefined
+			: boundary.version === 'virune-callable-shim/v3'
+				? { parameters: boundary.parameters, result: { kind: 'callable', callable: { parameters: boundary.result.parameters, result: boundary.result.result, async: false } }, async: false }
+				: { parameters: boundary.parameters, result: boundary.result, async: boundary.async };
+		const argument: InteropArgumentType = callable === undefined
+			? this.interopArgumentType(typeId, expression, expression.span)
+			: { kind: 'native-callable', callable };
+		return { expression, argument, ...(boundary === undefined ? {} : { boundary }), point: this.semanticPoint() };
+	}
+
+	private prepareContextualObjectValue(expression: A.Expression, scope: Scope): PreparedInteropValue {
+		if (expression.kind === 'LambdaExpression' && expression.parameters.length > 0 && expression.parameters.every(parameter => parameter.annotation === undefined)) {
+			return { expression, argument: { kind: 'contextual-callable', parameterCount: expression.parameters.length, async: expression.async }, point: this.semanticPoint() };
+		}
+		return this.prepareInteropValue(expression, scope);
+	}
+
+	private prepareContextualObject(expression: A.ContextualAggregateExpression, scope: Scope): PreparedContextualObject {
+		const supplied = new Set<string>();
+		const entries: PreparedInteropValue[] = [];
+		for (const entry of expression.entries) {
+			if (supplied.has(entry.name)) this.diagnostics.error('L2025', `Duplicate contextual aggregate field ${entry.name}`, entry.span);
+			supplied.add(entry.name);
+			entries.push(this.prepareContextualObjectValue(entry.value, scope));
+		}
+		return {
+			expression,
+			entries,
+			usage: { entries: expression.entries.map((entry, index) => ({ property: entry.name, value: entries[index]!.argument })) },
+			point: this.semanticPoint(),
+		};
+	}
+
+	private finalizeContextualObjectArguments(
+		raw: unknown,
+		preparedArguments: readonly PreparedInteropValue[],
+		provider: JsInteropProvider,
+		scope: Scope,
+	): readonly PreparedInteropValue[] | undefined {
+		const expected = preparedArguments.flatMap((argument, index) => argument.object === undefined ? [] : [{ index, object: argument.object }]);
+		if (expected.length === 0) return raw === undefined || Array.isArray(raw) && raw.length === 0 ? Object.freeze([...preparedArguments]) : undefined;
+		if (!Array.isArray(raw) || raw.length !== expected.length) return undefined;
+		const finalized = [...preparedArguments];
+		for (let position = 0; position < expected.length; position++) {
+			const item = raw[position];
+			const expectedItem = expected[position]!;
+			if (!isRecord(item) || !hasExactEnumerableKeys(item, ['index', 'object']) || item.index !== expectedItem.index) return undefined;
+			const object = this.finalizeContextualObjectCallbacks(item.object, expectedItem.object, provider, scope);
+			const prepared = finalized[expectedItem.index];
+			if (object === undefined || prepared?.object === undefined) return undefined;
+			finalized[expectedItem.index] = { ...prepared, argument: { kind: 'contextual-object', object: object.usage }, object };
+		}
+		return Object.freeze(finalized);
+	}
+
+	private finalizeContextualObjectCallbacks(
+		raw: unknown,
+		prepared: PreparedContextualObject,
+		provider: JsInteropProvider,
+		scope: Scope,
+	): PreparedContextualObject | undefined {
+		if (!isRecord(raw) || !hasExactEnumerableKeys(raw, ['entries', 'result']) || !Array.isArray(raw.entries)) return undefined;
+		if (!this.isCurrentForeignSnapshot(raw.result, provider, false) || raw.entries.length !== prepared.entries.length) return undefined;
+		const finalized: PreparedInteropValue[] = [];
+		for (let index = 0; index < prepared.entries.length; index++) {
+			const entry = raw.entries[index];
+			const preparedEntry = prepared.entries[index]!;
+			const property = prepared.expression.entries[index]?.name;
+			if (!isRecord(entry) || property === undefined || entry.index !== index || entry.property !== property) return undefined;
+			if (preparedEntry.argument.kind === 'contextual-callable') {
+				if (!hasExactEnumerableKeys(entry, ['callable', 'index', 'property'])) return undefined;
+				const callable = entry.callable;
+				if (!isRecord(callable) || !hasExactEnumerableKeys(callable, ['parameters', 'result']) || !Array.isArray(callable.parameters) || callable.parameters.length !== preparedEntry.argument.parameterCount) return undefined;
+				if (!callable.parameters.every(parameter => typeof parameter !== 'string' && parameter.category === 'object' && this.isCurrentForeignSnapshot(parameter, provider, false))) return undefined;
+				const contextualResult = canonicalContextualCallableResult(callable.result);
+				if (contextualResult?.kind !== 'deferred' || preparedEntry.expression.kind !== 'LambdaExpression') return undefined;
+				const parameterTypes = (callable.parameters as ForeignTypeSnapshot[]).map(parameter => this.contextualCallableTypeId(parameter, provider));
+				if (parameterTypes.some(parameter => parameter === undefined)) return undefined;
+				const typeId = this.checkLambda(preparedEntry.expression, scope, undefined, parameterTypes as TypeId[]);
+				preparedEntry.expression.inferredTypeId = typeId;
+				const projection = this.externalInlineCallableProjection(typeId, preparedEntry.expression);
+				if (projection === undefined) return undefined;
+				finalized.push({ expression: preparedEntry.expression, argument: { kind: 'native-callable', callable: projection.callable }, boundary: projection.boundary, point: preparedEntry.point });
+			} else if (preparedEntry.object !== undefined) {
+				if (!hasExactEnumerableKeys(entry, ['index', 'object', 'property'])) return undefined;
+				const object = this.finalizeContextualObjectCallbacks(entry.object, preparedEntry.object, provider, scope);
+				if (object === undefined) return undefined;
+				finalized.push({ ...preparedEntry, argument: { kind: 'contextual-object', object: object.usage }, object });
+			} else {
+				const expectedKeys = preparedEntry.boundary === undefined ? ['index', 'property'] : ['callable', 'index', 'property'];
+				if (!hasExactEnumerableKeys(entry, expectedKeys)) return undefined;
+				finalized.push(preparedEntry);
+			}
+		}
+		return {
+			expression: prepared.expression,
+			entries: Object.freeze(finalized),
+			usage: { entries: prepared.expression.entries.map((entry, index) => ({ property: entry.name, value: finalized[index]!.argument })) },
+			point: prepared.point,
+		};
+	}
+
+	private validateObjectArgumentEvidence(
+		raw: unknown,
+		preparedArguments: readonly PreparedInteropValue[],
+		provider: JsInteropProvider,
+	): readonly ValidatedContextualObject[] | undefined {
+		const expected = preparedArguments.flatMap((argument, index) => argument.object === undefined ? [] : [{ index, object: argument.object }]);
+		if (expected.length === 0) return raw === undefined || Array.isArray(raw) && raw.length === 0 ? [] : undefined;
+		if (!Array.isArray(raw) || raw.length !== expected.length) return undefined;
+		const validated: ValidatedContextualObject[] = [];
+		for (let position = 0; position < expected.length; position++) {
+			const item = raw[position];
+			const expectedItem = expected[position]!;
+			if (!isRecord(item) || !hasExactEnumerableKeys(item, ['index', 'object']) || item.index !== expectedItem.index) return undefined;
+			const object = this.validateContextualObjectEvidence(item.object, expectedItem.object, provider);
+			if (object === undefined) return undefined;
+			validated.push(object);
+		}
+		return Object.freeze(validated);
+	}
+
+	private validateContextualObjectEvidence(
+		raw: unknown,
+		prepared: PreparedContextualObject,
+		provider: JsInteropProvider,
+	): ValidatedContextualObject | undefined {
+		if (!isRecord(raw) || !hasExactEnumerableKeys(raw, ['entries', 'result']) || !Array.isArray(raw.entries)) return undefined;
+		const result = raw.result;
+		if (!this.isCurrentForeignSnapshot(result, provider, false) || raw.entries.length !== prepared.entries.length) return undefined;
+		const nested: (ValidatedContextualObject | undefined)[] = [];
+		const entries: import('../interop/types.js').ForeignObjectEntryResolution[] = [];
+		for (let index = 0; index < prepared.entries.length; index++) {
+			const entry = raw.entries[index];
+			const preparedEntry = prepared.entries[index]!;
+			const property = prepared.expression.entries[index]?.name;
+			if (!isRecord(entry) || property === undefined || entry.index !== index || entry.property !== property) return undefined;
+			if (preparedEntry.boundary !== undefined) {
+				if (!hasExactEnumerableKeys(entry, ['callable', 'index', 'property'])) return undefined;
+				const callable = entry.callable;
+				if (!isRecord(callable) || !hasExactEnumerableKeys(callable, ['parameters', 'result']) || !Array.isArray(callable.parameters)) return undefined;
+				let parameters: readonly InteropCallableArgumentResolution['target']['parameters'][number][];
+				if (preparedEntry.boundary.version === 'virune-callable-shim/v1' || preparedEntry.boundary.version === 'virune-callable-shim/v3') {
+					const primitives: ContextualCallablePrimitiveKind[] = [];
+					for (const parameter of callable.parameters) {
+						if (!isContextualCallablePrimitive(parameter)) return undefined;
+						primitives.push(parameter);
+					}
+					parameters = Object.freeze(primitives);
+				} else {
+					if (!callable.parameters.every(parameter => typeof parameter !== 'string' && parameter.category === 'object' && this.isCurrentForeignSnapshot(parameter, provider, false))) return undefined;
+					parameters = Object.freeze(callable.parameters as ForeignTypeSnapshot[]);
+				}
+				const contextualResult = canonicalContextualCallableResult(callable.result);
+				if (contextualResult === undefined || !this.callableBoundaryMatchesContext(preparedEntry.boundary, parameters, contextualResult)) return undefined;
+				entries.push({ index, property, callable: Object.freeze({ parameters, result: contextualResult }) });
+				nested.push(undefined);
+			} else if (preparedEntry.object !== undefined) {
+				if (!hasExactEnumerableKeys(entry, ['index', 'object', 'property'])) return undefined;
+				const child = this.validateContextualObjectEvidence(entry.object, preparedEntry.object, provider);
+				if (child === undefined) return undefined;
+				entries.push({ index, property, object: child.resolution });
+				nested.push(child);
+			} else {
+				if (!hasExactEnumerableKeys(entry, ['index', 'property'])) return undefined;
+				entries.push({ index, property });
+				nested.push(undefined);
+			}
+		}
+		return { prepared, resolution: { result, entries: Object.freeze(entries) }, nested: Object.freeze(nested) };
+	}
+
+	private validateWriteEvidence(
+		raw: unknown,
+		prepared: PreparedInteropValue,
+		provider: JsInteropProvider,
+	): ValidatedContextualObject | null | undefined {
+		if (!isRecord(raw) || raw.accepted !== true) return undefined;
+		if (prepared.object === undefined) return hasExactEnumerableKeys(raw, ['accepted']) ? null : undefined;
+		if (!hasExactEnumerableKeys(raw, ['accepted', 'objectValue'])) return undefined;
+		return this.validateContextualObjectEvidence(raw.objectValue, prepared.object, provider);
+	}
+
+	private commitContextualObjects(validatedRoots: readonly ValidatedContextualObject[]): readonly PendingObjectUsage[] {
+		const pendingObjects: PendingObjectUsage[] = [];
+		const pendingProjections: { readonly prepared: PreparedInteropValue; readonly owner: PreparedContextualObject; readonly entryIndex: number; readonly property: string; readonly descriptor: NativeCallableBoundaryDescriptor }[] = [];
+		const collect = (validated: ValidatedContextualObject): void => {
+			for (let index = 0; index < validated.prepared.entries.length; index++) {
+				const nested = validated.nested[index];
+				if (nested !== undefined) collect(nested);
+				const preparedEntry = validated.prepared.entries[index]!;
+				const descriptor = preparedEntry.boundary;
+				const property = validated.prepared.expression.entries[index]?.name;
+				if (descriptor !== undefined && property !== undefined) pendingProjections.push({ prepared: preparedEntry, owner: validated.prepared, entryIndex: index, property, descriptor });
+			}
+			validated.prepared.expression.foreignObject = true;
+			validated.prepared.expression.inferredTypeId = this.arena.foreign(validated.resolution.result);
+			pendingObjects.push({ point: validated.prepared.point, usage: { kind: 'object', nodeId: validated.prepared.expression.id, span: validated.prepared.expression.span, foreignType: validated.resolution.result } });
+		};
+		for (const root of validatedRoots) collect(root);
+		pendingObjects.sort((left, right) => compareSemanticPoint(left.point, right.point));
+		let inserted = 0;
+		for (const pending of pendingObjects) {
+			this.#interopUsages.splice(pending.point.usageIndex + inserted, 0, pending.usage);
+			inserted++;
+		}
+		for (const projection of pendingProjections) {
+			this.requireEffects(projection.descriptor.effects, projection.prepared.expression.span);
+			if (projection.descriptor.version === 'virune-callable-shim/v3') this.requireEffects(projection.descriptor.result.effects, projection.prepared.expression.span);
+			this.#objectCallableProjections.push({
+				objectNodeId: projection.owner.expression.id,
+				entryIndex: projection.entryIndex,
+				property: projection.property,
+				beforeUsageIndex: this.adjustedUsageIndex(projection.prepared.point, pendingObjects),
+				descriptor: projection.descriptor,
+			});
+		}
+		return Object.freeze(pendingObjects);
+	}
+
+	private adjustedUsageIndex(point: SemanticPoint, pendingObjects: readonly PendingObjectUsage[]): number {
+		let before = 0;
+		for (const pending of pendingObjects) if (compareSemanticPoint(pending.point, point) < 0) before++;
+		return point.usageIndex + before;
+	}
+
+	private currentInteropProvider(snapshot: ForeignTypeSnapshot): JsInteropProvider | undefined {
+		const provider = this.#jsInteropProvider;
+		if (provider === undefined || !isRecord(snapshot) || !isRecord(snapshot.ref)) return undefined;
+		return snapshot.ref.providerId === provider.id && snapshot.ref.generation === provider.generation ? provider : undefined;
+	}
+
+	private isCurrentForeignSnapshot(snapshot: unknown, provider: JsInteropProvider, allowUnknown: boolean): snapshot is ForeignTypeSnapshot {
+		if (!isRecord(snapshot) || !isRecord(snapshot.ref)) return false;
+		if (snapshot.ref.providerId !== provider.id || snapshot.ref.generation !== provider.generation || typeof snapshot.ref.id !== 'string' || snapshot.ref.id.length === 0) return false;
+		if (!Number.isSafeInteger(snapshot.ref.generation) || typeof snapshot.display !== 'string' || snapshot.display.length === 0) return false;
+		const categories: readonly string[] = allowUnknown
+			? ['primitive', 'literal', 'object', 'function', 'constructor', 'promise', 'array', 'tuple', 'union', 'unknown']
+			: ['primitive', 'literal', 'object', 'function', 'constructor', 'promise', 'array', 'tuple', 'union'];
+		if (typeof snapshot.category !== 'string' || !categories.includes(snapshot.category)) return false;
+		const primitives: readonly string[] = ['boolean', 'string', 'number', 'bigint', 'void', 'undefined', 'null'];
+		if (snapshot.primitive !== undefined && (typeof snapshot.primitive !== 'string' || !primitives.includes(snapshot.primitive))) return false;
+		if (snapshot.category === 'primitive' && snapshot.primitive === undefined) return false;
+		if (snapshot.primitive !== undefined && snapshot.category !== 'primitive' && snapshot.category !== 'literal') return false;
+		if (snapshot.mustUse !== undefined && typeof snapshot.mustUse !== 'boolean') return false;
+		if (snapshot.origin !== undefined) {
+			if (!isRecord(snapshot.origin) || typeof snapshot.origin.moduleSpecifier !== 'string' || snapshot.origin.moduleSpecifier.length === 0) return false;
+			for (const field of ['packageName', 'packageVersion', 'declarationPath', 'exportName']) {
+				const value = snapshot.origin[field];
+				if (value !== undefined && typeof value !== 'string') return false;
+			}
+		}
+		if (snapshot.navigation !== undefined && (!isRecord(snapshot.navigation) || typeof snapshot.navigation.declarationPath !== 'string')) return false;
+		try {
+			if (provider.display(snapshot.ref as unknown as import('../interop/types.js').ForeignTypeRef) !== snapshot.display) return false;
+		} catch {
+			return false;
+		}
+		return true;
+	}
+
+	private isValidForeignInvocationResolution(
+		resolution: import('../interop/types.js').ForeignCallResolution,
+		provider: JsInteropProvider,
+		target: InteropCallTarget,
+		construct: boolean,
+		wholeUsage: boolean,
+	): boolean {
+		if (!isRecord(resolution) || !this.isCurrentForeignSnapshot(resolution.result, provider, !construct)) return false;
+		if (!Number.isSafeInteger(resolution.parameterCount) || resolution.parameterCount < 0) return false;
+		if (!Number.isSafeInteger(resolution.optionalParameterCount) || resolution.optionalParameterCount < 0 || resolution.optionalParameterCount > resolution.parameterCount) return false;
+		const arityLowerBound = Math.max(0, resolution.parameterCount - resolution.optionalParameterCount);
+		if (resolution.minimumArgumentCount !== undefined && (
+			!Number.isSafeInteger(resolution.minimumArgumentCount)
+			|| resolution.minimumArgumentCount < arityLowerBound
+			|| resolution.minimumArgumentCount > resolution.parameterCount
+		)) return false;
+		if (wholeUsage && resolution.minimumArgumentCount === undefined) return false;
+		if (typeof resolution.rest !== 'boolean' || typeof resolution.mayReject !== 'boolean') return false;
+		if (resolution.receiverMode !== 'none' && resolution.receiverMode !== 'preserve-this') return false;
+		if (wholeUsage) {
+			const expectedReceiverMode = construct || target.kind === 'value' ? 'none' : 'preserve-this';
+			if (resolution.receiverMode !== expectedReceiverMode) return false;
+		}
+		return !construct || resolution.receiverMode === 'none';
+	}
+
+	private nativeCallableBoundary(typeId: TypeId, expression: A.Expression, allowInlineZeroArgument = false): Exclude<NativeCallableBoundaryDescriptor, { readonly version: 'virune-callable-shim/v2' }> | undefined {
+		const type = this.arena.get(typeId);
+		if (type.kind !== 'function' || type.typeParameters.length !== 0 || type.effects.some(effect => effect === '*' || !this.#effects.has(effect))) return undefined;
+		if (expression.kind === 'LambdaExpression') {
+			if (!allowInlineZeroArgument || expression.async || expression.parameters.length !== 0 || type.parameters.length !== 0) return undefined;
+		} else {
+			if (expression.kind !== 'IdentifierExpression' || expression.symbolId === undefined) return undefined;
+			const symbol = this.#symbols.get(expression.symbolId);
+			const declaration = symbol?.declaration;
+			if (symbol?.kind !== 'function' || declaration?.kind !== 'FunctionDeclaration') return undefined;
+			const functionDeclaration = declaration as A.FunctionDeclaration;
+			if (functionDeclaration.typeParameters.length !== 0 || functionDeclaration.attributes.some(attribute => attribute.name === 'jsExport')) return undefined;
+		}
+		const parameters: NativeCallablePrimitiveKind[] = [];
+		for (const parameter of type.parameters) {
+			const primitive = this.nativeCallablePrimitive(parameter);
+			if (primitive === undefined) return undefined;
+			parameters.push(primitive);
+		}
+		const result = this.nativeCallablePrimitive(type.result);
+		const effects = Object.freeze([...new Set(type.effects)].sort(compareText));
+		if (result !== undefined) {
+			return Object.freeze({
+				version: 'virune-callable-shim/v1',
+				parameters: Object.freeze(parameters),
+				result,
+				async: type.async,
+				effects,
+				contextMode: 'root-argument',
+			});
+		}
+		if (type.async) return undefined;
+		const nested = this.arena.get(type.result);
+		if (nested.kind !== 'function' || nested.async || nested.typeParameters.length !== 0 || nested.effects.some(effect => effect === '*' || !this.#effects.has(effect))) return undefined;
+		const nestedParameters: NativeCallablePrimitiveKind[] = [];
+		for (const parameter of nested.parameters) {
+			const primitive = this.nativeCallablePrimitive(parameter);
+			if (primitive === undefined) return undefined;
+			nestedParameters.push(primitive);
+		}
+		const nestedResult = this.nativeCallablePrimitive(nested.result);
+		if (nestedResult === undefined) return undefined;
+		const nestedBoundary = Object.freeze({
+			version: 'virune-callable-shim/v1' as const,
+			parameters: Object.freeze(nestedParameters),
+			result: nestedResult,
+			async: false,
+			effects: Object.freeze([...new Set(nested.effects)].sort(compareText)),
+			contextMode: 'root-argument' as const,
+		});
+		return Object.freeze({
+			version: 'virune-callable-shim/v3',
+			parameters: Object.freeze(parameters),
+			result: nestedBoundary,
+			async: false,
+			effects,
+			contextMode: 'root-argument',
+		});
+	}
+
+	private nativeCallablePrimitive(typeId: TypeId): NativeCallablePrimitiveKind | undefined {
+		const type = this.arena.get(typeId);
+		if (type.kind !== 'primitive') return undefined;
+		return ['Bool', 'Int', 'Float', 'BigInt', 'String', 'Unit'].includes(type.name) ? type.name as NativeCallablePrimitiveKind : undefined;
+	}
+
+	private externalInlineCallableProjection(typeId: TypeId, expression: A.LambdaExpression): { readonly boundary: NativeCallableBoundaryDescriptor; readonly callable: import('../interop/types.js').NativeCallableTypeTemplate } | undefined {
+		const type = this.arena.get(typeId);
+		if (type.kind !== 'function' || type.async !== expression.async || type.typeParameters.length !== 0 || type.parameters.length === 0 || type.effects.some(effect => effect === '*' || !this.#effects.has(effect))) return undefined;
+		const parameters: { readonly kind: 'foreign'; readonly type: import('../interop/types.js').ForeignTypeRef }[] = [];
+		for (const parameter of type.parameters) {
+			const foreign = this.currentExternalObjectRef(parameter);
+			if (foreign === undefined) return undefined;
+			parameters.push({ kind: 'foreign', type: foreign });
+		}
+		const resultType = this.arena.get(type.result);
+		const result = resultType.kind === 'primitive' && resultType.name === 'Never' ? 'Never' as const : this.currentExternalRef(type.result);
+		if (result === undefined) return undefined;
+		return Object.freeze({
+			callable: Object.freeze({
+				parameters: Object.freeze(parameters),
+				result: result === 'Never' ? result : { kind: 'foreign' as const, type: result },
+				async: type.async,
+			}),
+			boundary: Object.freeze({
+				version: 'virune-callable-shim/v2',
+				parameters: Object.freeze(parameters.map(() => 'External' as const)),
+				result: result === 'Never' ? 'Never' : 'External',
+				async: type.async,
+				effects: Object.freeze([...new Set(type.effects)].sort(compareText)),
+				contextMode: 'root-argument',
+			}),
+		});
+	}
+
+	private currentExternalRef(typeId: TypeId): import('../interop/types.js').ForeignTypeRef | undefined {
+		const type = this.arena.get(typeId);
+		if (type.kind !== 'foreign') return undefined;
+		const provider = this.currentInteropProvider(type.snapshot);
+		return provider !== undefined && this.isCurrentForeignSnapshot(type.snapshot, provider, false) ? type.ref : undefined;
+	}
+
+	private currentExternalObjectRef(typeId: TypeId): import('../interop/types.js').ForeignTypeRef | undefined {
+		const type = this.arena.get(typeId);
+		if (type.kind !== 'foreign' || type.snapshot.category !== 'object') return undefined;
+		const provider = this.currentInteropProvider(type.snapshot);
+		return provider !== undefined && this.isCurrentForeignSnapshot(type.snapshot, provider, false) ? type.ref : undefined;
+	}
+
+	private validateContextualCallableArgumentEvidence(
+		raw: unknown,
+		interopArguments: readonly InteropArgumentType[],
+		provider: JsInteropProvider,
+	): readonly InteropCallableArgumentResolution[] | undefined {
+		const expectedIndexes = interopArguments.flatMap((argument, index) => argument.kind === 'contextual-callable' ? [index] : []);
+		if (expectedIndexes.length === 0) return raw === undefined || Array.isArray(raw) && raw.length === 0 ? [] : undefined;
+		if (!Array.isArray(raw) || raw.length !== expectedIndexes.length) return undefined;
+		const result: InteropCallableArgumentResolution[] = [];
+		for (let position = 0; position < raw.length; position++) {
+			const item = raw[position];
+			const expectedIndex = expectedIndexes[position];
+			if (!isRecord(item) || !hasExactEnumerableKeys(item, ['index', 'target']) || item.index !== expectedIndex || expectedIndex === undefined) return undefined;
+			const target = item.target;
+			const expectedArgument = interopArguments[expectedIndex];
+			if (!isRecord(target) || !hasExactEnumerableKeys(target, ['parameters', 'result']) || !Array.isArray(target.parameters) || expectedArgument?.kind !== 'contextual-callable' || target.parameters.length !== expectedArgument.parameterCount) return undefined;
+			const parameters = target.parameters.every(parameter => typeof parameter !== 'string' && parameter.category === 'object' && this.isCurrentForeignSnapshot(parameter, provider, false))
+				? Object.freeze(target.parameters as ForeignTypeSnapshot[])
+				: undefined;
+			const contextualResult = canonicalContextualCallableResult(target.result);
+			if (parameters === undefined || contextualResult?.kind !== 'deferred') return undefined;
+			result.push(Object.freeze({ index: expectedIndex, target: Object.freeze({ parameters, result: contextualResult }) }));
+		}
+		return Object.freeze(result);
+	}
+
+	private validateCallableArgumentEvidence(
+		raw: unknown,
+		interopArguments: readonly InteropArgumentType[],
+		boundaries: readonly (NativeCallableBoundaryDescriptor | undefined)[],
+		provider: JsInteropProvider,
+	): readonly InteropCallableArgumentResolution[] | undefined {
+		const expectedIndexes = interopArguments.flatMap((argument, index) => argument.kind === 'native-callable' ? [index] : []);
+		if (expectedIndexes.length === 0) return raw === undefined || Array.isArray(raw) && raw.length === 0 ? [] : undefined;
+		if (!Array.isArray(raw) || raw.length !== expectedIndexes.length) return undefined;
+		const result: InteropCallableArgumentResolution[] = [];
+		for (let position = 0; position < raw.length; position++) {
+			const item = raw[position];
+			if (!isRecord(item) || !hasExactEnumerableKeys(item, ['index', 'target'])) return undefined;
+			const index = item.index;
+			const expectedIndex = expectedIndexes.at(position);
+			if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0 || expectedIndex === undefined || index !== expectedIndex) return undefined;
+			const target = item.target;
+			const boundary = boundaries.at(index);
+			if (!isRecord(target) || !hasExactEnumerableKeys(target, ['parameters', 'result']) || !Array.isArray(target.parameters) || boundary === undefined) return undefined;
+			const contextualResult = canonicalContextualCallableResult(target.result);
+			if (contextualResult === undefined) return undefined;
+			let parameters: readonly InteropCallableArgumentResolution['target']['parameters'][number][];
+			if (boundary.version === 'virune-callable-shim/v1' || boundary.version === 'virune-callable-shim/v3') {
+				const primitives: ContextualCallablePrimitiveKind[] = [];
+				for (const parameter of target.parameters) {
+					if (!isContextualCallablePrimitive(parameter)) return undefined;
+					primitives.push(parameter);
+				}
+				parameters = Object.freeze(primitives);
+			} else {
+				if (!target.parameters.every(parameter => typeof parameter !== 'string' && parameter.category === 'object' && this.isCurrentForeignSnapshot(parameter, provider, false))) return undefined;
+				parameters = Object.freeze(target.parameters as ForeignTypeSnapshot[]);
+			}
+			if (!this.callableBoundaryMatchesContext(boundary, parameters, contextualResult)) return undefined;
+			result.push(Object.freeze({ index, target: Object.freeze({ parameters, result: contextualResult }) }));
+		}
+		return Object.freeze(result);
+	}
+
+	private contextualCallableTypeId(value: InteropCallableArgumentResolution['target']['parameters'][number], provider: JsInteropProvider): TypeId | undefined {
+		return typeof value !== 'string' && value.category === 'object' && this.isCurrentForeignSnapshot(value, provider, false)
+			? this.arena.foreign(value)
+			: undefined;
+	}
+
+	private callableBoundaryMatchesContext(
+		boundary: NativeCallableBoundaryDescriptor,
+		parameters: readonly InteropCallableArgumentResolution['target']['parameters'][number][],
+		result: ContextualCallableResult,
+	): boolean {
+		if (boundary.parameters.length !== parameters.length || result.kind === 'deferred') return false;
+		if (boundary.version === 'virune-callable-shim/v3') {
+			if (boundary.async || result.kind !== 'callable' || parameters.some(parameter => typeof parameter !== 'string')) return false;
+			if (boundary.parameters.some((parameter, index) => !callableParameterMatchesContext(parameter, parameters[index] as ContextualCallablePrimitiveKind))) return false;
+			return this.callableBoundaryMatchesContext(boundary.result, result.callable.parameters, result.callable.result);
+		}
+		if (boundary.version === 'virune-callable-shim/v2') {
+			return boundary.parameters.every(parameter => parameter === 'External')
+				&& parameters.every(parameter => typeof parameter !== 'string')
+				&& result.kind === 'external';
+		}
+		if (parameters.some(parameter => typeof parameter !== 'string')) return false;
+		if (boundary.parameters.some((parameter, index) => !callableParameterMatchesContext(parameter, parameters[index] as ContextualCallablePrimitiveKind))) return false;
+		if (result.kind === 'external' || result.kind === 'callable') return false;
+		if (result.kind === 'void') return !boundary.async && boundary.result === 'Unit';
+		if (boundary.async !== (result.kind === 'promise')) return false;
+		if (boundary.result === 'Unit') return result.value === 'undefined' || result.kind === 'promise' && result.value === 'void';
+		return callablePrimitiveExternalName(boundary.result) === result.value;
 	}
 
 	private interopArgumentType(typeId: TypeId, expression: A.Expression, span: SourceSpan): InteropArgumentType {
@@ -649,6 +1774,8 @@ export class TypeChecker {
 		if (expected === undefined) return actual;
 		const source = this.arena.get(actual);
 		if (source.kind !== 'foreign') return actual;
+		const provider = this.currentInteropProvider(source.snapshot);
+		if (provider === undefined || !this.isCurrentForeignSnapshot(source.snapshot, provider, true)) return actual;
 		const bridge = this.primitiveBridge(source.snapshot, expected);
 		if (bridge === undefined) return actual;
 		expression.foreignBridge = bridge;
@@ -679,6 +1806,15 @@ export class TypeChecker {
 	}
 
 	private checkCall(expression: A.CallExpression, scope: Scope, expected?: TypeId): TypeId {
+		if (expression.callee.kind === 'IdentifierExpression') {
+			const component = scope.lookup(expression.callee.name);
+			if (component?.kind === 'component') {
+				expression.callee.symbolId = component.id;
+				this.diagnostics.error('L4305', `Component ${expression.callee.name} cannot be called as an ordinary Virune function; use it as a View tag`, expression.callee.span);
+				for (const argument of expression.arguments) this.checkExpression(argument, scope);
+				return this.arena.error;
+			}
+		}
 		const calleeTypeId = this.checkExpression(expression.callee, scope);
 		const calleeType = this.arena.get(calleeTypeId);
 		if (calleeType.kind === 'foreign') return this.checkForeignCall(expression, scope, calleeType.snapshot);
@@ -727,7 +1863,7 @@ export class TypeChecker {
 				if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2110', `Set element type ${this.arena.display(element)} must support structural Eq and Hash`, expression.span);
 			}
 			if (namespace === 'List' && expression.callee.field === 'unique') { const element = this.listElementOf(argumentTypes[0]); if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2111', `List.unique element type ${this.arena.display(element)} must support structural Eq and Hash`, expression.span); }
-				if (namespace === 'List' && expression.callee.field === 'uniqueBy') { const key = substitutions.get('U'); if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2111', `List.uniqueBy key type ${this.arena.display(key)} must support structural Eq and Hash`, expression.span); }
+			if (namespace === 'List' && expression.callee.field === 'uniqueBy') { const key = substitutions.get('U'); if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2111', `List.uniqueBy key type ${this.arena.display(key)} must support structural Eq and Hash`, expression.span); }
 		}
 		return calleeType.async ? this.arena.future(result) : result;
 	}
@@ -795,7 +1931,9 @@ export class TypeChecker {
 	}
 
 	private checkBinary(expression: A.BinaryExpression, scope: Scope): TypeId {
-		const left = this.checkExpression(expression.left, scope); const right = this.checkExpression(expression.right, scope);
+		const booleanOperands = expression.operator === '&&' || expression.operator === '||';
+		const left = this.checkExpression(expression.left, scope, booleanOperands ? this.arena.bool : undefined);
+		const right = this.checkExpression(expression.right, scope, booleanOperands ? this.arena.bool : undefined);
 		if (['&&', '||'].includes(expression.operator)) { this.requireBool(left, expression.left.span); this.requireBool(right, expression.right.span); return this.arena.bool; }
 		if (['==', '!='].includes(expression.operator)) {
 			if (!this.arena.equals(left, right)) this.typeMismatch(right, left, expression.right.span);
@@ -810,7 +1948,7 @@ export class TypeChecker {
 	}
 
 	private checkUnary(expression: A.UnaryExpression, scope: Scope): TypeId {
-		const operand = this.checkExpression(expression.operand, scope);
+		const operand = this.checkExpression(expression.operand, scope, expression.operator === '!' ? this.arena.bool : undefined);
 		if (expression.operator === '!') { this.requireBool(operand, expression.operand.span); return this.arena.bool; }
 		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(operand)) this.diagnostics.error('L2017', 'Unary minus requires a numeric value', expression.span);
 		return operand;
@@ -935,7 +2073,7 @@ export class TypeChecker {
 				if (seenPatterns.has(key)) this.diagnostics.error('L3002', `Unreachable duplicate pattern ${key}`, arm.pattern.span);
 				seenPatterns.add(key); covered.add(key.includes('(') ? key.slice(0, key.indexOf('(')) : key);
 			}
-			if (arm.guard !== undefined) this.requireBool(this.checkExpression(arm.guard, child), arm.guard.span);
+			if (arm.guard !== undefined) this.requireBool(this.checkExpression(arm.guard, child, this.arena.bool), arm.guard.span);
 			resultTypes.push(this.checkExpression(arm.expression, child, expected));
 		}
 		const targetType = this.arena.get(target);
@@ -1018,11 +2156,12 @@ export class TypeChecker {
 		}
 	}
 
-	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId): TypeId {
+	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[]): TypeId {
 		const expectedType = expected === undefined ? undefined : this.arena.get(expected);
 		const child = new Scope(scope); const parameters: TypeId[] = [];
 		expression.parameters.forEach((parameter, index) => {
-			const typeId = parameter.annotation === undefined ? expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error : this.resolveTypeReference(parameter.annotation, new Map());
+			const contextual = contextualParameters?.[index];
+			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation, new Map());
 			if (typeId === this.arena.error) this.diagnostics.error('L2035', `Cannot infer type of lambda parameter ${parameter.name}`, parameter.span);
 			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration: expression }); if (!child.define(symbol)) this.diagnostics.error('L1012', `Lambda parameter ${parameter.name} shadows an existing name`, parameter.span); else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } parameters.push(typeId);
 		});
@@ -1210,11 +2349,76 @@ export class TypeChecker {
 	private substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId { return this.#types.substitute(typeId, substitutions); }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasExactEnumerableKeys(value: Record<string, unknown>, expected: readonly string[]): boolean {
+	const actual = Object.keys(value).sort(compareText);
+	const canonicalExpected = [...expected].sort(compareText);
+	return actual.length === canonicalExpected.length && actual.every((key, index) => key === canonicalExpected[index]);
+}
+
+function isContextualCallablePrimitive(value: unknown): value is ContextualCallablePrimitiveKind {
+	return typeof value === 'string' && ['boolean', 'string', 'number', 'bigint', 'undefined'].includes(value);
+}
+
+function canonicalContextualCallableResult(value: unknown): ContextualCallableResult | undefined {
+	if (!isRecord(value) || typeof value.kind !== 'string') return undefined;
+	if (value.kind === 'void' || value.kind === 'external' || value.kind === 'deferred') return hasExactEnumerableKeys(value, ['kind']) ? Object.freeze({ kind: value.kind }) as ContextualCallableResult : undefined;
+	if (value.kind === 'callable') {
+		if (!hasExactEnumerableKeys(value, ['callable', 'kind']) || !isRecord(value.callable) || !hasExactEnumerableKeys(value.callable, ['parameters', 'result']) || !Array.isArray(value.callable.parameters)) return undefined;
+		const parameters: ContextualCallablePrimitiveKind[] = [];
+		for (const parameter of value.callable.parameters) {
+			if (!isContextualCallablePrimitive(parameter)) return undefined;
+			parameters.push(parameter);
+		}
+		const result = canonicalContextualCallableResult(value.callable.result);
+		if (result === undefined || (result.kind !== 'void' && result.kind !== 'value')) return undefined;
+		return Object.freeze({ kind: 'callable', callable: Object.freeze({ parameters: Object.freeze(parameters), result }) });
+	}
+	if (value.kind !== 'value' && value.kind !== 'promise') return undefined;
+	if (!hasExactEnumerableKeys(value, ['kind', 'value'])) return undefined;
+	if (value.kind === 'promise' && value.value === 'void') return Object.freeze({ kind: 'promise', value: 'void' });
+	if (!isContextualCallablePrimitive(value.value)) return undefined;
+	return value.kind === 'value'
+		? Object.freeze({ kind: 'value', value: value.value })
+		: Object.freeze({ kind: 'promise', value: value.value });
+}
+
+function callableParameterMatchesContext(native: NativeCallablePrimitiveKind, target: ContextualCallablePrimitiveKind): boolean {
+	return native === 'Bool' ? target === 'boolean'
+		: native === 'String' ? target === 'string'
+			: native === 'Float' ? target === 'number'
+				: native === 'BigInt' ? target === 'bigint'
+					: native === 'Unit' ? target === 'undefined'
+						: false;
+}
+
+function callablePrimitiveExternalName(native: NativeCallablePrimitiveKind): ContextualCallablePrimitiveKind | undefined {
+	return native === 'Bool' ? 'boolean'
+		: native === 'String' ? 'string'
+			: native === 'Int' || native === 'Float' ? 'number'
+				: native === 'BigInt' ? 'bigint'
+					: native === 'Unit' ? 'undefined'
+						: undefined;
+}
+
+function compareText(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function compareSemanticPoint(left: SemanticPoint, right: SemanticPoint): number {
+	if (left.usageIndex !== right.usageIndex) return left.usageIndex - right.usageIndex;
+	return left.order - right.order;
+}
+
 function stableForeignUsage(usage: import('../interop/types.js').ForeignUsage): import('../interop/types.js').ForeignUsageIR {
 	const snapshot = usage.foreignType;
 	const foreignType: import('../interop/types.js').StableForeignTypeSnapshot = {
 		display: snapshot.display,
 		category: snapshot.category,
+		...(snapshot.canonicalIdentity === undefined ? {} : { canonicalIdentity: snapshot.canonicalIdentity }),
 		...(snapshot.primitive === undefined ? {} : { primitive: snapshot.primitive }),
 		...(snapshot.mustUse === undefined ? {} : { mustUse: snapshot.mustUse }),
 		...(snapshot.origin === undefined ? {} : { origin: snapshot.origin }),
@@ -1228,6 +2432,7 @@ function stableForeignUsage(usage: import('../interop/types.js').ForeignUsage): 
 		...(usage.moduleWitness === undefined ? {} : { moduleWitness: usage.moduleWitness }),
 		...(usage.receiverMode === undefined ? {} : { receiverMode: usage.receiverMode }),
 		...(usage.mayReject === undefined ? {} : { mayReject: usage.mayReject }),
+		...(usage.property === undefined ? {} : { property: usage.property }),
 		...(usage.bridge === undefined ? {} : { bridge: usage.bridge }),
 	};
 }

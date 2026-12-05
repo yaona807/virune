@@ -7,9 +7,14 @@ import test from 'node:test';
 import {
 	bindPublicNpmRegistryEvidence,
 	validatePublicReleaseBinding,
+	validateReviewedPublicationManifest,
 	verifyCleanGlobalCliInstall,
 	verifyPublicNpmRegistry,
 } from './verify-public-npm-registry.mjs';
+import {
+	bundledCliReleaseAssetName,
+	registryReleaseAssetNameForPackage,
+} from './verify-npm-publication-identity.mjs';
 import {
 	validateBundledGeneratedProject,
 	validateReleaseRecord,
@@ -60,16 +65,16 @@ function registryReport(version, distTag) {
 		reviewedCommit,
 		distTag,
 		releaseBinding: { publicationManifestSha256: 'a'.repeat(64), publicationManifestBytes: 123 },
-		packages: [{ registryName: 'virune', version, distTag }],
+		packages: [{ registryName: '@virune/cli', version, distTag }],
 		installation: {
-			package: `virune@${version}`,
+			package: `@virune/cli@${version}`,
 			registry: publicRegistry,
 			versionOutput: `virune ${version}`,
 			generatedProject: {
 				commands: ['npm install', 'npm run check', 'npm run build', 'npm run start'],
 			},
 			npx: {
-				package: `virune@${version}`,
+				package: `@virune/cli@${version}`,
 				registry: publicRegistry,
 				acquisition: 'npm-exec',
 				nonInteractive: true,
@@ -105,7 +110,7 @@ function npmGeneratedProject(version) {
 			'@virune/runtime': version,
 			'@virune/stdlib': version,
 		},
-		devDependencies: { virune: version },
+		devDependencies: { '@virune/cli': version },
 	};
 }
 
@@ -129,6 +134,42 @@ test('public-release binding rejects a prerelease flag that contradicts the rele
 			version,
 		}), /release must/u);
 	}
+});
+
+test('bootstrap public Registry verification accepts only the reviewed non-ready Registry-eligible candidate', () => {
+	const version = '1.1.0-rc.1';
+	const bootstrapPlan = {
+		stage: 'bootstrap-candidate',
+		publicationReady: false,
+		firstStableRegistryRelease: '1.1.0',
+		distTagPolicy: { stable: 'latest', prerelease: 'next', nightly: null },
+		packages: [{ registryName: '@virune/cli' }],
+	};
+	const manifest = {
+		schemaVersion: 1,
+		version,
+		githubReleaseTag: `v${version}`,
+		publishSource: 'reviewed-release-registry-candidate-tarball',
+		bundledCliReleaseAsset: bundledCliReleaseAssetName(version),
+		publicationReady: false,
+		registryVersionEligible: true,
+		distTag: 'next',
+		packages: [{
+			registryName: '@virune/cli',
+			releaseAsset: registryReleaseAssetNameForPackage('@virune/cli', version),
+			sha256: 'a'.repeat(64),
+			bytes: 1,
+		}],
+	};
+	assert.doesNotThrow(() => validateReviewedPublicationManifest(manifest, bootstrapPlan));
+
+	const ready = structuredClone(manifest);
+	ready.publicationReady = true;
+	assert.throws(() => validateReviewedPublicationManifest(ready, bootstrapPlan), /non-ready bootstrap candidate/u);
+
+	const ineligible = structuredClone(manifest);
+	ineligible.registryVersionEligible = false;
+	assert.throws(() => validateReviewedPublicationManifest(ineligible, bootstrapPlan), /Registry-eligible version/u);
 });
 
 test('public release record validation supports exact stable and prerelease channels from reviewed policy', () => {
@@ -253,7 +294,7 @@ test('clean install verification does not repair a non-executable installed CLI 
 				'@virune/runtime': version,
 				'@virune/stdlib': version,
 			},
-			devDependencies: { virune: version },
+			devDependencies: { '@virune/cli': version },
 		}, null, 2)}\n`, 'utf8');
 	};
 	await verifyCleanGlobalCliInstall(version, {
@@ -273,7 +314,7 @@ test('clean install verification does not repair a non-executable installed CLI 
 					assert.equal(executableChecked, true, 'executable mode must be checked before npm exec consumer initialization');
 					const separator = args.indexOf('--');
 					assert(separator >= 0);
-					assert.equal(args[separator + 1], `virune@${version}`);
+					assert.equal(args[separator + 1], `@virune/cli@${version}`);
 					assert.equal(args[separator + 2], 'init');
 					assert.equal(typeof args[separator + 3], 'string');
 					writeGeneratedProject(resolve(args[separator + 3]));
