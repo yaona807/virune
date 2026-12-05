@@ -229,3 +229,63 @@ export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, 
 	}
 	return { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected };
 }
+
+function latestAtReportedPrecision(providerValue, canonical) {
+	// GitHub may omit fractional seconds. Keep the observed timestamp and an
+	// explicit inclusive bound; do not silently pretend it had ms precision.
+	if (providerValue.includes('.')) return canonical;
+	return new Date(Date.parse(canonical) + 999).toISOString();
+}
+
+// An observed report must originate during its own assemble job, not merely
+// before the run's last provider update. No artifact or ledger authorization
+// is conferred by these time bounds.
+export async function collectObservationAssemblyBounds({
+	runId, attempt, executionCommit, fetchImpl = fetch, token,
+} = {}) {
+	if (typeof runId !== 'string' || !/^[1-9][0-9]*$/u.test(runId) || !positiveId(Number(runId))
+		|| !positiveId(attempt) || attempt > maxAttempts
+		|| typeof executionCommit !== 'string' || !/^[0-9a-f]{40}$/u.test(executionCommit)) {
+		reject('invalid-provider-data', 'Invalid requested assembly identity');
+	}
+	const reader = createReader(fetchImpl, token);
+	const { data: workflow } = await reader.read(actions + '/workflows/selfhost-promotion-observation.yml');
+	if (!positiveId(workflow?.id) || workflow.path !== observationWorkflow) {
+		reject('invalid-provider-data', 'Unexpected canonical observation workflow identity');
+	}
+	const attemptPath = actions + '/runs/' + runId + '/attempts/' + attempt;
+	const { data } = await reader.read(attemptPath);
+	const observed = parseFormalRun(data, workflow.id);
+	if (String(observed.id) !== runId || observed.attempt !== attempt || observed.executionCommit !== executionCommit
+		|| observed.status !== 'completed') {
+		reject('attempt-gap', 'Observation attempt identity is incomplete or contradictory');
+	}
+	const attemptStart = isoTime(data.run_started_at, 'attempt start time');
+	const providerUpdate = isoTime(data.updated_at, 'provider update time');
+	if (attemptStart < observed.sequenceAt || providerUpdate < attemptStart) {
+		reject('attempt-gap', 'Observation attempt timestamps are contradictory');
+	}
+	const jobs = await reader.list(attemptPath + '/jobs', {}, 'jobs', 1000);
+	const ids = new Set();
+	for (const job of jobs) {
+		if (!positiveId(job?.id) || ids.has(job.id) || job.run_id !== observed.id || job.head_sha !== executionCommit
+			|| (job.run_attempt !== undefined && job.run_attempt !== attempt) || typeof job.name !== 'string') {
+			reject('invalid-provider-data', 'Workflow job identity differs from the requested attempt');
+		}
+		ids.add(job.id);
+	}
+	const assembly = jobs.filter(job => job.name === 'Assemble canonical observation');
+	if (assembly.length !== 1 || assembly[0].status !== 'completed' || assembly[0].conclusion !== 'success') {
+		reject('attempt-gap', 'Expected exactly one successful canonical observation assembly job');
+	}
+	const job = assembly[0];
+	const startedAt = isoTime(job.started_at, 'assembly start time');
+	const completedAt = isoTime(job.completed_at, 'assembly completion time');
+	const jobLatest = latestAtReportedPrecision(job.completed_at, completedAt);
+	const attemptLatest = latestAtReportedPrecision(data.updated_at, providerUpdate);
+	if (startedAt < attemptStart || completedAt < startedAt || completedAt > attemptLatest) {
+		reject('attempt-gap', 'Assembly job interval is inconsistent with the exact attempt');
+	}
+	const reportLatestAt = jobLatest < attemptLatest ? jobLatest : attemptLatest;
+	return { runId, attempt, executionCommit, jobId: String(job.id), startedAt, completedAt, reportLatestAt };
+}
