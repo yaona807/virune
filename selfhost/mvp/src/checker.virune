@@ -2332,6 +2332,21 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectInteropModuleValidation" && fieldName == "moduleValue" {
 		return typeFromName("ProjectInteropModule")
 	}
+	if base == "ProjectFrontendBuildV1" && fieldName == "schema" {
+		return typeFromName("String")
+	}
+	if base == "ProjectFrontendBuildV1" && fieldName == "request" {
+		return typeFromName("ProjectCompilerRequestV1")
+	}
+	if base == "ProjectFrontendBuildV1" && fieldName == "packets" {
+		return typeFromName("List" + "<" + "ProjectFrontendPacketV1" + ">")
+	}
+	if base == "ProjectFrontendBuildV1" && fieldName == "parsedModules" {
+		return typeFromName("Int")
+	}
+	if base == "ProjectFrontendPacketV1" && (fieldName == "path" || fieldName == "text" || fieldName == "parseJson") {
+		return typeFromName("String")
+	}
 	if base == "ProjectLinkDependency" && fieldName == "modulePath" {
 		return typeFromName("String")
 	}
@@ -2437,8 +2452,11 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectParseSummary" && fieldName == "modules" {
 		return typeFromName("List" + "<" + "ProjectLinkModulePayload" + ">")
 	}
-	if base == "ProjectParseSummary" && fieldName == "parsedModules" {
+	if base == "ProjectParseCounts" && (fieldName == "parsed" || fieldName == "reused") {
 		return typeFromName("Int")
+	}
+	if base == "ProjectParseSummary" && fieldName == "counts" {
+		return typeFromName("ProjectParseCounts")
 	}
 	if base == "ProjectPublicApiDeclarationFact" && fieldName == "id" {
 		return typeFromName("Int")

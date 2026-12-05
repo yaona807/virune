@@ -67,7 +67,8 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 
 		const edited = { ...helper, text: helper.text.replace('2', '42') };
 		const malformed = { ...helper, text: 'pub fn value(\n' };
-		for (const changed of [edited, malformed, edited]) {
+		const incompleteReturnType = { ...helper, text: 'type Broken = () ->\n' };
+		for (const changed of [edited, malformed, incompleteReturnType, edited]) {
 			const request = input([entry, changed]);
 			const revision = session.parseRevision(request);
 			const fresh = materialized.openFrontendParseSession().parseRevision(request);
@@ -76,7 +77,7 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			assert.equal(revision.parsedModules, 1);
 			assert.equal(revision.reusedParsedModules, 1);
 			assert.deepEqual(revision.modules, fresh.modules);
-			assert.equal(JSON.parse(revision.modules[0]!.parseJson).accepted, changed !== malformed);
+			assert.equal(JSON.parse(revision.modules[0]!.parseJson).accepted, changed === edited);
 		}
 
 		const removed = session.parseRevision(input([entry]));
@@ -180,7 +181,11 @@ test('contradictory parser packets fail closed without replacing the previous re
 	const session = createFrontendParseSession('a'.repeat(64), source => {
 		calls.push(source);
 		const node = source === 'bad packet' ? { ...root, children: [0] } : root;
-		const packet = { accepted: true, root: 0, nodes: [node], diagnostics: [] };
+		const nodes = source === 'accepted recovery' ? [
+			{ ...root, kind: 'FunctionTypeReference', children: [-1] },
+			{ ...root, id: 1, children: [0] },
+		] : [node];
+		const packet = { accepted: true, root: nodes.length - 1, nodes, diagnostics: [] };
 		return { $tag: 'Ok', $values: [JSON.stringify(packet)] };
 	}, () => {});
 
@@ -188,6 +193,7 @@ test('contradictory parser packets fail closed without replacing the previous re
 	assert.equal(calls.length, 2);
 	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'bad packet' }])), /Malformed Self-host frontend AST node/u);
 	assert.equal(calls.length, 3);
+	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'accepted recovery' }])), /Malformed Self-host frontend AST node/u);
 	assert.deepEqual(session.parseRevision(input()).modules, previous.modules);
-	assert.equal(calls.length, 3);
+	assert.equal(calls.length, 4);
 });
