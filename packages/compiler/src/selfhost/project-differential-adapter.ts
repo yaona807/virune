@@ -8,6 +8,7 @@ import {
 	type KernelOutputV1,
 } from './contract.js';
 import type { DifferentialKernelV1 } from './differential-harness.js';
+import { normalizeLegacyDiagnosticSpan } from './legacy-diagnostic-span.js';
 import type { SelfhostMvpModule } from './mvp-adapter.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -81,6 +82,9 @@ function toKernelDiagnostic(
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: diagnostic.span,
+		// Unknown identifiers are token-derived. Do not guess the offset
+		// convention of synthesized or as-yet unverified diagnostics.
+		span: diagnostic.sourcePath !== null && diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name ')
+			? normalizeLegacyDiagnosticSpan(diagnostic.span) : diagnostic.span,
 	};
 }
