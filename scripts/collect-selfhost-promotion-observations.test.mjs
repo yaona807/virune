@@ -66,7 +66,7 @@ function fixture({ runs = [run(201)], attempts, artifacts = {}, override } = {})
 	};
 	return {
 		calls,
-		collect: () => collectSelfhostPromotionObservations({ fetchImpl, token: 'test-only-token' }),
+		collect: options => collectSelfhostPromotionObservations({ ...options, fetchImpl, token: 'test-only-token' }),
 		collectAssembly: bounds => collectObservationAssemblyBounds({ ...bounds, fetchImpl, token: 'test-only-token' }),
 	};
 }
@@ -285,4 +285,51 @@ test('assembly provider errors stay unknown and cannot be interpreted as a missi
 		override: path => path.endsWith('/jobs') ? new Response(null, { status: 404 }) : undefined,
 	});
 	await assert.rejects(collectAssembly(bounds), { kind: 'provider-unknown' });
+});
+
+test('opt-in completed prefix never reads attempts beyond the first pending formal run', async () => {
+	const pending = run(202, { status: 'in_progress', conclusion: null });
+	const { collect, calls } = fixture({ runs: [run(203), pending, run(201)], artifacts: { 201: [artifact(201, 1)] } });
+	const result = await collect({ completedPrefix: true });
+	assert.deepEqual(result.runs.map(row => row.runId), ['201']);
+	assert.deepEqual(result.stoppedAt, {
+		runId: '202', sequenceAt: '2026-12-05T18:47:00.000Z', executionCommit: headSha,
+	});
+	assert.equal(calls.filter(path => path.startsWith('workflows/44/runs')).length, 2);
+	assert.deepEqual(calls.filter(path => path.startsWith('runs/')).map(path => path.split('?')[0]), [
+		'runs/201/attempts/1', 'runs/201/artifacts',
+	]);
+	assert.equal(Object.hasOwn(result, 'publish'), false);
+});
+
+test('prefix mode represents empty prefix and full inventory differently', async () => {
+	const pending = run(201, { status: 'queued', conclusion: null });
+	const { collect, calls } = fixture({ runs: [run(202), pending] });
+	const empty = await collect({ completedPrefix: true });
+	assert.deepEqual(empty.runs, []);
+	assert.equal(empty.stoppedAt.runId, '201');
+	assert.ok(calls.every(path => !path.startsWith('runs/')));
+	const full = await fixture().collect({ completedPrefix: true });
+	assert.equal(full.runs.length, 1);
+	assert.equal(full.stoppedAt, null);
+	assert.equal(Object.hasOwn(await fixture().collect(), 'stoppedAt'), false);
+});
+
+test('prefix mode rejects changing or failed provider snapshots rather than emitting a partial result', async () => {
+	const pending = run(202, { status: 'in_progress', conclusion: null });
+	for (const scenario of ['transition', 'outage']) {
+		let listing = 0;
+		const { collect } = fixture({
+			runs: [run(201), pending],
+			override(path) {
+				if (path !== 'workflows/44/runs' || ++listing !== 2) return;
+				return scenario === 'transition'
+					? json({ total_count: 2, workflow_runs: [run(201), run(202)] })
+					: new Response(null, { status: 503 });
+			},
+		});
+		await assert.rejects(collect({ completedPrefix: true }), {
+			kind: scenario === 'transition' ? 'incomplete-inventory' : 'provider-unknown',
+		});
+	}
 });

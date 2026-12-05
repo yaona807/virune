@@ -204,18 +204,21 @@ async function collectAttempts(reader, run, workflowId, artifactIds) {
 
 // No promotion or ledger decision is returned. A caller must independently validate
 // archive bytes and inner observation JSON before treating an artifact as evidence.
-export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, token } = {}) {
+export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, token, completedPrefix = false } = {}) {
+	if (typeof completedPrefix !== 'boolean') reject('invalid-provider-data', 'Completed prefix mode must be boolean');
 	const reader = createReader(fetchImpl, token);
 	const { data: workflow } = await reader.read(actions + '/workflows/selfhost-promotion-observation.yml');
 	if (!positiveId(workflow?.id) || workflow.path !== observationWorkflow) {
 		reject('invalid-provider-data', 'Unexpected canonical observation workflow identity');
 	}
 	const runs = await listRuns(reader, workflow.id);
-	const pending = runs.find(run => run.status !== 'completed');
-	if (pending !== undefined) reject('incomplete-inventory', 'Formal run ' + pending.id + ' is not completed');
+	const pendingIndex = runs.findIndex(run => run.status !== 'completed');
+	const pending = pendingIndex < 0 ? null : runs[pendingIndex];
+	if (pending && !completedPrefix) reject('incomplete-inventory', 'Formal run ' + pending.id + ' is not completed');
+	const eligible = pending ? runs.slice(0, pendingIndex) : runs;
 	const seenArtifacts = new Set();
 	const collected = [];
-	for (const run of runs) {
+	for (const run of eligible) {
 		collected.push({
 			runId: String(run.id),
 			sequenceAt: run.sequenceAt,
@@ -227,7 +230,14 @@ export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, 
 	if (JSON.stringify(after) !== JSON.stringify(runs)) {
 		reject('incomplete-inventory', 'Formal workflow inventory changed during collection');
 	}
-	return { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected };
+	const result = { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected };
+	if (!completedPrefix) return result;
+	// The first pending run marks an inventory boundary only. Neither it nor
+	// any later run has been verified as report evidence.
+	const stoppedAt = pending ? {
+		runId: String(pending.id), sequenceAt: pending.sequenceAt, executionCommit: pending.executionCommit,
+	} : null;
+	return { ...result, stoppedAt };
 }
 
 function latestAtReportedPrecision(providerValue, canonical) {
