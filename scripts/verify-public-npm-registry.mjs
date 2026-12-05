@@ -266,6 +266,12 @@ export function validateReviewedPublicationManifest(manifest, plan) {
 	};
 }
 
+export class RegistryTarballNotFound extends Error {
+	constructor(registryName, version) {
+		super(`Public npm Registry tarball request failed for ${registryName}@${version}: HTTP 404`);
+	}
+}
+
 export async function verifyRegistryPackage(reviewed, version, distTag, { fetchImpl = fetch } = {}) {
 	const packageUrl = registryPackageUrl(reviewed.registryName);
 	const versionUrl = `${packageUrl}/${encodeURIComponent(version)}`;
@@ -290,6 +296,7 @@ export async function verifyRegistryPackage(reviewed, version, distTag, { fetchI
 	assert(/^[0-9a-f]{40}$/u.test(shasum), `$.registry.${reviewed.registryName}.dist.shasum`, 'expected lowercase SHA-1');
 
 	const response = await fetchImpl(tarballUrl, { cache: 'no-store' });
+	if (response?.status === 404) throw new RegistryTarballNotFound(reviewed.registryName, version);
 	if (!response?.ok) throw new Error(`Public npm Registry tarball request failed for ${reviewed.registryName}@${version}: HTTP ${response?.status ?? 'unknown'}`);
 	const bytes = Buffer.from(await response.arrayBuffer());
 	const actualIntegrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
