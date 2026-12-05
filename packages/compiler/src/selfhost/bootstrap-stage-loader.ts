@@ -5,9 +5,11 @@ import { pathToFileURL } from 'node:url';
 import { normalizeKernelPath, type KernelInputV1 } from './contract.js';
 import {
 	compileWithProjectCompilerBoundary,
+	createProjectFrontendSession,
 	hasSelfhostProjectCompilerExports,
 	readProjectCompilerCapability,
 	type ProjectCompilerCapabilityV1,
+	type ProjectCompilerResultV1,
 } from './project-compiler-adapter.js';
 import { createFrontendParseSession, type FrontendParseSession } from './frontend-parse-session.js';
 import type { SelfhostMvpModule, ViruneResultValue } from './mvp-adapter.js';
@@ -24,6 +26,7 @@ export interface MaterializedBootstrapStageCompiler {
 	readonly capability: ProjectCompilerCapabilityV1;
 	readonly compiler: BootstrapStageCompiler;
 	readonly openFrontendParseSession: () => FrontendParseSession;
+	readonly openProjectFrontendSession: () => { readonly compile: (input: unknown) => ProjectCompilerResultV1 };
 	readonly dispose: () => Promise<void>;
 }
 
@@ -102,11 +105,17 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		let disposed = false;
-		const { parseFrontendContract } = loaded as {
+		const { parseFrontendContract, compileProjectFrontendV1 } = loaded as {
 			readonly parseFrontendContract?: (source: string) => ViruneResultValue<string>;
+			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
 		};
 		const assertActive = () => {
 			if (disposed) throw new Error('Materialized Self-host compiler has been disposed');
+		};
+		const openFrontendParseSession = () => {
+			assertActive();
+			if (typeof parseFrontendContract !== 'function') throw new Error('Self-host artifact has no frontend parser export');
+			return createFrontendParseSession(artifactSha256, parseFrontendContract, assertActive);
 		};
 		return {
 			root,
@@ -115,10 +124,13 @@ export async function materializeBootstrapStageCompiler(
 			compiler: {
 				compile: input => compileWithProjectCompilerBoundary(candidate, input),
 			},
-			openFrontendParseSession: () => {
+			openFrontendParseSession,
+			openProjectFrontendSession: () => {
 				assertActive();
-				if (typeof parseFrontendContract !== 'function') throw new Error('Self-host artifact has no frontend parser export');
-				return createFrontendParseSession(artifactSha256, parseFrontendContract, assertActive);
+				if (typeof compileProjectFrontendV1 !== 'function') {
+					throw new Error('Self-host artifact has no prepared frontend build export');
+				}
+				return createProjectFrontendSession(openFrontendParseSession(), compileProjectFrontendV1);
 			},
 			dispose: async () => {
 				if (disposed) return;
