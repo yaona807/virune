@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { collectObservationAssemblyBounds, collectSelfhostPromotionObservations } from './collect-selfhost-promotion-observations.mjs';
 
@@ -332,4 +333,88 @@ test('prefix mode rejects changing or failed provider snapshots rather than emit
 			kind: scenario === 'transition' ? 'incomplete-inventory' : 'provider-unknown',
 		});
 	}
+});
+
+function retainedBinding({ executionCommit = headSha, validArtifact = false } = {}) {
+	const sha256 = value => createHash('sha256').update(value).digest('hex');
+	const observation = {
+		version: 2, runId: '201', stage: 'required-selfhost', executionCommit, promotionSubjectId: 'c'.repeat(64),
+		completedAt: '2026-12-05T18:49:00.000Z', outcome: 'product-failed', countsTowardPromotion: true,
+		unexplainedDifferentials: 0, evidence: [{ id: 'unit-tests', status: 'failed', sha256: 'd'.repeat(64) }],
+	};
+	const bytesSha256 = sha256(JSON.stringify({ schemaVersion: 1, claim: 'required-selfhost-promotion-observation',
+		productionEligible: false, observationSha256: sha256(JSON.stringify(observation)), observation }));
+	const ledger = {
+		version: 2, stage: 'required-selfhost', generation: 1, parentLedgerSha256: null,
+		migration: { sourceHistoryVersion: 1, strategy: 'fresh-v2-no-backfill', promotionCreditRuns: 0, promotionCreditDays: 0,
+			reason: 'v1-missing-promotion-subject-closure-and-current-required-evidence' },
+		runs: [{ runId: '201', sequenceAt: '2026-12-05T18:47:00.000Z', executionCommit, freezeBoundary: null,
+			promotionEffectiveAttemptCount: 1, attempts: [{ attempt: 1, startedAt: '2026-12-05T18:48:00.000Z',
+				completedAt: '2026-12-05T18:50:00.000Z', providerConclusion: 'failure',
+				artifactState: validArtifact ? 'valid' : 'missing',
+				artifact: validArtifact ? { archiveSha256: 'b'.repeat(64), bytesSha256, observation } : null,
+			}],
+		}],
+	};
+	const bytes = Buffer.from(JSON.stringify(ledger));
+	return { bytes, expectedSha256: sha256(bytes), expectedGeneration: 1 };
+}
+
+function retainedRerun(artifacts, { first = {}, override } = {}) {
+	return fixture({
+		runs: [run(201, { run_attempt: 2, run_started_at: '2026-12-05T19:48:00Z', updated_at: '2026-12-05T19:55:00Z' })],
+		attempts: { '201/1': run(201, { conclusion: 'failure', ...first }) },
+		artifacts: { 201: artifacts },
+		override,
+	});
+}
+
+test('only a matching retained attempt survives provider archive expiry or disappearance', async () => {
+	for (const earlier of [[], [artifact(201, 1, { expired: true })]]) {
+		const { collect } = retainedRerun([...earlier, artifact(201, 2)]);
+		await assert.rejects(collect(), { kind: 'attempt-gap' });
+		const retainedParent = retainedBinding({ validArtifact: true });
+		const result = await collect({ retainedParent });
+		assert.equal(result.retainedLedgerSha256, retainedParent.expectedSha256);
+		assert.deepEqual(result.runs[0].retainedAttemptNumbers, [1]);
+		assert.equal(result.runs[0].attempts[0].artifact.state, earlier.length ? 'expired' : 'missing');
+		assert.equal(result.runs[0].attempts[1].artifact.state, 'available');
+		assert.equal(Object.hasOwn(result, 'publish'), false);
+	}
+});
+
+test('retained history cannot replace different provider identity or changed bytes', async () => {
+	const retainedParent = retainedBinding({ validArtifact: true });
+	const rejected = [
+		fixture({ runs: [] }),
+		fixture({ runs: [run(201, { head_sha: 'f'.repeat(40) })] }),
+		retainedRerun([artifact(201, 2)], { first: { conclusion: 'cancelled' } }),
+		retainedRerun([artifact(201, 2)], { first: { run_started_at: '2026-12-05T18:48:01Z' } }),
+		retainedRerun([artifact(201, 1, { digest: 'sha256:' + 'f'.repeat(64) }), artifact(201, 2)]),
+	];
+	for (const { collect } of rejected) await assert.rejects(collect({ retainedParent }), { kind: 'attempt-gap' });
+});
+
+test('invalid parent binding fails before provider reads, and provider outage remains unknown with a valid parent', async () => {
+	const retainedParent = retainedBinding();
+	const { collect, calls } = fixture();
+	await assert.rejects(collect({ retainedParent: { ...retainedParent, expectedSha256: '0'.repeat(64) } }), /digest differs/u);
+	assert.deepEqual(calls, []);
+	const outage = retainedRerun([artifact(201, 2)], {
+		override: path => path.endsWith('/artifacts') ? new Response(null, { status: 503 }) : undefined,
+	});
+	await assert.rejects(outage.collect({ retainedParent }), { kind: 'provider-unknown' });
+});
+
+test('a retained parent cannot hide an unrecorded earlier attempt in a later rerun', async () => {
+	const retainedParent = retainedBinding();
+	const { collect } = fixture({
+		runs: [run(201, { run_attempt: 3, run_started_at: '2026-12-05T20:48:00Z', updated_at: '2026-12-05T20:55:00Z' })],
+		attempts: {
+			'201/1': run(201, { conclusion: 'failure' }),
+			'201/2': run(201, { run_attempt: 2, run_started_at: '2026-12-05T19:48:00Z', updated_at: '2026-12-05T19:55:00Z' }),
+		},
+		artifacts: { 201: [artifact(201, 3)] },
+	});
+	await assert.rejects(collect({ retainedParent }), /Earlier observation artifact is not retained: selfhost-promotion-observation-201-2/u);
 });

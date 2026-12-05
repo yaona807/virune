@@ -1,3 +1,5 @@
+import { validateRetainedSelfhostPromotionLedger } from './validate-retained-selfhost-promotion-ledger.mjs';
+
 // Read-only provider inventory. Artifact metadata is not validated observation evidence.
 const repository = 'yaona807/virune';
 const repositoryId = 1306100028;
@@ -162,7 +164,7 @@ async function listRuns(reader, workflowId) {
 	return runs.sort(compareRuns);
 }
 
-async function collectAttempts(reader, run, workflowId, artifactIds) {
+async function collectAttempts(reader, run, workflowId, artifactIds, retainedAttempts = []) {
 	const endpoint = actions + '/runs/' + run.id;
 	const attempts = [];
 	for (let attempt = 1; attempt <= run.attempt; attempt++) {
@@ -195,7 +197,16 @@ async function collectAttempts(reader, run, workflowId, artifactIds) {
 		const matches = records.filter(record => record.name === name);
 		if (matches.length > 1) reject('attempt-gap', 'Ambiguous observation artifact ' + name);
 		const artifact = matches.length === 0 ? { state: 'missing', name } : parseArtifact(matches[0], run, artifactIds);
-		if (row.attempt < run.attempt && artifact.state !== 'available') {
+		const retained = retainedAttempts[row.attempt - 1];
+		if (retained && (retained.attempt !== row.attempt || retained.startedAt !== row.startedAt
+			|| retained.providerConclusion !== row.providerConclusion)) {
+			reject('attempt-gap', 'Retained attempt differs from current provider identity: ' + name);
+		}
+		if (retained?.artifactState === 'valid' && artifact.providerDigest != null
+			&& artifact.providerDigest !== 'sha256:' + retained.artifact.archiveSha256) {
+			reject('attempt-gap', 'Retained attempt archive digest changed: ' + name);
+		}
+		if (row.attempt < run.attempt && artifact.state !== 'available' && !retained) {
 			reject('attempt-gap', 'Earlier observation artifact is not retained: ' + name);
 		}
 		return { ...row, artifact };
@@ -204,8 +215,11 @@ async function collectAttempts(reader, run, workflowId, artifactIds) {
 
 // No promotion or ledger decision is returned. A caller must independently validate
 // archive bytes and inner observation JSON before treating an artifact as evidence.
-export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, token, completedPrefix = false } = {}) {
+// Any retained-parent digest and generation must come from an independently
+// authenticated parent report. Such attempts keep the ledger's prior disposition.
+export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, token, completedPrefix = false, retainedParent } = {}) {
 	if (typeof completedPrefix !== 'boolean') reject('invalid-provider-data', 'Completed prefix mode must be boolean');
+	const parent = retainedParent === undefined ? null : await validateRetainedSelfhostPromotionLedger(retainedParent);
 	const reader = createReader(fetchImpl, token);
 	const { data: workflow } = await reader.read(actions + '/workflows/selfhost-promotion-observation.yml');
 	if (!positiveId(workflow?.id) || workflow.path !== observationWorkflow) {
@@ -216,21 +230,32 @@ export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, 
 	const pending = pendingIndex < 0 ? null : runs[pendingIndex];
 	if (pending && !completedPrefix) reject('incomplete-inventory', 'Formal run ' + pending.id + ' is not completed');
 	const eligible = pending ? runs.slice(0, pendingIndex) : runs;
+	const priorRuns = parent?.ledger.runs ?? [];
+	if (priorRuns.length > eligible.length) reject('attempt-gap', 'Completed inventory lacks the retained run prefix');
 	const seenArtifacts = new Set();
 	const collected = [];
-	for (const run of eligible) {
+	for (const [index, run] of eligible.entries()) {
+		const prior = priorRuns[index];
+		if (prior && (prior.runId !== String(run.id) || prior.sequenceAt !== run.sequenceAt
+			|| prior.executionCommit !== run.executionCommit || prior.attempts.length > run.attempt)) {
+			reject('attempt-gap', 'Retained run differs from the current inventory prefix');
+		}
+		const attempts = await collectAttempts(reader, run, workflow.id, seenArtifacts, prior?.attempts);
 		collected.push({
 			runId: String(run.id),
 			sequenceAt: run.sequenceAt,
 			executionCommit: run.executionCommit,
-			attempts: await collectAttempts(reader, run, workflow.id, seenArtifacts),
+			attempts,
+			...(parent === null ? {} : { retainedAttemptNumbers: prior?.attempts.map(attempt => attempt.attempt) ?? [] }),
 		});
 	}
 	const after = await listRuns(reader, workflow.id);
 	if (JSON.stringify(after) !== JSON.stringify(runs)) {
 		reject('incomplete-inventory', 'Formal workflow inventory changed during collection');
 	}
-	const result = { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected };
+	const result = { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected,
+		...(parent === null ? {} : { retainedLedgerSha256: parent.sha256 }),
+	};
 	if (!completedPrefix) return result;
 	// The first pending run marks an inventory boundary only. Neither it nor
 	// any later run has been verified as report evidence.
