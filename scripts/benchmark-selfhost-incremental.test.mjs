@@ -52,3 +52,16 @@ test('checked benchmark measures real checker reuse and stops reusing the change
 	assert.deepEqual(rows.map(row => row.accepted), [true, true, true, false, true]);
 	assert.ok(rows.every(row => row.stats.reusedEmittedModules === 0));
 });
+
+test('transitive chain rechecks consumers at each changed public boundary', async () => {
+	const report = await runIncrementalBenchmark({ samples: 1, workload: 'chain' });
+	const { legacy, selfhost } = report.records[0];
+	assert.equal(report.workloadVersion, 'transitive-module-edits-v1');
+	assert.deepEqual(selfhost.map(row => row.sourceSha256), legacy.map(row => row.sourceSha256));
+	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 3, 2, 1, 2, 1, 2]);
+	assert.deepEqual(selfhost.map(row => row.accepted), [true, true, true, false, true, false, true]);
+	for (const row of selfhost.filter(row => !row.accepted)) {
+		assert.ok(row.diagnosticCount > 0);
+	}
+	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
+});
