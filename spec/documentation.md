@@ -16,7 +16,7 @@ Virune distinguishes three line-comment forms:
 
 ## `[documentation.module]` Module documentation
 
-A consecutive group of `//!` lines documents the current source module. It must appear at the beginning of the file, before imports, attributes, declarations, or other comments. Leading whitespace and blank lines are allowed. A source module may have only one module-documentation group.
+A group of consecutive `//!` lines documents the current source module. The group must appear at the start of the file, before any import, attribute, declaration, or other comment. Leading whitespace and blank lines are allowed. A source module may have only one such group.
 
 ## `[documentation.declaration]` Declaration documentation
 
@@ -35,7 +35,7 @@ They cannot be attached to imports, tests, parameters, local variables, statemen
 
 ## `[documentation.normalization]` Text normalization
 
-For each line, the marker is removed and at most one immediately following ASCII space is removed. The remaining lines are joined with LF. Leading and trailing empty documentation lines are removed.
+Remove the marker from each line, then remove at most one ASCII space immediately after it. Join the remaining lines with LF and remove empty documentation lines from the beginning and end.
 
 ## `[documentation.markdown]` Markdown
 

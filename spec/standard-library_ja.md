@@ -3,7 +3,7 @@
 [英語版](standard-library.md)
 
 ## `[stdlib.bytes]` `Byte`とバイト列
-`Byte`は`0..255`の範囲を検査する`newtype`整数です。`Bytes`は不変のバイト列で、JavaScriptとの境界ではコピーした`Uint8Array`として表現します。`MutableBytes`は明示的に可変なバッファです。`Bytes`との相互変換ではストレージをコピーし、不変値がエイリアス経由で変更されることを防ぎます。
+`Byte`は`0..255`の範囲を検査する`newtype`整数です。`Bytes`は不変のバイト列で、JavaScriptとの境界ではコピーした`Uint8Array`として表現します。`MutableBytes`は明示的に可変なバッファです。`Bytes`と`MutableBytes`を相互に変換するときは、別の参照を通じて不変値が変更されないよう、ストレージをコピーします。
 
 JSONでは`Bytes`をbase64文字列としてエンコードします。ファイルAPIとHTTP APIでは、`Bytes`と`HttpBody.Bytes`を使ってバイナリボディを受け渡します。
 

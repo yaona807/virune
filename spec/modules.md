@@ -3,7 +3,7 @@
 [日本語版](modules_ja.md)
 
 ## `[module.file]` File modules
-Each `.virune` file is one module. Relative imports include the `.virune` extension and are resolved exactly; directory indexes and extension inference are not performed.
+Each `.virune` file is one module. A relative import includes the `.virune` extension and resolves by exact match. Resolution does not look for a directory index or infer an extension.
 
 ## `[module.visibility]` Visibility
 Declarations are private by default. `internal` exposes a declaration to other modules in the same package or application scope. `pub` exposes a declaration as published public API.

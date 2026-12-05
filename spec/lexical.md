@@ -9,7 +9,7 @@ Virune source files are UTF-8. Identifiers use ASCII letters, digits, and unders
 `//` starts an ordinary line comment. `///` documents the following declaration, while `//!` documents the current source module. `////` remains an ordinary line comment. See [Documentation comments](documentation.md).
 
 ## `[lexical.statement-end]` Statement termination
-Semicolons are not tokens. A hard line break terminates a statement. Line breaks inside parentheses or brackets, after commas, and adjacent to continuation operators are soft.
+Semicolons are not tokens. Hard line breaks end statements. Line breaks inside parentheses or brackets, after commas, or next to continuation operators are soft and do not end a statement.
 
 ## `[lexical.string]` Strings
 Strings use double quotes. Interpolation uses `{expression}`. `{{` and `}}` represent literal braces. String operations are defined over Unicode code points unless an API explicitly says otherwise.

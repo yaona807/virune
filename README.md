@@ -25,13 +25,11 @@
 
 ## Why Virune exists
 
-One of the biggest strengths of JavaScript and TypeScript is the ecosystem that has grown around them. Virune is not trying to discard that ecosystem and build a separate world.
+JavaScript and TypeScript let you build on a large ecosystem of existing libraries and tools. Virune is designed to keep those libraries and tools available.
 
-At the same time, JavaScript brings concepts such as `null` and `undefined`, dynamic external values, exceptions, and Promises that applications need to account for. TypeScript lets developers work with many JavaScript values and APIs through static types while preserving compatibility, but it does not replace JavaScript's runtime model.
+JavaScript code still has to account for `null` and `undefined`, dynamic external values, exceptions, and Promises. TypeScript gives many JavaScript values and APIs static types while preserving compatibility, but it does not replace JavaScript's runtime model.
 
-Virune therefore focuses on **handling the complexity required at JavaScript boundaries without spreading more of it than necessary into ordinary code**. It also tries to make recoverable failure, effects, and concurrency behavior visible from code wherever practical.
-
-Keep the JavaScript ecosystem. Keep everyday code as simple as possible. That is the basic idea behind Virune.
+Virune handles the complexity of exchanging values with JavaScript at the boundary so that everyday code can stay simpler. Where practical, the code shows how it handles recoverable failures, effects, and concurrency.
 
 ## Consider the same problem in TypeScript
 
@@ -111,11 +109,11 @@ async fn showDashboard(
 }
 ```
 
-In the code above, absence is represented with `Option`, recoverable failure with `Result`, and effects with `uses`.
+This example uses `Option` for a missing value and `Result` for a recoverable failure. It declares effects with `uses`.
 
 Work started by `parallel try` belongs to its parent scope. If one operation returns `Err`, cancellation is signaled to its sibling and the parent waits for all child tasks to settle before continuing.
 
-This is not a claim that TypeScript cannot implement these patterns. Some concerns that TypeScript leaves to libraries or project-level design are common language rules in Virune.
+You can use these patterns in TypeScript, too. The difference is that Virune makes some of them language rules instead of leaving them to individual libraries or projects.
 
 ## The JavaScript boundary
 
@@ -131,8 +129,6 @@ For ordinary `import js`, TypeScript `any` is not accepted as a safe type, and `
 
 More complex TypeScript APIs can be isolated behind a TypeScript-side Adapter. Virune also cannot guarantee that an external library's implementation actually follows its type declarations.
 
-**The goal is not to pretend JavaScript's complexity does not exist. It is to make clear where that complexity is handled.**
-
 ## Keep the language as simple as practical
 
 Virune does not assume that more language features always produce a better language.
@@ -141,11 +137,11 @@ When existing small features can be combined to express the same idea clearly, V
 
 For example, Virune 1.0 has no classes or inheritance. Data is expressed with `record` and `enum`, distinct value identities can use `newtype`, and reusable behavior can be composed from functions and records that contain functions.
 
-The goal is not to make advanced programs impossible. **Even when advanced behavior is needed, the language itself should remain as simple as practical.** If existing pieces are enough, Virune avoids adding a new concept just to provide another way to express the same thing.
+Virune aims to keep the language simple, not to limit what programs can do. If existing features can express an advanced pattern clearly, Virune avoids adding a second way to express it.
 
 ## Quick start
 
-Virune 1.0.0 requires Node.js 24 or later and is the current stable release. Install its CLI from GitHub Releases:
+Virune 1.0.0 requires Node.js 24 or later. The current stable CLI can be installed from the published package on GitHub Releases.
 
 ```bash
 npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0/virune-1.0.0.tgz
