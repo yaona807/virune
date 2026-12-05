@@ -142,9 +142,9 @@ export function snapshotDemoSource(source, identity) {
 	});
 }
 
-export function runDemo() {
+export function buildDemoIdentity() {
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
-	const identity = {
+	return {
 		languageVersion: JSON.parse(lockfile).version,
 		analyzerSha256: sha256(JSON.stringify([compiledIdentity('packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
 		projectManifestSha256: sha256(JSON.stringify({ profile, sourcePath })),
@@ -154,6 +154,10 @@ export function runDemo() {
 		interopManifestSha256: null,
 		configurationSha256: sha256(JSON.stringify({ emit: false, platform: 'neutral' })),
 	};
+}
+
+export function runDemo() {
+	const identity = buildDemoIdentity();
 	const before = snapshotDemoSource(base, identity);
 	return {
 		experimental: true,
