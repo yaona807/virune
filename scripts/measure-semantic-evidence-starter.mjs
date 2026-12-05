@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
 
+const deltaExpectationsUrl = new URL('./fixtures/semantic-evidence/starter-deltas-v1.json', import.meta.url);
 const corpusUrl = new URL('./fixtures/semantic-evidence/starter-v1.json', import.meta.url);
 const facts = ['publicSignatureChanged', 'networkAdded', 'networkRemoved'];
 const outcomes = new Set(['yes', 'no', 'unknown']);
@@ -46,16 +47,6 @@ function effectDelta(baseHas, headHas, baseCoverage, headCoverage) {
 	return 'unknown';
 }
 
-// Ground truth is authored in the fixture, not copied from analyzer output.
-function expectedDelta(entry, base, head) {
-	assert.equal(typeof entry.expected.checkedSignatureChanged, 'boolean');
-	return {
-		publicSignatureChanged: answer(entry.expected.checkedSignatureChanged),
-		networkAdded: effectDelta(base.callRequirements.includes('Network'), head.callRequirements.includes('Network'), base.directCoverage, head.directCoverage),
-		networkRemoved: effectDelta(head.callRequirements.includes('Network'), base.callRequirements.includes('Network'), head.directCoverage, base.directCoverage),
-	};
-}
-
 export function scoreObservation(expected, observed) {
 	assert(outcomes.has(expected) && outcomes.has(observed), 'unknown observation label');
 	if (expected === 'unknown') return observed === 'unknown' ? 'expectedUnknown' : 'overclaim';
@@ -76,6 +67,8 @@ function countsFor(rows, fact) {
 export function measureSemanticStarterCorpus() {
 	const bytes = readFileSync(corpusUrl);
 	const corpus = JSON.parse(bytes.toString('utf8'));
+	const expectedBytes = readFileSync(deltaExpectationsUrl);
+	const expectations = JSON.parse(expectedBytes.toString('utf8'));
 	const identity = runDemo().before.closure;
 	assert.equal(corpus.schemaVersion, 1);
 	assert.equal(corpus.profile, identity.profile);
@@ -86,18 +79,22 @@ export function measureSemanticStarterCorpus() {
 		if (!snapshots.has(name)) snapshots.set(name, snapshotDemoSource(corpus.sources[name], identity).roots[0]);
 		return snapshots.get(name);
 	};
-	const cases = corpus.pairs.map(entry => {
+	assert.equal(expectations.schemaVersion, 1);
+	const pairs = [...corpus.pairs, ...expectations.extraPairs];
+	assert.equal(new Set(pairs.map(entry => entry.id)).size, pairs.length, 'duplicate corpus pair ID');
+	assert.deepEqual(Object.keys(expectations.byCase).sort(), pairs.map(entry => entry.id).sort(), 'pinned delta cases must match corpus pairs');
+	const cases = pairs.map(entry => {
 		const base = read(entry.base);
 		const head = read(entry.head);
 		const before = coverageOf(base);
 		const after = coverageOf(head);
 		return {
 			id: entry.id,
-			expected: expectedDelta(entry, corpus.expectedStates[entry.base], corpus.expectedStates[entry.head]),
+			expected: expectations.byCase[entry.id],
 			observed: observedDelta(base, head),
 			sourceChanged: base.implementationSha256 !== head.implementationSha256,
 			sourceChangeMatches: (base.implementationSha256 !== head.implementationSha256) === entry.expected.sourceChanged,
-			coverageNarrowed: Object.keys(before).filter(key => before[key] === 'modeled' && after[key] !== 'modeled'),
+			lostModeledCoverage: Object.keys(before).filter(key => before[key] === 'modeled' && after[key] !== 'modeled'),
 		};
 	});
 	const rejected = corpus.rejections.map(entry => {
@@ -117,6 +114,7 @@ export function measureSemanticStarterCorpus() {
 		claim: 'experimental-semantic-evidence-starter-metrics',
 		scope: 'Synthetic fixtures only. Unknown is not a true negative, and matching observed facts is not program equivalence.',
 		corpusSha256: sha256(bytes),
+		expectationsSha256: sha256(expectedBytes),
 		analyzerSha256: identity.analyzerSha256,
 		cases,
 		rejected,
