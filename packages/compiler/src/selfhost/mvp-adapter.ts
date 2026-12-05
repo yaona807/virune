@@ -11,7 +11,6 @@ import {
 } from './contract.js';
 import type { DifferentialKernelV1 } from './differential-harness.js';
 import { compileWithLegacyKernel } from './legacy-adapter.js';
-import { normalizeLegacyDiagnosticSpan } from './legacy-diagnostic-span.js';
 
 export interface ViruneResultValue<T, E = unknown> {
 	readonly $tag: 'Ok' | 'Err';
@@ -111,6 +110,22 @@ export async function compileWithSelfhostMvp(module: SelfhostMvpModule, value: u
 		},
 	};
 	return validateKernelOutput(output);
+}
+
+/**
+ * The production parser preserves Chevrotain's inclusive endOffset while its
+ * line and column values denote the exclusive cursor position. The Virune MVP
+ * uses exclusive offsets internally, so the Host adapts only this historical
+ * contract quirk before differential comparison.
+ */
+function normalizeLegacyDiagnosticSpan(span: KernelSpanV1): KernelSpanV1 {
+	return {
+		start: span.start,
+		end: {
+			...span.end,
+			offset: span.end.offset > span.start.offset ? span.end.offset - 1 : span.end.offset,
+		},
+	};
 }
 
 function validateMvpInput(value: unknown): KernelInputV1 {

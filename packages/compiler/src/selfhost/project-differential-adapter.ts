@@ -8,7 +8,6 @@ import {
 	type KernelOutputV1,
 } from './contract.js';
 import type { DifferentialKernelV1 } from './differential-harness.js';
-import { normalizeLegacyDiagnosticSpan } from './legacy-diagnostic-span.js';
 import type { SelfhostMvpModule } from './mvp-adapter.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -77,14 +76,17 @@ function validateProjectDifferentialInput(value: unknown): KernelInputV1 {
 function toKernelDiagnostic(
 	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
 ): KernelDiagnosticV1 {
+	const { span } = diagnostic;
+	// Project uses an exclusive end offset; Legacy uses an inclusive offset
+	// for token-derived unknown identifiers, but an exclusive column.
+	const endOffset = diagnostic.sourcePath !== null && diagnostic.code === 'L1010'
+		&& diagnostic.message.startsWith('Unknown name ') && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
 	return {
 		code: diagnostic.code,
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		// Unknown identifiers are token-derived. Do not guess the offset
-		// convention of synthesized or as-yet unverified diagnostics.
-		span: diagnostic.sourcePath !== null && diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name ')
-			? normalizeLegacyDiagnosticSpan(diagnostic.span) : diagnostic.span,
+		span: { start: span.start, end: { ...span.end, offset: endOffset } },
 	};
 }
