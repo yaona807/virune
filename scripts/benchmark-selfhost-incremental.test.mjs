@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { benchmarkRevisions, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
+
+const counts = {
+	parsedModules: 2, reusedParsedModules: 0, checkedModules: 2, reusedCheckedModules: 0,
+	emittedModules: 2, reusedEmittedModules: 0, invalidatedModules: 0,
+};
+const base = benchmarkRevisions()[0];
+
+test('rejects a measured product that differs from its independent fresh build', async () => {
+	await assert.rejects(measureRevisions({
+		mode: 'legacy', revisions: [base],
+		incremental: async () => ({ product: { accepted: true, outputs: ['stale'] }, stats: counts }),
+		fresh: async () => ({ product: { accepted: true, outputs: ['fresh'] } }),
+	}), /incremental product differs from fresh/u);
+});
+
+test('a parse-only run cannot report checker reuse', async () => {
+	const product = { accepted: true };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-parse-only', revisions: [benchmarkRevisions()[1]],
+		incremental: async () => ({
+			product,
+			stats: { ...counts, parsedModules: 0, reusedParsedModules: 2, reusedCheckedModules: 1 },
+		}),
+		fresh: async () => ({ product }),
+	}), /parse-only mode reported checker reuse/u);
+});
+
+test('real Legacy and Self-host builds use the same five revisions and verify fresh parity', async () => {
+	const result = await runIncrementalBenchmark({ samples: 2, parseOnly: true });
+	assert.equal(result.productionEligible, false);
+	assert.equal(result.mode, 'selfhost-parse-only');
+	assert.match(result.artifactSha256, /^[0-9a-f]{64}$/u);
+	assert.match(result.stableEvidenceSha256, /^[0-9a-f]{64}$/u);
+	assert.deepEqual(result.summary.map(row => row.revision), benchmarkRevisions().map(row => row.name));
+	for (const record of result.records) {
+		assert.deepEqual(record.legacy.map(row => row.sourceSha256), record.selfhost.map(row => row.sourceSha256));
+		const edited = record.selfhost.find(row => row.revision === 'implementation-edit');
+		assert.equal(edited.stats.reusedParsedModules, 1);
+		assert.equal(edited.stats.reusedCheckedModules, 0);
+	}
+});
+
+test('checked benchmark measures real checker reuse and stops reusing the changed interface', async () => {
+	const result = await runIncrementalBenchmark({ samples: 1 });
+	assert.equal(result.mode, 'selfhost-checked');
+	assert.equal(result.productionEligible, false);
+	const rows = result.records[0].selfhost;
+	assert.deepEqual(rows.map(row => row.stats.reusedCheckedModules), [0, 2, 1, 0, 1]);
+	assert.deepEqual(rows.map(row => row.accepted), [true, true, true, false, true]);
+	assert.ok(rows.every(row => row.stats.reusedEmittedModules === 0));
+});
