@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "byCase": {
+    "added-external-call": { "publicSignatureChanged": "no", "networkAdded": "yes", "networkRemoved": "no" },
+    "local-rename-noise-control": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
+    "changed-public-return-type": { "publicSignatureChanged": "yes", "networkAdded": "no", "networkRemoved": "no" },
+    "literal-change-outside-tracked-facts": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
+    "unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
+    "known-effect-and-unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
+    "identical-source": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
+    "removed-external-call": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "yes" }
+  },
+  "extraPairs": [
+    { "id": "removed-external-call", "base": "external-call", "head": "local", "expected": { "sourceChanged": true } }
+  ]
+}
