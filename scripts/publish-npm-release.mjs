@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnNpmSync } from './npm-cli.mjs';
 import { readRegularReleaseAsset, verifyNpmPublicationIdentity } from './verify-npm-publication-identity.mjs';
-import { verifyRegistryPackage } from './verify-public-npm-registry.mjs';
+import { RegistryTarballNotFound, verifyRegistryPackage } from './verify-public-npm-registry.mjs';
 
 const PUBLIC_REGISTRY = 'https://registry.npmjs.org/';
 const EXPECTED_REPOSITORY = 'yaona807/virune';
@@ -154,16 +154,26 @@ export async function executePublication(identity, candidates, { observe, verify
 }
 
 async function observeAcceptedCandidate(candidate, observe, sleep, initialState) {
-	let state = initialState ?? await observe(candidate);
+	let state = initialState ?? await observeAcceptedCandidateOnce(candidate, observe);
 	for (
 		let observation = 1;
 		observation < POST_PUBLISH_CONVERGENCE_OBSERVATIONS && (state.state === 'missing' || state.state === 'pending');
 		observation += 1
 	) {
 		await sleep(POST_PUBLISH_CONVERGENCE_DELAY_MS);
-		state = await observe(candidate);
+		state = await observeAcceptedCandidateOnce(candidate, observe);
 	}
 	return state;
+}
+
+async function observeAcceptedCandidateOnce(candidate, observe) {
+	try {
+		return await observe(candidate);
+	} catch (error) {
+		// npm can expose exact metadata before its tarball is available.
+		if (error instanceof RegistryTarballNotFound) return { state: 'pending' };
+		throw error;
+	}
 }
 
 function assertAcceptedCandidateIsExact(candidate, state) {
