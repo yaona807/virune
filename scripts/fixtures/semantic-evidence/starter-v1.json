@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "profile": "single-file-public-function-demo",
+  "target": "neutral",
+  "sources": {
+    "local": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\npub fn read() -> String uses Network {\n    let item = \"local\"\n    return item\n}\n",
+    "external-call": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\npub fn read() -> String uses Network {\n    discard request()\n    let item = \"local\"\n    return item\n}\n",
+    "local-rename": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\npub fn read() -> String uses Network {\n    let value = \"local\"\n    return value\n}\n",
+    "return-type": "pub fn read() -> Int uses Network => 42\n",
+    "changed-literal": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\npub fn read() -> String uses Network {\n    let item = \"updated\"\n    return item\n}\n",
+    "unknown-callee": "fn helper() -> String => \"local\"\npub fn read() -> String uses Network => helper()\n",
+    "mixed-boundaries": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\nfn helper() -> String => \"local\"\npub fn read() -> String uses Network {\n    discard request()\n    return helper()\n}\n",
+    "missing-permission": "extern js \"./client.js\" {\n    fn request() -> Result<String, JsError> uses Network = \"request\"\n}\npub fn read() -> String {\n    discard request()\n    return \"local\"\n}\n"
+  },
+  "expectedStates": {
+    "local": { "checkedSignature": "fn() -> String uses Network", "callRequirements": [], "directCoverage": "modeled", "transitiveCoverage": "modeled", "interopCoverage": "modeled", "externalModules": [], "discard": "no" },
+    "external-call": { "checkedSignature": "fn() -> String uses Network", "callRequirements": ["Network"], "directCoverage": "modeled", "transitiveCoverage": "partial", "interopCoverage": "opaque", "externalModules": ["./client.js"], "discard": "yes" },
+    "local-rename": { "checkedSignature": "fn() -> String uses Network", "callRequirements": [], "directCoverage": "modeled", "transitiveCoverage": "modeled", "interopCoverage": "modeled", "externalModules": [], "discard": "no" },
+    "return-type": { "checkedSignature": "fn() -> Int uses Network", "callRequirements": [], "directCoverage": "modeled", "transitiveCoverage": "modeled", "interopCoverage": "modeled", "externalModules": [], "discard": "no" },
+    "changed-literal": { "checkedSignature": "fn() -> String uses Network", "callRequirements": [], "directCoverage": "modeled", "transitiveCoverage": "modeled", "interopCoverage": "modeled", "externalModules": [], "discard": "no" },
+    "unknown-callee": { "checkedSignature": "fn() -> String uses Network", "callRequirements": [], "directCoverage": "partial", "transitiveCoverage": "unknown", "interopCoverage": "unknown", "externalModules": [], "discard": "unknown" },
+    "mixed-boundaries": { "checkedSignature": "fn() -> String uses Network", "callRequirements": ["Network"], "directCoverage": "partial", "transitiveCoverage": "partial", "interopCoverage": "opaque", "externalModules": ["./client.js"], "discard": "unknown" }
+  },
+  "pairs": [
+    { "id": "added-external-call", "base": "local", "head": "external-call", "expected": { "sourceChanged": true, "checkedSignatureChanged": false } },
+    { "id": "local-rename-noise-control", "base": "local", "head": "local-rename", "expected": { "sourceChanged": true, "checkedSignatureChanged": false } },
+    { "id": "changed-public-return-type", "base": "local", "head": "return-type", "expected": { "sourceChanged": true, "checkedSignatureChanged": true } },
+    { "id": "literal-change-outside-tracked-facts", "base": "local", "head": "changed-literal", "expected": { "sourceChanged": true, "checkedSignatureChanged": false } },
+    { "id": "unmodeled-callee", "base": "local", "head": "unknown-callee", "expected": { "sourceChanged": true, "checkedSignatureChanged": false } },
+    { "id": "known-effect-and-unmodeled-callee", "base": "unknown-callee", "head": "mixed-boundaries", "expected": { "sourceChanged": true, "checkedSignatureChanged": false } },
+    { "id": "identical-source", "base": "local", "head": "local", "expected": { "sourceChanged": false, "checkedSignatureChanged": false } }
+  ],
+  "rejections": [
+    { "id": "compiler-rejects-undeclared-network", "source": "missing-permission", "diagnostic": "L2076" }
+  ]
+}
