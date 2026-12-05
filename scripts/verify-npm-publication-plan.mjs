@@ -25,7 +25,7 @@ const REQUIRED_POSTPUBLICATION_BLOCKERS = [
 	'generated-project-registry-smoke',
 	'public-registry-verification',
 ];
-const PUBLICATION_STAGES = ['prepublication-audit', 'bootstrap-candidate', 'publication-candidate'];
+const PUBLICATION_STAGES = ['prepublication-audit', 'bootstrap-candidate', 'publication-candidate', 'stable-candidate'];
 const DEPENDENCY_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const RUNTIME_DEPENDENCY_SECTIONS = new Set(['dependencies', 'peerDependencies', 'optionalDependencies']);
 
@@ -205,6 +205,12 @@ function validatePublicationStage({ stage, publicationReady, unresolvedRequireme
 		assert(publicationReady === false, '$.publicationReady', 'bootstrap candidate must not enable normal npm publication');
 		assert(isV110RcVersion(rootVersionText), '$root.version', `bootstrap candidate must use a ${FIRST_STABLE_REGISTRY_RELEASE}-rc.N version`);
 		assertRequirements(unresolvedRequirements, REQUIRED_PREPUBLICATION_BLOCKERS, 'bootstrap-candidate');
+		return;
+	}
+	if (stage === 'stable-candidate') {
+		assert(publicationReady === true, '$.publicationReady', 'stable candidate must explicitly enable normal npm publication');
+		assert(rootVersionText === FIRST_STABLE_REGISTRY_RELEASE, '$root.version', `stable candidate must use exactly ${FIRST_STABLE_REGISTRY_RELEASE}`);
+		assertRequirements(unresolvedRequirements, REQUIRED_POSTPUBLICATION_BLOCKERS, 'stable-candidate');
 		return;
 	}
 	assert(stage === 'publication-candidate', '$.stage', 'unexpected publication stage');
