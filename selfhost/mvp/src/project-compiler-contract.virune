@@ -82,6 +82,24 @@ record ProjectCompilerRequestV1 derives Eq, Debug, Json {
 	emit: ProjectCompilerEmitV1
 }
 
+record ProjectFrontendPacketV1 derives Json {
+	path: String
+	text: String
+	parseJson: String
+}
+
+record ProjectFrontendBuildV1 derives Json {
+	schema: String
+	request: ProjectCompilerRequestV1
+	packets: List<ProjectFrontendPacketV1>
+	parsedModules: Int
+}
+
+record ProjectParseCounts {
+	parsed: Int
+	reused: Int
+}
+
 record ProjectCompilerDiagnosticV1 derives Eq, Debug, Json {
 	code: String
 	severity: String
@@ -150,7 +168,7 @@ record ProjectLinkRequestPayload derives Json {
 record ProjectParseSummary {
 	diagnostics: List<ProjectCompilerDiagnosticV1>
 	modules: List<ProjectLinkModulePayload>
-	parsedModules: Int
+	counts: ProjectParseCounts
 }
 
 record ProjectLoweringSummary {
@@ -293,10 +311,10 @@ fn semanticDiagnostic(value: ProjectSemanticDiagnostic) -> ProjectCompilerDiagno
 	}
 }
 
-fn stats(parsedModules: Int, checkedModules: Int, emittedModules: Int) -> ProjectCompilerStatsV1 {
+fn stats(counts: ProjectParseCounts, checkedModules: Int, emittedModules: Int) -> ProjectCompilerStatsV1 {
 	return ProjectCompilerStatsV1 {
-		parsedModules: parsedModules,
-		reusedParsedModules: 0,
+		parsedModules: counts.parsed,
+		reusedParsedModules: counts.reused,
 		checkedModules: checkedModules,
 		reusedCheckedModules: 0,
 		emittedModules: emittedModules,
@@ -391,7 +409,7 @@ fn parseProjectSources(sources: List<ProjectCompilerSourceV1>) -> Result<Project
 	return Ok(ProjectParseSummary {
 		diagnostics: diagnostics,
 		modules: modules,
-		parsedModules: parsedModules,
+		counts: ProjectParseCounts { parsed: parsedModules, reused: 0 },
 	})
 }
 
@@ -823,7 +841,7 @@ fn encodeResult(
 	emittedModules: List<ProjectCompilerEmittedModuleV1>,
 	dependencies: List<ProjectCompilerDependencyV1>,
 	exportedSymbols: List<ProjectCompilerExportedSymbolV1>,
-	parsedModules: Int,
+	counts: ProjectParseCounts,
 	checkedModules: Int,
 ) -> Result<String, List<JsonError>> {
 	return Json.encode<ProjectCompilerResultV1>(ProjectCompilerResultV1 {
@@ -836,7 +854,7 @@ fn encodeResult(
 		emittedModules: emittedModules,
 		dependencies: dependencies,
 		exportedSymbols: exportedSymbols,
-		stats: stats(parsedModules, checkedModules, List.length(emittedModules)),
+		stats: stats(counts, checkedModules, List.length(emittedModules)),
 	})
 }
 
@@ -845,7 +863,7 @@ fn rejectedResult(
 	diagnostics: List<ProjectCompilerDiagnosticV1>,
 	dependencies: List<ProjectCompilerDependencyV1>,
 	exportedSymbols: List<ProjectCompilerExportedSymbolV1>,
-	parsedModules: Int,
+	counts: ProjectParseCounts,
 	checkedModules: Int,
 ) -> Result<String, List<JsonError>> {
 	return encodeResult(
@@ -855,7 +873,7 @@ fn rejectedResult(
 		emptyCompilerModules(),
 		dependencies,
 		exportedSymbols,
-		parsedModules,
+		counts,
 		checkedModules,
 	)
 }
@@ -875,12 +893,73 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 	let request = Json.decode<ProjectCompilerRequestV1>(raw)?
 	let requestDiagnostics = validateRequest(request)
 	if !List.isEmpty(requestDiagnostics) {
-		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), 0, 0)
+		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
 	}
 
 	let parsed = parseProjectSources(request.sources)?
+	return compileProjectWithFrontend(request, parsed)
+}
+
+// Internal data-only continuation. Only the Host's artifact-bound parser session
+// builds these packets; no public project/compiler request accepts them.
+pub fn compileProjectFrontendJson(encoded: String) -> Result<String, List<JsonError>> {
+	let raw = Json.parse(encoded)?
+	let build = Json.decode<ProjectFrontendBuildV1>(raw)?
+	let request = build.request
+	let requestDiagnostics = validateRequest(request)
+	let sourceCount = List.length(request.sources)
+	if !List.isEmpty(requestDiagnostics) {
+		return rejectedResult(request, requestDiagnostics, emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
+	}
+	if build.schema != "virune.selfhost.project-frontend.v1" || List.length(build.packets) != sourceCount
+		|| build.parsedModules < 0 || build.parsedModules > sourceCount {
+		return rejectedFrontendBuild(request)
+	}
+
+	let mut modules: List<ProjectLinkModulePayload> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut index = 0
+	for source in request.sources {
+		let packet = match List.get(build.packets, index) {
+			Some(value) => value
+			None => ProjectFrontendPacketV1 { path: "", text: "", parseJson: "" }
+		}
+		if packet.path != source.path || packet.text != source.text {
+			return rejectedFrontendBuild(request)
+		}
+		let parseRaw = Json.parse(packet.parseJson)?
+		let parsed = Json.decode<FrontendParseResult>(parseRaw)?
+		if parsed.accepted != List.isEmpty(parsed.diagnostics) {
+			return rejectedFrontendBuild(request)
+		}
+		for value in parsed.diagnostics {
+			diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, value))
+		}
+		modules = List.append(modules, ProjectLinkModulePayload {
+			path: source.path,
+			source: source.text,
+			parse: parsed,
+		})
+		index = index + 1
+	}
+	return compileProjectWithFrontend(request, ProjectParseSummary {
+		diagnostics: diagnostics,
+		modules: modules,
+		counts: ProjectParseCounts { parsed: build.parsedModules, reused: sourceCount - build.parsedModules },
+	})
+}
+
+fn rejectedFrontendBuild(request: ProjectCompilerRequestV1) -> Result<String, List<JsonError>> {
+	return rejectedResult(request, [diagnostic("SHP1013", "Invalid prepared frontend packet set")],
+		emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0)
+}
+
+fn compileProjectWithFrontend(
+	request: ProjectCompilerRequestV1,
+	parsed: ProjectParseSummary,
+) -> Result<String, List<JsonError>> {
 	if !List.isEmpty(parsed.diagnostics) {
-		return rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.parsedModules, 0)
+		return rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0)
 	}
 
 	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
@@ -898,7 +977,7 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 			appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics),
 			dependencies,
 			exportedSymbols,
-			parsed.parsedModules,
+			parsed.counts,
 			0,
 		)
 	}
@@ -910,7 +989,7 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 			appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics),
 			dependencies,
 			exportedSymbols,
-			parsed.parsedModules,
+			parsed.counts,
 			semantics.checkedModules,
 		)
 	}
@@ -922,7 +1001,7 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 			lowered.diagnostics,
 			dependencies,
 			exportedSymbols,
-			parsed.parsedModules,
+			parsed.counts,
 			lowered.checkedModules,
 		)
 	}
@@ -939,7 +1018,7 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 			[diagnostic("SHP4000", "Deterministic project emission rejected the normalized module set")],
 			dependencies,
 			exportedSymbols,
-			parsed.parsedModules,
+			parsed.counts,
 			lowered.checkedModules,
 		)
 	}
@@ -951,7 +1030,7 @@ pub fn compileProjectMvpJson(encoded: String) -> Result<String, List<JsonError>>
 		compilerModules(emitted.emittedModules),
 		dependencies,
 		exportedSymbols,
-		parsed.parsedModules,
+		parsed.counts,
 		lowered.checkedModules,
 	)
 }

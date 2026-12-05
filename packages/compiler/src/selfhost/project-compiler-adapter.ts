@@ -4,6 +4,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
+import type { FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -123,17 +124,53 @@ export function compileWithProjectCompilerBoundary(
 	}
 	const input = validateProjectCompilerInput(value);
 	const encoded = unwrapResult(
-		module.compileProjectMvp(JSON.stringify({
-			contractVersion: input.contractVersion,
-			languageVersion: input.languageVersion,
-			platform: input.platform,
-			entryPath: input.entryPath,
-			sources: input.sources.map(source => ({ path: source.path, text: source.text })),
-			emit: input.emit,
-		})),
+		module.compileProjectMvp(JSON.stringify(projectCompilerRequest(input))),
 		'Virune project compiler request failed',
 	);
 	return validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+}
+
+function projectCompilerRequest(input: KernelInputV1) {
+	return {
+		contractVersion: input.contractVersion,
+		languageVersion: input.languageVersion,
+		platform: input.platform,
+		entryPath: input.entryPath,
+		sources: input.sources.map(source => ({ path: source.path, text: source.text })),
+		emit: input.emit,
+	};
+}
+
+export function createProjectFrontendSession(
+	parseSession: FrontendParseSession,
+	compilePrepared: (request: string) => ViruneResultValue<string>,
+) {
+	return {
+		compile(value: unknown): ProjectCompilerResultV1 {
+			const input = validateProjectCompilerInput(value);
+			const revision = parseSession.parseRevision(input);
+			const request = projectCompilerRequest(input);
+			const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
+			const packets = request.sources.map(source => {
+				const parseJson = packetsByPath.get(source.path);
+				if (parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
+				return { ...source, parseJson };
+			});
+			const encoded = unwrapResult(compilePrepared(JSON.stringify({
+				schema: 'virune.selfhost.project-frontend.v1',
+				request,
+				packets,
+				parsedModules: revision.parsedModules,
+			})), 'Virune prepared frontend build failed');
+			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+			if (result.stats.parsedModules !== revision.parsedModules
+				|| result.stats.reusedParsedModules !== revision.reusedParsedModules
+				|| result.stats.reusedCheckedModules !== 0 || result.stats.reusedEmittedModules !== 0) {
+				throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
+			}
+			return result;
+		},
+	};
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {
