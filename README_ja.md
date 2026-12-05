@@ -148,7 +148,7 @@ npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0
 virune --version
 ```
 
-Virune 1.1.0-rc.4（プレリリース版）は、npmからインストールできます。
+プレリリース版のVirune 1.1.0-rc.4はnpmでインストールできます。
 
 ```bash
 npm install --global @virune/cli@1.1.0-rc.4
@@ -185,9 +185,11 @@ Viruneは現在、[`@yaona807`](https://github.com/yaona807)がメンテナン�
 
 ## リリース
 
-安定版、プレリリース版、Nightly版の成果物は、[GitHub Releases](https://github.com/yaona807/virune/releases)から入手できます。v1.0.xのCLIは、これまでどおりGitHub Releasesからtarballをダウンロードしてインストールできます。v1.1.0以降は、npm Registryをパッケージの標準インストール元とします。CLIのパッケージ名は`@virune/cli`です。
+安定版、プレリリース版、Nightly版の成果物は、[GitHub Releases](https://github.com/yaona807/virune/releases)から入手できます。v1.0.xのCLIは引き続きGitHub Releasesのtarballからインストールできます。
 
-GitHub Releasesは、リリースアーカイブや検証用成果物の公開先として引き続き利用します。公開済みの成果物は、後から内容を別のものに差し替えません。リリース可否は、リポジトリ内の機械可読なポリシーとCIで検証します。
+v1.1.0以降、パッケージはnpm Registryからのインストールが標準です。CLIのパッケージ名は`@virune/cli`です。
+
+GitHub Releasesでは引き続きリリースアーカイブや検証用成果物を公開します。公開後に成果物を異なる内容へ差し替えることはありません。リリースできるかどうかは、リポジトリ内の機械可読なポリシーとCIで検証します。
 
 ## ライセンス
 
