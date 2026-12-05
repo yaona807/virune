@@ -328,7 +328,24 @@ function parseArtifact(
 	exactKeys(artifact, ['archiveSha256', 'bytesSha256', 'observation'], path);
 	const archiveSha256 = canonicalSha256(artifact.archiveSha256, `${path}.archiveSha256`);
 	const bytesSha256 = canonicalSha256(artifact.bytesSha256, `${path}.bytesSha256`);
-	const canonical = createPromotionShadowHistoryV2({ version: 2, stage, entries: [artifact.observation] }).history.entries[0]!;
+	const canonical = bindObservation(artifact.observation, path, stage, runId, executionCommit, startedAt, completedAt);
+	const expectedBytesSha256 = sha256(serializeObservationReport(canonical));
+	if (bytesSha256 !== expectedBytesSha256) {
+		throw new PromotionHistoryLedgerError(`${path}.bytesSha256`, `expected canonical Promotion Observation report SHA-256 ${expectedBytesSha256}`);
+	}
+	return { archiveSha256, bytesSha256, observation: canonical };
+}
+
+function bindObservation(
+	value: unknown,
+	path: string,
+	stage: PromotionHistoryLedgerStageV2,
+	runId: string,
+	executionCommit: string,
+	startedAt: string,
+	completedAt: string,
+): PromotionShadowHistoryEntryV2 {
+	const canonical = createPromotionShadowHistoryV2({ version: 2, stage, entries: [value] }).history.entries[0]!;
 	if (canonical.runId !== runId) throw new PromotionHistoryLedgerError(`${path}.observation.runId`, `expected ${runId}, received ${canonical.runId}`);
 	if (canonical.executionCommit !== executionCommit) {
 		throw new PromotionHistoryLedgerError(`${path}.observation.executionCommit`, 'must match the provider execution commit');
@@ -342,23 +359,59 @@ function parseArtifact(
 	if (canonical.completedAt < startedAt || canonical.completedAt > completedAt) {
 		throw new PromotionHistoryLedgerError(`${path}.observation.completedAt`, 'must fall within the provider attempt execution interval');
 	}
-	const expectedBytesSha256 = canonicalObservationReportSha256(canonical);
-	if (bytesSha256 !== expectedBytesSha256) {
-		throw new PromotionHistoryLedgerError(`${path}.bytesSha256`, `expected canonical Promotion Observation report SHA-256 ${expectedBytesSha256}`);
-	}
-	return { archiveSha256, bytesSha256, observation: canonical };
+	return canonical;
 }
 
-function canonicalObservationReportSha256(observation: PromotionShadowHistoryEntryV2): string {
+function serializeObservationReport(observation: PromotionShadowHistoryEntryV2): string {
 	const observationSerialized = JSON.stringify(observation);
-	const report = {
+	return JSON.stringify({
 		schemaVersion: 1,
 		claim: 'required-selfhost-promotion-observation',
 		productionEligible: false,
 		observationSha256: sha256(observationSerialized),
 		observation,
-	};
-	return sha256(JSON.stringify(report));
+	});
+}
+
+export interface PromotionObservationAttemptBindingV2 {
+	readonly runId: string;
+	readonly executionCommit: string;
+	readonly startedAt: string;
+	readonly completedAt: string;
+}
+
+const observationReportByteLimit = 64 * 1024;
+
+/**
+ * Validate just the extracted inner report. This is not archive provenance,
+ * authenticated provider validation, or a decision that the ledger may publish.
+ */
+export function validatePromotionObservationReportV2(
+	bytes: Uint8Array,
+	binding: PromotionObservationAttemptBindingV2,
+): Pick<PromotionHistoryObservationArtifactV2, 'bytesSha256' | 'observation'> {
+	if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > observationReportByteLimit) {
+		throw new PromotionHistoryLedgerError('$.report', 'expected nonempty observation report bytes within the 64 KiB limit');
+	}
+	const runId = canonicalRunId(binding.runId, '$.binding.runId');
+	const executionCommit = canonicalGitSha(binding.executionCommit, '$.binding.executionCommit');
+	const startedAt = canonicalTimestamp(binding.startedAt, '$.binding.startedAt');
+	const completedAt = canonicalTimestamp(binding.completedAt, '$.binding.completedAt');
+	if (completedAt < startedAt) throw new PromotionHistoryLedgerError('$.binding.completedAt', 'must not precede startedAt');
+	let raw: unknown;
+	try {
+		raw = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+	} catch {
+		throw new PromotionHistoryLedgerError('$.report', 'expected UTF-8 JSON observation report');
+	}
+	const report = record(raw, '$.report');
+	exactKeys(report, ['schemaVersion', 'claim', 'productionEligible', 'observationSha256', 'observation'], '$.report');
+	const observation = bindObservation(report.observation, '$.report', 'required-selfhost', runId, executionCommit, startedAt, completedAt);
+	const serialized = serializeObservationReport(observation);
+	if (!Buffer.from(bytes).equals(Buffer.from(serialized, 'utf8'))) {
+		throw new PromotionHistoryLedgerError('$.report', 'bytes do not match the canonical Promotion Observation report');
+	}
+	return { observation, bytesSha256: sha256(serialized) };
 }
 
 function validateRunOrderAndFreezeBoundaries(runs: readonly PromotionHistoryRunV2[]): void {
