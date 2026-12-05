@@ -144,6 +144,7 @@ const groups = platformSmoke ? platformGroups : [
 				'scripts/collect-selfhost-promotion-observations.test.mjs',
 				'scripts/read-selfhost-observation-archive.test.mjs',
 				'scripts/read-selfhost-observation-download.test.mjs',
+				'scripts/verify-selfhost-observation-artifact.test.mjs',
 				'scripts/compare-selfhost-clean-bootstrap-evidence.test.mjs',
 				'scripts/create-selfhost-promotion-subject.test.mjs',
 				'scripts/create-selfhost-promotion-subject-dynamic-loading.test.mjs',

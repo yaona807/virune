@@ -241,7 +241,7 @@ function latestAtReportedPrecision(providerValue, canonical) {
 // before the run's last provider update. No artifact or ledger authorization
 // is conferred by these time bounds.
 export async function collectObservationAssemblyBounds({
-	runId, attempt, executionCommit, fetchImpl = fetch, token,
+	runId, attempt, executionCommit, expectedAttempt, fetchImpl = fetch, token,
 } = {}) {
 	if (typeof runId !== 'string' || !/^[1-9][0-9]*$/u.test(runId) || !positiveId(Number(runId))
 		|| !positiveId(attempt) || attempt > maxAttempts
@@ -261,6 +261,10 @@ export async function collectObservationAssemblyBounds({
 		reject('attempt-gap', 'Observation attempt identity is incomplete or contradictory');
 	}
 	const attemptStart = isoTime(data.run_started_at, 'attempt start time');
+	if (expectedAttempt !== undefined && (expectedAttempt?.sequenceAt !== observed.sequenceAt
+		|| expectedAttempt.startedAt !== attemptStart || expectedAttempt.providerConclusion !== observed.conclusion)) {
+		reject('attempt-gap', 'Attempt identity changed since the formal inventory');
+	}
 	const providerUpdate = isoTime(data.updated_at, 'provider update time');
 	if (attemptStart < observed.sequenceAt || providerUpdate < attemptStart) {
 		reject('attempt-gap', 'Observation attempt timestamps are contradictory');
