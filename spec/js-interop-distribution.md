@@ -2,7 +2,7 @@
 
 [日本語版](js-interop-distribution_ja.md)
 
-This document defines the third-party license and redistribution boundary for the JavaScript / TypeScript interoperability model. It does not grant permission to use or redistribute any external package and does not classify package licenses as compiler safety evidence.
+This document explains how the JavaScript / TypeScript interoperability model handles third-party material and where redistribution begins. It does not grant permission to use or redistribute external packages. A package's license does not count as evidence of compiler safety.
 
 ## `[interop.third-party-distribution]` Distribution boundary
 
@@ -30,7 +30,7 @@ Direct, Managed, Adapter, Host, or Unsafe classification describes a technical i
 
 When a Virune distribution artifact actually bundles TypeScript or another third-party implementation, the repository's existing deterministic license / NOTICE / SBOM collection and release verification apply. Missing, conflicting, or otherwise unresolved bundled-package legal provenance MUST fail closed under those existing release policies.
 
-External packages used only by a downstream Virune application are not silently reclassified as Virune-owned release contents.
+Using an external package only in a downstream Virune application does not implicitly make it part of Virune's own release.
 
 ### Persistent generated bindings require separate review
 

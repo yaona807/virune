@@ -2,11 +2,11 @@
 
 [日本語版](frontend_ja.md)
 
-This document defines the Virune-native frontend authoring surface. It defines source and language semantics only; framework-specific rendering, reactivity, JSX transformation, component libraries, routers, CSS, HMR, and bundling remain owned by the downstream JavaScript ecosystem.
+This document defines the syntax and behavior for writing frontend components and Views in Virune. Downstream JavaScript tools and frameworks still handle rendering, reactivity, JSX transformation, component libraries, routing, CSS, HMR, and bundling.
 
 ## `[frontend.component-declaration]` Component declarations
 
-A `component` declaration is a frontend host-invoked boundary and is distinct from an ordinary Virune `fn`.
+Use `component` to declare a boundary that the frontend host invokes. A component is distinct from an ordinary Virune `fn`.
 
 ```virune
 internal component UserPage(user: User) uses JavaScript {
@@ -60,7 +60,7 @@ view {
 
 The parser does not classify a tag as React, Preact, Solid, Vue, an intrinsic element, or a third-party component. Framework/library validity is determined later from the project's actual TypeScript JSX environment.
 
-An element may be empty or own a nested View block. Multiple root children are valid and represent fragment-equivalent output; Virune does not require a wrapper element solely to satisfy the authoring grammar.
+An element may be empty or contain a nested View block. Multiple root children produce the equivalent of a fragment. The grammar does not require a wrapper element just to group them.
 
 ## `[frontend.view-properties]` Properties
 
