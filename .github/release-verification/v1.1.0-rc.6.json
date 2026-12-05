@@ -1,0 +1,176 @@
+{
+	"schemaVersion": 1,
+	"version": "1.1.0-rc.6",
+	"tag": "v1.1.0-rc.6",
+	"tagCommit": "cbdf20c86c8a85cc61326855ee482ce9b6677e82",
+	"expectedCommit": "cbdf20c86c8a85cc61326855ee482ce9b6677e82",
+	"repository": "yaona807/virune",
+	"release": {
+		"id": 470077476,
+		"htmlUrl": "https://github.com/yaona807/virune/releases/tag/v1.1.0-rc.6",
+		"publishedAt": "2026-12-05T06:21:01Z",
+		"prerelease": true,
+		"draft": false,
+		"targetCommitish": "main"
+	},
+	"npmPublication": {
+		"registryVersionEligible": true,
+		"distTag": "next"
+	},
+	"assets": [
+		{
+			"file": "LICENSE",
+			"sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+			"bytes": 11357
+		},
+		{
+			"file": "MANIFEST.json",
+			"sha256": "039cf348e12acc220263df507693c79e40109ebb922ebdd540d8eff2983b37bc",
+			"bytes": 1223
+		},
+		{
+			"file": "NOTICE",
+			"sha256": "a2d558f7becac4f895e2e79c011d9794c81f0a804d262fb5ed06414ef5588d57",
+			"bytes": 59
+		},
+		{
+			"file": "PUBLICATION-MANIFEST.json",
+			"sha256": "26618b8bb02939d4ddb50d27877fb5e93eac32f0d729b2701e66272639b5e034",
+			"bytes": 1599
+		},
+		{
+			"file": "README.md",
+			"sha256": "a2970bb3a2701c595acb9e87479b16a9a7961ae8684141af5313d59b6350f789",
+			"bytes": 743
+		},
+		{
+			"file": "README_ja.md",
+			"sha256": "3bddcdab3eba93945be62974d981d3777a471c576b9898d059dc106d804d2ce7",
+			"bytes": 853
+		},
+		{
+			"file": "RELEASE-MANIFEST.json",
+			"sha256": "63ba96c668c36bbdb18a9899cc4f9358b8759ff05161c7591a0eceeed12ae033",
+			"bytes": 3706
+		},
+		{
+			"file": "SBOM.cdx.json",
+			"sha256": "dcd666990a5567a72f41d92053b0c038a2fba5a2ba531329702a48e431879ff7",
+			"bytes": 250674
+		},
+		{
+			"file": "THIRD_PARTY_NOTICES.md",
+			"sha256": "6828c401afb8c0f5c8611e162b4555e39587262e97e2161c3f6f9d1ec6b3b752",
+			"bytes": 1007
+		},
+		{
+			"file": "VSCODE-MANIFEST.json",
+			"sha256": "d5f930ced1836a632b7209d0dda3173c2f84ed603fbbfd8e97003b2b2dab283f",
+			"bytes": 195
+		},
+		{
+			"file": "package.json",
+			"sha256": "83ab2556e7b24eef39c78c77d5c87f1dc6f8d58baa7cf6f2fde0807bd5cfcc12",
+			"bytes": 270
+		},
+		{
+			"file": "virune-1.1.0-rc.6.tgz",
+			"sha256": "233c236402e76cb51cf7a04de47a5709f37f2db51fe2cdaf06fd06c302c1e4ae",
+			"bytes": 5923719
+		},
+		{
+			"file": "virune-compiler-1.1.0-rc.6.tgz",
+			"sha256": "3edd606487a0eff21080049b71785d7c19923357cee1ecd15d62df8a31e2a7c6",
+			"bytes": 352233
+		},
+		{
+			"file": "virune-formatter-1.1.0-rc.6.tgz",
+			"sha256": "011c38e64a903d9ae1794bddb905052706671714b1e2d75ffc4a459ef14758a6",
+			"bytes": 15800
+		},
+		{
+			"file": "virune-js-interop-1.1.0-rc.6.tgz",
+			"sha256": "3bb0b7bfd2be7c4a8f22bcf337ad7a1ef6ccad2a7bdd9e1c426e6b65a6a196ad",
+			"bytes": 57225
+		},
+		{
+			"file": "virune-npm-1.1.0-rc.6.tgz",
+			"sha256": "804c2e559a34d8c7c64601c05b6d302b695b07aa4330df50b930d374a23af00b",
+			"bytes": 30099
+		},
+		{
+			"file": "virune-runtime-1.1.0-rc.6.tgz",
+			"sha256": "fb08e8d1c308a6ebebf28902f69b2f8a04b4da9354245b0982d2eca903183591",
+			"bytes": 47998
+		},
+		{
+			"file": "virune-stdlib-1.1.0-rc.6.tgz",
+			"sha256": "214ab2c8ceea2021984eb6bb44c259ef6d200770ac3984340c88273d4b2cc629",
+			"bytes": 11904
+		},
+		{
+			"file": "virune-vscode-1.1.0-rc.6.vsix",
+			"sha256": "317c354e3b0d29753b8ef92fac60e1d31149b2c21a964b526ac1a1ecfe587380",
+			"bytes": 2051226
+		}
+	],
+	"manifest": {
+		"schemaVersion": 2,
+		"version": "1.1.0-rc.6",
+		"fileCount": 18
+	},
+	"sbom": {
+		"format": "CycloneDX",
+		"specVersion": "1.6",
+		"serialNumber": "urn:uuid:741ec621-6fcf-5bb5-bdd1-536e4f070301",
+		"componentCount": 260,
+		"license": "Apache-2.0"
+	},
+	"installation": {
+		"cliUrl": "https://github.com/yaona807/virune/releases/download/v1.1.0-rc.6/virune-1.1.0-rc.6.tgz",
+		"versionOutput": "virune 1.1.0-rc.6",
+		"generatedProject": {
+			"scripts": {
+				"build": "virune build",
+				"start": "virune run",
+				"test": "virune test",
+				"check": "virune check",
+				"fmt": "virune fmt ."
+			},
+			"dependencies": {
+				"@virune/runtime": "1.1.0-rc.6",
+				"@virune/stdlib": "1.1.0-rc.6"
+			},
+			"devDependencies": {
+				"@virune/cli": "1.1.0-rc.6"
+			},
+			"downstreamVerification": "public-npm-registry-required"
+		}
+	},
+	"verifiedAt": "2026-12-05T06:21:59.178Z",
+	"passed": true,
+	"attestations": {
+		"provenance": "passed",
+		"cyclonedx": "passed"
+	},
+	"vsix": {
+		"file": "virune-vscode-1.1.0-rc.6.vsix",
+		"cleanInstall": "passed",
+		"activation": "passed",
+		"languageServer": "passed",
+		"uninstall": "passed"
+	},
+	"npmRegistry": {
+		"required": true,
+		"passed": true,
+		"registry": "https://registry.npmjs.org/",
+		"version": "1.1.0-rc.6",
+		"reviewedCommit": "cbdf20c86c8a85cc61326855ee482ce9b6677e82",
+		"distTag": "next",
+		"packageCount": 6,
+		"reportSha256": "434c4da3bdec2d90ec6d064c7e30f83400881abd9da3100b7e3c88baa548ad75",
+		"globalCli": "passed",
+		"generatedProject": "passed",
+		"npmExec": "passed"
+	}
+}
