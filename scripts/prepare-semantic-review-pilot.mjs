@@ -21,8 +21,17 @@ function ordinaryDiagnostics(source) {
 	return compiled.diagnostics.map(({ code, severity, message }) => ({ code, severity, message }));
 }
 
+const usage = 'Usage: node scripts/prepare-semantic-review-pilot.mjs <1|2|3|4>';
+const cohortAssignments = {
+	'1': { reverseOrder: false, evidenceParity: 0 },
+	'2': { reverseOrder: true, evidenceParity: 1 },
+	'3': { reverseOrder: false, evidenceParity: 1 },
+	'4': { reverseOrder: true, evidenceParity: 0 },
+};
+
 export function prepareSemanticReviewPilot(cohort) {
-	assert(cohort === '1' || cohort === '2', 'Usage: node scripts/prepare-semantic-review-pilot.mjs <1|2>');
+	assert(Object.hasOwn(cohortAssignments, cohort), usage);
+	const { reverseOrder, evidenceParity } = cohortAssignments[cohort];
 	const manifestBytes = fixture('review-pilot-v1.json');
 	const corpusBytes = fixture('starter-v1.json');
 	const manifest = JSON.parse(manifestBytes);
@@ -42,7 +51,7 @@ export function prepareSemanticReviewPilot(cohort) {
 			change: { before, after },
 			compilerDiagnostics: { before: ordinaryDiagnostics(before), after: ordinaryDiagnostics(after) },
 		};
-		if (index % 2 === Number(cohort) - 1) {
+		if (index % 2 === evidenceParity) {
 			task.evidence = { before: snapshotDemoSource(before, identity), after: snapshotDemoSource(after, identity) };
 		}
 		return task;
@@ -55,12 +64,12 @@ export function prepareSemanticReviewPilot(cohort) {
 		corpusSha256: sha256(corpusBytes),
 		analyzerSha256: identity.analyzerSha256,
 		prompt: 'For each case, record accept or reject, the first material finding, elapsed seconds to that finding, total elapsed seconds, and confidence. Explain any unchecked behavior.',
-		// Opposite order and evidence assignments; a reviewer sees a case only once.
-		tasks: cohort === '1' ? tasks : tasks.reverse(),
+		// Evidence assignment is crossed with presentation order.
+		tasks: reverseOrder ? tasks.reverse() : tasks,
 	};
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-	assert.equal(process.argv.length, 3, 'Usage: node scripts/prepare-semantic-review-pilot.mjs <1|2>');
+	assert.equal(process.argv.length, 3, usage);
 	console.log(JSON.stringify(prepareSemanticReviewPilot(process.argv[2]), null, 2));
 }

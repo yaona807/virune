@@ -3,17 +3,28 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs';
 
-test('each cohort sees every case once and the same baseline inputs with evidence counterbalanced', () => {
-	const cohort1 = prepareSemanticReviewPilot('1');
-	const cohort2 = prepareSemanticReviewPilot('2');
-	assert.deepEqual(cohort1, prepareSemanticReviewPilot('1'));
-	assert.deepEqual(cohort2.tasks.map(task => task.id), cohort1.tasks.map(task => task.id).reverse());
-	assert.equal(cohort1.tasks.filter(task => task.evidence !== undefined).length, 2);
-	for (const task of cohort1.tasks) {
-		const { evidence: first, ...left } = task;
-		const { evidence: second, ...right } = cohort2.tasks.find(other => other.id === task.id);
-		assert.notEqual(first === undefined, second === undefined);
-		assert.deepEqual(left, right);
+test('case and presentation position are each balanced independently of evidence', () => {
+	const cohorts = ['1', '2', '3', '4'].map(cohort => prepareSemanticReviewPilot(cohort));
+	const [forward, reverse, forwardControl, reverseControl] = cohorts;
+	const caseIds = packet => packet.tasks.map(task => task.id);
+	assert.deepEqual(forward, prepareSemanticReviewPilot('1'));
+	assert.deepEqual(caseIds(forwardControl), caseIds(forward));
+	assert.deepEqual(caseIds(reverse), caseIds(forward).reverse());
+	assert.deepEqual(caseIds(reverseControl), caseIds(reverse));
+	const withEvidence = tasks => tasks.filter(task => task.evidence !== undefined).length;
+	for (const packet of cohorts) {
+		assert.equal(new Set(caseIds(packet)).size, forward.tasks.length);
+		assert.equal(withEvidence(packet.tasks), 2);
+	}
+	for (const [position, task] of forward.tasks.entries()) {
+		assert.equal(withEvidence(cohorts.map(packet => packet.tasks[position])), 2);
+		const variants = cohorts.map(packet => packet.tasks.find(other => other.id === task.id));
+		assert.equal(withEvidence(variants), 2);
+		const { evidence: expectedEvidence, ...expectedBaseline } = task;
+		for (const { evidence, ...baseline } of variants) {
+			assert.deepEqual(baseline, expectedBaseline);
+			if (evidence !== undefined && expectedEvidence !== undefined) assert.deepEqual(evidence, expectedEvidence);
+		}
 	}
 });
 
@@ -30,4 +41,5 @@ test('the evaluator key is separate and includes a defect ordinary analysis does
 	assert.equal(logicDefect.evidence.before.roots[0].publicAbi[0].signature, logicDefect.evidence.after.roots[0].publicAbi[0].signature);
 	assert.notEqual(logicDefect.evidence.before.roots[0].implementationSha256, logicDefect.evidence.after.roots[0].implementationSha256);
 	assert.throws(() => prepareSemanticReviewPilot('unknown'), /Usage:/u);
+	assert.throws(() => prepareSemanticReviewPilot('constructor'), /Usage:/u);
 });
