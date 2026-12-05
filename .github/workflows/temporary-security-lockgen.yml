@@ -1,0 +1,38 @@
+name: Temporary npm security lockfile generation
+on:
+  push:
+    branches: [security/npm-audit-lockgen-20261205]
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Generate minimal security update
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          const p = JSON.parse(fs.readFileSync('package.json','utf8'));
+          Object.assign(p.devDependencies, {axios:'1.22.0','markdown-it':'14.3.3',zod:'4.6.7'});
+          fs.writeFileSync('package.json',JSON.stringify(p,null,'\t')+'\n');
+          JS
+          npm install --package-lock-only --ignore-scripts --no-audit
+          npm audit fix --package-lock-only --ignore-scripts --audit-level=moderate || true
+          npm audit --json --audit-level=moderate > /tmp/virune-audit.json || true
+          cat /tmp/virune-audit.json
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          for (const path of ['package.json','package-lock.json']) {
+            const s=fs.readFileSync(path,'utf8');
+            for(let i=0;i<s.length;i+=2000) console.log('VIRUNE_GENERATED '+path+' '+i+' '+JSON.stringify(s.slice(i,i+2000)));
+          }
+          JS
