@@ -239,9 +239,29 @@ test('binds the exact attempt to its successful assembly interval, not last upda
 		override: path => path === 'runs/201/attempts/1/jobs' ? json({ total_count: 1, jobs: [assembled] }) : undefined,
 	});
 	assert.deepEqual(await collectAssembly(bounds), {
-		...bounds, jobId: '501', startedAt: '2026-12-05T18:53:00.000Z', completedAt: '2026-12-05T18:54:00.000Z',
+		...bounds, jobId: '501', startedAt: '2026-12-05T18:53:00.000Z', completedAt: '2026-12-05T18:54:00.000Z', reportLatestAt: '2026-12-05T18:54:00.999Z',
 	});
 	assert.ok(calls.includes('runs/201/attempts/1/jobs?per_page=100&page=1'));
+});
+
+test('keeps millisecond-precision bounds and preserves a successful assembly in a failed workflow', async () => {
+	const { collectAssembly } = fixture({
+		runs: [run(201, { conclusion: 'failure', updated_at: '2026-12-05T18:54:00.250Z' })],
+		override: path => path.endsWith('/jobs') ? json({
+			total_count: 1, jobs: [{ ...assembled, completed_at: '2026-12-05T18:54:00.125Z' }],
+		}) : undefined,
+	});
+	const exact = await collectAssembly(bounds);
+	assert.equal(exact.completedAt, '2026-12-05T18:54:00.125Z');
+	assert.equal(exact.reportLatestAt, exact.completedAt);
+});
+
+test('whole-second uncertainty never extends beyond the provider attempt precision', async () => {
+	const { collectAssembly } = fixture({
+		runs: [run(201, { updated_at: '2026-12-05T18:54:00.250Z' })],
+		override: path => path.endsWith('/jobs') ? json({ total_count: 1, jobs: [assembled] }) : undefined,
+	});
+	assert.equal((await collectAssembly(bounds)).reportLatestAt, '2026-12-05T18:54:00.250Z');
 });
 
 test('rejects missing, duplicate, failed, wrong-attempt and wrong-commit assembly jobs', async () => {

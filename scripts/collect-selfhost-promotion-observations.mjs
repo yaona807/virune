@@ -230,6 +230,13 @@ export async function collectSelfhostPromotionObservations({ fetchImpl = fetch, 
 	return { version: 1, repository, workflow: observationWorkflow, workflowId: String(workflow.id), runs: collected };
 }
 
+function latestAtReportedPrecision(providerValue, canonical) {
+	// GitHub may omit fractional seconds. Keep the observed timestamp and an
+	// explicit inclusive bound; do not silently pretend it had ms precision.
+	if (providerValue.includes('.')) return canonical;
+	return new Date(Date.parse(canonical) + 999).toISOString();
+}
+
 // An observed report must originate during its own assemble job, not merely
 // before the run's last provider update. No artifact or ledger authorization
 // is conferred by these time bounds.
@@ -274,8 +281,11 @@ export async function collectObservationAssemblyBounds({
 	const job = assembly[0];
 	const startedAt = isoTime(job.started_at, 'assembly start time');
 	const completedAt = isoTime(job.completed_at, 'assembly completion time');
-	if (startedAt < attemptStart || completedAt < startedAt || completedAt > providerUpdate) {
+	const jobLatest = latestAtReportedPrecision(job.completed_at, completedAt);
+	const attemptLatest = latestAtReportedPrecision(data.updated_at, providerUpdate);
+	if (startedAt < attemptStart || completedAt < startedAt || completedAt > attemptLatest) {
 		reject('attempt-gap', 'Assembly job interval is inconsistent with the exact attempt');
 	}
-	return { runId, attempt, executionCommit, jobId: String(job.id), startedAt, completedAt };
+	const reportLatestAt = jobLatest < attemptLatest ? jobLatest : attemptLatest;
+	return { runId, attempt, executionCommit, jobId: String(job.id), startedAt, completedAt, reportLatestAt };
 }
