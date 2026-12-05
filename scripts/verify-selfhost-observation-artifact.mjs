@@ -25,11 +25,15 @@ export async function verifySelfhostObservationArtifact({ run, attempt, token, f
 	const expectedAttempt = { sequenceAt: run.sequenceAt, startedAt: collected.startedAt, providerConclusion: collected.providerConclusion };
 	const assembly = await collectObservationAssemblyBounds({ runId, attempt, executionCommit, expectedAttempt, fetchImpl, token });
 	const archive = await downloadSelfhostObservationArchive({ artifact: metadata, token, fetchImpl });
-	const { reportBytes, archiveSha256 } = await readSelfhostObservationArchive(archive, metadata);
 	const { validatePromotionObservationReportV2 } = await import('../packages/compiler/dist/src/selfhost/promotion-history-ledger-v2.js');
-	const { bytesSha256, observation } = validatePromotionObservationReportV2(reportBytes, {
-		runId, executionCommit, startedAt: assembly.startedAt, completedAt: assembly.reportLatestAt,
-	});
-	return { runId, attempt, executionCommit, artifactId: metadata.id, assemblyJobId: assembly.jobId,
-		archiveSha256, bytesSha256, observation };
+	try {
+		const { reportBytes, archiveSha256 } = await readSelfhostObservationArchive(archive, metadata);
+		const { bytesSha256, observation } = validatePromotionObservationReportV2(reportBytes, {
+			runId, executionCommit, startedAt: assembly.startedAt, completedAt: assembly.reportLatestAt,
+		});
+		return { runId, attempt, executionCommit, artifactId: metadata.id, assemblyJobId: assembly.jobId,
+			archiveSha256, bytesSha256, observation };
+	} catch (error) {
+		throw new ObservationCollectionError('invalid-evidence', error.message);
+	}
 }
