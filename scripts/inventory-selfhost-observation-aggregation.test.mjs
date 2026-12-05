@@ -44,3 +44,16 @@ test('an empty but valid inventory is not a failed check or a publishable genera
 	assert.equal(Object.hasOwn(result, 'publish'), false);
 	assert.equal(Object.hasOwn(result, 'report'), false);
 });
+
+test('a bad or conflicting parent report refuses inventory before provider access', async () => {
+	const parentReport = { reportBytes: Buffer.from('{}'), expectedSource: { reportSha256: '0'.repeat(64) } };
+	for (const extra of [{ parentReport }, { parentReport, retainedParent: {} }]) {
+		let contacted = false;
+		const result = await inventorySelfhostObservationAggregation({
+			...extra, fetchImpl: () => { contacted = true; return new Response(null, { status: 500 }); },
+		});
+		assert.equal(contacted, false);
+		assert.equal(result.kind, 'rejected');
+		assert.equal(result.report.rejection, 'invalid-parent');
+	}
+});
