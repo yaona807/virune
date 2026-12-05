@@ -141,6 +141,9 @@ const groups = platformSmoke ? platformGroups : [
 			name: 'Self-host promotion observation contracts',
 			files: [
 				'scripts/assemble-selfhost-promotion-observation.test.mjs',
+				'scripts/collect-selfhost-promotion-observations.test.mjs',
+				'scripts/read-selfhost-observation-archive.test.mjs',
+				'scripts/read-selfhost-observation-download.test.mjs',
 				'scripts/compare-selfhost-clean-bootstrap-evidence.test.mjs',
 				'scripts/create-selfhost-promotion-subject.test.mjs',
 				'scripts/create-selfhost-promotion-subject-dynamic-loading.test.mjs',
