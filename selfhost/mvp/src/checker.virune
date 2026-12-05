@@ -1738,7 +1738,7 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ParsedDocumentation" && fieldName == "state" {
 		return typeFromName("CoreState")
 	}
-	if base == "ParsedMvpProjectSource" && fieldName == "path" {
+	if base == "ParsedMvpProjectSource" && (fieldName == "path" || fieldName == "text") {
 		return typeFromName("String")
 	}
 	if base == "ParsedMvpProjectSource" && fieldName == "parsedEncoded" {
@@ -2332,6 +2332,21 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectInteropModuleValidation" && fieldName == "moduleValue" {
 		return typeFromName("ProjectInteropModule")
 	}
+	if base == "ProjectCheckedFrontendBuildV1" && fieldName == "schema" {
+		return typeFromName("String")
+	}
+	if base == "ProjectCheckedFrontendBuildV1" && fieldName == "frontend" {
+		return typeFromName("ProjectFrontendBuildV1")
+	}
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedReplyV1" || base == "ProjectLoweringSummary") && fieldName == "checks" {
+		return typeFromName("List" + "<" + "ProjectCheckPacketV1" + ">")
+	}
+	if base == "ProjectCheckedReplyV1" && fieldName == "resultJson" {
+		return typeFromName("String")
+	}
+	if base == "ProjectCheckPacketV1" && (fieldName == "path" || fieldName == "text" || fieldName == "externalJson" || fieldName == "checkedJson") {
+		return typeFromName("String")
+	}
 	if base == "ProjectFrontendBuildV1" && fieldName == "schema" {
 		return typeFromName("String")
 	}
@@ -2437,7 +2452,7 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectLinkResult" && fieldName == "unreachableModules" {
 		return typeFromName("List" + "<" + "String" + ">")
 	}
-	if base == "ProjectLoweringSummary" && fieldName == "checkedModules" {
+	if base == "ProjectLoweringSummary" && (fieldName == "checkedModules" || fieldName == "reusedCheckedModules") {
 		return typeFromName("Int")
 	}
 	if base == "ProjectLoweringSummary" && fieldName == "diagnostics" {

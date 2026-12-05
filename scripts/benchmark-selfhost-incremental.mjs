@@ -1,0 +1,238 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const workloadVersion = 'linked-module-edits-v1';
+const paths = ['src/helper.virune', 'src/main.virune'];
+const main = 'import { value } from "./helper.virune"\npub fn main() -> Unit {\n\tlet result = value()\n\treturn Unit\n}\n';
+const initial = 'pub fn value() -> Int {\n\treturn 2\n}\n';
+const implementation = 'pub fn value() -> Int {\n\treturn 42\n}\n';
+const signature = 'pub fn value(x: Int) -> Int {\n\treturn x\n}\n';
+
+function request(helper, entry = main) {
+	return {
+		contractVersion: '1', languageVersion: '1.0', platform: 'node',
+		entryPath: paths[1],
+		sources: [{ path: paths[0], text: helper }, { path: paths[1], text: entry }],
+		interopManifest: { version: '1', modules: [] },
+		emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
+	};
+}
+
+export function benchmarkRevisions() {
+	return [
+		{ name: 'cold', accepted: true, input: request(initial) },
+		{ name: 'unchanged', accepted: true, input: request(initial) },
+		{ name: 'implementation-edit', accepted: true, input: request(implementation) },
+		{ name: 'signature-break', accepted: false, input: request(signature) },
+		{ name: 'signature-repair', accepted: true, input: request(signature, main.replace('value()', 'value(7)')) },
+	];
+}
+
+function digest(value) {
+	return createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
+}
+
+function validateCounts(stats, sourceCount, label, { checkParseCoverage = false } = {}) {
+	for (const name of ['parsedModules', 'reusedParsedModules', 'checkedModules', 'reusedCheckedModules', 'emittedModules', 'reusedEmittedModules', 'invalidatedModules']) {
+		assert(Number.isSafeInteger(stats?.[name]) && stats[name] >= 0 && stats[name] <= sourceCount, `${label}: invalid ${name}`);
+	}
+	if (checkParseCoverage) {
+		assert.equal(stats.parsedModules + stats.reusedParsedModules, sourceCount, `${label}: incomplete parse counts`);
+	}
+}
+
+export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions() }) {
+	const result = [];
+	for (const { name, input, accepted } of revisions) {
+		const startedAt = performance.now();
+		const measured = await incremental(input);
+		const milliseconds = performance.now() - startedAt;
+		assert(Number.isFinite(milliseconds) && milliseconds >= 0);
+		const baseline = await fresh(input);
+		assert.equal(measured.product.accepted, accepted, `${mode}/${name}: unexpected product acceptance: ${JSON.stringify(measured.product.diagnostics)}`);
+		assert.deepEqual(measured.product, baseline.product, `${mode}/${name}: incremental product differs from fresh`);
+		validateCounts(measured.stats, input.sources.length, `${mode}/${name}`, { checkParseCoverage: mode !== 'legacy' });
+		const { stats } = measured;
+		if (name === 'cold') {
+			assert.equal(stats.reusedParsedModules, 0, `${mode}: cold parse reuse claim`);
+			assert.equal(stats.reusedCheckedModules, 0, `${mode}: cold checker reuse claim`);
+		} else if (name === 'unchanged' || name === 'implementation-edit') {
+			assert(stats.reusedParsedModules > 0, `${mode}/${name}: no parser work was reused`);
+			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
+		}
+		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
+		result.push({
+			revision: name, sourceSha256: digest(input), productSha256: digest(measured.product),
+			accepted: measured.product.accepted, diagnosticCount: measured.product.diagnostics?.length ?? 0,
+			stats, milliseconds,
+		});
+	}
+	return result;
+}
+
+async function loadCompiler() {
+	const [
+		{ buildProject }, { IncrementalProjectBuilder }, { kernelInputFromProjectBuild },
+		{ compileWithLegacyKernel }, { stageArtifact }, { materializeBootstrapStageCompiler },
+	] = await Promise.all([
+		import('../packages/compiler/dist/src/project/project.js'),
+		import('../packages/compiler/dist/src/project/incremental.js'),
+		import('../packages/compiler/dist/src/selfhost/bootstrap-stage-runner.js'),
+		import('../packages/compiler/dist/src/selfhost/legacy-adapter.js'),
+		import('../packages/compiler/dist/src/selfhost/bootstrap-stage-executor.js'),
+		import('../packages/compiler/dist/src/selfhost/bootstrap-stage-loader.js'),
+	]);
+	return { buildProject, IncrementalProjectBuilder, kernelInputFromProjectBuild, compileWithLegacyKernel, stageArtifact, materializeBootstrapStageCompiler };
+}
+
+function legacyHost(project, input) {
+	const sources = new Map(input.sources.map(source => [resolve(project, source.path), source.text]));
+	sources.set(resolve(project, 'virune.json'), JSON.stringify({
+		languageVersion: input.languageVersion, platform: input.platform, sourceDir: '.', outDir: '.selfhost-output',
+		entry: input.entryPath, ...input.emit,
+	}));
+	return { async readFile(path) {
+		const value = sources.get(resolve(path));
+		if (value === undefined) throw Object.assign(new Error('Virtual benchmark source not found'), { code: 'ENOENT' });
+		return value;
+	} };
+}
+
+function legacyProduct(result) {
+	return {
+		accepted: !result.diagnostics.some(item => item.severity === 'error'),
+		diagnostics: result.diagnostics,
+		modules: result.modules.map(item => ({
+			sourcePath: item.source.path,
+			code: item.output?.code ?? null,
+			imports: item.ast?.imports ?? [],
+			publicNames: item.ast?.declarations.filter(value => value.public === true && 'name' in value).map(value => [value.kind, value.name]) ?? [],
+		})),
+	};
+}
+
+function selfhostProduct(result) {
+	const { stats, ...product } = result;
+	return { product, stats };
+}
+
+function median(values) {
+	const sorted = [...values].sort((left, right) => left - right);
+	const middle = Math.floor(sorted.length / 2);
+	return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function compareMeasurements(records) {
+	return records[0].legacy.map((reference, index) => {
+		const legacy = records.map(record => record.legacy[index]);
+		const selfhost = records.map(record => record.selfhost[index]);
+		for (const row of [...legacy, ...selfhost]) {
+			assert.equal(row.sourceSha256, reference.sourceSha256, 'implementation or sample did not use the same revision');
+		}
+		for (const rows of [legacy, selfhost]) {
+			for (const row of rows) {
+				assert.equal(row.productSha256, rows[0].productSha256, 'product changed across benchmark samples');
+			}
+		}
+		const legacyMs = median(legacy.map(row => row.milliseconds));
+		const selfhostMs = median(selfhost.map(row => row.milliseconds));
+		return {
+			revision: reference.revision, legacyMedianMs: legacyMs, selfhostMedianMs: selfhostMs,
+			selfhostOverLegacy: legacyMs === 0 ? null : selfhostMs / legacyMs,
+		};
+	});
+}
+
+export async function runIncrementalBenchmark({ samples = 3, parseOnly = false } = {}) {
+	assert(Number.isSafeInteger(samples) && samples >= 1 && samples <= 10, 'samples must be 1–10');
+	const c = await loadCompiler();
+	const build = await c.buildProject(join(root, 'selfhost/mvp'), { write: false });
+	const compiler = await c.compileWithLegacyKernel(c.kernelInputFromProjectBuild(build));
+	assert.equal(compiler.accepted, true, JSON.stringify(compiler.diagnostics));
+	const artifact = c.stageArtifact('stage1', {
+		...compiler, diagnostics: [], dependencies: compiler.dependencies.map(item => ({ ...item, resolvedPath: item.resolvedPath ?? null })),
+	});
+	// Stable virtual source paths keep Legacy product evidence independent of
+	// the random scratch directory used to load the verified artifact.
+	const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
+	const scratch = join(root, '.test-tmp');
+	await mkdir(scratch, { recursive: true });
+	const temp = await mkdtemp(join(scratch, 'incremental-comparison-'));
+	try {
+		const loaded = await c.materializeBootstrapStageCompiler(artifact, temp);
+		try {
+			const mode = parseOnly ? 'selfhost-parse-only' : 'selfhost-checked';
+			const open = parseOnly ? loaded.openProjectFrontendSession : loaded.openCheckedProjectSession;
+			if (typeof open !== 'function') throw new Error('Checked session unavailable; use --parse-only for the explicitly labeled baseline');
+			const records = [];
+			for (let sample = 0; sample < samples; sample++) {
+				const legacy = new c.IncrementalProjectBuilder();
+				const selfhost = open();
+				const runLegacy = async () => measureRevisions({
+					mode: 'legacy',
+					incremental: async input => {
+						const result = await legacy.build(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
+						return { product: legacyProduct(result), stats: result.stats };
+					},
+					fresh: async input => {
+						const result = await c.buildProject(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
+						return { product: legacyProduct(result) };
+					},
+				});
+				const runSelfhost = async () => measureRevisions({
+					mode,
+					incremental: async input => selfhostProduct(await selfhost.compile(input)),
+					fresh: async input => selfhostProduct(await loaded.compiler.compile(input)),
+				});
+				let legacyRows;
+				let selfhostRows;
+				if (sample % 2 === 0) {
+					legacyRows = await runLegacy();
+					selfhostRows = await runSelfhost();
+				} else {
+					selfhostRows = await runSelfhost();
+					legacyRows = await runLegacy();
+				}
+				records.push({ sample, legacy: legacyRows, selfhost: selfhostRows });
+			}
+			const benchmarkSha256 = createHash('sha256').update(await readFile(new URL(import.meta.url))).digest('hex');
+			const identity = {
+				mode, workloadVersion, benchmarkSha256, artifactSha256: artifact.sha256,
+				nodeVersion: process.version, platform: `${process.platform}-${process.arch}`,
+			};
+			const evidence = records.map(record => ({
+				sample: record.sample,
+				legacy: record.legacy.map(({ milliseconds, ...row }) => row),
+				selfhost: record.selfhost.map(({ milliseconds, ...row }) => row),
+			}));
+			return {
+				schemaVersion: 1, claim: 'experimental-selfhost-incremental-benchmark',
+				productionEligible: false, ...identity,
+				stableEvidenceSha256: digest({ identity, evidence }),
+				summary: compareMeasurements(records), records,
+			};
+		} finally {
+			await loaded.dispose();
+		}
+	} finally {
+		await rm(temp, { recursive: true, force: true });
+	}
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+	const args = process.argv.slice(2);
+	const sampleFlags = args.filter(arg => /^--samples=\d+$/u.test(arg));
+	if (args.some(arg => arg !== '--parse-only' && !/^--samples=\d+$/u.test(arg)) || sampleFlags.length > 1) {
+		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--parse-only]');
+	}
+	const result = await runIncrementalBenchmark({
+		samples: sampleFlags.length ? Number(sampleFlags[0].slice('--samples='.length)) : 3,
+		parseOnly: args.includes('--parse-only'),
+	});
+	console.log(JSON.stringify(result, null, 2));
+}
