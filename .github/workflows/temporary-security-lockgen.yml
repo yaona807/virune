@@ -19,11 +19,19 @@ jobs:
       - name: Generate minimal security update
         shell: bash
         run: |
+          export VSCE_VERSION="$(npm view @vscode/vsce@latest version)"
+          export LANGUAGECLIENT_VERSION="$(npm view vscode-languageclient@latest version)"
+          npm view "@vscode/vsce@$VSCE_VERSION" version engines dependencies --json
+          npm view "vscode-languageclient@$LANGUAGECLIENT_VERSION" version engines dependencies --json
           node --input-type=module <<'JS'
           import fs from 'node:fs';
+          for(const key of ['VSCE_VERSION','LANGUAGECLIENT_VERSION']) if(!/^\d+\.\d+\.\d+$/.test(process.env[key])) throw new Error('Invalid stable version: '+key);
           const p = JSON.parse(fs.readFileSync('package.json','utf8'));
-          Object.assign(p.devDependencies, {axios:'1.22.0','markdown-it':'14.3.3',zod:'4.6.7'});
+          Object.assign(p.devDependencies, {axios:'1.22.0','markdown-it':'14.3.3',zod:'4.6.7','@vscode/vsce':process.env.VSCE_VERSION});
           fs.writeFileSync('package.json',JSON.stringify(p,null,'\t')+'\n');
+          const vscode=JSON.parse(fs.readFileSync('packages/vscode/package.json','utf8'));
+          vscode.devDependencies['vscode-languageclient']=process.env.LANGUAGECLIENT_VERSION;
+          fs.writeFileSync('packages/vscode/package.json',JSON.stringify(vscode,null,'\t')+'\n');
           JS
           npm install --package-lock-only --ignore-scripts --no-audit
           npm audit fix --package-lock-only --ignore-scripts --audit-level=moderate || true
@@ -31,7 +39,7 @@ jobs:
           cat /tmp/virune-audit.json
           node --input-type=module <<'JS'
           import fs from 'node:fs';
-          for (const path of ['package.json','package-lock.json']) {
+          for (const path of ['package.json','packages/vscode/package.json','package-lock.json']) {
             const s=fs.readFileSync(path,'utf8');
             for(let i=0;i<s.length;i+=2000) console.log('VIRUNE_GENERATED '+path+' '+i+' '+JSON.stringify(s.slice(i,i+2000)));
           }
