@@ -8,6 +8,7 @@ import {
 	ParserSpan,
 } from "./frontend-parser-model.virune"
 import {
+	compileProjectFrontendJson,
 	compileProjectMvpJson,
 } from "./project-compiler-contract.virune"
 
@@ -207,4 +208,8 @@ pub fn canonicalizeProjectCompilerResultJson(encoded: String) -> Result<String, 
 
 pub fn compileProjectMvpCanonicalJson(request: String) -> Result<String, List<JsonError>> {
 	return canonicalizeProjectCompilerResultJson(compileProjectMvpJson(request)?)
+}
+
+pub fn compileProjectFrontendCanonicalJson(request: String) -> Result<String, List<JsonError>> {
+	return canonicalizeProjectCompilerResultJson(compileProjectFrontendJson(request)?)
 }

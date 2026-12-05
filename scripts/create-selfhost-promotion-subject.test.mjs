@@ -273,6 +273,7 @@ test('required Self-host Host boundary explicitly binds semantic execution and s
 		'selfhost/bootstrap-stage-runner.js',
 		'selfhost/compiler-facade.js',
 		'selfhost/contract.js',
+		'selfhost/frontend-parse-session.js',
 		'selfhost/legacy-adapter.js',
 		'selfhost/mvp-adapter.js',
 		'selfhost/project-compiler-adapter.js',
