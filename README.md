@@ -148,10 +148,10 @@ npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0
 virune --version
 ```
 
-The public Virune 1.1.0-rc.4 prerelease is available from npm:
+The public Virune 1.1.0-rc.6 prerelease is available from npm:
 
 ```bash
-npm install --global @virune/cli@1.1.0-rc.4
+npm install --global @virune/cli@1.1.0-rc.6
 virune --version
 ```
 

@@ -148,10 +148,10 @@ npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0
 virune --version
 ```
 
-プレリリース版のVirune 1.1.0-rc.4はnpmでインストールできます。
+プレリリース版のVirune 1.1.0-rc.6はnpmでインストールできます。
 
 ```bash
-npm install --global @virune/cli@1.1.0-rc.4
+npm install --global @virune/cli@1.1.0-rc.6
 virune --version
 ```
 
