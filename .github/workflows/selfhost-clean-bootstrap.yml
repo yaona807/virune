@@ -16,17 +16,17 @@ concurrency:
 jobs:
   classify:
     name: Classify self-host impact
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       selfhost_required: ${{ steps.changes.outputs.selfhost_required_gate_required }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Classify changed paths
         id: changes
         shell: bash
@@ -45,15 +45,15 @@ jobs:
     name: Fixed Seed evidence / independent runner
     needs: classify
     if: needs.classify.outputs.selfhost_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts
@@ -73,7 +73,7 @@ jobs:
           --output=.cache/selfhost-required-shadow/fixed/legacy-rollback.json
       - name: Upload fixed Seed and rollback evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-fixed-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/fixed/*.json
@@ -84,15 +84,15 @@ jobs:
     name: Clean bootstrap / baseline environment
     needs: classify
     if: needs.classify.outputs.selfhost_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Pre-provision dependency cache
         run: npm ci --ignore-scripts
@@ -107,7 +107,7 @@ jobs:
           --json
       - name: Upload baseline clean-bootstrap evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-baseline-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/baseline/clean-bootstrap-baseline.json
@@ -118,15 +118,15 @@ jobs:
     name: Clean bootstrap / perturbed environment
     needs: classify
     if: needs.classify.outputs.selfhost_required == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Pre-provision dependency cache
         run: npm ci --ignore-scripts
@@ -141,7 +141,7 @@ jobs:
           --json
       - name: Upload perturbed clean-bootstrap evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-perturbed-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/perturbed/clean-bootstrap-perturbed.json
@@ -155,22 +155,22 @@ jobs:
       - fixed-seed
       - baseline
     if: always() && needs.classify.outputs.selfhost_required == 'true' && needs.fixed-seed.result == 'success' && needs.baseline.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Download fixed Seed and rollback evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-fixed-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/inputs/fixed
       - name: Download baseline clean-bootstrap evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-baseline-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/inputs/baseline
@@ -185,7 +185,7 @@ jobs:
           --json
       - name: Upload assembled release-core evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-release-core-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/release-core.json
@@ -199,22 +199,22 @@ jobs:
       - baseline
       - perturbed
     if: always() && needs.classify.outputs.selfhost_required == 'true' && needs.baseline.result == 'success' && needs.perturbed.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Download baseline evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-baseline-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/inputs/baseline
       - name: Download perturbed evidence
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-perturbed-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/inputs/perturbed
@@ -227,7 +227,7 @@ jobs:
           --json
       - name: Upload cross-runner reproducibility evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-cross-runner-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/cross-runner.json
@@ -241,15 +241,15 @@ jobs:
       - release-core
       - compare
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Run Required Shadow and assembly unit tests
         run: >-
           node --test
@@ -280,13 +280,13 @@ jobs:
           --json
       - name: Download assembled release-core evidence
         if: needs.classify.outputs.selfhost_required == 'true' && needs.release-core.result == 'success' && needs.compare.result == 'success'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-release-core-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/summary/release-core
       - name: Download cross-runner evidence
         if: needs.classify.outputs.selfhost_required == 'true' && needs.release-core.result == 'success' && needs.compare.result == 'success'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-required-cross-runner-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/summary/cross-runner
@@ -311,7 +311,7 @@ jobs:
           --json
       - name: Upload Required Shadow summary
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-required-gate-${{ github.event.pull_request.head.sha || github.sha }}
           path: .cache/selfhost-required-shadow/required-gate.json

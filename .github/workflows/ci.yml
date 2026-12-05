@@ -17,19 +17,19 @@ concurrency:
 jobs:
   classify:
     name: Classify changed files
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.changes.outputs.docs_only }}
       selfhost_inventory_required: ${{ steps.changes.outputs.selfhost_inventory_required }}
       changed_count: ${{ steps.changes.outputs.changed_count }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Select the required gate
         id: changes
         shell: bash
@@ -47,15 +47,15 @@ jobs:
   metadata:
     name: Metadata and policy
     needs: classify
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
       VIRUNE_CI_JOB: metadata
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
@@ -79,7 +79,7 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload metadata evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-metadata-evidence-${{ github.sha }}
           path: |
@@ -89,18 +89,18 @@ jobs:
           retention-days: 14
 
   build:
-    name: Canonical build (Ubuntu 24.04 / Node.js 24)
+    name: Canonical build (Ubuntu 26.04 / Node.js 26)
     needs: classify
     if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
-      VIRUNE_CI_JOB: build-ubuntu-node24
+      VIRUNE_CI_JOB: build-ubuntu-node26
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
@@ -109,9 +109,9 @@ jobs:
       - name: Package compiled output
         run: node scripts/run-ci-command.mjs --id package-compiled-output -- bash -lc "tar -czf .cache/compiled-output.tgz packages/*/dist integration/dist"
       - name: Upload compiled output
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache/compiled-output.tgz
           if-no-files-found: error
           retention-days: 2
@@ -120,9 +120,9 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload build evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-evidence-build-ubuntu-node24
+          name: ci-evidence-build-ubuntu-node26
           path: |
             .cache/ci-timings/
             .cache/ci-failures/
@@ -130,25 +130,25 @@ jobs:
           retention-days: 14
 
   verify:
-    name: Core tests (Ubuntu 24.04 / Node.js 24)
+    name: Core tests (Ubuntu 26.04 / Node.js 26)
     needs: [classify, build]
     if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 35
     env:
-      VIRUNE_CI_JOB: core-tests-ubuntu-node24
+      VIRUNE_CI_JOB: core-tests-ubuntu-node26
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         run: node scripts/run-ci-command.mjs --id restore-compiled-output -- tar -xzf .cache/compiled-output.tgz -C .
@@ -161,9 +161,9 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload core-test evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-evidence-core-tests-ubuntu-node24
+          name: ci-evidence-core-tests-ubuntu-node26
           path: |
             .cache/unit-test-failure.log
             .cache/ci-timings/
@@ -172,13 +172,13 @@ jobs:
           retention-days: 14
 
   selfhost-inventory:
-    name: Self-host full-language inventory (Ubuntu 24.04 / Node.js 24)
+    name: Self-host full-language inventory (Ubuntu 26.04 / Node.js 26)
     needs: [classify, build]
     if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 150
     env:
-      VIRUNE_CI_JOB: selfhost-inventory-ubuntu-node24
+      VIRUNE_CI_JOB: selfhost-inventory-ubuntu-node26
     steps:
       - name: Validate inventory decision
         shell: bash
@@ -195,21 +195,21 @@ jobs:
       - name: Record inventory omission
         if: needs.classify.outputs.selfhost_inventory_required == 'false'
         run: echo "Full-language inventory omitted because no inventory-impacting paths changed."
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.classify.outputs.selfhost_inventory_required == 'true'
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: needs.classify.outputs.selfhost_inventory_required == 'true'
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         if: needs.classify.outputs.selfhost_inventory_required == 'true'
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
         if: needs.classify.outputs.selfhost_inventory_required == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         if: needs.classify.outputs.selfhost_inventory_required == 'true'
@@ -226,9 +226,9 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload self-host inventory evidence
         if: always() && needs.classify.outputs.selfhost_inventory_required == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-evidence-selfhost-inventory-ubuntu-node24-${{ github.sha }}
+          name: ci-evidence-selfhost-inventory-ubuntu-node26-${{ github.sha }}
           path: |
             .cache/unit-test-failure.log
             .cache/ci-timings/selfhost-full-language-inventory.json
@@ -238,25 +238,25 @@ jobs:
           retention-days: 14
 
   quality:
-    name: Compiler quality gates (Ubuntu 24.04 / Node.js 24)
+    name: Compiler quality gates (Ubuntu 26.04 / Node.js 26)
     needs: [classify, build]
     if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 25
     env:
-      VIRUNE_CI_JOB: quality-ubuntu-node24
+      VIRUNE_CI_JOB: quality-ubuntu-node26
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         run: node scripts/run-ci-command.mjs --id restore-compiled-output -- tar -xzf .cache/compiled-output.tgz -C .
@@ -289,9 +289,9 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload quality evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-evidence-quality-ubuntu-node24
+          name: ci-evidence-quality-ubuntu-node26
           path: |
             .cache/binding-corpus/report.current.json
             .cache/binding-corpus/baseline-diff.json
@@ -307,7 +307,7 @@ jobs:
     name: Semantic fuzz shard ${{ matrix.shard }} (pull request)
     needs: [classify, build]
     if: github.event_name == 'pull_request' && needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -316,17 +316,17 @@ jobs:
     env:
       VIRUNE_CI_JOB: semantic-fuzz-pr-${{ matrix.shard }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         run: node scripts/run-ci-command.mjs --id restore-compiled-output -- tar -xzf .cache/compiled-output.tgz -C .
@@ -342,7 +342,7 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload semantic fuzz evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: semantic-fuzz-pr-${{ matrix.shard }}-${{ github.sha }}
           path: |
@@ -364,39 +364,39 @@ jobs:
       matrix:
         include:
           - id: windows-2022-node-24
-            label: Windows Server 2022 / Node.js 24
+            label: Windows Server 2022 / Node.js 24 (legacy compatibility)
             os: windows-2022
             node: 24
             experimental: false
-          - id: windows-2025-node-24
-            label: Windows Server 2025 / Node.js 24
+          - id: windows-2025-node-26
+            label: Windows Server 2025 / Node.js 26
             os: windows-2025
-            node: 24
-            experimental: true
-          - id: macos-14-node-24
-            label: macOS 14 / Node.js 24
-            os: macos-14
-            node: 24
-            experimental: false
-          - id: ubuntu-24.04-node-26
-            label: Ubuntu 24.04 / Node.js 26
-            os: ubuntu-24.04
             node: 26
+            experimental: false
+          - id: macos-26-node-26
+            label: macOS 26 / Node.js 26
+            os: macos-26
+            node: 26
+            experimental: false
+          - id: ubuntu-26.04-node-24
+            label: Ubuntu 26.04 / Node.js 24 (minimum runtime)
+            os: ubuntu-26.04
+            node: 24
             experimental: false
     env:
       VIRUNE_CI_JOB: compatibility-${{ matrix.id }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: npm
       - name: Install platform dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         run: node scripts/run-ci-command.mjs --id restore-compiled-output -- tar -xzf .cache/compiled-output.tgz -C .
@@ -413,7 +413,7 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload compatibility evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-evidence-${{ matrix.id }}
           path: |
@@ -423,25 +423,25 @@ jobs:
           retention-days: 14
 
   browser:
-    name: Browser runtime (Ubuntu 24.04 / Node.js 24)
+    name: Browser runtime (Ubuntu 26.04 / Node.js 26)
     needs: [classify, build]
     if: needs.classify.outputs.docs_only != 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     env:
-      VIRUNE_CI_JOB: browser-ubuntu-node24
+      VIRUNE_CI_JOB: browser-ubuntu-node26
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install browser dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
       - name: Download compiled output
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: compiled-node-24-${{ github.sha }}
+          name: compiled-node-26-${{ github.sha }}
           path: .cache
       - name: Restore compiled output
         run: node scripts/run-ci-command.mjs --id restore-compiled-output -- tar -xzf .cache/compiled-output.tgz -C .
@@ -452,9 +452,9 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload browser evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ci-evidence-browser-ubuntu-node24
+          name: ci-evidence-browser-ubuntu-node26
           path: |
             .cache/ci-timings/
             .cache/ci-failures/
@@ -478,15 +478,15 @@ jobs:
       ) &&
       needs.compatibility.result == 'success' &&
       needs.browser.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     env:
       VIRUNE_CI_JOB: release-artifacts
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install release dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
@@ -497,7 +497,7 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload release artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts
           path: |
@@ -511,13 +511,13 @@ jobs:
     name: Required CI gate
     needs: [classify, metadata, build, verify, selfhost-inventory, quality, semantic-fuzz, compatibility, browser, release-artifacts]
     if: always()
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
       - name: Require complete reviewed CI disposition
         env:
           EVENT_NAME: ${{ github.event_name }}

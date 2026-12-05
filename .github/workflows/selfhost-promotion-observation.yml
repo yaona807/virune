@@ -15,16 +15,16 @@ concurrency:
 jobs:
   fixed-seed:
     name: Fixed Seed and rollback evidence
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
@@ -38,7 +38,7 @@ jobs:
         run: node scripts/run-selfhost-rollback-smoke.mjs --output=.cache/selfhost-promotion-observation/fixed/legacy-rollback.json
       - name: Upload fixed evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-fixed-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/fixed/*.json
@@ -47,16 +47,16 @@ jobs:
 
   baseline:
     name: Clean bootstrap baseline
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: node scripts/verify-selfhost-seed.mjs --json
@@ -69,7 +69,7 @@ jobs:
           --json
       - name: Upload baseline evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-baseline-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/baseline.json
@@ -78,16 +78,16 @@ jobs:
 
   perturbed:
     name: Clean bootstrap perturbed
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: node scripts/verify-selfhost-seed.mjs --json
@@ -100,7 +100,7 @@ jobs:
           --json
       - name: Upload perturbed evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-perturbed-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/perturbed.json
@@ -111,21 +111,21 @@ jobs:
     name: Assemble release-core evidence
     needs: [fixed-seed, baseline]
     if: always() && needs.fixed-seed.result == 'success' && needs.baseline.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-fixed-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/fixed
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-baseline-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
@@ -140,7 +140,7 @@ jobs:
           --json
       - name: Upload release core
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-release-core-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/release-core.json
@@ -151,21 +151,21 @@ jobs:
     name: Compare independent bootstrap runners
     needs: [baseline, perturbed]
     if: always() && needs.baseline.result == 'success' && needs.perturbed.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+          node-version: 26
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-baseline-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-perturbed-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
@@ -178,7 +178,7 @@ jobs:
           --json
       - name: Upload cross-runner evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-cross-runner-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/cross-runner.json
@@ -187,16 +187,16 @@ jobs:
 
   quality:
     name: Required self-host quality evidence
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
@@ -206,7 +206,7 @@ jobs:
         run: node scripts/run-selfhost-promotion-quality.mjs
       - name: Upload quality evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/quality.json
@@ -215,16 +215,16 @@ jobs:
 
   performance:
     name: Relative Self-host performance evidence
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
@@ -233,7 +233,7 @@ jobs:
         run: node scripts/run-selfhost-promotion-performance.mjs
       - name: Upload performance evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/performance.json
@@ -244,27 +244,27 @@ jobs:
     name: Build Promotion Subject identity
     needs: release-core
     if: always() && needs.release-core.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-release-core-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
       - name: Derive Product Artifact Closure identity
         run: node scripts/create-selfhost-promotion-subject.mjs
       - name: Upload Promotion Subject evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-subject-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/promotion-subject.json
@@ -281,36 +281,36 @@ jobs:
       needs.subject.result == 'success' &&
       (needs.quality.result == 'success' || needs.quality.result == 'failure') &&
       (needs.performance.result == 'success' || needs.performance.result == 'failure')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-release-core-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-cross-runner-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-quality-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-performance-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: selfhost-promotion-subject-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation
@@ -329,7 +329,7 @@ jobs:
           --source-workflow-ref="$SOURCE_WORKFLOW_REF"
           --source-fork="$SOURCE_FORK"
       - name: Upload canonical observation
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-observation-${{ github.run_id }}-${{ github.run_attempt }}
           path: .cache/selfhost-promotion-observation/observation.json
