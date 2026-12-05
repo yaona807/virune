@@ -11,6 +11,8 @@
 
 <p align="center">
   <a href="https://github.com/yaona807/virune/actions/workflows/ci.yml"><img src="https://github.com/yaona807/virune/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://www.npmjs.com/package/@virune/cli"><img src="https://img.shields.io/npm/v/@virune/cli/latest?logo=npm&amp;label=npm%20%40latest" alt="npm stable version"></a>
+  <a href="https://www.npmjs.com/package/@virune/cli?activeTab=versions"><img src="https://img.shields.io/npm/v/@virune/cli/next?label=npm%20%40next" alt="npm prerelease version"></a>
   <a href="https://github.com/yaona807/virune/releases"><img src="https://img.shields.io/github/v/release/yaona807/virune?display_name=tag&sort=semver" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/yaona807/virune" alt="License"></a>
 </p>
@@ -141,19 +143,14 @@ Virune aims to keep the language simple, not to limit what programs can do. If e
 
 ## Quick start
 
-Virune 1.0.0 requires Node.js 24 or later. The current stable CLI can be installed from the published package on GitHub Releases.
+Virune requires Node.js 24 or later. Install the stable CLI from [npm](https://www.npmjs.com/package/@virune/cli):
 
 ```bash
-npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0/virune-1.0.0.tgz
+npm install --global @virune/cli
 virune --version
 ```
 
-The public Virune 1.1.0-rc.6 prerelease is available from npm:
-
-```bash
-npm install --global @virune/cli@1.1.0-rc.6
-virune --version
-```
+To try the prerelease instead, use `npm install --global @virune/cli@next`.
 
 After installation, create and run a project with:
 
@@ -165,6 +162,10 @@ virune run
 ```
 
 Use `virune check` to check types and project configuration without emitting JavaScript, and `virune build` to emit ES2022 JavaScript. When no path is given, `check`, `run`, and `build` operate on the current directory.
+
+### VS Code extension
+
+The extension is not included with the npm CLI. Download the `.vsix` from the [latest stable GitHub release](https://github.com/yaona807/virune/releases/latest) and select **Extensions: Install from VSIX...** in the VS Code Command Palette.
 
 ## Documentation
 
