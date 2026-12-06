@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
+import { buildDemoIdentity, runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
 
 const demo = runDemo();
 const identity = demo.before.closure;
@@ -60,4 +62,33 @@ test('CLI output is reproducible and distinguishes a local rename from an opaque
 	assert.equal(first.status, 0, first.stderr);
 	assert.equal(first.stdout, command(['--json']).stdout);
 	assert.deepEqual(JSON.parse(first.stdout), demo);
+});
+
+test('a historical official example compares the pinned sources without overstating effect coverage', () => {
+	const fixture = JSON.parse(readFileSync(new URL('./fixtures/semantic-evidence/showcase-hello-v1.json', import.meta.url), 'utf8'));
+	const profile = 'official-hello-example';
+	const showcaseIdentity = buildDemoIdentity(profile);
+	assert.equal(fixture.schemaVersion, 1);
+	assert.equal(fixture.sourcePath, 'examples/hello.virune');
+	assert.throws(() => snapshotDemoSource(fixture.before.source, identity, profile), /identity does not match/u);
+	assert.throws(() => buildDemoIdentity('constructor'), /Unknown experimental single-file profile/u);
+
+	const snapshots = [fixture.before, fixture.after].map(({ commit, blob, source, sourceSha256 }) => {
+		assert.match(commit, /^[a-f0-9]{40}$/u);
+		assert.match(blob, /^[a-f0-9]{40}$/u);
+		assert.equal(createHash('sha256').update(source).digest('hex'), sourceSha256);
+		return snapshotDemoSource(source, showcaseIdentity, profile);
+	});
+	const [before, after] = snapshots.map(snapshot => snapshot.roots[0]);
+	assert.equal(before.root, 'main');
+	assert.equal(after.root, 'main');
+	assert.equal(before.publicAbi[0].signature, 'fn() -> Unit uses Console');
+	assert.deepEqual(after.publicAbi, before.publicAbi);
+	assert.notEqual(after.implementationSha256, before.implementationSha256);
+	for (const root of [before, after]) {
+		assert.equal(root.dimensions.directEffects.coverage, 'partial');
+		assert.equal(root.dimensions.transitiveEffects.coverage, 'unknown');
+		assert.equal(root.dimensions.interop.coverage, 'unknown');
+		assert.ok(root.dimensions.publicAbi.sourceEvidence.every(item => item.sourcePath === fixture.sourcePath));
+	}
 });
