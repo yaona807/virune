@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { promisify } from 'node:util';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { evaluatePureFunction } from '../packages/compiler/dist/src/reference/evaluator.js';
 import { runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
@@ -99,5 +102,45 @@ test('the fee threshold edit changes an observed result despite unchanged ABI an
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test('a matching TypeScript fee edit passes type and declaration checks but fails the same boundary requirement', async t => {
+	// Keep this counterfactual independent of the Virune compiler and its evidence.
+	const directory = await mkdtemp(join(tmpdir(), 'virune-fee-typescript-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const sources = [
+		['before', '>=', 0],
+		['after', '>', 10],
+	];
+	for (const [side, comparison] of sources) {
+		const source = `export function read(): number {
+	const total = 100;
+	return total ${comparison} 100 ? 0 : 10;
+}
+`;
+		await writeFile(join(directory, side + '.mts'), source, 'utf8');
+	}
+
+	await writeFile(join(directory, 'tsconfig.json'), JSON.stringify({
+		compilerOptions: {
+			strict: true,
+			noEmitOnError: true,
+			declaration: true,
+			module: 'NodeNext',
+			newLine: 'lf',
+			types: [],
+		},
+		files: ['before.mts', 'after.mts'],
+	}), 'utf8');
+	const compiler = fileURLToPath(import.meta.resolve('typescript/lib/tsc.js'));
+	await promisify(execFile)(process.execPath, [compiler, '--project', directory], { cwd: directory, timeout: 30_000 });
+
+	const declarations = await Promise.all(sources.map(([side]) => readFile(join(directory, side + '.d.mts'), 'utf8')));
+	assert.equal(declarations[0], 'export declare function read(): number;\n');
+	assert.equal(declarations[0], declarations[1]);
+	for (const [side, , expected] of sources) {
+		const { read } = await import(pathToFileURL(join(directory, side + '.mjs')).href);
+		assert.equal(read(), expected, side);
 	}
 });
