@@ -79,6 +79,34 @@ test('a modeled removal is reported, but incomplete coverage never supports a ne
 	});
 });
 
+test('moving a discarded Network call behind an unmodeled helper does not prove its removal', () => {
+	const wrapped = `extern js "./client.js" {
+    fn request() -> Result<String, JsError> uses Network = "request"
+}
+fn readThroughHelper() -> String uses Network {
+    discard request()
+    return "local"
+}
+pub fn read() -> String uses Network => readThroughHelper()
+`;
+	withFiles(({ put }) => {
+		const base = put('direct.virune', corpus.sources['external-call']);
+		const head = put('wrapped.virune', wrapped);
+		const report = compare(base, head).json;
+		assert.equal(report.comparison.sourceChanged, true);
+		assert.equal(report.comparison.checkedSignature.changed, false);
+		assert.deepEqual(report.comparison.checkedCallRequirements, {
+			observedInBase: ['Network'], observedInHead: [],
+			observedAdded: [], observedRemoved: null,
+		});
+		assert.equal(report.base.roots[0].discard, 'yes');
+		assert.equal(report.head.roots[0].discard, 'unknown');
+		assert.equal(report.head.roots[0].dimensions.directEffects.coverage, 'partial');
+		assert.equal(report.head.roots[0].dimensions.interop.coverage, 'unknown');
+		assert.match(report.scope, /No equivalence or runtime behavior claim/u);
+	});
+});
+
 test('retains the source-change marker even with no observed changes to the tracked facts', () => {
 	withFiles(({ put }) => {
 		const original = put('original.virune', corpus.sources.local);
