@@ -57,6 +57,20 @@ function inspectBody(body, semantic, externModules) {
 			case 'ReturnStatement':
 				if (node.value !== undefined) visit(node.value);
 				return;
+			case 'IfStatement':
+				visit(node.condition);
+				visit(node.thenBlock);
+				if (node.elseBranch !== undefined) visit(node.elseBranch);
+				return;
+			case 'ConditionalExpression':
+				visit(node.condition);
+				visit(node.thenExpression);
+				visit(node.elseExpression);
+				return;
+			case 'BinaryExpression':
+				visit(node.left);
+				visit(node.right);
+				return;
 			case 'DiscardStatement':
 				discarded = true;
 				visit(node.expression);
@@ -109,7 +123,7 @@ export function snapshotDemoSource(source, identity) {
 	const body = inspectBody(declaration.body, semantic, externModules);
 	const bodySource = [evidenceSpan(declaration.body)];
 	const effectSource = body.calls.length === 0 ? bodySource : body.calls;
-	const assumptions = ['Effects are requirements from checked call declarations, not observations of runtime behavior.'];
+	const assumptions = ['Effects are requirements from checked call declarations across branches, not observations of runtime behavior.'];
 	const unknown = limited('unknown', bodySource, ['Not analyzed by the demo.']);
 	const hasBoundary = body.boundaries.length > 0;
 	return createExperimentalSemanticSnapshot({
