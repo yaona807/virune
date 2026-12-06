@@ -65,3 +65,25 @@ test('transitive chain rechecks consumers at each changed public boundary', asyn
 	}
 	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
 });
+
+test('removing and restoring an edited module agrees with fresh builds', async () => {
+	const revisions = benchmarkRevisions('membership');
+	assert.deepEqual(revisions.map(({ input }) => input.sources.map(({ path }) => path)), [
+		['src/adapter.virune', 'src/helper.virune', 'src/main.virune'],
+		['src/adapter.virune', 'src/helper.virune', 'src/main.virune'],
+		['src/adapter.virune', 'src/main.virune'],
+		['src/adapter.virune', 'src/helper.virune', 'src/main.virune'],
+	]);
+	const report = await runIncrementalBenchmark({ samples: 1, workload: 'membership' });
+	const { legacy, selfhost } = report.records[0];
+	assert.equal(report.workloadVersion, 'module-removal-and-restoration-v1');
+	assert.equal(report.productionEligible, false);
+	assert.deepEqual(selfhost.map(row => row.sourceSha256), legacy.map(row => row.sourceSha256));
+	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 3, 1, 1]);
+	assert.deepEqual(selfhost.map(row => row.stats.emittedModules), [3, 3, 2, 3]);
+	for (const rows of [legacy, selfhost]) {
+		assert.ok(rows.every(row => row.accepted));
+		assert.equal(rows[0].productSha256, rows[1].productSha256);
+		assert.equal(new Set([rows[0], rows[2], rows[3]].map(row => row.productSha256)).size, 3);
+	}
+});
