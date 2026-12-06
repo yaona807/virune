@@ -192,6 +192,46 @@ test('project rejects unknown declaration attributes and invalid JS export targe
 	});
 });
 
+test('project rejects incomplete or invalid fields on locally declared record literals', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const projectInput = focusedProjectInput(input);
+		const cases = [
+			{ fields: '{}', codes: ['L2027', 'L2027'] },
+			{ fields: '{ title: "a" }', codes: ['L2027'], optional: true },
+			{ fields: '{ title: "a", title: "b", edition: 2 }', codes: ['L2025'] },
+			{ fields: '{ title: "a", edition: 2, extra: 1 }', codes: ['L2026'] },
+			{ fields: '{ title: "a", edition: 2 }', codes: [] },
+		];
+		for (const { fields, codes, optional } of cases) {
+			const text = `record Book {\n\ttitle: String\n\tedition: Int${optional ? '?' : ''}\n}\n\n`
+				+ `fn make() -> Book {\n\treturn Book ${fields}\n}\n`;
+			const result = compileWithProjectCompilerBoundary(module, {
+				...projectInput,
+				sources: projectInput.sources.map(source => source.path === projectInput.entryPath
+					? { ...source, text }
+					: source),
+			});
+			assert.equal(result.accepted, codes.length === 0, text + JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.diagnostics.map(item => item.code), codes, text);
+			for (const diagnostic of result.diagnostics) {
+				assert.equal(diagnostic.sourcePath, projectInput.entryPath);
+				assert.equal(diagnostic.span.start.line, 7);
+				if (diagnostic.code === 'L2027') {
+					assert.equal(diagnostic.span.start.column, 14);
+					assert.equal(diagnostic.span.end.column, 14 + fields.length);
+				} else if (diagnostic.code === 'L2025') {
+					assert.equal(diagnostic.span.start.column, 35);
+					assert.equal(diagnostic.span.end.column, 38);
+				} else if (diagnostic.code === 'L2026') {
+					assert.equal(diagnostic.span.start.column, 47);
+					assert.equal(diagnostic.span.end.column, 48);
+				}
+			}
+			if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('type-only record declarations lower without losing frontend export metadata', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
