@@ -59,6 +59,7 @@ pub enum MvpType derives Eq, Hash, Debug, Json {
 	NamedListType(String)
 	NamedOptionalType(String)
 	NamedListOptionalType(String)
+	FutureType(String)
 	ErrorType
 }
 
@@ -103,6 +104,7 @@ pub record MvpParameter derives Json {
 
 pub record MvpFunction derives Json {
 	isPublic: Bool
+	isAsync: Bool
 	name: String
 	parameters: List<MvpParameter>
 	returnType: MvpType
@@ -140,6 +142,7 @@ pub enum MvpHirStatement derives Json {
 
 pub record MvpHirFunction derives Json {
 	isPublic: Bool
+	isAsync: Bool
 	name: String
 	parameters: List<MvpParameter>
 	returnType: MvpType
@@ -274,6 +277,7 @@ pub fn typeName(value: MvpType) -> String {
 		NamedListType(name) => "List<" + name + ">"
 		NamedOptionalType(name) => name + "?"
 		NamedListOptionalType(name) => "List<" + name + ">?"
+		FutureType(name) => "Future<" + name + ">"
 		ErrorType => "<error>"
 	}
 }

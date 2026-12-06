@@ -312,7 +312,9 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let startToken = tokenAt(startCursor)
 	let isPublic = startToken.text == "pub"
 	let afterPublic = if isPublic then advance(startCursor) else startCursor
-	let afterFn = expectText(afterPublic, "fn")?
+	let isAsync = tokenAt(afterPublic).text == "async"
+	let afterAsync = if isAsync then advance(afterPublic) else afterPublic
+	let afterFn = expectText(afterAsync, "fn")?
 	let nameToken = tokenAt(afterFn)
 	if nameToken.kind != MvpTokenKind.Identifier {
 		return Err(parseError("Expected function name", nameToken))
@@ -347,6 +349,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 			cursor: consumeLineEnd(parsedBody.cursor)?,
 			value: MvpFunction {
 				isPublic: isPublic,
+				isAsync: isAsync,
 				name: nameToken.text,
 				parameters: parameters,
 				returnType: parsedReturn.value,
@@ -375,6 +378,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 		cursor: current,
 		value: MvpFunction {
 			isPublic: isPublic,
+			isAsync: isAsync,
 			name: nameToken.text,
 			parameters: parameters,
 			returnType: parsedReturn.value,
@@ -724,8 +728,40 @@ fn parseMultiplicative(cursor: Cursor, expressions: List<MvpExpression>) -> Resu
 	return Ok(ParsedExpression { cursor: current, expressionId: expressionId, expressions: arena })
 }
 
+fn parseAwait(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+	let token = tokenAt(cursor)
+	let parsed = parseUnary(advance(cursor), expressions)?
+	let operand = expressionAt(parsed.expressions, parsed.expressionId, token.span)?
+	let operandId = if operand.kind == "try" then match List.get(operand.children, 0) {
+		Some(id) => id
+		None => -1
+	} else parsed.expressionId
+	let value = expressionAt(parsed.expressions, operandId, token.span)?
+	let awaited = addExpression(parsed.cursor, parsed.expressions, MvpExpression {
+		kind: "await",
+		text: token.text,
+		literalType: None,
+		children: [operandId],
+		span: span(token.span.start, value.span.end),
+	})
+	if operand.kind != "try" {
+		return Ok(awaited)
+	}
+	// Postfix propagation consumes the resolved value, not the Future.
+	return Ok(addExpression(awaited.cursor, awaited.expressions, MvpExpression {
+		kind: "try",
+		text: "?",
+		literalType: None,
+		children: [awaited.expressionId],
+		span: span(token.span.start, operand.span.end),
+	}))
+}
+
 fn parseUnary(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
+	if token.text == "await" {
+		return parseAwait(cursor, expressions)
+	}
 	if token.text == "!" || token.text == "-" {
 		let parsed = parseUnary(advance(cursor), expressions)?
 		let operand = expressionAt(parsed.expressions, parsed.expressionId, token.span)?

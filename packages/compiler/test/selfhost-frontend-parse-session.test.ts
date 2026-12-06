@@ -180,6 +180,30 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			}
 		}
 
+
+		const awaitingEntry = {
+			...linkedEntry,
+			text: linkedEntry.text.replace('pub fn', 'pub async fn').replace('return value()', 'return await value()'),
+		};
+		const asyncHelper = { ...helper, text: helper.text.replace('pub fn', 'pub async fn') };
+		const asyncSession = materialized.openCheckedProjectSession();
+		const asyncRevisions = [
+			{ source: asyncHelper, codes: [], parsedReuse: 0, checkedReuse: 0 },
+			{ source: asyncHelper, codes: [], parsedReuse: 2, checkedReuse: 2 },
+			{ source: helper, codes: ['L2023'], parsedReuse: 1, checkedReuse: 0 },
+			{ source: asyncHelper, codes: [], parsedReuse: 1, checkedReuse: 0 },
+		];
+		for (const { source, codes, parsedReuse, checkedReuse } of asyncRevisions) {
+			const request = input([awaitingEntry, source]);
+			const fresh = await materialized.compiler.compile(request);
+			const checked = asyncSession.compile(request);
+			assert.deepEqual(checked.diagnostics.map(diagnostic => diagnostic.code), codes);
+			assert.deepEqual(checked.diagnostics, fresh.diagnostics);
+			assert.deepEqual(checked.emittedModules, fresh.emittedModules);
+			assert.equal(checked.stats.reusedParsedModules, parsedReuse);
+			assert.equal(checked.stats.reusedCheckedModules, checkedReuse);
+		}
+
 		const candidate = await import(pathToFileURL(join(materialized.root, materialized.entryModulePath)).href);
 		const rawFrontend = candidate.compileProjectFrontendV1 as (request: string) => { $tag: string; $values: readonly [string] };
 		const { interopManifest: _interop, ...rawRequest } = input([helper, linkedEntry]);

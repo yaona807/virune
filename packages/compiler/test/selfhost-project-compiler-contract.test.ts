@@ -11,6 +11,8 @@ import {
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { createSelfhostProjectKernel } from '../src/selfhost/project-differential-adapter.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -308,6 +310,107 @@ test('type-only record declarations lower without losing frontend export metadat
 		assert.equal(result.emittedModules[0]?.sourcePath, 'src/main.virune');
 		assert.ok(result.emittedModules[0]?.code.startsWith(`${BASE_RUNTIME_IMPORT_LINE}\n`));
 		assert.doesNotMatch(result.emittedModules[0]?.code ?? '', /record User/u);
+	});
+});
+
+test('project compilation preserves local and imported Future results across await', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'async fn helper(value: Int) -> Int {\n\treturn value + 2\n}\n';
+		const direct = 'pub async fn main() -> Int {\n\treturn await helper(40)\n}\n';
+		const stored = 'pub async fn main() -> Int {\n\tlet pending = helper(40)\n\treturn await pending\n}\n';
+		const projects = [
+			[{ path: entryPath, text: `${helper}\n${direct}` }],
+			[{ path: entryPath, text: `${helper}\n${stored}` }],
+			[
+				{ path: 'src/helper.virune', text: `pub ${helper}` },
+				{ path: entryPath, text: `import { helper } from "./helper.virune"\n\n${direct}` },
+			],
+		];
+		for (const sources of projects) {
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			const built = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(built.accepted, true, JSON.stringify(built.diagnostics));
+			assert.deepEqual(built.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code));
+		}
+
+		const rejected = [
+			{ text: `${helper}\n${direct.replace('pub async', 'pub')}`, code: 'L2022' },
+			{ text: `${helper.replace('async ', '')}\n${direct}`, code: 'L2023' },
+			{ text: `${helper}\n${direct.replace('await ', '')}`, code: 'L2043' },
+			{ text: `${helper}\n${direct.replace('40', '"40"')}`, code: 'L2043' },
+		];
+		for (const { text, code } of rejected) {
+			const built = compileWithProjectCompilerBoundary(module, {
+				...input, entryPath, sources: [{ path: entryPath, text }],
+			});
+			assert.equal(built.accepted, false, text);
+			assert.equal(built.diagnostics[0]?.code, code, text);
+			assert.deepEqual(built.emittedModules, []);
+		}
+	});
+});
+
+test('async matches and indirect calls execute without flattening match values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'async fn helper(value: Int) -> Int {\n\treturn value + 2\n}\n';
+		const expressions = [
+			'match true {\n true => await helper(40)\n false => 0\n}',
+			'match await helper(40) {\n 42 => 42\n _ => 0\n}',
+			'match true {\n true => match true {\n true => await helper(40)\n false => 0\n }\n false => 0\n}',
+			'await (match await helper(40) {\n 42 => helper(40)\n _ => helper(0)\n})',
+			'await (helper)(40)',
+			'await (call)(40)',
+		];
+		for (const expression of expressions) {
+			const binding = expression.includes('(call)') ? '\tlet call = helper\n' : '';
+			const text = `${helper}\npub async fn main() -> Int {\n${binding}\treturn ${expression}\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(result.accepted, true, text + JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.panic, null, text);
+			assert.equal(execution.returnValue, 42, text);
+		}
+		for (const operator of ['==', '!=']) {
+			const text = `${helper}\nfn same() -> Bool {\n\treturn helper(1) ${operator} helper(2)\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.equal(result.diagnostics[0]?.code, 'L2049');
+			assert.equal(result.diagnostics[0]?.message, legacy.diagnostics[0]?.message);
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
+test('await propagates resolved Results and preserves Future types across call syntax', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const callResult of ['Ok(42)', 'Err("no value")']) {
+			for (const body of [
+				'let value = await load()?\n return Ok(value)',
+				'let pending = if true then load() else (load)()\n let value = await pending?\n return Ok(value)',
+			]) {
+				const text = `async fn load() -> Result<Int, String> => ${callResult}\n\npub async fn main() -> Result<Int, String> {\n ${body}\n}\n`;
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const actual = await kernel.compile(request);
+				const legacy = await compileWithLegacyKernel(request);
+				assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+				assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+				const [expected, execution] = await Promise.all([
+					executeKernelOutputWithNode(request, legacy),
+					executeKernelOutputWithNode(request, actual),
+				]);
+				assert.deepEqual(execution, expected, text);
+				assert.equal(execution.panic, null, text);
+			}
+		}
 	});
 });
 
