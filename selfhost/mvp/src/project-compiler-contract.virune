@@ -1054,7 +1054,7 @@ fn attributeSourceDiagnostic(path: String, attribute: FrontendAstNode, code: Str
 	return sourceDiagnostic(path, parserDiagnostic(code, message, parserSpan(start, end)))
 }
 
-fn attributeNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
+fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 	return match List.get(nodes, id) {
 		Some(value) => value
 		None => FrontendAstNode { id: -1, kind: "", text: "", span: fallbackSpan(), children: [], documentation: [] }
@@ -1064,14 +1064,14 @@ fn attributeNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
-	let root = attributeNodeAt(nodes, projectModule.parse.root)
+	let root = projectAstNodeAt(nodes, projectModule.parse.root)
 	for declarationId in root.children {
-		let declaration = attributeNodeAt(nodes, declarationId)
+		let declaration = projectAstNodeAt(nodes, declarationId)
 		let mut publicFunction = false
 		let mut genericFunction = false
 		let mut attributes: List<FrontendAstNode> = []
 		for childId in declaration.children {
-			let child = attributeNodeAt(nodes, childId)
+			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "FunctionModifiers" {
 				publicFunction = child.text == "public" || child.text == "public async"
 			}
@@ -1105,6 +1105,93 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 				}
 			} else if attribute.text != "mustUse" && attribute.text != "json" && attribute.text != "repetitionHost" {
 				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
+			}
+		}
+	}
+	return diagnostics
+}
+
+fn hasFieldName(fields: List<String>, name: String) -> Bool {
+	for field in fields {
+		if field == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn localRecordBody(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String) -> Int? {
+	let mut found: Int? = None
+	for declarationId in declarations {
+		let declaration = projectAstNodeAt(nodes, declarationId)
+		if declaration.kind == "RecordDeclaration" && declaration.text == name {
+			for childId in declaration.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if child.kind == "RecordBody" {
+					if match found { Some(_) => true, None => false } {
+						return None
+					}
+					found = Some(childId)
+				}
+			}
+		}
+	}
+	return found
+}
+
+fn recordEntryDiagnostics(path: String, nodes: List<FrontendAstNode>, bodyId: Int, expression: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+	let body = projectAstNodeAt(nodes, bodyId)
+	let mut required: List<String> = []
+	for fieldId in body.children {
+		let field = projectAstNodeAt(nodes, fieldId)
+		if field.kind == "RecordField" {
+			required = List.append(required, field.text)
+		}
+	}
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut supplied: List<String> = []
+	for blockId in expression.children {
+		let block = projectAstNodeAt(nodes, blockId)
+		if block.kind == "RecordFieldBlock" {
+			for entryId in block.children {
+				let entry = projectAstNodeAt(nodes, entryId)
+				if entry.kind == "RecordEntry" {
+					let valueSpan = match List.get(entry.children, 0) {
+						Some(id) => projectAstNodeAt(nodes, id).span
+						None => entry.span
+					}
+					if hasFieldName(supplied, entry.text) {
+						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, valueSpan)))
+					}
+					if !hasFieldName(required, entry.text) {
+						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan)))
+					}
+					supplied = List.append(supplied, entry.text)
+				}
+			}
+			for name in required {
+				if !hasFieldName(supplied, name) {
+					diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2027", "Missing record field " + name, block.span)))
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
+fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	for expression in nodes {
+		if expression.kind == "RecordExpression" {
+			let bodyId = localRecordBody(nodes, declarations, expression.text)
+			if match bodyId { Some(_) => true, None => false } {
+				let foundBody = match bodyId { Some(value) => value, None => -1 }
+				let fields = recordEntryDiagnostics(projectModule.path, nodes, foundBody, expression)
+				for value in fields {
+					diagnostics = List.append(diagnostics, value)
+				}
 			}
 		}
 	}
@@ -1155,15 +1242,18 @@ fn compileProjectWithFrontend(
 		)?, [])
 	}
 
-	let mut attributes: List<ProjectCompilerDiagnosticV1> = []
+	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
 		for value in moduleAttributeDiagnostics(projectModule) {
-			attributes = List.append(attributes, value)
+			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
+		for value in moduleRecordDiagnostics(projectModule) {
+			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 	}
-	if !List.isEmpty(attributes) {
+	if !List.isEmpty(frontendDiagnostics) {
 		return checkedReply(rejectedResult(
-			request, attributes, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0,
+			request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0,
 		)?, [])
 	}
 
