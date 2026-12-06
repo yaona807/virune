@@ -19,6 +19,7 @@ record MvpCheckTransport derives Json {
 }
 
 record EmitContext {
+	isAsync: Bool
 	expressions: List<MvpHirExpression>
 	matchIds: List<Int>
 	firstMatchNumber: Int
@@ -400,10 +401,25 @@ fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpH
 	return code
 }
 
+fn containsAwait(expressionId: Int, expressions: List<MvpHirExpression>) -> Bool {
+	let expression = expressionAt(expressions, expressionId)
+	if expression.kind == "await" {
+		return true
+	}
+	for child in expression.children {
+		if containsAwait(child, expressions) {
+			return true
+		}
+	}
+	return false
+}
+
 fn emitMatch(expressionId: Int, expression: MvpHirExpression, context: EmitContext) -> String {
 	let targetCode = emitExpression(childAt(expression, 0), context)
 	let temporary = "$match" + Debug.format(matchNumber(expressionId, context))
-	let mut code = "(() => {\n\tconst " + temporary + " = " + targetCode + ";\n"
+	let suspends = context.isAsync && containsAwait(expressionId, context.expressions)
+	let prefix = if suspends then "(await (async () => {\n" else "(() => {\n"
+	let mut code = prefix + "\tconst " + temporary + " = " + targetCode + ";\n"
 	let mut index = 1
 	while index < List.length(expression.children) {
 		let arm = expressionAt(context.expressions, childAt(expression, index))
@@ -411,10 +427,14 @@ fn emitMatch(expressionId: Int, expression: MvpHirExpression, context: EmitConte
 		let bodyId = childAt(arm, 1)
 		let condition = emitPatternCondition(patternId, temporary, context.expressions)
 		let bindings = emitPatternBindings(patternId, temporary, context.expressions, 2)
-		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + emitExpression(bodyId, context) + ";\n\t}\n"
+		let body = emitExpression(bodyId, context)
+		// The wrapper must not adopt a Future returned by an arm.
+		let result = if suspends then "{ value: " + body + " }" else body
+		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + result + ";\n\t}\n"
 		index = index + 1
 	}
-	return code + "\treturn panic('Non-exhaustive match reached at runtime');\n})()"
+	let suffix = if suspends then "})()).value" else "})()"
+	return code + "\treturn panic('Non-exhaustive match reached at runtime');\n" + suffix
 }
 
 fn emitTry(expression: MvpHirExpression, context: EmitContext) -> String {
@@ -538,6 +558,7 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool) -> String {
 	for function in moduleValue.functions {
 		let matchIds = collectStatementMatches(function.statementIds, function.statements, function.expressions, [])
 		let context = EmitContext {
+			isAsync: function.isAsync,
 			expressions: function.expressions,
 			matchIds: matchIds,
 			firstMatchNumber: nextNumber,

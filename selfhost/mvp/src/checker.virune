@@ -327,6 +327,14 @@ fn typeFromName(value: String) -> MvpType {
 	if compact == "Unit" {
 		return MvpType.UnitType
 	}
+	if String.startsWith(compact, "Future<") && String.endsWith(compact, ">") {
+		let inner = genericArgument(compact, 0)
+		let hasExtra = match genericArgument(compact, 1) { Some(_) => true, None => false }
+		return match inner {
+			Some(name) => if name != "" && !hasExtra then MvpType.FutureType(name) else MvpType.ErrorType
+			None => MvpType.ErrorType
+		}
+	}
 	if String.length(compact) >= 5 && String.slice(compact, 0, Some(5)) == "List<" {
 		let elementName = genericArgument(compact, 0)
 		if match elementName { Some(_) => true, None => false } {
@@ -434,6 +442,9 @@ fn functionReturnName(value: String) -> String {
 fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	let compact = compactTypeName(typeNameValue)
 	let base = namedBaseTypeName(compact)
+	if base == "EmitContext" && fieldName == "isAsync" {
+		return MvpType.BoolType
+	}
 	if base == "EmitContext" && fieldName == "expressions" {
 		return typeFromName("List<MvpHirExpression>")
 	}
@@ -4648,6 +4659,9 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		if !typesCompatible(left.valueType, right.valueType) {
 			let source = sourceExpressionAt(context, rightSourceId)?
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
+		}
+		if match left.valueType { FutureType(_) => true, _ => false } {
+			return Err(errorDiagnostic("L2049", "Type " + typeName(left.valueType) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}

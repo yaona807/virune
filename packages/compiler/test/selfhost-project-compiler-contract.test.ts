@@ -11,6 +11,8 @@ import {
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { createSelfhostProjectKernel } from '../src/selfhost/project-differential-adapter.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -347,6 +349,41 @@ test('project compilation preserves local and imported Future results across awa
 			assert.equal(built.accepted, false, text);
 			assert.equal(built.diagnostics[0]?.code, code, text);
 			assert.deepEqual(built.emittedModules, []);
+		}
+	});
+});
+
+test('async matches and indirect calls execute without flattening match values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'async fn helper(value: Int) -> Int {\n\treturn value + 2\n}\n';
+		const expressions = [
+			'match true {\n true => await helper(40)\n false => 0\n}',
+			'match await helper(40) {\n 42 => 42\n _ => 0\n}',
+			'match true {\n true => match true {\n true => await helper(40)\n false => 0\n }\n false => 0\n}',
+			'await (match await helper(40) {\n 42 => helper(40)\n _ => helper(0)\n})',
+			'await (helper)(40)',
+			'await (call)(40)',
+		];
+		for (const expression of expressions) {
+			const binding = expression.includes('(call)') ? '\tlet call = helper\n' : '';
+			const text = `${helper}\npub async fn main() -> Int {\n${binding}\treturn ${expression}\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(result.accepted, true, text + JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.panic, null, text);
+			assert.equal(execution.returnValue, 42, text);
+		}
+		for (const operator of ['==', '!=']) {
+			const text = `${helper}\nfn same() -> Bool {\n\treturn helper(1) ${operator} helper(2)\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.equal(result.diagnostics[0]?.code, 'L2049');
+			assert.equal(result.diagnostics[0]?.message, legacy.diagnostics[0]?.message);
+			assert.deepEqual(result.emittedModules, []);
 		}
 	});
 });
