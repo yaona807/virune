@@ -729,10 +729,19 @@ fn isBuiltinValueName(name: String) -> Bool {
 	return false
 }
 
+fn importItemBindsName(item: String, name: String) -> Bool {
+	if item == name {
+		return true
+	}
+	let suffix = " as " + name
+	let start = String.length(item) - String.length(suffix)
+	return start >= 0 && String.slice(item, start, None) == suffix
+}
+
 fn nestedModuleBinding(nodes: List<FrontendAstNode>, node: FrontendAstNode, name: String) -> FrontendAstNode? {
 	for childId in node.children {
 		let child = projectAstNodeAt(nodes, childId)
-		if child.kind == "ImportItem" && (child.text == name || String.endsWith(child.text, " as " + name)) {
+		if child.kind == "ImportItem" && importItemBindsName(child.text, name) {
 			return Some(child)
 		}
 		if (child.kind == "EnumVariant" || child.kind == "ExternFunction") && child.text == name {
