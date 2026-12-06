@@ -79,3 +79,12 @@ test "MVP numbers nested match temporaries in module emission order" {
 	expect(String.contains(result, "const $match2 = next;"))
 	expect(!String.contains(result, "const $match3"))
 }
+
+test "MVP rejects binding names that would shadow built-in variants" {
+	let functionSource = "fn Ok(value: Int) -> Int {\n\treturn value\n}\n\npub fn main() -> Int {\n\treturn 2\n}"
+	let localSource = "pub fn main() -> Result<Int, String> {\n\tlet Ok = 1\n\treturn Result.Ok(2)\n}"
+	let parameterSource = "pub fn main(Err: Int) -> Int {\n\treturn 2\n}"
+	expect(String.contains(encoded(functionSource), "\"code\":\"L1005\""))
+	expect(String.contains(encoded(localSource), "\"code\":\"L1007\""))
+	expect(String.contains(encoded(parameterSource), "\"code\":\"L1006\""))
+}

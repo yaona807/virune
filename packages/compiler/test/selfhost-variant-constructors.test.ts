@@ -11,6 +11,8 @@ import {
 	type SelfhostMvpModule,
 } from '../src/selfhost/mvp-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import { createSelfhostProjectKernel } from '../src/selfhost/project-differential-adapter.js';
 import type { KernelInputV1 } from '../src/selfhost/contract.js';
 
 const execFileAsync = promisify(execFile);
@@ -170,6 +172,54 @@ test('contextual constructor fallback preserves match-arm compatibility diagnost
 		assert.equal(output.accepted, false);
 		assert.equal(output.diagnostics[0]?.code, 'L2043');
 		assert.equal(output.diagnostics[0]?.message, 'Match arms must produce the same type');
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('project emission uses bound runtime constructors without changing standalone lowering', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const project = createSelfhostProjectKernel(loaded.module);
+		const cases = [
+			{ expression: 'Ok(makeOption(true))', expected: { $tag: 'Ok', $values: [{ $tag: 'Some', $values: [42] }] } },
+			{ expression: 'Ok(makeOption(false))', expected: { $tag: 'Ok', $values: [{ $tag: 'None', $values: [] }] } },
+			{ expression: 'Err("missing")', expected: { $tag: 'Err', $values: ['missing'] } },
+		];
+		for (const { expression, expected } of cases) {
+			const request = input([
+				'fn makeOption(flag: Bool) -> Int? {',
+				'\tif flag {',
+				'\t\treturn Some(42)',
+				'\t}',
+				'\treturn None',
+				'}',
+				'',
+				'pub fn main() -> Result<Int?, String> {',
+				`\treturn ${expression}`,
+				'}',
+				'',
+			].join('\n'));
+			const actual = await project.compile(request);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics, null, 2));
+			assert.deepEqual(actual, await compileWithLegacyKernel(request));
+			const executed = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(executed.returnValue, expected);
+		}
+		const shadowing = input([
+			'fn Ok(value: Int) -> Int {',
+			'	return value',
+			'}',
+			'',
+			'pub fn main() -> Int {',
+			'	return 42',
+			'}',
+			'',
+		].join('\n'));
+		const rejected = await project.compile(shadowing);
+		assert.equal(rejected.accepted, false);
+		assert.equal(rejected.diagnostics[0]?.code, 'L1005');
+		assert.deepEqual(rejected.emittedModules, []);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

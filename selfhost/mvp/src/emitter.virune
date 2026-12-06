@@ -22,6 +22,7 @@ record EmitContext {
 	expressions: List<MvpHirExpression>
 	matchIds: List<Int>
 	firstMatchNumber: Int
+	projectRuntimeVariants: Bool
 }
 
 fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
@@ -233,6 +234,20 @@ fn emitVariant(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "({$tag: " + Debug.format(expression.text) + ", $values: [" + String.join(values, ", ") + "]})"
 }
 
+fn emitStandardVariant(expression: MvpHirExpression, context: EmitContext) -> String {
+	if !context.projectRuntimeVariants {
+		return emitVariant(expression, context)
+	}
+	if expression.text == "None" {
+		return "None"
+	}
+	if expression.text == "Some" || expression.text == "Ok" || expression.text == "Err" {
+		let argument = emitExpression(childAt(expression, 0), context)
+		return expression.text + "(" + argument + ")"
+	}
+	return panic("Unknown standard variant " + expression.text)
+}
+
 fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "(" + emitExpression(childAt(expression, 0), context) + ")." + expression.text
 }
@@ -404,6 +419,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "variant" {
 		return emitVariant(expression, context)
 	}
+	if expression.kind == "standardVariant" {
+		return emitStandardVariant(expression, context)
+	}
 	if expression.kind == "field" {
 		return emitField(expression, context)
 	}
@@ -490,19 +508,24 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 		"}\n\n"
 }
 
-fn emitMvp(moduleValue: MvpHirModule) -> String {
+fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool) -> String {
 	let mut code = ""
 	let mut nextNumber = 0
 	for function in moduleValue.functions {
 		let matchIds = collectStatementMatches(function.statementIds, function.statements, function.expressions, [])
-		let context = EmitContext { expressions: function.expressions, matchIds: matchIds, firstMatchNumber: nextNumber }
+		let context = EmitContext {
+			expressions: function.expressions,
+			matchIds: matchIds,
+			firstMatchNumber: nextNumber,
+			projectRuntimeVariants: projectRuntimeVariants,
+		}
 		code = code + emitFunction(function, context)
 		nextNumber = nextNumber + List.length(matchIds)
 	}
 	return code
 }
 
-pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckTransport>(raw)?
 	if List.isNotEmpty(checked.diagnostics) || match checked.hirModule { Some(_) => false, None => true } {
@@ -520,7 +543,16 @@ pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	return Json.encode<MvpCompilation>(MvpCompilation {
 		accepted: true,
 		diagnostics: [],
-		codeBody: emitMvp(hir),
+		codeBody: emitMvp(hir, projectRuntimeVariants),
 		exports: checked.exports,
 	})
+}
+
+
+pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, false)
+}
+
+pub fn emitMvpProjectJson(encoded: String) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, true)
 }
