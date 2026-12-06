@@ -414,6 +414,49 @@ test('await propagates resolved Results and preserves Future types across call s
 	});
 });
 
+test('tuple construction and nested patterns match the stable compiler', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			{
+				text: 'pub fn main() -> Int {\n return match (("x", 40), 2) {\n ((_, value), extra) => value + extra\n }\n}\n',
+				expected: 42,
+			},
+			{
+				text: 'pub fn main() -> (Int, Int) {\n return match (8, 3) {\n (a, b) => (b + 1, a - 1)\n }\n}\n',
+				expected: [4, 7],
+			},
+			{
+				text: 'pub fn main() -> Int {\n return match (40, 2) {\n (1, found) => found\n _ => 42\n }\n}\n',
+				expected: 42,
+			},
+		];
+		for (const { text, expected } of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const actual = await kernel.compile(request);
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			assert.deepEqual(actual.emittedModules, legacy.emittedModules);
+			const executed = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(executed.returnValue, expected);
+			assert.equal(executed.panic, null);
+		}
+		const rejected = [
+			{ text: 'pub fn main() -> Int {\n return match (40, 2) {\n (a, b, c) => a + b + c\n }\n}\n', code: 'L2112' },
+			{ text: 'pub fn main() -> Int {\n return match 1 {\n (a, b) => a\n }\n}\n', code: 'L2111' },
+			{ text: 'pub fn main() -> (Int, String) {\n return (40, 2)\n}\n', code: 'L2043' },
+			{ text: 'pub fn main() -> (Int, Int) {\n return (40, 2,)\n}\n', code: 'L0002' },
+		];
+		for (const { text, code } of rejected) {
+			const result = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+			assert.equal(result.accepted, false, text);
+			assert.equal(result.diagnostics[0]?.code, code, text);
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {

@@ -372,6 +372,17 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 	if pattern.kind == "patternLiteral" {
 		return "viruneEquals(" + valueCode + ", " + pattern.text + ")"
 	}
+	if pattern.kind == "patternTuple" {
+		let arity = Debug.format(List.length(pattern.children))
+		let mut conditions = ["Array.isArray(" + valueCode + ")", valueCode + ".length === " + arity]
+		let mut index = 0
+		for childId in pattern.children {
+			let item = valueCode + "[" + Debug.format(index) + "]"
+			conditions = List.append(conditions, emitPatternCondition(childId, item, expressions))
+			index = index + 1
+		}
+		return String.join(conditions, " && ")
+	}
 	if pattern.kind == "patternVariant" {
 		let mut conditions: List<String> = ["(" + valueCode + "?.$tag === \"" + pattern.text + "\")"]
 		let mut index = 0
@@ -389,13 +400,14 @@ fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpH
 	if pattern.kind == "patternBinding" {
 		return indentation(depth) + "const " + safeName(pattern.text) + " = " + valueCode + ";\n"
 	}
-	if pattern.kind != "patternVariant" {
+	if pattern.kind != "patternVariant" && pattern.kind != "patternTuple" {
 		return ""
 	}
 	let mut code = ""
 	let mut index = 0
 	for childId in pattern.children {
-		code = code + emitPatternBindings(childId, patternPayload(valueCode, index), expressions, depth)
+		let item = if pattern.kind == "patternTuple" then valueCode + "[" + Debug.format(index) + "]" else patternPayload(valueCode, index)
+		code = code + emitPatternBindings(childId, item, expressions, depth)
 		index = index + 1
 	}
 	return code
@@ -467,6 +479,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "call" {
 		return emitCall(expression, context)
+	}
+	if expression.kind == "tuple" {
+		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 	}
 	if expression.kind == "list" {
 		return emitList(expression, context)

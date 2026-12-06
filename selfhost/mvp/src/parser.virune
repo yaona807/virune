@@ -19,6 +19,7 @@ import {
 	optionalType,
 	span,
 	typeName,
+	makeTupleType,
 } from "./model.virune"
 
 record MvpLexTransport derives Json {
@@ -208,8 +209,27 @@ fn parseNamedType(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	return Ok(ParsedName { cursor: current, text: text, span: span(base.span.start, end) })
 }
 
+fn parseTupleType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
+	let first = parseType(skipNewLines(advance(cursor)))?
+	let mut elements: List<MvpType> = [first.value]
+	let mut current = skipNewLines(first.cursor)
+	while tokenAt(current).text == "," {
+		current = skipNewLines(advance(current))
+		let element = parseType(current)?
+		elements = List.append(elements, element.value)
+		current = skipNewLines(element.cursor)
+	}
+	if List.length(elements) < 2 {
+		return Err(parseError("MVP tuple type requires at least two elements", tokenAt(current)))
+	}
+	return Ok(ParsedType { cursor: expectText(current, ")")?, value: makeTupleType(elements) })
+}
+
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
+	if token.text == "(" {
+		return parseTupleType(cursor)
+	}
 	if token.text == "List" {
 		let afterOpen = expectText(advance(cursor), "<")?
 		let elementType = parseType(afterOpen)?
@@ -1049,8 +1069,36 @@ fn isUppercaseStart(value: String) -> Bool {
 	return first >= "A" && first <= "Z"
 }
 
+fn parseTupleElements(cursor: Cursor, first: ParsedExpression, pattern: Bool) -> Result<ParsedExpression, MvpDiagnostic> {
+	let mut current = skipNewLines(first.cursor)
+	let mut arena = first.expressions
+	let mut children: List<Int> = [first.expressionId]
+	while tokenAt(current).text == "," {
+		current = skipNewLines(advance(current))
+		let element = (if pattern then parsePattern(current, arena) else parseExpression(current, arena))?
+		children = List.append(children, element.expressionId)
+		arena = element.expressions
+		current = skipNewLines(element.cursor)
+	}
+	let close = tokenAt(current)
+	if List.length(children) < 2 {
+		return Err(parseError("MVP tuple requires at least two elements", close))
+	}
+	return Ok(addExpression(expectText(current, ")")?, arena, MvpExpression {
+		kind: if pattern then "patternTuple" else "tuple",
+		text: "()",
+		literalType: None,
+		children: children,
+		span: span(tokenAt(cursor).span.start, close.span.end),
+	}))
+}
+
 fn parsePattern(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
+	if token.text == "(" {
+		let first = parsePattern(skipNewLines(advance(cursor)), expressions)?
+		return parseTupleElements(cursor, first, true)
+	}
 	if token.text == "_" {
 		return Ok(addExpression(advance(cursor), expressions, MvpExpression {
 			kind: "patternWildcard", text: token.text, literalType: None, children: [], span: token.span,
@@ -1194,6 +1242,9 @@ fn parsePrimary(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Pars
 	}
 	if token.text == "(" {
 		let parsed = parseExpression(skipNewLines(advance(cursor)), expressions)?
+		if tokenAt(skipNewLines(parsed.cursor)).text == "," {
+			return parseTupleElements(cursor, parsed, false)
+		}
 		return Ok(ParsedExpression { cursor: expectText(skipNewLines(parsed.cursor), ")")?, expressionId: parsed.expressionId, expressions: parsed.expressions })
 	}
 	if token.kind == MvpTokenKind.Identifier {
