@@ -510,12 +510,78 @@ pub fn main() -> Int {
 	});
 });
 
+test('lists of tuples preserve checked element types and runtime values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const examples = [
+			`pub fn main() -> Int {
+	let items: List<(Int, Int)> = [(20, 22)]
+	let mut total = 0
+	for item in items {
+		let sum = match item { (left, right) => left + right }
+		total = total + sum
+	}
+	return total
+}
+`,
+			`fn pairs() -> List<(Int, (Int, Int))>? {
+	return Some([(20, (11, 11))])
+}
+pub fn main() -> Int {
+	return match pairs() {
+		Some(items) => match List.get(items, 0) {
+			Some((left, (middle, right))) => left + middle + right
+			None => 0
+		}
+		None => 0
+	}
+}
+`,
+		];
+		for (const text of examples) {
+			const probe = request(text);
+			const stable = await compileWithLegacyKernel(probe);
+			const preview = await kernel.compile(probe);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+			const reference = await executeKernelOutputWithNode(probe, stable);
+			const executed = await executeKernelOutputWithNode(probe, preview);
+			assert.equal(reference.returnValue, 42);
+			assert.equal(executed.returnValue, reference.returnValue);
+			assert.equal(reference.panic, null);
+			assert.equal(executed.panic, null);
+		}
+		const futureLists = ['[(load(), 2)]', 'Some([(load(), 2)])', '[([(load(), 2)], 3)]'];
+		const rejected = [
+			{ text: examples[0]!.replace('(20, 22)', '("wrong", 22)'), code: 'L2043' },
+			...futureLists.map(value => ({ text: `async fn load() -> Int => 42
+pub async fn main() -> Bool {
+	let items = ${value}
+	return items == items
+}
+`, code: 'L2049' })),
+		];
+		for (const { text, code } of rejected) {
+			const probe = request(text);
+			const stable = await compileWithLegacyKernel(probe);
+			const preview = await kernel.compile(probe);
+			assert.ok(stable.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, false);
+			assert.ok(preview.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		const kernel = createSelfhostProjectKernel(module);
 		const cases = [
 			{ helper: 'pub fn helper() -> (Int, Int) {\n return (40, 2)\n}\n', call: 'let pair = helper()\n return 42' },
+			{ helper: 'pub fn helper() -> List<(Int, Int)> {\n return [(40, 2)]\n}\n', call: 'let pairs = helper()\n return 42' },
 			{ helper: 'pub fn helper(pair: (Int, Int)) -> Int {\n return 42\n}\n', call: 'return helper((40, 2))' },
 		];
 		for (const { helper, call } of cases) {

@@ -4794,12 +4794,14 @@ fn containsFutureType(value: MvpType) -> Bool {
 	if match value { FutureType(_) => true, _ => false } {
 		return true
 	}
-	let optionalPayload = match value {
-		NamedOptionalType(name) => if String.startsWith(name, "$Tuple<") then name else ""
+	let wrappedShape = match value {
+		NamedOptionalType(name) => name
+		NamedListType(name) => name
+		NamedListOptionalType(name) => name
 		_ => ""
 	}
-	if optionalPayload != "" {
-		return containsFutureType(MvpType.TupleType(optionalPayload))
+	if String.startsWith(wrappedShape, "$Tuple<") {
+		return containsFutureType(MvpType.TupleType(wrappedShape))
 	}
 	if match value { TupleType(_) => false, _ => true } {
 		return false

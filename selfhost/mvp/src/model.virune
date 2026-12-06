@@ -213,6 +213,7 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		StringType => Some(MvpType.ListType(MvpListElementType.StringElement))
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
+		TupleType(shape) => Some(MvpType.NamedListType(shape))
 		_ => None
 	}
 }
@@ -224,7 +225,7 @@ pub fn listElementType(value: MvpType) -> MvpType? {
 		ListType(FloatElement) => Some(MvpType.FloatType)
 		ListType(StringElement) => Some(MvpType.StringType)
 		ListType(UnitElement) => Some(MvpType.UnitType)
-		NamedListType(name) => Some(MvpType.NamedType(name))
+		NamedListType(name) => if String.startsWith(name, "$Tuple<") then Some(MvpType.TupleType(name)) else Some(MvpType.NamedType(name))
 		_ => None
 	}
 }
