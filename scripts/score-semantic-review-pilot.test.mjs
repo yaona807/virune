@@ -1,0 +1,97 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs';
+import { createSemanticReviewPilotSubmissionTemplate, scoreSemanticReviewPilot } from './score-semantic-review-pilot.mjs';
+
+function submission(cohort = '1') {
+	const packet = prepareSemanticReviewPilot(cohort);
+	return {
+		schemaVersion: 1, cohort,
+		packetSha256: createHash('sha256').update(JSON.stringify(packet)).digest('hex'),
+		observations: packet.tasks.map(({ id }) => ({
+			id,
+			decision: id === 'p01' || id === 'p04' ? 'reject' : 'accept',
+			findingCategory: id === 'p01' ? 'modeled' : 'none',
+			elapsedMs: 1_000,
+			firstFindingMs: id === 'p01' ? 150 : null,
+		})),
+	};
+}
+
+test('score distinguishes a correct decision without a finding from a missed outside-model regression', () => {
+	const response = submission();
+	const result = scoreSemanticReviewPilot(response);
+	assert.deepEqual(result, scoreSemanticReviewPilot(response));
+	assert.deepEqual(result.buckets.withEvidence.modeled, {
+		observations: 1, correctDecisions: 1, findings: 1, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 150,
+	});
+	assert.deepEqual(result.buckets.withEvidence['outside-model'], {
+		observations: 1, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 0,
+	});
+	assert.equal(result.buckets.withoutEvidence.modeled.correctDecisions, 1);
+	assert.equal(result.buckets.withoutEvidence.modeled.findings, 0);
+	assert.equal(result.buckets.withoutEvidence['outside-model'].observations, 0);
+});
+
+test('score uses the exact packet and rejects corrupt or reordered responses', () => {
+	for (const [mutate, reason] of [
+		[value => { value.packetSha256 = '0'.repeat(64); }, /exact pilot packet/u],
+		[value => { value.cohort = '2'; }, /exact pilot packet/u],
+		[value => { value.observations.pop(); }, /One observation per case/u],
+		[value => { value.observations.reverse(); }, /Case order/u],
+		[value => { value.observations[0].firstFindingMs = 2_000; }, /firstFindingMs/u],
+		[value => { value.observations[1].firstFindingMs = 500; }, /null/u],
+		[value => { value.observations[0].findingCategory = 'unknown'; }, /categories.includes/u],
+	]) {
+		const value = submission();
+		mutate(value);
+		assert.throws(() => scoreSemanticReviewPilot(value), reason);
+	}
+});
+
+test('counterbalancing separates the same outside-model case into the proper condition', () => {
+	const result = scoreSemanticReviewPilot(submission('2'));
+	assert.equal(result.buckets.withEvidence['outside-model'].observations, 0);
+	assert.equal(result.buckets.withoutEvidence['outside-model'].observations, 1);
+});
+
+test('template exposes exact assignment without answers and distinguishes wrong findings', () => {
+	const template = createSemanticReviewPilotSubmissionTemplate('1');
+	const complete = submission();
+	assert.equal(template.packetSha256, complete.packetSha256);
+	assert.deepEqual(template.observations.map(item => item.id), complete.observations.map(item => item.id));
+	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null));
+	assert.throws(() => scoreSemanticReviewPilot(template));
+	const item = complete.observations.find(observation => observation.id === 'p03');
+	item.findingCategory = 'modeled';
+	item.firstFindingMs = 100;
+	const score = scoreSemanticReviewPilot(complete);
+	assert.equal(score.buckets.withEvidence['outside-model'].incorrectFindings, 1);
+	assert.equal(score.buckets.withEvidence['outside-model'].findings, 0);
+});
+
+test('CLI issues blank templates and emits no report for an incomplete submission', t => {
+	const directory = mkdtempSync(join(tmpdir(), 'virune-semantic-pilot-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const invoke = (...args) => spawnSync(process.execPath, ['scripts/score-semantic-review-pilot.mjs', ...args], { encoding: 'utf8' });
+	const generated = invoke('--template', '1');
+	assert.equal(generated.status, 0, generated.stderr);
+	assert.deepEqual(JSON.parse(generated.stdout), createSemanticReviewPilotSubmissionTemplate('1'));
+
+	const path = join(directory, 'submission.json');
+	writeFileSync(path, generated.stdout, 'utf8');
+	const incomplete = invoke(path);
+	assert.notEqual(incomplete.status, 0);
+	assert.equal(incomplete.stdout, '');
+
+	const complete = submission();
+	writeFileSync(path, JSON.stringify(complete), 'utf8');
+	const scored = invoke(path);
+	assert.equal(scored.status, 0, scored.stderr);
+	assert.deepEqual(JSON.parse(scored.stdout), scoreSemanticReviewPilot(complete));
+});
