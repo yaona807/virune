@@ -259,6 +259,31 @@ test('local record literals reject definite String and Bool field type mismatche
 	});
 });
 
+test('project resolves primitive local record fields and emits stable nominal records', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const cases = [
+			{ type: 'Int', value: '42', field: 'value', code: null },
+			{ type: 'String', value: '"known"', field: 'value', code: null },
+			{ type: 'Int?', value: 'None', field: 'value', code: null },
+			{ type: 'Int', value: 'incorrect()', field: 'value', code: 'L2043' },
+			{ type: 'Int', value: '42', field: 'missing', code: 'L2014' },
+		];
+		for (const { type, value, field, code } of cases) {
+			const text = `record Item {\n value: ${type}\n}\n`
+				+ 'fn incorrect() -> String {\n return "bad"\n}\n'
+				+ `pub fn main() -> ${type} {\n let item = Item { value: ${value} }\n return item.${field}\n}\n`;
+			const request: ProjectInput = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, code === null, text);
+			assert.equal(candidate.accepted, stable.accepted, text);
+			if (code === null) assert.deepEqual(candidate.emittedModules, stable.emittedModules, text);
+			else assert.deepEqual(candidate.diagnostics.map(item => item.code), [code], text);
+		}
+	});
+});
+
 test('type-only record declarations lower without losing frontend export metadata', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
