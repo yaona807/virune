@@ -329,6 +329,7 @@ fn typeFromName(value: String) -> MvpType {
 			ListType(StringElement) => MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement)
 			ListType(UnitElement) => MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement)
 			NamedType(name) => MvpType.NamedOptionalType(name)
+			TupleType(shape) => MvpType.NamedOptionalType(shape)
 			NamedListType(name) => MvpType.NamedListOptionalType(name)
 			_ => MvpType.ErrorType
 		}
@@ -4792,6 +4793,13 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 fn containsFutureType(value: MvpType) -> Bool {
 	if match value { FutureType(_) => true, _ => false } {
 		return true
+	}
+	let optionalPayload = match value {
+		NamedOptionalType(name) => if String.startsWith(name, "$Tuple<") then name else ""
+		_ => ""
+	}
+	if optionalPayload != "" {
+		return containsFutureType(MvpType.TupleType(optionalPayload))
 	}
 	if match value { TupleType(_) => false, _ => true } {
 		return false
