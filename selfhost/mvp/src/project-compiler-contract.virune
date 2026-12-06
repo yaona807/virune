@@ -8,6 +8,7 @@
 import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
 import { emitMvpProjectJson } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
+import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import {
 	FrontendAstNode,
 	FrontendParseResult,
@@ -31,7 +32,7 @@ import {
 	errorDiagnostic,
 	typeName,
 } from "./model.virune"
-import { parseMvpJson } from "./parser.virune"
+import { MvpLocalTypeAlias, isMvpScalarType, parseMvpWithAliasesJson } from "./parser.virune"
 import {
 	ProjectEmitterDependency,
 	ProjectEmitterExport,
@@ -713,6 +714,120 @@ fn hasCheckedPacket(
 	return None
 }
 
+fn localAliasCollides(nodes: List<FrontendAstNode>, declarations: List<Int>, alias: FrontendAstNode) -> Bool {
+	if isBuiltinDataTypeName(alias.text) {
+		return true
+	}
+	for id in declarations {
+		let other = projectAstNodeAt(nodes, id)
+		let sharesTypeNamespace = other.kind == "TypeAliasDeclaration" || other.kind == "RecordDeclaration"
+			|| other.kind == "EnumDeclaration" || other.kind == "NewtypeDeclaration"
+		if sharesTypeNamespace && other.id != alias.id && other.text == alias.text {
+			return true
+		}
+	}
+	return false
+}
+
+fn localAliasReference(nodes: List<FrontendAstNode>, node: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> FrontendAstNode? {
+	if node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference" {
+		for alias in aliases {
+			if alias.name == node.text {
+				return Some(node)
+			}
+		}
+	}
+	for childId in node.children {
+		let found = localAliasReference(nodes, projectAstNodeAt(nodes, childId), aliases)
+		if match found { Some(_) => true, None => false } {
+			return found
+		}
+	}
+	return None
+}
+
+fn unsupportedLocalAliasReference(
+	projectModule: ProjectLinkModulePayload,
+	declarations: List<Int>,
+	aliases: List<MvpLocalTypeAlias>,
+) -> FrontendAstNode? {
+	let nodes = projectModule.parse.nodes
+	if List.isEmpty(aliases) {
+		return None
+	}
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "FunctionDeclaration" {
+			let start = declaration.span.start.offset
+			if String.slice(projectModule.source, start, Some(start + 3)) == "pub" {
+				for childId in declaration.children {
+					let child = projectAstNodeAt(nodes, childId)
+					if child.kind == "Parameters" || child.kind == "ReturnType" {
+						let found = localAliasReference(nodes, child, aliases)
+						if match found { Some(_) => true, None => false } {
+							return found
+						}
+					}
+				}
+			}
+		} else if declaration.kind != "TypeAliasDeclaration" {
+			let found = localAliasReference(nodes, declaration, aliases)
+			if match found { Some(_) => true, None => false } {
+				return found
+			}
+		}
+	}
+	return None
+}
+
+fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut aliases: List<MvpLocalTypeAlias> = []
+	for id in declarations {
+		let alias = projectAstNodeAt(nodes, id)
+		if alias.kind != "TypeAliasDeclaration" {
+			continue
+		}
+		if localAliasCollides(nodes, declarations, alias) {
+			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
+				"L1001", "Duplicate type name " + alias.text, alias.span,
+			)))
+		}
+		let start = alias.span.start.offset
+		let isPublic = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
+		let target = match List.get(alias.children, 0) {
+			Some(targetId) => projectAstNodeAt(nodes, targetId)
+			None => projectAstNodeAt(nodes, -1)
+		}
+		let isScalarTarget = target.kind == "NamedTypeReference" && isMvpScalarType(target.text)
+		if isPublic || List.length(alias.children) != 1 || !isScalarTarget {
+			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
+				"SHP3310", "Self-host lowering only supports private aliases of primitive types", alias.span,
+			)))
+		}
+		aliases = List.append(aliases, MvpLocalTypeAlias { name: alias.text, target: target.text })
+	}
+	return match unsupportedLocalAliasReference(projectModule, declarations, aliases) {
+		Some(value) => Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
+			"SHP3310", "Self-host lowering only supports alias references inside functions or private function signatures", value.span,
+		)))
+		None => Ok(aliases)
+	}
+}
+
+fn localTypeAliasesForPath(
+	modules: List<ProjectLinkModulePayload>,
+	path: String,
+) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+	for projectModule in modules {
+		if projectModule.path == path {
+			return moduleLocalTypeAliases(projectModule)
+		}
+	}
+	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
+}
+
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
@@ -723,8 +838,18 @@ fn lowerProjectSources(
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	for source in sources {
+		let aliasResult = localTypeAliasesForPath(frontendModules, source.path)
+		if match aliasResult { Ok(_) => false, Err(_) => true } {
+			let errors: List<ProjectCompilerDiagnosticV1> = match aliasResult { Ok(_) => [], Err(value) => [value] }
+			for value in errors {
+				diagnostics = List.append(diagnostics, value)
+			}
+			continue
+		}
+		let noAliases: List<MvpLocalTypeAlias> = []
+		let aliases = match aliasResult { Ok(values) => values, Err(_) => noAliases }
 		let lexed = lexMvpJson(source.text)?
-		let parsedEncoded = parseMvpJson(lexed)?
+		let parsedEncoded = parseMvpWithAliasesJson(lexed, aliases)?
 		let raw = Json.parse(parsedEncoded)?
 		let parsed = Json.decode<MvpParseTransport>(raw)?
 		let hasParseDiagnostics = !List.isEmpty(parsed.diagnostics)
