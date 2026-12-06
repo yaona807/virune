@@ -1020,3 +1020,25 @@ test('project preview rejects duplicate type declarations before emission withou
 		assert.equal((await executeKernelOutputWithNode(independent, preview)).returnValue, 42);
 	});
 });
+
+test('project preview rejects a repeated field in an unused record declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const duplicate = 'record Invoice {\n value: Int\n value: Int\n}\npub fn main() -> Int => 42\n';
+		const request = (text: string): ProjectInput => ({ ...input, entryPath: path, sources: [{ path, text }] });
+		const legacy = await compileWithLegacyKernel(request(duplicate));
+		const preview = await kernel.compile(request(duplicate));
+		assert.equal(legacy.accepted, false);
+		assert.ok(legacy.diagnostics.some(item => item.code === 'L1003' && item.message === 'Duplicate field value'));
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span.start.line]),
+			[['L1003', 'Duplicate field value', path, 3]]);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const separate = request('record Invoice {\n value: Int\n}\nrecord Receipt {\n value: Int\n}\npub fn main() -> Int => 42\n');
+		const result = await kernel.compile(separate);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(separate, result)).returnValue, 42);
+	});
+});
