@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { benchmarkRevisions, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
+import { benchmarkRevisions, legacyProduct, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
 
 const counts = {
 	parsedModules: 2, reusedParsedModules: 0, checkedModules: 2, reusedCheckedModules: 0,
@@ -14,6 +14,26 @@ test('rejects a measured product that differs from its independent fresh build',
 		incremental: async () => ({ product: { accepted: true, outputs: ['stale'] }, stats: counts }),
 		fresh: async () => ({ product: { accepted: true, outputs: ['fresh'] } }),
 	}), /incremental product differs from fresh/u);
+});
+
+test('legacy parity rejects a stale output path or source map even if the code matches', async () => {
+	const builtModule = {
+		source: { path: 'src/main.virune' },
+		outputPath: 'dist/main.js',
+		output: { code: 'export {};', map: 'fresh map' },
+	};
+	const fresh = legacyProduct({ diagnostics: [], modules: [builtModule] });
+	for (const staleModule of [
+		{ ...builtModule, outputPath: 'dist/old.js' },
+		{ ...builtModule, output: { ...builtModule.output, map: 'stale map' } },
+	]) {
+		const stale = legacyProduct({ diagnostics: [], modules: [staleModule] });
+		await assert.rejects(measureRevisions({
+			mode: 'legacy', revisions: [base],
+			incremental: async () => ({ product: stale, stats: counts }),
+			fresh: async () => ({ product: fresh }),
+		}), /incremental product differs from fresh/u);
+	}
 });
 
 test('a parse-only run cannot report checker reuse', async () => {
