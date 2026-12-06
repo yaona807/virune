@@ -17,7 +17,7 @@ function digest(value) {
 function submission(cohort = '1') {
 	const packet = prepareSemanticReviewPilot(cohort);
 	return {
-		schemaVersion: 1, cohort,
+		schemaVersion: 2, cohort,
 		packetSha256: digest(JSON.stringify(packet)),
 		keySha256: digest(keyBytes),
 		observations: packet.tasks.map(({ id }) => ({
@@ -26,6 +26,7 @@ function submission(cohort = '1') {
 			findingCategory: id === 'p01' ? 'modeled' : 'none',
 			elapsedMs: 1_000,
 			firstFindingMs: id === 'p01' ? 150 : null,
+			decisionConfidence: id === 'p03' ? 5 : 3,
 		})),
 	};
 }
@@ -36,9 +37,11 @@ test('score distinguishes a correct decision without a finding from a missed out
 	assert.deepEqual(result, scoreSemanticReviewPilot(response));
 	assert.deepEqual(result.buckets.withEvidence.modeled, {
 		observations: 1, correctDecisions: 1, findings: 1, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 150,
+		decisionConfidence: { correct: { 1: 0, 2: 0, 3: 1, 4: 0, 5: 0 }, incorrect: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
 	});
 	assert.deepEqual(result.buckets.withEvidence['outside-model'], {
 		observations: 1, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 0,
+		decisionConfidence: { correct: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }, incorrect: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 1 } },
 	});
 	assert.equal(result.buckets.withoutEvidence.modeled.correctDecisions, 1);
 	assert.equal(result.buckets.withoutEvidence.modeled.findings, 0);
@@ -59,6 +62,17 @@ test('score uses the exact packet and rejects corrupt or reordered responses', (
 		mutate(value);
 		assert.throws(() => scoreSemanticReviewPilot(value), reason);
 	}
+});
+
+test('decision confidence is required and bounded, including for a missed finding', () => {
+	for (const confidence of [null, 0, 6, 1.5, '3']) {
+		const value = submission();
+		value.observations.find(item => item.id === 'p03').decisionConfidence = confidence;
+		assert.throws(() => scoreSemanticReviewPilot(value), /confidence must be an integer/u);
+	}
+	const previous = submission();
+	previous.schemaVersion = 1;
+	assert.throws(() => scoreSemanticReviewPilot(previous));
 });
 
 test('a revised evaluator key with identical version and cases invalidates a submission', () => {
@@ -83,7 +97,7 @@ test('template exposes exact assignment without answers and distinguishes wrong 
 	assert.equal(template.packetSha256, complete.packetSha256);
 	assert.equal(template.keySha256, complete.keySha256);
 	assert.deepEqual(template.observations.map(item => item.id), complete.observations.map(item => item.id));
-	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null));
+	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null && item.decisionConfidence === null));
 	assert.throws(() => scoreSemanticReviewPilot(template));
 	const item = complete.observations.find(observation => observation.id === 'p03');
 	item.findingCategory = 'modeled';
