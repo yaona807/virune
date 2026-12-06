@@ -87,3 +87,26 @@ test('removing and restoring an edited module agrees with fresh builds', async (
 		assert.equal(new Set([rows[0], rows[2], rows[3]].map(row => row.productSha256)).size, 3);
 	}
 });
+
+test('a malformed dependency does not leave stale diagnostics or output after repair', async () => {
+	const report = await runIncrementalBenchmark({ samples: 1, workload: 'recovery' });
+	assert.equal(report.workloadVersion, 'malformed-module-recovery-v1');
+	assert.equal(report.productionEligible, false);
+	const { legacy, selfhost } = report.records[0];
+	assert.deepEqual(selfhost.map(row => row.sourceSha256), legacy.map(row => row.sourceSha256));
+	for (const rows of [legacy, selfhost]) {
+		const [cold, unchanged, malformed, repaired, unchangedAfterRepair] = rows;
+		assert.deepEqual(rows.map(row => row.accepted), [true, true, false, true, true]);
+		assert.equal(cold.productSha256, unchanged.productSha256);
+		assert.ok(malformed.diagnosticCount > 0);
+		assert.equal(malformed.stats.emittedModules, 0);
+		assert.equal(malformed.stats.reusedEmittedModules, 0);
+		assert.equal(repaired.diagnosticCount, 0);
+		assert.equal(repaired.stats.emittedModules, 2);
+		assert.notEqual(repaired.productSha256, cold.productSha256);
+		assert.equal(repaired.productSha256, unchangedAfterRepair.productSha256);
+	}
+	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 2, 1, 1, 2]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 2, 0, 0, 2]);
+	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
+});
