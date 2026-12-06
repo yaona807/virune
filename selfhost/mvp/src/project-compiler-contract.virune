@@ -865,12 +865,16 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		if match collision { Some(_) => true, None => false } {
 			return match collision { Some(value) => Err(value), None => Ok(aliases) }
 		}
+		let mut visibleNames: List<String>? = None
+		if List.length(alias.children) == 1 {
+			visibleNames = moduleLocalTypeNames(nodes, declarations)
+		}
 		for childId in alias.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
 				continue
 			}
-			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None)
+			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, visibleNames)
 			let firstError = List.get(errors, 0)
 			if match firstError { Some(_) => true, None => false } {
 				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
@@ -1696,20 +1700,30 @@ fn projectTypeReferenceDiagnostics(
 	return diagnostics
 }
 
-fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
-	let nodes = projectModule.parse.nodes
-	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut moduleNames: List<String> = []
+fn moduleLocalTypeNames(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<String>? {
+	let mut names: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "ImportDeclaration" {
 			// Imported type bindings are not described by this module-local scope.
-			return []
+			return None
 		}
 		if dataTypeDeclaration(declaration.kind) {
-			moduleNames = List.append(moduleNames, declaration.text)
+			names = List.append(names, declaration.text)
 		}
 	}
+	return Some(names)
+}
+
+fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let localNames = moduleLocalTypeNames(nodes, declarations)
+	if match localNames { Some(_) => false, None => true } {
+		return []
+	}
+	let emptyNames: List<String> = []
+	let moduleNames = match localNames { Some(names) => names, None => emptyNames }
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)

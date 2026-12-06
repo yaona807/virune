@@ -1140,3 +1140,40 @@ test('project preview reports builtin type argument errors before alias lowering
 		assert.equal((await executeKernelOutputWithNode(primitive, accepted)).returnValue, 42);
 	});
 });
+
+test('project preview reports unresolved alias targets without mislabeling forward or imported types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (declarations: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+		});
+		for (const target of ['Missing', 'List<Missing>']) {
+			const invalid = request('type Broken = ' + target);
+			const stable = await compileWithLegacyKernel(invalid);
+			const preview = await kernel.compile(invalid);
+			const expected = [['L2040', 'Unknown type Missing', path]];
+			assert.equal(stable.accepted, false);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+
+		const forward = request('type Valid = Later\nrecord Later { value: Int }');
+		const imported = request('import { Remote } from "./helper.virune"\ntype Valid = Remote');
+		for (const valid of [forward, {
+			...imported,
+			sources: [...imported.sources, { path: 'src/helper.virune', text: 'pub record Remote { value: Int }\n' }],
+		}]) {
+			const stable = await compileWithLegacyKernel(valid);
+			const preview = await kernel.compile(valid);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics.map(item => item.code), ['SHP3310']);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
