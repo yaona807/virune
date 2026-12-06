@@ -257,7 +257,7 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 	return match optionalType(parsed.value) {
 		Some(value) => Ok(ParsedType { cursor: advance(parsed.cursor), value: value })
-		None => Err(parseError("MVP optional type must wrap a scalar, named, or scalar/named List type", tokenAt(parsed.cursor)))
+		None => Err(parseError("MVP optional type must wrap a scalar, tuple, named, or scalar/named List type", tokenAt(parsed.cursor)))
 	}
 }
 

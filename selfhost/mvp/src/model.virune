@@ -242,6 +242,7 @@ pub fn optionalType(elementType: MvpType) -> MvpType? {
 		ListType(StringElement) => Some(MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement))
 		ListType(UnitElement) => Some(MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement))
 		NamedType(name) => Some(MvpType.NamedOptionalType(name))
+		TupleType(shape) => Some(MvpType.NamedOptionalType(shape))
 		NamedListType(name) => Some(MvpType.NamedListOptionalType(name))
 		_ => None
 	}
@@ -259,7 +260,7 @@ pub fn optionalElementType(value: MvpType) -> MvpType? {
 		OptionalType(FloatListOptionalElement) => Some(MvpType.ListType(MvpListElementType.FloatElement))
 		OptionalType(StringListOptionalElement) => Some(MvpType.ListType(MvpListElementType.StringElement))
 		OptionalType(UnitListOptionalElement) => Some(MvpType.ListType(MvpListElementType.UnitElement))
-		NamedOptionalType(name) => Some(MvpType.NamedType(name))
+		NamedOptionalType(name) => if String.startsWith(name, "$Tuple<") then Some(MvpType.TupleType(name)) else Some(MvpType.NamedType(name))
 		NamedListOptionalType(name) => Some(MvpType.NamedListType(name))
 		_ => None
 	}
