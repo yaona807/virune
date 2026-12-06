@@ -10,6 +10,7 @@ import {
 	loadBootstrapCompilerCandidate,
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -228,6 +229,32 @@ test('project rejects incomplete or invalid fields on locally declared record li
 				}
 			}
 			if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
+test('local record literals reject definite String and Bool field type mismatches like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const cases = [
+			{ type: 'Int', value: '"bad"', expected: false },
+			{ type: 'Int', value: '"😀"', expected: false },
+			{ type: 'Float', value: 'false', expected: false },
+			{ type: 'String', value: 'true', expected: false },
+			{ type: 'Bool', value: '"bad"', expected: false },
+			{ type: 'String', value: '"ok"', expected: true },
+			{ type: 'Bool', value: 'true', expected: true },
+			{ type: 'Int', value: '42', expected: true },
+		];
+		for (const { type, value, expected } of cases) {
+			const text = `record Item {\n value: ${type}\n}\npub fn main() -> Int {\n let item = Item { value: ${value} }\n return 1\n}\n`;
+			const request: ProjectInput = { ...input, entryPath: path, sources: [{ path, text }] };
+			const reference = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(reference.accepted, expected, text);
+			assert.equal(result.accepted, expected, text);
+			assert.deepEqual(result.diagnostics.map(({ notes: _notes, ...diagnostic }) => diagnostic), reference.diagnostics, text);
+			if (!expected) assert.deepEqual(result.emittedModules, [], text);
 		}
 	});
 });
