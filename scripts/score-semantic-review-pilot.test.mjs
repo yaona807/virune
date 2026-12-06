@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -8,11 +8,18 @@ import test from 'node:test';
 import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs';
 import { createSemanticReviewPilotSubmissionTemplate, scoreSemanticReviewPilot } from './score-semantic-review-pilot.mjs';
 
+const keyBytes = readFileSync(new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url));
+
+function digest(value) {
+	return createHash('sha256').update(value).digest('hex');
+}
+
 function submission(cohort = '1') {
 	const packet = prepareSemanticReviewPilot(cohort);
 	return {
 		schemaVersion: 1, cohort,
-		packetSha256: createHash('sha256').update(JSON.stringify(packet)).digest('hex'),
+		packetSha256: digest(JSON.stringify(packet)),
+		keySha256: digest(keyBytes),
 		observations: packet.tasks.map(({ id }) => ({
 			id,
 			decision: id === 'p01' || id === 'p04' ? 'reject' : 'accept',
@@ -54,6 +61,16 @@ test('score uses the exact packet and rejects corrupt or reordered responses', (
 	}
 });
 
+test('a revised evaluator key with identical version and cases invalidates a submission', () => {
+	const previousKey = JSON.parse(keyBytes);
+	previousKey.cases.p01.decision = previousKey.cases.p01.decision === 'reject' ? 'accept' : 'reject';
+	const stale = { ...submission(), keySha256: digest(JSON.stringify(previousKey)) };
+	assert.throws(() => scoreSemanticReviewPilot(stale), /exact evaluator key/u);
+	const missingKey = submission();
+	delete missingKey.keySha256;
+	assert.throws(() => scoreSemanticReviewPilot(missingKey));
+});
+
 test('counterbalancing separates the same outside-model case into the proper condition', () => {
 	const result = scoreSemanticReviewPilot(submission('2'));
 	assert.equal(result.buckets.withEvidence['outside-model'].observations, 0);
@@ -64,6 +81,7 @@ test('template exposes exact assignment without answers and distinguishes wrong 
 	const template = createSemanticReviewPilotSubmissionTemplate('1');
 	const complete = submission();
 	assert.equal(template.packetSha256, complete.packetSha256);
+	assert.equal(template.keySha256, complete.keySha256);
 	assert.deepEqual(template.observations.map(item => item.id), complete.observations.map(item => item.id));
 	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null));
 	assert.throws(() => scoreSemanticReviewPilot(template));
