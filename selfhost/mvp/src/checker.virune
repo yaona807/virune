@@ -327,7 +327,7 @@ fn typeFromName(value: String) -> MvpType {
 	if compact == "Unit" {
 		return MvpType.UnitType
 	}
-	if String.startsWith(compact, "Future<") && String.endsWith(compact, ">") {
+	if String.startsWith(compact, "Future<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
 		let inner = genericArgument(compact, 0)
 		let hasExtra = match genericArgument(compact, 1) { Some(_) => true, None => false }
 		return match inner {
