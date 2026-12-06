@@ -1760,6 +1760,12 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 	return diagnostics
 }
 
+fn predeclaredProjectTypeName(name: String) -> Bool {
+	// Match the Stable checker's predeclared named types. Generic constructors
+	// and Future are resolved separately, not registered as named types.
+	return name != "Future" && builtinGenericTypeArity(name) < 0 && isBuiltinDataTypeName(name)
+}
+
 fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1769,7 +1775,7 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> Li
 		let declaration = projectAstNodeAt(nodes, id)
 		if dataTypeDeclaration(declaration.kind) {
 			let name = declaration.text
-			if hasFieldName(names, name) {
+			if predeclaredProjectTypeName(name) || hasFieldName(names, name) {
 				let value = parserDiagnostic("L1001", "Duplicate type name " + name, declaration.span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
 			} else {
