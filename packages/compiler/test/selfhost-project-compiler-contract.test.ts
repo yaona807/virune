@@ -944,3 +944,45 @@ pub fn enabled() -> Bool {
 		assert.deepEqual(previewRejected.emittedModules, []);
 	});
 });
+
+test('the project preview checks and emits a field with a preceding local record type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const source = `record Amount {
+	value: Int
+}
+record Order {
+	amount: Amount
+}
+pub fn main() -> Int {
+	let order = Order { amount: Amount { value: 42 } }
+	return order.amount.value
+}
+`;
+		const request = (text: string): ProjectInput => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const valid = request(source);
+		const legacy = await compileWithLegacyKernel(valid);
+		const preview = await kernel.compile(valid);
+		assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.deepEqual(preview.emittedModules, legacy.emittedModules);
+		const execution = await executeKernelOutputWithNode(valid, preview);
+		assert.equal(execution.exitCode, 0);
+		assert.equal(execution.returnValue, 42);
+
+		const unusedResult = source.replace('return order.amount.value', 'return 0');
+		const wrongPrimitive = unusedResult.replace('amount: Amount { value: 42 }', 'amount: false');
+		const wrongRecord = unusedResult.replace('record Order {', 'record Other {\n\tvalue: Int\n}\nrecord Order {')
+			.replace('amount: Amount { value: 42 }', 'amount: Other { value: 42 }');
+		for (const text of [wrongPrimitive, wrongRecord]) {
+			const rejected = await kernel.compile(request(text));
+			const reference = await compileWithLegacyKernel(request(text));
+			assert.equal(reference.accepted, false);
+			assert.equal(rejected.accepted, false, text);
+			assert.deepEqual(rejected.diagnostics.map(({ code, message }) => [code, message]),
+				reference.diagnostics.map(({ code, message }) => [code, message]));
+			assert.deepEqual(rejected.emittedModules, []);
+		}
+	});
+});
