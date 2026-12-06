@@ -1608,20 +1608,38 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, bodyId: Int, 
 	return diagnostics
 }
 
+fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, body: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut names: List<String> = []
+	for fieldId in body.children {
+		let field = projectAstNodeAt(nodes, fieldId)
+		if field.kind != "RecordField" {
+			continue
+		}
+		if hasFieldName(names, field.text) {
+			let error = parserDiagnostic("L1003", "Duplicate field " + field.text, field.span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+		} else {
+			names = List.append(names, field.text)
+		}
+	}
+	return diagnostics
+}
+
 fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	for expression in nodes {
-		if expression.kind == "RecordExpression" {
-			let bodyId = localRecordBody(nodes, declarations, expression.text)
+	for node in nodes {
+		if node.kind == "RecordBody" {
+			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule.path, nodes, node))
+		} else if node.kind == "RecordExpression" {
+			let bodyId = localRecordBody(nodes, declarations, node.text)
 			if match bodyId { Some(_) => true, None => false } {
 				let foundBody = match bodyId { Some(value) => value, None => -1 }
-				let checkLiteralTypes = !localRecordHasTypeParameters(nodes, declarations, expression.text)
-				let fields = recordEntryDiagnostics(projectModule, foundBody, expression, checkLiteralTypes)
-				for value in fields {
-					diagnostics = List.append(diagnostics, value)
-				}
+				let checkLiteralTypes = !localRecordHasTypeParameters(nodes, declarations, node.text)
+				let fields = recordEntryDiagnostics(projectModule, foundBody, node, checkLiteralTypes)
+				diagnostics = List.concat(diagnostics, fields)
 			}
 		}
 	}
