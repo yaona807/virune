@@ -18,6 +18,62 @@ record MvpCheckTransport derives Json {
 	exports: List<MvpExport>
 }
 
+record EmitContext {
+	expressions: List<MvpHirExpression>
+	matchIds: List<Int>
+	firstMatchNumber: Int
+}
+
+fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
+	let mut value = context.firstMatchNumber
+	for id in context.matchIds {
+		if id == expressionId {
+			return value
+		}
+		value = value + 1
+	}
+	return panic("Missing match temporary ordinal")
+}
+
+fn collectExpressionMatches(expressionId: Int, expressions: List<MvpHirExpression>, matchIds: List<Int>) -> List<Int> {
+	let node = expressionAt(expressions, expressionId)
+	let mut ordered = matchIds
+	if node.kind == "match" {
+		ordered = List.append(ordered, expressionId)
+	}
+	if node.kind == "invoke" {
+		// The stable emitter allocates argument temporaries before the callee's.
+		let mut index = 1
+		while index < List.length(node.children) {
+			ordered = collectExpressionMatches(childAt(node, index), expressions, ordered)
+			index = index + 1
+		}
+		return collectExpressionMatches(childAt(node, 0), expressions, ordered)
+	}
+	for child in node.children {
+		ordered = collectExpressionMatches(child, expressions, ordered)
+	}
+	return ordered
+}
+
+fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, matchIds: List<Int>) -> List<Int> {
+	let mut ordered = matchIds
+	for id in ids {
+		let node = statementAt(statements, id)
+		ordered = match node {
+			HirLet(_, _, _, value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirAssign(_, _, value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirFor(_, _, value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
+			HirWhile(value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
+			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions,
+				collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
+			HirReturn(value, _) => collectExpressionMatches(value, expressions, ordered)
+			_ => ordered
+		}
+	}
+	return ordered
+}
+
 fn safeName(name: String) -> String {
 	let reservedNames = [
 		"await", "break", "case", "catch", "class", "const", "continue", "debugger",
@@ -70,10 +126,10 @@ fn textAt(values: List<String>, index: Int) -> String {
 	}
 }
 
-fn emitArguments(expressionIds: List<Int>, expressions: List<MvpHirExpression>) -> List<String> {
+fn emitArguments(expressionIds: List<Int>, context: EmitContext) -> List<String> {
 	let mut values: List<String> = []
 	for expressionId in expressionIds {
-		values = List.append(values, emitExpression(expressionId, expressions))
+		values = List.append(values, emitExpression(expressionId, context))
 	}
 	return values
 }
@@ -156,8 +212,8 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 	return None
 }
 
-fn emitCall(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let values = emitArguments(expression.children, expressions)
+fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
+	let values = emitArguments(expression.children, context)
 	let builtin = emitBuiltinCall(expression.text, values)
 	if match builtin { Some(_) => true, None => false } {
 		return match builtin {
@@ -172,22 +228,22 @@ fn emitCall(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -
 	return callee + "(" + String.join(values, ", ") + ", $ctx)"
 }
 
-fn emitVariant(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let values = emitArguments(expression.children, expressions)
+fn emitVariant(expression: MvpHirExpression, context: EmitContext) -> String {
+	let values = emitArguments(expression.children, context)
 	return "({$tag: " + Debug.format(expression.text) + ", $values: [" + String.join(values, ", ") + "]})"
 }
 
-fn emitField(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "(" + emitExpression(childAt(expression, 0), expressions) + ")." + expression.text
+fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
+	return "(" + emitExpression(childAt(expression, 0), context) + ")." + expression.text
 }
 
-fn emitInvoke(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
+fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	let calleeId = childAt(expression, 0)
-	let calleeExpression = expressionAt(expressions, calleeId)
+	let calleeExpression = expressionAt(context.expressions, calleeId)
 	let mut argumentValues: List<String> = []
 	let mut index = 1
 	while index < List.length(expression.children) {
-		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), expressions))
+		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
 	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
@@ -202,49 +258,49 @@ fn emitInvoke(expression: MvpHirExpression, expressions: List<MvpHirExpression>)
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.parse" && List.length(argumentValues) == 1 {
 		return emitJsonParse(textAt(argumentValues, 0))
 	}
-	let callee = emitExpression(calleeId, expressions)
+	let callee = emitExpression(calleeId, context)
 	if List.isEmpty(argumentValues) {
 		return "(" + callee + ")($ctx)"
 	}
 	return "(" + callee + ")(" + String.join(argumentValues, ", ") + ", $ctx)"
 }
 
-fn emitList(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "[" + String.join(emitArguments(expression.children, expressions), ", ") + "]"
+fn emitList(expression: MvpHirExpression, context: EmitContext) -> String {
+	return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 }
 
-fn emitRecordField(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return expression.text + ": " + emitExpression(childAt(expression, 0), expressions)
+fn emitRecordField(expression: MvpHirExpression, context: EmitContext) -> String {
+	return expression.text + ": " + emitExpression(childAt(expression, 0), context)
 }
 
-fn emitRecord(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "({" + String.join(emitArguments(expression.children, expressions), ", ") + "})"
+fn emitRecord(expression: MvpHirExpression, context: EmitContext) -> String {
+	return "({" + String.join(emitArguments(expression.children, context), ", ") + "})"
 }
 
-fn emitConditional(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let condition = emitExpression(childAt(expression, 0), expressions)
-	let consequent = emitExpression(childAt(expression, 1), expressions)
-	let alternate = emitExpression(childAt(expression, 2), expressions)
+fn emitConditional(expression: MvpHirExpression, context: EmitContext) -> String {
+	let condition = emitExpression(childAt(expression, 0), context)
+	let consequent = emitExpression(childAt(expression, 1), context)
+	let alternate = emitExpression(childAt(expression, 2), context)
 	return "(" + condition + " ? " + consequent + " : " + alternate + ")"
 }
 
-fn emitIndex(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let target = emitExpression(childAt(expression, 0), expressions)
-	let index = emitExpression(childAt(expression, 1), expressions)
+fn emitIndex(expression: MvpHirExpression, context: EmitContext) -> String {
+	let target = emitExpression(childAt(expression, 0), context)
+	let index = emitExpression(childAt(expression, 1), context)
 	return "(" + target + ")[" + index + "]"
 }
 
-fn emitUnary(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let value = emitExpression(childAt(expression, 0), expressions)
+fn emitUnary(expression: MvpHirExpression, context: EmitContext) -> String {
+	let value = emitExpression(childAt(expression, 0), context)
 	if expression.text == "-" && expression.valueType == MvpType.IntType {
 		return "intNegate(" + value + ")"
 	}
 	return "(" + expression.text + value + ")"
 }
 
-fn emitBinary(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let leftCode = emitExpression(childAt(expression, 0), expressions)
-	let rightCode = emitExpression(childAt(expression, 1), expressions)
+fn emitBinary(expression: MvpHirExpression, context: EmitContext) -> String {
+	let leftCode = emitExpression(childAt(expression, 0), context)
+	let rightCode = emitExpression(childAt(expression, 1), context)
 	if expression.text == "==" {
 		return "viruneEquals(" + leftCode + ", " + rightCode + ")"
 	}
@@ -312,30 +368,30 @@ fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpH
 	return code
 }
 
-fn emitMatch(expressionId: Int, expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let targetCode = emitExpression(childAt(expression, 0), expressions)
-	let temporary = "$match" + Debug.format(expressionId)
+fn emitMatch(expressionId: Int, expression: MvpHirExpression, context: EmitContext) -> String {
+	let targetCode = emitExpression(childAt(expression, 0), context)
+	let temporary = "$match" + Debug.format(matchNumber(expressionId, context))
 	let mut code = "(() => {\n\tconst " + temporary + " = " + targetCode + ";\n"
 	let mut index = 1
 	while index < List.length(expression.children) {
-		let arm = expressionAt(expressions, childAt(expression, index))
+		let arm = expressionAt(context.expressions, childAt(expression, index))
 		let patternId = childAt(arm, 0)
 		let bodyId = childAt(arm, 1)
-		let condition = emitPatternCondition(patternId, temporary, expressions)
-		let bindings = emitPatternBindings(patternId, temporary, expressions, 2)
-		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + emitExpression(bodyId, expressions) + ";\n\t}\n"
+		let condition = emitPatternCondition(patternId, temporary, context.expressions)
+		let bindings = emitPatternBindings(patternId, temporary, context.expressions, 2)
+		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + emitExpression(bodyId, context) + ";\n\t}\n"
 		index = index + 1
 	}
 	return code + "\treturn panic('Non-exhaustive match reached at runtime');\n})()"
 }
 
-fn emitTry(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let value = emitExpression(childAt(expression, 0), expressions)
+fn emitTry(expression: MvpHirExpression, context: EmitContext) -> String {
+	let value = emitExpression(childAt(expression, 0), context)
 	return "propagate(" + value + ")"
 }
 
-fn emitExpression(expressionId: Int, expressions: List<MvpHirExpression>) -> String {
-	let expression = expressionAt(expressions, expressionId)
+fn emitExpression(expressionId: Int, context: EmitContext) -> String {
+	let expression = expressionAt(context.expressions, expressionId)
 	if expression.kind == "bool" || expression.kind == "number" || expression.kind == "string" {
 		return expression.text
 	}
@@ -346,43 +402,43 @@ fn emitExpression(expressionId: Int, expressions: List<MvpHirExpression>) -> Str
 		return safeName(expression.text)
 	}
 	if expression.kind == "variant" {
-		return emitVariant(expression, expressions)
+		return emitVariant(expression, context)
 	}
 	if expression.kind == "field" {
-		return emitField(expression, expressions)
+		return emitField(expression, context)
 	}
 	if expression.kind == "invoke" {
-		return emitInvoke(expression, expressions)
+		return emitInvoke(expression, context)
 	}
 	if expression.kind == "call" {
-		return emitCall(expression, expressions)
+		return emitCall(expression, context)
 	}
 	if expression.kind == "list" {
-		return emitList(expression, expressions)
+		return emitList(expression, context)
 	}
 	if expression.kind == "recordField" {
-		return emitRecordField(expression, expressions)
+		return emitRecordField(expression, context)
 	}
 	if expression.kind == "record" {
-		return emitRecord(expression, expressions)
+		return emitRecord(expression, context)
 	}
 	if expression.kind == "if" {
-		return emitConditional(expression, expressions)
+		return emitConditional(expression, context)
 	}
 	if expression.kind == "match" {
-		return emitMatch(expressionId, expression, expressions)
+		return emitMatch(expressionId, expression, context)
 	}
 	if expression.kind == "try" {
-		return emitTry(expression, expressions)
+		return emitTry(expression, context)
 	}
 	if expression.kind == "index" {
-		return emitIndex(expression, expressions)
+		return emitIndex(expression, context)
 	}
 	if expression.kind == "unary" {
-		return emitUnary(expression, expressions)
+		return emitUnary(expression, context)
 	}
 	if expression.kind == "binary" {
-		return emitBinary(expression, expressions)
+		return emitBinary(expression, context)
 	}
 	return panic("Unknown HIR expression kind " + expression.kind)
 }
@@ -397,36 +453,36 @@ fn indentation(depth: Int) -> String {
 	return value
 }
 
-fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, depth: Int) -> String {
+fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: EmitContext, depth: Int) -> String {
 	let statement = statementAt(statements, statementId)
 	let prefix = indentation(depth)
 	return match statement {
-		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + safeName(name) + " = " + emitExpression(expressionId, expressions) + ";\n"
-		HirAssign(name, _, expressionId, _) => prefix + safeName(name) + " = " + emitExpression(expressionId, expressions) + ";\n"
-		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + safeName(name) + " of " + emitExpression(iterableExpressionId, expressions) + ") {\n" + emitStatements(bodyStatementIds, statements, expressions, depth + 1) + prefix + "}\n"
-		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, expressions) + ") {\n" + emitStatements(bodyStatementIds, statements, expressions, depth + 1) + prefix + "}\n"
-		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, expressions) + ") {\n" + emitStatements(consequentStatementIds, statements, expressions, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, expressions, depth + 1) + prefix + "}\n")
+		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + safeName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirAssign(name, _, expressionId, _) => prefix + safeName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + safeName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(consequentStatementIds, statements, context, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, context, depth + 1) + prefix + "}\n")
 		HirBreak(_) => prefix + "break;\n"
 		HirContinue(_) => prefix + "continue;\n"
-		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, expressions) + ";\n"
+		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, context) + ";\n"
 	}
 }
 
-fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, depth: Int) -> String {
+fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, context: EmitContext, depth: Int) -> String {
 	let mut code = ""
 	for statementId in statementIds {
-		code = code + emitStatement(statementId, statements, expressions, depth)
+		code = code + emitStatement(statementId, statements, context, depth)
 	}
 	return code
 }
 
-fn emitFunction(function: MvpHirFunction) -> String {
+fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
 	let prefix = if function.isPublic then "export " else ""
 	return prefix + "function " + safeName(function.name) + "(" + parameters + ") {\n" +
 		"\ttry {\n" +
-		emitStatements(function.statementIds, function.statements, function.expressions, 2) +
+		emitStatements(function.statementIds, function.statements, context, 2) +
 		"\t} catch ($error) {\n" +
 		"\t\tif (isPropagation($error)) return $error.value;\n" +
 		"\t\tthrow $error;\n" +
@@ -436,8 +492,12 @@ fn emitFunction(function: MvpHirFunction) -> String {
 
 fn emitMvp(moduleValue: MvpHirModule) -> String {
 	let mut code = ""
+	let mut nextNumber = 0
 	for function in moduleValue.functions {
-		code = code + emitFunction(function)
+		let matchIds = collectStatementMatches(function.statementIds, function.statements, function.expressions, [])
+		let context = EmitContext { expressions: function.expressions, matchIds: matchIds, firstMatchNumber: nextNumber }
+		code = code + emitFunction(function, context)
+		nextNumber = nextNumber + List.length(matchIds)
 	}
 	return code
 }

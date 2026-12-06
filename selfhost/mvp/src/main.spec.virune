@@ -69,3 +69,13 @@ test "MVP rejects Int and String matches without a catch-all arm" {
 	expect(String.contains(incompleteString, "\"code\":\"L3005\""))
 	expect(String.contains(completeBinding, "\"accepted\":true"))
 }
+
+test "MVP numbers nested match temporaries in module emission order" {
+	let source = "fn first(value: Int) -> Int {\n\treturn match value {\n\t\t0 => match value + 1 {\n\t\t\t_ => 10\n\t\t}\n\t\t_ => 20\n\t}\n}\n\npub fn main() -> Int {\n\tlet next = first(0)\n\treturn match next {\n\t\t_ => next\n\t}\n}"
+	let result = encoded(source)
+	expect(String.contains(result, "\"accepted\":true"))
+	expect(String.contains(result, "const $match0 = value;"))
+	expect(String.contains(result, "const $match1 = intAdd(value, 1);"))
+	expect(String.contains(result, "const $match2 = next;"))
+	expect(!String.contains(result, "const $match3"))
+}

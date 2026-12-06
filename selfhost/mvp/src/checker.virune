@@ -424,6 +424,15 @@ fn functionReturnName(value: String) -> String {
 fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	let compact = compactTypeName(typeNameValue)
 	let base = namedBaseTypeName(compact)
+	if base == "EmitContext" && fieldName == "expressions" {
+		return typeFromName("List<MvpHirExpression>")
+	}
+	if base == "EmitContext" && fieldName == "matchIds" {
+		return typeFromName("List<Int>")
+	}
+	if base == "EmitContext" && fieldName == "firstMatchNumber" {
+		return MvpType.IntType
+	}
 	if base == "ControlFlowFunctionBuildResult" && fieldName == "functions" {
 		return typeFromName("List<SemanticFlowFunction>")
 	}
