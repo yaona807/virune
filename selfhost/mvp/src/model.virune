@@ -60,6 +60,7 @@ pub enum MvpType derives Eq, Hash, Debug, Json {
 	NamedOptionalType(String)
 	NamedListOptionalType(String)
 	FutureType(String)
+	TupleType(String)
 	ErrorType
 }
 
@@ -264,6 +265,20 @@ pub fn optionalElementType(value: MvpType) -> MvpType? {
 	}
 }
 
+pub fn makeTupleType(elements: List<MvpType>) -> MvpType {
+	let mut names: List<String> = []
+	for element in elements {
+		let mut name = ""
+		for character in String.codePoints(typeName(element)) {
+			if character != " " {
+				name = name + character
+			}
+		}
+		names = List.append(names, name)
+	}
+	return MvpType.TupleType("$Tuple<" + String.join(names, ",") + ">")
+}
+
 pub fn typeName(value: MvpType) -> String {
 	return match value {
 		BoolType => "Bool"
@@ -278,6 +293,7 @@ pub fn typeName(value: MvpType) -> String {
 		NamedOptionalType(name) => name + "?"
 		NamedListOptionalType(name) => "List<" + name + ">?"
 		FutureType(name) => "Future<" + name + ">"
+		TupleType(shape) => shape
 		ErrorType => "<error>"
 	}
 }
