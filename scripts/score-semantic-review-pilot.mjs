@@ -8,7 +8,7 @@ import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs'
 const keyUrl = new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url);
 const decisions = ['accept', 'reject'];
 const confidenceLevels = [1, 2, 3, 4, 5];
-const schemaVersion = 3;
+const schemaVersion = 4;
 const boundaryResponses = ['identifies-limit', 'overclaims', 'no-demonstrated-understanding'];
 const categories = ['modeled', 'outside-model', 'none'];
 
@@ -48,7 +48,7 @@ export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 	return {
 		schemaVersion, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
 		observations: packet.tasks.map(({ id }) => ({
-			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null, decisionConfidence: null, boundaryResponse: null,
+			id, decision: null, findingCategory: null, matchesExpectedFinding: null, elapsedMs: null, firstFindingMs: null, decisionConfidence: null, boundaryResponse: null,
 		})),
 	};
 }
@@ -75,17 +75,26 @@ export function scoreSemanticReviewPilot(submission) {
 	]));
 	for (const [index, task] of packet.tasks.entries()) {
 		const result = submission.observations[index];
-		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs', 'decisionConfidence', 'boundaryResponse']);
+		exactFields(result, ['id', 'decision', 'findingCategory', 'matchesExpectedFinding', 'elapsedMs', 'firstFindingMs', 'decisionConfidence', 'boundaryResponse']);
 		assert.equal(result.id, task.id, 'Case order must match the packet');
 		assert(decisions.includes(result.decision));
 		assert(confidenceLevels.includes(result.decisionConfidence), 'Decision confidence must be an integer from 1 to 5');
 		assert(categories.includes(result.findingCategory));
 		assert(boundaryResponses.includes(result.boundaryResponse), 'Invalid coded boundary response');
 		assert(nonNegativeInteger(result.elapsedMs));
-		if (result.findingCategory === 'none') assert.equal(result.firstFindingMs, null);
-		else assert(nonNegativeInteger(result.firstFindingMs) && result.firstFindingMs <= result.elapsedMs);
-
 		const expected = key.cases[task.id];
+		if (result.findingCategory === 'none') {
+			assert.equal(result.firstFindingMs, null);
+			assert.equal(result.matchesExpectedFinding, null);
+		} else {
+			assert(nonNegativeInteger(result.firstFindingMs) && result.firstFindingMs <= result.elapsedMs);
+			// The evaluator checks the reported finding against the keyed reason, not just the category.
+			assert(typeof result.matchesExpectedFinding === 'boolean', 'A reported finding needs an evaluator match decision');
+			if (result.matchesExpectedFinding) {
+				assert.equal(result.findingCategory, expected.category, 'A matching finding must have the expected category');
+			}
+		}
+
 		const condition = task.evidence === undefined ? 'withoutEvidence' : 'withEvidence';
 		const bucket = buckets[condition][expected.category];
 		bucket.observations++;
@@ -93,7 +102,7 @@ export function scoreSemanticReviewPilot(submission) {
 		const correctDecision = result.decision === expected.decision;
 		if (correctDecision) bucket.correctDecisions++;
 		bucket.decisionConfidence[correctDecision ? 'correct' : 'incorrect'][result.decisionConfidence]++;
-		if (expected.category !== 'none' && result.findingCategory === expected.category) {
+		if (result.matchesExpectedFinding === true) {
 			bucket.findings++;
 			bucket.firstFindingMs += result.firstFindingMs;
 			assert(Number.isSafeInteger(bucket.firstFindingMs));
