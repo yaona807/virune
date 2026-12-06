@@ -52,3 +52,20 @@ test "MVP rejects split arrows and trailing tokens in expression bodies" {
 	expect(String.contains(splitArrow, "\"accepted\":false"))
 	expect(String.contains(trailingToken, "\"accepted\":false"))
 }
+
+test "MVP emits the Virune panic as the match fallback" {
+	let source = "pub fn main() -> Int {\n\tlet value = 3\n\treturn match value {\n\t\t0 => 10\n\t\t_ => 30\n\t}\n}\n"
+	let result = encoded(source)
+	expect(String.contains(result, "\"accepted\":true"))
+	expect(String.contains(result, "return panic('Non-exhaustive match reached at runtime');"))
+	expect(!String.contains(result, "throw new Error"))
+}
+
+test "MVP rejects Int and String matches without a catch-all arm" {
+	let incompleteInt = encoded("pub fn main() -> Int {\n\treturn match 3 {\n\t\t0 => 10\n\t}\n}")
+	let incompleteString = encoded("pub fn main() -> Int {\n\tlet result = match \"a\" {\n\t\t\"b\" => 1\n\t}\n\treturn result\n}")
+	let completeBinding = encoded("pub fn main() -> Int {\n\treturn match 3 {\n\t\tother => other\n\t}\n}")
+	expect(String.contains(incompleteInt, "\"code\":\"L3005\""))
+	expect(String.contains(incompleteString, "\"code\":\"L3005\""))
+	expect(String.contains(completeBinding, "\"accepted\":true"))
+}
