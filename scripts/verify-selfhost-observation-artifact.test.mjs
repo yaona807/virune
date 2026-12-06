@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { crc32 } from 'node:zlib';
-import { inventorySelfhostObservationAggregation } from './inventory-selfhost-observation-aggregation.mjs';
+import { inventorySelfhostObservationAggregation, rehearseSelfhostObservationAggregation } from './inventory-selfhost-observation-aggregation.mjs';
 import { verifySelfhostObservationArtifact } from './verify-selfhost-observation-artifact.mjs';
 
 const workflowPath = '.github/workflows/selfhost-promotion-observation.yml';
@@ -191,4 +191,23 @@ test('verified retained history does not download or recategorize a retained att
 	assert.deepEqual(result.evidence, []);
 	assert.deepEqual(result.inventory.runs[0].retainedAttemptNumbers, [1]);
 	assert.equal(calls.some(call => call.endsWith('/jobs') || call.endsWith('/zip')), false);
+});
+
+test('rehearsal carries verified archive failures through the current policy', async () => {
+	const { options: { fetchImpl, token }, calls } = fixture({ attempt: 1 });
+	const completedAt = '2026-12-05T18:53:00.000Z';
+	const result = await rehearseSelfhostObservationAggregation({
+		fetchImpl, token, completionReceipts: [{
+			runId: '301', attempt: 1, executionCommit, startedAt: '2026-12-05T18:50:00.000Z',
+			providerConclusion: 'failure', earliestCompletedAt: completedAt, latestCompletedAt: completedAt,
+		}],
+	});
+	assert.equal(result.kind, 'offline-replay-only');
+	assert.equal(result.report.currentProductKnown, true);
+	assert.equal(result.report.replay.productInvalidated, true);
+	assert.equal(result.report.replay.successfulRuns, 0);
+	assert.equal(result.report.publish, false);
+	assert.equal(result.report.productionEligible, false);
+	assert.equal(result.sha256, sha256(result.serialized));
+	assert.equal(calls.filter(call => call.endsWith('/zip')).length, 1);
 });
