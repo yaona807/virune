@@ -1646,6 +1646,83 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<Proj
 	return diagnostics
 }
 
+fn dataTypeDeclaration(kind: String) -> Bool {
+	return kind == "RecordDeclaration" || kind == "EnumDeclaration"
+		|| kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration"
+}
+
+fn recordFieldTypeDiagnostics(
+	path: String,
+	nodes: List<FrontendAstNode>,
+	typeNode: FrontendAstNode,
+	visibleNames: List<String>,
+) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let named = typeNode.kind == "NamedTypeReference" || typeNode.kind == "GenericTypeReference"
+	let mut index = if typeNode.kind == "GenericTypeReference" then 1 else 0
+	while index < List.length(typeNode.children) {
+		let childId = match List.get(typeNode.children, index) { Some(id) => id, None => -1 }
+		let child = projectAstNodeAt(nodes, childId)
+		diagnostics = List.concat(diagnostics, recordFieldTypeDiagnostics(path, nodes, child, visibleNames))
+		index = index + 1
+	}
+	if named && !isBuiltinDataTypeName(typeNode.text) && !hasFieldName(visibleNames, typeNode.text) {
+		let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+	}
+	return diagnostics
+}
+
+fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut moduleNames: List<String> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "ImportDeclaration" {
+			// Imported type bindings are not described by this module-local scope.
+			return []
+		}
+		if dataTypeDeclaration(declaration.kind) {
+			moduleNames = List.append(moduleNames, declaration.text)
+		}
+	}
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind != "RecordDeclaration" {
+			continue
+		}
+		let mut visibleNames = moduleNames
+		for childId in declaration.children {
+			let child = projectAstNodeAt(nodes, childId)
+			if child.kind == "TypeParameters" {
+				for parameterId in child.children {
+					let parameter = projectAstNodeAt(nodes, parameterId)
+					if parameter.kind == "TypeParameter" {
+						visibleNames = List.append(visibleNames, parameter.text)
+					}
+				}
+			}
+		}
+		for childId in declaration.children {
+			let body = projectAstNodeAt(nodes, childId)
+			if body.kind != "RecordBody" {
+				continue
+			}
+			for fieldId in body.children {
+				let field = projectAstNodeAt(nodes, fieldId)
+				if field.kind == "RecordField" {
+					let annotationId = match List.get(field.children, 0) { Some(value) => value, None => -1 }
+					let annotation = projectAstNodeAt(nodes, annotationId)
+					diagnostics = List.concat(diagnostics, recordFieldTypeDiagnostics(projectModule.path, nodes, annotation, visibleNames))
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1653,9 +1730,7 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> Li
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		let isType = declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration"
-			|| declaration.kind == "NewtypeDeclaration" || declaration.kind == "TypeAliasDeclaration"
-		if isType {
+		if dataTypeDeclaration(declaration.kind) {
 			let name = declaration.text
 			if hasFieldName(names, name) {
 				let value = parserDiagnostic("L1001", "Duplicate type name " + name, declaration.span)
@@ -1722,6 +1797,12 @@ fn compileProjectWithFrontend(
 		}
 		for value in moduleRecordDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
+	}
+	// Resolve record field types only after validating the declarations that define their scope.
+	if List.isEmpty(frontendDiagnostics) {
+		for projectModule in parsed.modules {
+			frontendDiagnostics = List.concat(frontendDiagnostics, moduleRecordFieldTypeDiagnostics(projectModule))
 		}
 	}
 	if !List.isEmpty(frontendDiagnostics) {
