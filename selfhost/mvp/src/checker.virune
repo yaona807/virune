@@ -3709,12 +3709,12 @@ fn isSafeDecimalInt(text: String) -> Bool {
 	let limit = "9007199254740991"
 	let end = String.length(text)
 	let mut start = 0
-	while start < end && String.slice(text, start, start + 1) == "0" {
+	while start < end && String.slice(text, start, Some(start + 1)) == "0" {
 		start = start + 1
 	}
 	let length = end - start
 	let limitLength = String.length(limit)
-	return length < limitLength || (length == limitLength && String.slice(text, start, end) <= limit)
+	return length < limitLength || (length == limitLength && String.slice(text, start, Some(end)) <= limit)
 }
 
 fn checkLiteral(node: MvpExpression, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
