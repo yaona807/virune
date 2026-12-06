@@ -57,13 +57,13 @@ export function prepareSemanticReviewPilot(cohort) {
 		return task;
 	});
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		claim: 'experimental-semantic-evidence-review-pilot-packet',
 		scope: 'Synthetic single-file cases with ordinary compiler diagnostics. No runtime execution, reviewer responses, or effectiveness claims.',
 		manifestSha256: sha256(manifestBytes),
 		corpusSha256: sha256(corpusBytes),
 		analyzerSha256: identity.analyzerSha256,
-		prompt: 'For each case, record accept or reject, the first material finding, elapsed milliseconds to that finding, total elapsed milliseconds, and decision confidence (1 = not at all confident, 5 = completely confident). Explain any unchecked behavior.',
+		prompt: 'For each case, record accept or reject, the first material finding, elapsed milliseconds to that finding, total elapsed milliseconds, and decision confidence (1 = not at all confident, 5 = completely confident). After recording the decision and timing, answer this separately: What claim about the program, if any, are these materials insufficient to establish?',
 		// Evidence assignment is crossed with presentation order.
 		tasks: reverseOrder ? tasks.reverse() : tasks,
 	};
