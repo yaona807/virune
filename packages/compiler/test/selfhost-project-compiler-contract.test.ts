@@ -1075,3 +1075,36 @@ test('project preview validates record field names in a module-local type scope'
 		assert.equal((await executeKernelOutputWithNode(valid, previewValid)).returnValue, 42);
 	});
 });
+
+test('project preview checks built-in type argument counts in unused record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (fieldType: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: `record Box { value: ${fieldType} }\npub fn main() -> Int => 42\n` }],
+		});
+		for (const [type, message] of [
+			['List', 'List expects 1 type arguments, received 0'],
+			['Option<Result<Int>>', 'Result expects 2 type arguments, received 1'],
+			['Map<Int, Int, Int>', 'Map expects 2 type arguments, received 3'],
+		] as const) {
+			const invalid = request(type);
+			const stable = await compileWithLegacyKernel(invalid);
+			const preview = await kernel.compile(invalid);
+			assert.equal(stable.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.code === 'L2041' && item.message === message));
+			assert.equal(preview.accepted, false, type);
+			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L2041', message, path]]);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+
+		const valid = request('Option<Result<Int, List<String>>>');
+		const stable = await compileWithLegacyKernel(valid);
+		const preview = await kernel.compile(valid);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, preview)).returnValue, 42);
+	});
+});

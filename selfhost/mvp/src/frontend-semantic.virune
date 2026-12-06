@@ -361,12 +361,20 @@ fn replaceDeclaration(state: SemanticState, replacement: SemanticDeclaration) ->
 	return withDeclarations(state, values)
 }
 
-fn builtinArity(name: String) -> Int {
+pub fn builtinGenericTypeArity(name: String) -> Int {
 	if name == "List" || name == "Set" || name == "Option" || name == "Stream" {
 		return 1
 	}
 	if name == "Map" || name == "Result" || name == "Validation" {
 		return 2
+	}
+	return -1
+}
+
+fn builtinArity(name: String) -> Int {
+	let generic = builtinGenericTypeArity(name)
+	if generic >= 0 {
+		return generic
 	}
 	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt"
 		|| name == "String" || name == "Unit" || name == "Unknown" || name == "Never"

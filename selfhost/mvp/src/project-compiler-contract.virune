@@ -8,7 +8,7 @@
 import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
 import { emitMvpProjectJson } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
-import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
+import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import {
 	FrontendAstNode,
 	FrontendParseResult,
@@ -1666,7 +1666,17 @@ fn recordFieldTypeDiagnostics(
 		diagnostics = List.concat(diagnostics, recordFieldTypeDiagnostics(path, nodes, child, visibleNames))
 		index = index + 1
 	}
-	if named && !isBuiltinDataTypeName(typeNode.text) && !hasFieldName(visibleNames, typeNode.text) {
+	if !named {
+		return diagnostics
+	}
+	let expected = builtinGenericTypeArity(typeNode.text)
+	let actual = if typeNode.kind == "GenericTypeReference" then List.length(typeNode.children) - 1 else 0
+	if expected >= 0 && actual != expected {
+		let message = typeNode.text + " expects " + Debug.format(expected)
+			+ " type arguments, received " + Debug.format(actual)
+		let error = parserDiagnostic("L2041", message, typeNode.span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+	} else if !isBuiltinDataTypeName(typeNode.text) && !hasFieldName(visibleNames, typeNode.text) {
 		let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 	}
