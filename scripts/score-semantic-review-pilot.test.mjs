@@ -17,13 +17,14 @@ function digest(value) {
 function submission(cohort = '1') {
 	const packet = prepareSemanticReviewPilot(cohort);
 	return {
-		schemaVersion: 3, cohort,
+		schemaVersion: 4, cohort,
 		packetSha256: digest(JSON.stringify(packet)),
 		keySha256: digest(keyBytes),
 		observations: packet.tasks.map(({ id }) => ({
 			id,
 			decision: id === 'p01' || id === 'p04' ? 'reject' : 'accept',
 			findingCategory: id === 'p01' ? 'modeled' : 'none',
+			matchesExpectedFinding: id === 'p01' ? true : null,
 			elapsedMs: 1_000,
 			firstFindingMs: id === 'p01' ? 150 : null,
 			decisionConfidence: id === 'p03' ? 5 : 3,
@@ -74,7 +75,7 @@ test('decision confidence is required and bounded, including for a missed findin
 		assert.throws(() => scoreSemanticReviewPilot(value), /confidence must be an integer/u);
 	}
 	const previous = submission();
-	previous.schemaVersion = 2;
+	previous.schemaVersion = 3;
 	assert.throws(() => scoreSemanticReviewPilot(previous));
 });
 
@@ -100,10 +101,11 @@ test('template exposes exact assignment without answers and distinguishes wrong 
 	assert.equal(template.packetSha256, complete.packetSha256);
 	assert.equal(template.keySha256, complete.keySha256);
 	assert.deepEqual(template.observations.map(item => item.id), complete.observations.map(item => item.id));
-	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null && item.decisionConfidence === null && item.boundaryResponse === null));
+	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null && item.matchesExpectedFinding === null && item.decisionConfidence === null && item.boundaryResponse === null));
 	assert.throws(() => scoreSemanticReviewPilot(template));
 	const item = complete.observations.find(observation => observation.id === 'p03');
 	item.findingCategory = 'modeled';
+	item.matchesExpectedFinding = false;
 	item.firstFindingMs = 100;
 	const score = scoreSemanticReviewPilot(complete);
 	assert.equal(score.buckets.withEvidence['outside-model'].incorrectFindings, 1);
@@ -144,4 +146,24 @@ test('boundary comprehension is coded separately from decision correctness', () 
 		noFinding.boundaryResponse = invalid;
 		assert.throws(() => scoreSemanticReviewPilot(response), /Invalid coded boundary response/u);
 	}
+});
+
+test('a wrong finding in the right category does not count as detection', () => {
+	const response = submission();
+	const finding = response.observations.find(item => item.id === 'p01');
+	finding.matchesExpectedFinding = false;
+	const result = scoreSemanticReviewPilot(response).buckets.withEvidence.modeled;
+	assert.equal(result.correctDecisions, 1);
+	assert.equal(result.findings, 0);
+	assert.equal(result.incorrectFindings, 1);
+	assert.equal(result.firstFindingMs, 0);
+	finding.matchesExpectedFinding = null;
+	assert.throws(() => scoreSemanticReviewPilot(response), /needs an evaluator match decision/u);
+	finding.matchesExpectedFinding = true;
+	finding.findingCategory = 'outside-model';
+	assert.throws(() => scoreSemanticReviewPilot(response), /must have the expected category/u);
+	const noFinding = response.observations.find(item => item.id === 'p02');
+	finding.findingCategory = 'modeled';
+	noFinding.matchesExpectedFinding = false;
+	assert.throws(() => scoreSemanticReviewPilot(response), /null/u);
 });
