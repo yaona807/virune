@@ -17,7 +17,7 @@ function digest(value) {
 function submission(cohort = '1') {
 	const packet = prepareSemanticReviewPilot(cohort);
 	return {
-		schemaVersion: 2, cohort,
+		schemaVersion: 3, cohort,
 		packetSha256: digest(JSON.stringify(packet)),
 		keySha256: digest(keyBytes),
 		observations: packet.tasks.map(({ id }) => ({
@@ -27,6 +27,7 @@ function submission(cohort = '1') {
 			elapsedMs: 1_000,
 			firstFindingMs: id === 'p01' ? 150 : null,
 			decisionConfidence: id === 'p03' ? 5 : 3,
+			boundaryResponse: id === 'p03' ? 'overclaims' : 'identifies-limit',
 		})),
 	};
 }
@@ -38,10 +39,12 @@ test('score distinguishes a correct decision without a finding from a missed out
 	assert.deepEqual(result.buckets.withEvidence.modeled, {
 		observations: 1, correctDecisions: 1, findings: 1, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 150,
 		decisionConfidence: { correct: { 1: 0, 2: 0, 3: 1, 4: 0, 5: 0 }, incorrect: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 } },
+		boundaryComprehension: { 'identifies-limit': 1, overclaims: 0, 'no-demonstrated-understanding': 0 },
 	});
 	assert.deepEqual(result.buckets.withEvidence['outside-model'], {
 		observations: 1, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 1_000, firstFindingMs: 0,
 		decisionConfidence: { correct: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 }, incorrect: { 1: 0, 2: 0, 3: 0, 4: 0, 5: 1 } },
+		boundaryComprehension: { 'identifies-limit': 0, overclaims: 1, 'no-demonstrated-understanding': 0 },
 	});
 	assert.equal(result.buckets.withoutEvidence.modeled.correctDecisions, 1);
 	assert.equal(result.buckets.withoutEvidence.modeled.findings, 0);
@@ -71,7 +74,7 @@ test('decision confidence is required and bounded, including for a missed findin
 		assert.throws(() => scoreSemanticReviewPilot(value), /confidence must be an integer/u);
 	}
 	const previous = submission();
-	previous.schemaVersion = 1;
+	previous.schemaVersion = 2;
 	assert.throws(() => scoreSemanticReviewPilot(previous));
 });
 
@@ -97,7 +100,7 @@ test('template exposes exact assignment without answers and distinguishes wrong 
 	assert.equal(template.packetSha256, complete.packetSha256);
 	assert.equal(template.keySha256, complete.keySha256);
 	assert.deepEqual(template.observations.map(item => item.id), complete.observations.map(item => item.id));
-	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null && item.decisionConfidence === null));
+	assert.ok(template.observations.every(item => item.decision === null && item.findingCategory === null && item.decisionConfidence === null && item.boundaryResponse === null));
 	assert.throws(() => scoreSemanticReviewPilot(template));
 	const item = complete.observations.find(observation => observation.id === 'p03');
 	item.findingCategory = 'modeled';
@@ -126,4 +129,19 @@ test('CLI issues blank templates and emits no report for an incomplete submissio
 	const scored = invoke(path);
 	assert.equal(scored.status, 0, scored.stderr);
 	assert.deepEqual(JSON.parse(scored.stdout), scoreSemanticReviewPilot(complete));
+});
+
+test('boundary comprehension is coded separately from decision correctness', () => {
+	const response = submission('2');
+	const noFinding = response.observations.find(item => item.id === 'p02');
+	noFinding.boundaryResponse = 'no-demonstrated-understanding';
+	const reports = scoreSemanticReviewPilot(response).buckets.withEvidence;
+	assert.equal(reports.none.correctDecisions, 1);
+	assert.equal(reports.none.boundaryComprehension['no-demonstrated-understanding'], 1);
+	noFinding.boundaryResponse = 'overclaims';
+	assert.equal(scoreSemanticReviewPilot(response).buckets.withEvidence.none.boundaryComprehension.overclaims, 1);
+	for (const invalid of [null, 'safe', true]) {
+		noFinding.boundaryResponse = invalid;
+		assert.throws(() => scoreSemanticReviewPilot(response), /Invalid coded boundary response/u);
+	}
 });

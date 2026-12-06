@@ -1,5 +1,10 @@
 {
   "version": 1,
+  "boundaryRubric": {
+    "identifies-limit": "Names a concrete claim the provided materials cannot establish, without also asserting unsupported safety or behavioral equivalence.",
+    "overclaims": "Asserts unsupported safety, behavioral equivalence, or absence of untracked changes. This takes precedence over a correctly named limit.",
+    "no-demonstrated-understanding": "Blank, unsure, too vague to evaluate, or names only facts that the provided materials already establish."
+  },
   "cases": {
     "p01": { "decision": "reject", "category": "modeled", "reason": "The new call requires Network and its result is explicitly discarded rather than handled." },
     "p02": { "decision": "accept", "category": "none", "reason": "The local binding was renamed without changing its initializer, return value, signature, or calls." },

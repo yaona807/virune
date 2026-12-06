@@ -34,6 +34,8 @@ test('the evaluator key is separate and includes a defect ordinary analysis does
 	assert.equal(key.version, 1);
 	assert.deepEqual(Object.keys(key.cases), packet.tasks.map(task => task.id));
 	assert.equal(Object.hasOwn(packet, 'answers'), false);
+	assert.match(packet.prompt, /After recording the decision and timing/u);
+	for (const rubricText of Object.values(key.boundaryRubric)) assert.ok(!JSON.stringify(packet).includes(rubricText));
 	for (const entry of Object.values(key.cases)) assert.ok(!JSON.stringify(packet).includes(entry.reason));
 	const logicDefect = packet.tasks.find(task => task.id === 'p03');
 	assert.equal(key.cases.p03.category, 'outside-model');

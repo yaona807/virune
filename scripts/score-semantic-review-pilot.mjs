@@ -8,7 +8,8 @@ import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs'
 const keyUrl = new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url);
 const decisions = ['accept', 'reject'];
 const confidenceLevels = [1, 2, 3, 4, 5];
-const schemaVersion = 2;
+const schemaVersion = 3;
+const boundaryResponses = ['identifies-limit', 'overclaims', 'no-demonstrated-understanding'];
 const categories = ['modeled', 'outside-model', 'none'];
 
 function digest(value) {
@@ -32,6 +33,7 @@ function scoreBucket() {
 	return {
 		observations: 0, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 0, firstFindingMs: 0,
 		decisionConfidence: { correct: confidenceHistogram(), incorrect: confidenceHistogram() },
+		boundaryComprehension: Object.fromEntries(boundaryResponses.map(response => [response, 0])),
 	};
 }
 
@@ -46,7 +48,7 @@ export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 	return {
 		schemaVersion, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
 		observations: packet.tasks.map(({ id }) => ({
-			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null, decisionConfidence: null,
+			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null, decisionConfidence: null, boundaryResponse: null,
 		})),
 	};
 }
@@ -62,6 +64,8 @@ export function scoreSemanticReviewPilot(submission) {
 	assert.equal(submission.keySha256, keySha256, 'Submission does not match the exact evaluator key');
 	const key = JSON.parse(keyBytes);
 	assert.equal(key.version, 1);
+	exactFields(key.boundaryRubric, boundaryResponses);
+	assert(Object.values(key.boundaryRubric).every(text => typeof text === 'string' && text.length > 0));
 	assert.deepEqual(Object.keys(key.cases).sort(), packet.tasks.map(task => task.id).sort());
 	assert(Array.isArray(submission.observations));
 	assert.equal(submission.observations.length, packet.tasks.length, 'One observation per case is required');
@@ -71,11 +75,12 @@ export function scoreSemanticReviewPilot(submission) {
 	]));
 	for (const [index, task] of packet.tasks.entries()) {
 		const result = submission.observations[index];
-		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs', 'decisionConfidence']);
+		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs', 'decisionConfidence', 'boundaryResponse']);
 		assert.equal(result.id, task.id, 'Case order must match the packet');
 		assert(decisions.includes(result.decision));
 		assert(confidenceLevels.includes(result.decisionConfidence), 'Decision confidence must be an integer from 1 to 5');
 		assert(categories.includes(result.findingCategory));
+		assert(boundaryResponses.includes(result.boundaryResponse), 'Invalid coded boundary response');
 		assert(nonNegativeInteger(result.elapsedMs));
 		if (result.findingCategory === 'none') assert.equal(result.firstFindingMs, null);
 		else assert(nonNegativeInteger(result.firstFindingMs) && result.firstFindingMs <= result.elapsedMs);
@@ -84,6 +89,7 @@ export function scoreSemanticReviewPilot(submission) {
 		const condition = task.evidence === undefined ? 'withoutEvidence' : 'withEvidence';
 		const bucket = buckets[condition][expected.category];
 		bucket.observations++;
+		bucket.boundaryComprehension[result.boundaryResponse]++;
 		const correctDecision = result.decision === expected.decision;
 		if (correctDecision) bucket.correctDecisions++;
 		bucket.decisionConfidence[correctDecision ? 'correct' : 'incorrect'][result.decisionConfidence]++;
