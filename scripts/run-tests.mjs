@@ -172,6 +172,7 @@ const groups = platformSmoke ? platformGroups : [
 				'scripts/measure-semantic-evidence-starter.test.mjs',
 				'scripts/benchmark-semantic-evidence-starter.test.mjs',
 				'scripts/prepare-semantic-review-pilot.test.mjs',
+				'scripts/score-semantic-review-pilot.test.mjs',
 			],
 		},
 		{ name: 'repository license policy', files: ['scripts/verify-repository-license-policy.test.mjs'] },

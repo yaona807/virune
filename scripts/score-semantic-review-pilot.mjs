@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs';
+
+const keyUrl = new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url);
+const decisions = ['accept', 'reject'];
+const categories = ['modeled', 'outside-model', 'none'];
+
+function digest(value) {
+	return createHash('sha256').update(value).digest('hex');
+}
+
+function exactFields(value, fields) {
+	assert(value !== null && typeof value === 'object' && !Array.isArray(value));
+	assert.deepEqual(Object.keys(value).sort(), [...fields].sort());
+}
+
+function nonNegativeInteger(value) {
+	return Number.isSafeInteger(value) && value >= 0;
+}
+
+function scoreBucket() {
+	return { observations: 0, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 0, firstFindingMs: 0 };
+}
+
+function packetIdentity(cohort) {
+	assert(typeof cohort === 'string');
+	const packet = prepareSemanticReviewPilot(cohort);
+	return { packet, packetSha256: digest(JSON.stringify(packet)) };
+}
+
+export function createSemanticReviewPilotSubmissionTemplate(cohort) {
+	const { packet, packetSha256 } = packetIdentity(cohort);
+	return {
+		schemaVersion: 1, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
+		observations: packet.tasks.map(({ id }) => ({
+			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null,
+		})),
+	};
+}
+
+/** Score manually coded, anonymous responses to one full, exact pilot packet. */
+export function scoreSemanticReviewPilot(submission) {
+	exactFields(submission, ['schemaVersion', 'cohort', 'packetSha256', 'keySha256', 'observations']);
+	assert.equal(submission.schemaVersion, 1);
+	const { packet, packetSha256 } = packetIdentity(submission.cohort);
+	assert.equal(submission.packetSha256, packetSha256, 'Submission does not match the exact pilot packet');
+	const keyBytes = readFileSync(keyUrl);
+	const keySha256 = digest(keyBytes);
+	assert.equal(submission.keySha256, keySha256, 'Submission does not match the exact evaluator key');
+	const key = JSON.parse(keyBytes);
+	assert.equal(key.version, 1);
+	assert.deepEqual(Object.keys(key.cases).sort(), packet.tasks.map(task => task.id).sort());
+	assert(Array.isArray(submission.observations));
+	assert.equal(submission.observations.length, packet.tasks.length, 'One observation per case is required');
+
+	const buckets = Object.fromEntries(['withEvidence', 'withoutEvidence'].map(condition => [
+		condition, Object.fromEntries(categories.map(category => [category, scoreBucket()])),
+	]));
+	for (const [index, task] of packet.tasks.entries()) {
+		const result = submission.observations[index];
+		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs']);
+		assert.equal(result.id, task.id, 'Case order must match the packet');
+		assert(decisions.includes(result.decision));
+		assert(categories.includes(result.findingCategory));
+		assert(nonNegativeInteger(result.elapsedMs));
+		if (result.findingCategory === 'none') assert.equal(result.firstFindingMs, null);
+		else assert(nonNegativeInteger(result.firstFindingMs) && result.firstFindingMs <= result.elapsedMs);
+
+		const expected = key.cases[task.id];
+		const condition = task.evidence === undefined ? 'withoutEvidence' : 'withEvidence';
+		const bucket = buckets[condition][expected.category];
+		bucket.observations++;
+		if (result.decision === expected.decision) bucket.correctDecisions++;
+		if (expected.category !== 'none' && result.findingCategory === expected.category) {
+			bucket.findings++;
+			bucket.firstFindingMs += result.firstFindingMs;
+			assert(Number.isSafeInteger(bucket.firstFindingMs));
+		} else if (result.findingCategory !== 'none') {
+			bucket.incorrectFindings++;
+		}
+		bucket.elapsedMs += result.elapsedMs;
+		assert(Number.isSafeInteger(bucket.elapsedMs));
+	}
+	return {
+		schemaVersion: 1,
+		claim: 'experimental-semantic-evidence-review-pilot-score',
+		scope: 'Descriptive score for one synthetic packet. Empty cells mean no observations, not a zero detection rate. No effectiveness claim.',
+		cohort: submission.cohort,
+		packetSha256,
+		keySha256,
+		buckets,
+	};
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+	const usage = 'Usage: node scripts/score-semantic-review-pilot.mjs --template <1|2|3|4> or <coded-submission.json>';
+	const [, , input, cohort] = process.argv;
+	const template = input === '--template';
+	assert.equal(process.argv.length, template ? 4 : 3, usage);
+	const result = template
+		? createSemanticReviewPilotSubmissionTemplate(cohort)
+		: scoreSemanticReviewPilot(JSON.parse(readFileSync(input, 'utf8')));
+	console.log(JSON.stringify(result, null, 2));
+}
