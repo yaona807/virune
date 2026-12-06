@@ -1139,7 +1139,85 @@ fn localRecordBody(nodes: List<FrontendAstNode>, declarations: List<Int>, name: 
 	return found
 }
 
-fn recordEntryDiagnostics(path: String, nodes: List<FrontendAstNode>, bodyId: Int, expression: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+fn localRecordHasTypeParameters(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String) -> Bool {
+	for declarationId in declarations {
+		let declaration = projectAstNodeAt(nodes, declarationId)
+		if declaration.kind == "RecordDeclaration" && declaration.text == name {
+			for childId in declaration.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if child.kind == "TypeParameters" && !List.isEmpty(child.children) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn directRecordLiteralType(value: FrontendAstNode) -> String {
+	if value.kind != "LiteralExpression" {
+		return ""
+	}
+	if value.text == "true" || value.text == "false" {
+		return "Bool"
+	}
+	if String.startsWith(value.text, "\"") {
+		return "String"
+	}
+	return ""
+}
+
+fn declaredRecordPrimitive(nodes: List<FrontendAstNode>, fieldIds: List<Int>, name: String) -> String {
+	let mut declared = ""
+	let mut found = false
+	for fieldId in fieldIds {
+		let field = projectAstNodeAt(nodes, fieldId)
+		if field.kind == "RecordField" && field.text == name {
+			if found {
+				return ""
+			}
+			found = true
+			let annotationId = match List.get(field.children, 0) {
+				Some(id) => id
+				None => -1
+			}
+			let annotation = projectAstNodeAt(nodes, annotationId)
+			if annotation.kind == "NamedTypeReference" {
+				declared = annotation.text
+			}
+		}
+	}
+	if declared == "Bool" || declared == "String" || declared == "Int" || declared == "Float" {
+		return declared
+	}
+	return ""
+}
+
+fn legacyRecordLiteralPosition(source: String, position: ParserPosition, inclusiveEnd: Bool) -> ParserPosition {
+	let mut index = 0
+	let mut extraOffset = 0
+	let mut extraColumn = 0
+	for character in String.codePoints(source) {
+		if index >= position.offset {
+			break
+		}
+		if character == "\n" {
+			extraColumn = 0
+		}
+		// Supplementary characters sort between the first pair and the BMP private-use block.
+		if character >= "𐀀" && character < "" {
+			extraOffset = extraOffset + 1
+			extraColumn = extraColumn + 1
+		}
+		index = index + 1
+	}
+	let adjustment = if inclusiveEnd then 1 else 0
+	return parserPosition(position.offset + extraOffset - adjustment, position.line, position.column + extraColumn)
+}
+
+fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, bodyId: Int, expression: FrontendAstNode, checkLiteralTypes: Bool) -> List<ProjectCompilerDiagnosticV1> {
+	let path = projectModule.path
+	let nodes = projectModule.parse.nodes
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut required: List<String> = []
 	for fieldId in body.children {
@@ -1156,15 +1234,26 @@ fn recordEntryDiagnostics(path: String, nodes: List<FrontendAstNode>, bodyId: In
 			for entryId in block.children {
 				let entry = projectAstNodeAt(nodes, entryId)
 				if entry.kind == "RecordEntry" {
-					let valueSpan = match List.get(entry.children, 0) {
-						Some(id) => projectAstNodeAt(nodes, id).span
-						None => entry.span
+					let value = match List.get(entry.children, 0) {
+						Some(id) => projectAstNodeAt(nodes, id)
+						None => entry
 					}
+					let valueSpan = value.span
 					if hasFieldName(supplied, entry.text) {
 						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, valueSpan)))
 					}
 					if !hasFieldName(required, entry.text) {
 						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan)))
+					} else if checkLiteralTypes {
+						let actual = directRecordLiteralType(value)
+						let expected = if actual == "" then "" else declaredRecordPrimitive(nodes, body.children, entry.text)
+						if actual != "" && expected != "" && actual != expected {
+							let message = actual + " cannot be used as " + expected
+							let start = legacyRecordLiteralPosition(projectModule.source, valueSpan.start, false)
+							let end = legacyRecordLiteralPosition(projectModule.source, valueSpan.end, true)
+							let legacySpan = parserSpan(start, end)
+							diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2043", message, legacySpan)))
+						}
 					}
 					supplied = List.append(supplied, entry.text)
 				}
@@ -1188,7 +1277,8 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<Proj
 			let bodyId = localRecordBody(nodes, declarations, expression.text)
 			if match bodyId { Some(_) => true, None => false } {
 				let foundBody = match bodyId { Some(value) => value, None => -1 }
-				let fields = recordEntryDiagnostics(projectModule.path, nodes, foundBody, expression)
+				let checkLiteralTypes = !localRecordHasTypeParameters(nodes, declarations, expression.text)
+				let fields = recordEntryDiagnostics(projectModule, foundBody, expression, checkLiteralTypes)
 				for value in fields {
 					diagnostics = List.append(diagnostics, value)
 				}
