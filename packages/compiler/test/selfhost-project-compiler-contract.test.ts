@@ -1021,6 +1021,29 @@ test('project preview rejects duplicate type declarations before emission withou
 	});
 });
 
+test('project preview rejects declarations that replace predeclared data types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, name] of [
+			['record Unknown { value: Int }', 'Unknown'],
+			['record JsError {}', 'JsError'],
+			['enum ByteOrder { Only }', 'ByteOrder'],
+		]) {
+			const text = `${declaration}\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.ok(stable.diagnostics.some(item => item.code === 'L1001' && item.message === `Duplicate type name ${name}`));
+			const preview = await kernel.compile(request);
+			assert.equal(preview.accepted, false, name);
+			assert.deepEqual(preview.diagnostics.map(({ code, message, sourcePath }) => [code, message, sourcePath]),
+				[['L1001', `Duplicate type name ${name}`, path]]);
+			assert.equal(preview.diagnostics[0]?.span?.start.offset, 0);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('project preview rejects a repeated field in an unused record declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
