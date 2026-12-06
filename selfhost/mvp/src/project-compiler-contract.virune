@@ -1628,6 +1628,28 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<Proj
 	return diagnostics
 }
 
+fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut names: List<String> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		let isType = declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration"
+			|| declaration.kind == "NewtypeDeclaration" || declaration.kind == "TypeAliasDeclaration"
+		if isType {
+			let name = declaration.text
+			if hasFieldName(names, name) {
+				let value = parserDiagnostic("L1001", "Duplicate type name " + name, declaration.span)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+			} else {
+				names = List.append(names, name)
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn compileProjectWithFrontend(
 	request: ProjectCompilerRequestV1,
 	parsed: ProjectParseSummary,
@@ -1674,6 +1696,9 @@ fn compileProjectWithFrontend(
 
 	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
+		for value in moduleDuplicateTypeDiagnostics(projectModule) {
+			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
