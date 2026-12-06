@@ -986,3 +986,37 @@ pub fn main() -> Int {
 		}
 	});
 });
+
+test('project preview rejects duplicate type declarations before emission without sharing names across modules', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const duplicate of ['record Marker {}', 'enum Marker { Value }', 'type Marker = Int']) {
+			const text = `record Marker {}\n${duplicate}\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, false);
+			assert.equal(preview.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.code === 'L1001' && item.message === 'Duplicate type name Marker'));
+			assert.deepEqual(preview.diagnostics.map(({ code, message, sourcePath }) => [code, message, sourcePath]),
+				[['L1001', 'Duplicate type name Marker', entryPath]]);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+
+		const independent = {
+			...input,
+			entryPath,
+			sources: [
+				{ path: entryPath, text: 'import { answer } from "./helper.virune"\nrecord Marker {}\npub fn main() -> Int => answer()\n' },
+				{ path: helperPath, text: 'record Marker {}\npub fn answer() -> Int => 42\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(independent);
+		const preview = await kernel.compile(independent);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(independent, preview)).returnValue, 42);
+	});
+});
