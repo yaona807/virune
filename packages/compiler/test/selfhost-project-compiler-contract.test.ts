@@ -1108,3 +1108,35 @@ test('project preview checks built-in type argument counts in unused record fiel
 		assert.equal((await executeKernelOutputWithNode(valid, preview)).returnValue, 42);
 	});
 });
+
+test('project preview reports builtin type argument errors before alias lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (alias: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: alias + '\npub fn main() -> Int => 42\n' }],
+		});
+		const invalid = request('type Bad = Result<Int>');
+		const stable = await compileWithLegacyKernel(invalid);
+		const preview = await kernel.compile(invalid);
+		const message = 'Result expects 2 type arguments, received 1';
+		assert.equal(stable.accepted, false);
+		assert.ok(stable.diagnostics.some(item => item.code === 'L2041' && item.message === message));
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L2041', message, path]]);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const unsupported = request('type Good = Result<Int, String>');
+		assert.equal((await compileWithLegacyKernel(unsupported)).accepted, true);
+		const rejected = await kernel.compile(unsupported);
+		assert.deepEqual(rejected.diagnostics.map(item => item.code), ['SHP3310']);
+		assert.deepEqual(rejected.emittedModules, []);
+
+		const primitive = request('type Count = Int');
+		const accepted = await kernel.compile(primitive);
+		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(primitive, accepted)).returnValue, 42);
+	});
+});

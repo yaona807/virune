@@ -865,6 +865,17 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		if match collision { Some(_) => true, None => false } {
 			return match collision { Some(value) => Err(value), None => Ok(aliases) }
 		}
+		for childId in alias.children {
+			let child = projectAstNodeAt(nodes, childId)
+			if child.kind == "TypeParameters" {
+				continue
+			}
+			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None)
+			let firstError = List.get(errors, 0)
+			if match firstError { Some(_) => true, None => false } {
+				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
+			}
+		}
 		let start = alias.span.start.offset
 		let isPublic = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
 		let target = match List.get(alias.children, 0) {
@@ -1651,11 +1662,11 @@ fn dataTypeDeclaration(kind: String) -> Bool {
 		|| kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration"
 }
 
-fn recordFieldTypeDiagnostics(
+fn projectTypeReferenceDiagnostics(
 	path: String,
 	nodes: List<FrontendAstNode>,
 	typeNode: FrontendAstNode,
-	visibleNames: List<String>,
+	visibleNames: List<String>?,
 ) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let named = typeNode.kind == "NamedTypeReference" || typeNode.kind == "GenericTypeReference"
@@ -1663,7 +1674,7 @@ fn recordFieldTypeDiagnostics(
 	while index < List.length(typeNode.children) {
 		let childId = match List.get(typeNode.children, index) { Some(id) => id, None => -1 }
 		let child = projectAstNodeAt(nodes, childId)
-		diagnostics = List.concat(diagnostics, recordFieldTypeDiagnostics(path, nodes, child, visibleNames))
+		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames))
 		index = index + 1
 	}
 	if !named {
@@ -1676,9 +1687,11 @@ fn recordFieldTypeDiagnostics(
 			+ " type arguments, received " + Debug.format(actual)
 		let error = parserDiagnostic("L2041", message, typeNode.span)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
-	} else if !isBuiltinDataTypeName(typeNode.text) && !hasFieldName(visibleNames, typeNode.text) {
-		let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
-		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+	} else if !isBuiltinDataTypeName(typeNode.text) {
+		if match visibleNames { Some(names) => !hasFieldName(names, typeNode.text), None => false } {
+			let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+		}
 	}
 	return diagnostics
 }
@@ -1725,7 +1738,7 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 				if field.kind == "RecordField" {
 					let annotationId = match List.get(field.children, 0) { Some(value) => value, None => -1 }
 					let annotation = projectAstNodeAt(nodes, annotationId)
-					diagnostics = List.concat(diagnostics, recordFieldTypeDiagnostics(projectModule.path, nodes, annotation, visibleNames))
+					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, Some(visibleNames)))
 				}
 			}
 		}
