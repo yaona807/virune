@@ -326,7 +326,7 @@ fn emitMatch(expressionId: Int, expression: MvpHirExpression, expressions: List<
 		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + emitExpression(bodyId, expressions) + ";\n\t}\n"
 		index = index + 1
 	}
-	return code + "\tthrow new Error(\"Non-exhaustive match\");\n})()"
+	return code + "\treturn panic('Non-exhaustive match reached at runtime');\n})()"
 }
 
 fn emitTry(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
