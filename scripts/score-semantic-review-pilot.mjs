@@ -7,6 +7,8 @@ import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs'
 
 const keyUrl = new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url);
 const decisions = ['accept', 'reject'];
+const confidenceLevels = [1, 2, 3, 4, 5];
+const schemaVersion = 2;
 const categories = ['modeled', 'outside-model', 'none'];
 
 function digest(value) {
@@ -22,8 +24,15 @@ function nonNegativeInteger(value) {
 	return Number.isSafeInteger(value) && value >= 0;
 }
 
+function confidenceHistogram() {
+	return Object.fromEntries(confidenceLevels.map(level => [level, 0]));
+}
+
 function scoreBucket() {
-	return { observations: 0, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 0, firstFindingMs: 0 };
+	return {
+		observations: 0, correctDecisions: 0, findings: 0, incorrectFindings: 0, elapsedMs: 0, firstFindingMs: 0,
+		decisionConfidence: { correct: confidenceHistogram(), incorrect: confidenceHistogram() },
+	};
 }
 
 function packetIdentity(cohort) {
@@ -35,9 +44,9 @@ function packetIdentity(cohort) {
 export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 	const { packet, packetSha256 } = packetIdentity(cohort);
 	return {
-		schemaVersion: 1, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
+		schemaVersion, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
 		observations: packet.tasks.map(({ id }) => ({
-			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null,
+			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null, decisionConfidence: null,
 		})),
 	};
 }
@@ -45,7 +54,7 @@ export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 /** Score manually coded, anonymous responses to one full, exact pilot packet. */
 export function scoreSemanticReviewPilot(submission) {
 	exactFields(submission, ['schemaVersion', 'cohort', 'packetSha256', 'keySha256', 'observations']);
-	assert.equal(submission.schemaVersion, 1);
+	assert.equal(submission.schemaVersion, schemaVersion);
 	const { packet, packetSha256 } = packetIdentity(submission.cohort);
 	assert.equal(submission.packetSha256, packetSha256, 'Submission does not match the exact pilot packet');
 	const keyBytes = readFileSync(keyUrl);
@@ -62,9 +71,10 @@ export function scoreSemanticReviewPilot(submission) {
 	]));
 	for (const [index, task] of packet.tasks.entries()) {
 		const result = submission.observations[index];
-		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs']);
+		exactFields(result, ['id', 'decision', 'findingCategory', 'elapsedMs', 'firstFindingMs', 'decisionConfidence']);
 		assert.equal(result.id, task.id, 'Case order must match the packet');
 		assert(decisions.includes(result.decision));
+		assert(confidenceLevels.includes(result.decisionConfidence), 'Decision confidence must be an integer from 1 to 5');
 		assert(categories.includes(result.findingCategory));
 		assert(nonNegativeInteger(result.elapsedMs));
 		if (result.findingCategory === 'none') assert.equal(result.firstFindingMs, null);
@@ -74,7 +84,9 @@ export function scoreSemanticReviewPilot(submission) {
 		const condition = task.evidence === undefined ? 'withoutEvidence' : 'withEvidence';
 		const bucket = buckets[condition][expected.category];
 		bucket.observations++;
-		if (result.decision === expected.decision) bucket.correctDecisions++;
+		const correctDecision = result.decision === expected.decision;
+		if (correctDecision) bucket.correctDecisions++;
+		bucket.decisionConfidence[correctDecision ? 'correct' : 'incorrect'][result.decisionConfidence]++;
 		if (expected.category !== 'none' && result.findingCategory === expected.category) {
 			bucket.findings++;
 			bucket.firstFindingMs += result.firstFindingMs;
@@ -86,7 +98,7 @@ export function scoreSemanticReviewPilot(submission) {
 		assert(Number.isSafeInteger(bucket.elapsedMs));
 	}
 	return {
-		schemaVersion: 1,
+		schemaVersion,
 		claim: 'experimental-semantic-evidence-review-pilot-score',
 		scope: 'Descriptive score for one synthetic packet. Empty cells mean no observations, not a zero detection rate. No effectiveness claim.',
 		cohort: submission.cohort,
