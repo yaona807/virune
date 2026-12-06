@@ -167,13 +167,15 @@ function legacyHost(project, input) {
 	} };
 }
 
-function legacyProduct(result) {
+export function legacyProduct(result) {
 	return {
 		accepted: !result.diagnostics.some(item => item.severity === 'error'),
 		diagnostics: result.diagnostics,
 		modules: result.modules.map(item => ({
 			sourcePath: item.source.path,
+			outputPath: item.outputPath ?? null,
 			code: item.output?.code ?? null,
+			sourceMap: item.output?.map ?? null,
 			imports: item.ast?.imports ?? [],
 			publicNames: item.ast?.declarations.filter(value => value.public === true && 'name' in value).map(value => [value.kind, value.name]) ?? [],
 		})),
