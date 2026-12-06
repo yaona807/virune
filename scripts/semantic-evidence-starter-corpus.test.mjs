@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { compileSource } from '../packages/compiler/dist/src/compiler.js';
+import { evaluatePureFunction } from '../packages/compiler/dist/src/reference/evaluator.js';
 import { runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
 
 const fixture = new URL('./fixtures/semantic-evidence/starter-v1.json', import.meta.url);
@@ -59,3 +64,40 @@ for (const entry of corpus.rejections) {
 		});
 	});
 }
+
+test('the fee threshold edit changes an observed result despite unchanged ABI and call requirements', async () => {
+	const entry = corpus.pairs.find(pair => pair.id === 'fee-threshold-regression-outside-tracked-facts');
+	assert.ok(entry);
+	const before = assertExpectedState(entry.base);
+	const after = assertExpectedState(entry.head);
+	assert.deepEqual(before.publicAbi, after.publicAbi);
+	assert.deepEqual(before.directEffects, []);
+	assert.deepEqual(after.directEffects, []);
+	assert.notEqual(before.implementationSha256, after.implementationSha256);
+
+	const cache = fileURLToPath(new URL('../.cache/', import.meta.url));
+	await mkdir(cache, { recursive: true });
+	const directory = await mkdtemp(join(cache, 'semantic-fee-witness-'));
+	try {
+		for (const [side, sourceKey, expected] of [
+			['before', entry.base, 0],
+			['after', entry.head, 10],
+		]) {
+			const { ast, diagnostics, output } = compileSource(
+				{ id: 1, path: 'example.virune', text: corpus.sources[sourceKey] },
+				{ emit: true, platform: 'neutral' },
+			);
+			assert.deepEqual(diagnostics.filter(item => item.severity === 'error'), []);
+			assert.ok(ast && output);
+			assert.deepEqual(ast.declarations.map(item => item.kind), ['FunctionDeclaration']);
+			assert.equal(evaluatePureFunction(ast, 'read'), expected, side);
+
+			const emittedPath = join(directory, side + '.mjs');
+			await writeFile(emittedPath, output.code, 'utf8');
+			const { read } = await import(pathToFileURL(emittedPath).href);
+			assert.equal(read(), expected, side);
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
