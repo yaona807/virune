@@ -35,7 +35,7 @@ function packetIdentity(cohort) {
 export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 	const { packet, packetSha256 } = packetIdentity(cohort);
 	return {
-		schemaVersion: 1, cohort, packetSha256,
+		schemaVersion: 1, cohort, packetSha256, keySha256: digest(readFileSync(keyUrl)),
 		observations: packet.tasks.map(({ id }) => ({
 			id, decision: null, findingCategory: null, elapsedMs: null, firstFindingMs: null,
 		})),
@@ -44,11 +44,13 @@ export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 
 /** Score manually coded, anonymous responses to one full, exact pilot packet. */
 export function scoreSemanticReviewPilot(submission) {
-	exactFields(submission, ['schemaVersion', 'cohort', 'packetSha256', 'observations']);
+	exactFields(submission, ['schemaVersion', 'cohort', 'packetSha256', 'keySha256', 'observations']);
 	assert.equal(submission.schemaVersion, 1);
 	const { packet, packetSha256 } = packetIdentity(submission.cohort);
 	assert.equal(submission.packetSha256, packetSha256, 'Submission does not match the exact pilot packet');
 	const keyBytes = readFileSync(keyUrl);
+	const keySha256 = digest(keyBytes);
+	assert.equal(submission.keySha256, keySha256, 'Submission does not match the exact evaluator key');
 	const key = JSON.parse(keyBytes);
 	assert.equal(key.version, 1);
 	assert.deepEqual(Object.keys(key.cases).sort(), packet.tasks.map(task => task.id).sort());
@@ -89,7 +91,7 @@ export function scoreSemanticReviewPilot(submission) {
 		scope: 'Descriptive score for one synthetic packet. Empty cells mean no observations, not a zero detection rate. No effectiveness claim.',
 		cohort: submission.cohort,
 		packetSha256,
-		keySha256: digest(keyBytes),
+		keySha256,
 		buckets,
 	};
 }
