@@ -886,3 +886,61 @@ test('accepted project results must report coherent module coverage', async () =
 		);
 	});
 });
+
+test('the project preview keeps private primitive aliases local to each module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const entrySource = `import { enabled } from "./helper.virune"
+
+type Local = Int
+
+pub fn main() -> Int {
+	let amount: Local = 42
+	if enabled() {
+		return amount
+	}
+	return 0
+}
+`;
+		const helperSource = `type Local = Bool
+
+pub fn enabled() -> Bool {
+	let value: Local = true
+	return value
+}
+`;
+		const request = {
+			...input,
+			entryPath,
+			sources: [
+				{ path: entryPath, text: entrySource },
+				{ path: helperPath, text: helperSource },
+			],
+		};
+		const legacy = await compileWithLegacyKernel(request);
+		const preview = await kernel.compile(request);
+		for (const result of [legacy, preview]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.exitCode, 0);
+			assert.equal(execution.returnValue, 42);
+		}
+
+		const missingAlias = {
+			...request,
+			sources: [
+				{ path: entryPath, text: entrySource.replace('type Local = Int\n\n', '') },
+				{ path: helperPath, text: helperSource },
+			],
+		};
+		const legacyRejected = await compileWithLegacyKernel(missingAlias);
+		const previewRejected = await kernel.compile(missingAlias);
+		for (const result of [legacyRejected, previewRejected]) {
+			assert.equal(result.accepted, false, JSON.stringify(result.diagnostics));
+			assert.ok(result.diagnostics.some(diagnostic => diagnostic.sourcePath === entryPath), JSON.stringify(result.diagnostics));
+		}
+		assert.deepEqual(previewRejected.emittedModules, []);
+	});
+});
