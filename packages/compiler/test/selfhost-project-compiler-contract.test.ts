@@ -465,6 +465,51 @@ test('tuple construction and nested patterns match the stable compiler', async (
 	});
 });
 
+test('optional tuple payloads preserve construction, pattern bindings and invalid elements', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const program = (value: string, nested: boolean) => `fn pair() -> (Int, Int)? {
+	return ${value}
+}
+pub fn main() -> Int {
+	return match ${nested ? '(pair(), 0)' : 'pair()'} {
+		${nested ? '(Some((left, right)), extra) => left + right + extra' : 'Some((left, right)) => left + right'}
+		${nested ? '(None, _) => 0' : 'None => 0'}
+	}
+}
+`;
+		const requestFor = (value: string, nested = false) => ({ ...input, entryPath, sources: [{ path: entryPath, text: program(value, nested) }] });
+		for (const [value, result, nested] of [['Some((40, 2))', 42, false], ['None', 0, false], ['Some((40, 2))', 42, true]] as const) {
+			const request = requestFor(value, nested);
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const actual = await kernel.compile(request);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			// Existing Option formatting differs; compare executed behavior.
+			const baseline = await executeKernelOutputWithNode(request, stable);
+			const executed = await executeKernelOutputWithNode(request, actual);
+			assert.equal(baseline.returnValue, result);
+			assert.equal(executed.returnValue, baseline.returnValue);
+			assert.equal(baseline.panic, null);
+			assert.equal(executed.panic, baseline.panic);
+		}
+		const invalid = await kernel.compile(requestFor('Some(("wrong", 2))'));
+		assert.equal(invalid.accepted, false);
+		assert.equal(invalid.diagnostics[0]?.code, 'L2043');
+		assert.deepEqual(invalid.emittedModules, []);
+		const future = { ...input, entryPath, sources: [{ path: entryPath, text:
+			'async fn load() -> Int => 42\npub async fn main() -> Bool {\n let pending = Some((load(), 2))\n return pending == pending\n}\n',
+		}] };
+		const baseline = await compileWithLegacyKernel(future);
+		const rejectedFuture = await kernel.compile(future);
+		assert.equal(baseline.diagnostics[0]?.code, 'L2049');
+		assert.equal(rejectedFuture.accepted, false);
+		assert.equal(rejectedFuture.diagnostics[0]?.code, 'L2049');
+		assert.deepEqual(rejectedFuture.emittedModules, []);
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
