@@ -575,6 +575,85 @@ pub async fn main() -> Bool {
 	});
 });
 
+test('private primitive aliases are resolved in project lowering without weakening checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const source = `fn value() -> Count {
+	let result: Count = 42
+	return result
+}
+type Count = Int
+pub fn main() -> Int => value()
+`;
+		const supported = request(source);
+		const stable = await compileWithLegacyKernel(supported);
+		const preview = await kernel.compile(supported);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const reference = await executeKernelOutputWithNode(supported, stable);
+		const observed = await executeKernelOutputWithNode(supported, preview);
+		assert.equal(reference.returnValue, 42);
+		assert.equal(observed.returnValue, reference.returnValue);
+		assert.equal(observed.panic, null);
+
+		for (const [text, code] of [
+			[source.replace('result: Count = 42', 'result: Count = "wrong"'), 'L2043'],
+			[source.replace('type Count = Int', 'type Count = Int\ntype Count = Bool'), 'L1001'],
+			[source.replace('type Count = Int', 'type Int = Bool'), 'L1001'],
+			[source.replace('type Count = Int', 'type HttpResponse = Int'), 'L1001'],
+			[source.replace('type Count = Int', 'pub type Count = Int'), 'SHP3310'],
+			[source.replace('type Count = Int', 'type Count<T> = T'), 'SHP3310'],
+			[source.replace('type Count = Int', 'type Count = Count'), 'SHP3310'],
+			[source.replace('result: Count', 'result: Count<Int>'), 'L2041'],
+			[source + '\nrecord Box { amount: Count }\n', 'SHP3310'],
+			[source.replace('pub fn main() -> Int', 'pub fn main() -> Count'), 'SHP3310'],
+		]) {
+			const rejected = await kernel.compile(request(text!));
+			assert.equal(rejected.accepted, false, text);
+			assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(rejected.diagnostics));
+			assert.deepEqual(rejected.emittedModules, []);
+		}
+	});
+});
+
+test('private aliases cannot shadow the project value namespace', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			['type Count = Int\nfn Count() -> Int => 42\npub fn main() -> Int => Count()\n', 'L1005'],
+			['type Console = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Json = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Some = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Count = Int\nenum Counter { Count }\npub fn main() -> Int => 42\n', 'L1005'],
+		] as const;
+		for (const [text, code] of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, false, JSON.stringify(stable.diagnostics));
+			assert.ok(stable.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, false, JSON.stringify(preview.diagnostics));
+			assert.ok(preview.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const request = {
+			...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' },
+				{ path: entryPath, text: 'import { value as Count } from "./helper.virune"\ntype Count = Int\npub fn main() -> Int => Count()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(request);
+		const preview = await kernel.compile(request);
+		assert.equal(stable.accepted, false, JSON.stringify(stable.diagnostics));
+		assert.equal(preview.accepted, false, JSON.stringify(preview.diagnostics));
+		assert.ok(preview.diagnostics.some(diagnostic => diagnostic.code === 'L1005'), JSON.stringify(preview.diagnostics));
+		assert.deepEqual(preview.emittedModules, []);
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

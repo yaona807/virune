@@ -379,6 +379,13 @@ fn builtinArity(name: String) -> Int {
 	return -1
 }
 
+pub fn isBuiltinDataTypeName(name: String) -> Bool {
+	return builtinArity(name) >= 0 || name == "Future"
+		|| name == "TaskTimeoutError" || name == "SupervisorRestartLimitError"
+		|| name == "HttpResponse" || name == "HttpBody" || name == "FileHandle"
+		|| name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError"
+}
+
 fn expectedArity(name: String, declaration: SemanticDeclaration, state: SemanticState) -> Int {
 	if containsName(declaration.typeParameters, name) {
 		return 0
