@@ -9,6 +9,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const workloads = Object.freeze({
 	linked: 'linked-module-edits-v1',
 	chain: 'transitive-module-edits-v1',
+	membership: 'module-removal-and-restoration-v1',
 });
 const paths = ['src/helper.virune', 'src/main.virune'];
 const main = 'import { value } from "./helper.virune"\npub fn main() -> Unit {\n\tlet result = value()\n\treturn Unit\n}\n';
@@ -54,9 +55,25 @@ function chainRevisions() {
 	];
 }
 
+function membershipRevisions() {
+	const adapterPath = 'src/adapter.virune';
+	const linked = 'import { value } from "./helper.virune"\npub fn adapted() -> Int {\n\treturn value()\n}\n';
+	const independent = 'pub fn adapted() -> Int {\n\treturn 11\n}\n';
+	const entry = 'import { adapted } from "./adapter.virune"\npub fn main() -> Int {\n\treturn adapted()\n}\n';
+	const removed = requestSources([{ path: adapterPath, text: independent }, { path: paths[1], text: entry }]);
+	const original = chainRequest(initial, linked, entry);
+	return [
+		{ name: 'cold', accepted: true, input: original },
+		{ name: 'unchanged', accepted: true, input: original },
+		{ name: 'remove-leaf', accepted: true, input: removed },
+		{ name: 'restore-leaf-edited', accepted: true, input: chainRequest(implementation, linked, entry) },
+	];
+}
+
 export function benchmarkRevisions(workload = 'linked') {
 	assert(Object.hasOwn(workloads, workload), 'unknown benchmark workload');
 	if (workload === 'chain') return chainRevisions();
+	if (workload === 'membership') return membershipRevisions();
 	return [
 		{ name: 'cold', accepted: true, input: request(initial) },
 		{ name: 'unchanged', accepted: true, input: request(initial) },
@@ -262,10 +279,10 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const args = process.argv.slice(2);
 	const sampleFlags = args.filter(arg => /^--samples=\d+$/u.test(arg));
-	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain)$/u.test(arg));
+	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain|membership)$/u.test(arg));
 	if (args.some(arg => arg !== '--parse-only' && !sampleFlags.includes(arg) && !workloadFlags.includes(arg))
 		|| sampleFlags.length > 1 || workloadFlags.length > 1 || args.filter(arg => arg === '--parse-only').length > 1) {
-		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain] [--parse-only]');
+		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain|membership] [--parse-only]');
 	}
 	const result = await runIncrementalBenchmark({
 		samples: sampleFlags.length ? Number(sampleFlags[0].slice('--samples='.length)) : 3,
