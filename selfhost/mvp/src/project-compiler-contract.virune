@@ -1384,15 +1384,16 @@ fn localRecordHasTypeParameters(nodes: List<FrontendAstNode>, declarations: List
 	return false
 }
 
-fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool) -> String {
+fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>) -> String {
 	let value = projectAstNodeAt(nodes, typeId)
 	if value.kind == "NamedTypeReference" {
 		let name = value.text
-		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" then name else ""
+		let knownRecord = List.isEmpty(value.children) && hasFieldName(knownRecords, name)
+		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord then name else ""
 	}
 	if allowOptional && value.kind == "OptionalTypeReference" {
 		let inner = match List.get(value.children, 0) {
-			Some(id) => supportedLocalFieldType(nodes, id, false)
+			Some(id) => supportedLocalFieldType(nodes, id, false, [])
 			None => ""
 		}
 		return if inner == "" then "" else inner + "?"
@@ -1410,7 +1411,7 @@ fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<Json
 	return Ok(escaped)
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String) -> List<MvpLocalRecordField> {
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, knownRecords: List<String>) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -1423,7 +1424,7 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			Some(id) => id
 			None => -1
 		}
-		let typeReference = supportedLocalFieldType(nodes, annotationId, true)
+		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords)
 		if typeReference == "" {
 			return []
 		}
@@ -1461,6 +1462,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 		}
 	}
 	let mut fields: List<MvpLocalRecordField> = []
+	let mut knownRecords: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind != "RecordDeclaration" {
@@ -1470,10 +1472,13 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 			let body = localRecordBody(nodes, declarations, declaration.text)
 			let identity = recordIdentityLiteral(projectModule.path, declaration.text)?
 			let local: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity)
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, knownRecords)
 				None => []
 			}
 			fields = List.concat(fields, local)
+			if !List.isEmpty(local) {
+				knownRecords = List.append(knownRecords, declaration.text)
+			}
 		}
 	}
 	return Ok(fields)
