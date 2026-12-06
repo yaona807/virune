@@ -480,6 +480,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "call" {
 		return emitCall(expression, context)
 	}
+	if expression.kind == "boundCall" {
+		return safeName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+	}
 	if expression.kind == "tuple" {
 		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 	}
