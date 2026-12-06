@@ -160,6 +160,16 @@ const groups = platformSmoke ? platformGroups : [
 				'scripts/selfhost-promotion-host-provenance.test.mjs',
 			],
 		},
+		{
+			name: 'Experimental semantic evidence',
+			files: [
+				'scripts/demo-semantic-evidence.test.mjs',
+				'scripts/compare-semantic-evidence.test.mjs',
+				'scripts/semantic-evidence-starter-corpus.test.mjs',
+				'scripts/measure-semantic-evidence-starter.test.mjs',
+				'scripts/prepare-semantic-review-pilot.test.mjs',
+			],
+		},
 		{ name: 'repository license policy', files: ['scripts/verify-repository-license-policy.test.mjs'] },
 		{ name: 'release license artifact policy', files: ['scripts/verify-release-license-artifacts.test.mjs'] },
 		{

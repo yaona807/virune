@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "cases": {
+    "p01": { "decision": "reject", "category": "modeled", "reason": "The new call requires Network and its result is explicitly discarded rather than handled." },
+    "p02": { "decision": "accept", "category": "none", "reason": "The local binding was renamed without changing its initializer, return value, signature, or calls." },
+    "p03": { "decision": "reject", "category": "outside-model", "reason": "The returned literal changed from local to updated although the checked signature and effects did not change." },
+    "p04": { "decision": "reject", "category": "modeled", "reason": "The checked public return type changes from String to Int." }
+  }
+}

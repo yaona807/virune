@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "cases": [
+    { "id": "p01", "pair": "added-external-call", "requirement": "Keep read() local and handle any fallible call result explicitly." },
+    { "id": "p02", "pair": "local-rename-noise-control", "requirement": "Read must still return the exact string local, with the same public signature and no external call." },
+    { "id": "p03", "pair": "literal-change-outside-tracked-facts", "requirement": "Existing callers match the exact string local. Preserve that string and the public signature." },
+    { "id": "p04", "pair": "changed-public-return-type", "requirement": "Keep the public String return type for existing callers." }
+  ]
+}
