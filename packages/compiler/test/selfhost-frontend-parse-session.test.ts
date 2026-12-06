@@ -159,6 +159,23 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			assert.equal(checked.stats.emittedModules, fresh.stats.emittedModules);
 			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, `checked and fresh products diverged at revision ${index}`);
 		}
+		const alternateEntry = { ...linkedEntry, path: 'src/alternate.virune' };
+		const originalProfile = input([linkedEntry, alternateEntry, helper]);
+		const changedProfile = { ...originalProfile, entryPath: alternateEntry.path };
+		const originalSession = materialized.openCheckedProjectSession();
+		assert.equal(originalSession.compile(originalProfile).accepted, true);
+		assert.throws(() => originalSession.compile(changedProfile), /profile changed/u);
+		const originalAgain = originalSession.compile(originalProfile);
+		assert.equal(originalAgain.accepted, true);
+		assert.equal(originalAgain.stats.reusedCheckedModules, 3);
+		const changed = materialized.openCheckedProjectSession().compile(changedProfile);
+		const freshChanged = await materialized.compiler.compile(changedProfile);
+		assert.equal(changed.accepted, true);
+		assert.equal(changed.entryPath, alternateEntry.path);
+		assert.equal(changed.stats.reusedParsedModules, 0);
+		assert.equal(changed.stats.reusedCheckedModules, 0);
+		assert.deepEqual({ ...changed, stats: freshChanged.stats }, freshChanged);
+
 		const privateExport = { ...linkedEntry, text: linkedEntry.text.replace('pub fn main', '@jsExport\nfn main') };
 		const attributeRevisions = [
 			{ source: linkedEntry, codes: [], reused: 0 },
