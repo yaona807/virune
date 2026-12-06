@@ -714,19 +714,82 @@ fn hasCheckedPacket(
 	return None
 }
 
-fn localAliasCollides(nodes: List<FrontendAstNode>, declarations: List<Int>, alias: FrontendAstNode) -> Bool {
-	if isBuiltinDataTypeName(alias.text) {
-		return true
-	}
-	for id in declarations {
-		let other = projectAstNodeAt(nodes, id)
-		let sharesTypeNamespace = other.kind == "TypeAliasDeclaration" || other.kind == "RecordDeclaration"
-			|| other.kind == "EnumDeclaration" || other.kind == "NewtypeDeclaration"
-		if sharesTypeNamespace && other.id != alias.id && other.text == alias.text {
+fn isBuiltinValueName(name: String) -> Bool {
+	// Keep the value-only bindings in sync with the stable checker's global namespace.
+	let valueOnly = [
+		"expect", "panic", "Some", "Ok", "Err", "None",
+		"Json", "Console", "Debug", "Task", "Queue", "Stack", "File", "Path", "Process",
+		"Http", "Fetch", "Timer", "Storage", "Dom", "Crypto", "Url",
+	]
+	for builtin in valueOnly {
+		if builtin == name {
 			return true
 		}
 	}
 	return false
+}
+
+fn nestedModuleBinding(nodes: List<FrontendAstNode>, node: FrontendAstNode, name: String) -> FrontendAstNode? {
+	for childId in node.children {
+		let child = projectAstNodeAt(nodes, childId)
+		if child.kind == "ImportItem" && (child.text == name || String.endsWith(child.text, " as " + name)) {
+			return Some(child)
+		}
+		if (child.kind == "EnumVariant" || child.kind == "ExternFunction") && child.text == name {
+			return Some(child)
+		}
+		if child.kind == "EnumBody" {
+			let found = nestedModuleBinding(nodes, child, name)
+			if match found { Some(_) => true, None => false } {
+				return found
+			}
+		}
+	}
+	return None
+}
+
+fn localAliasCollision(
+	path: String,
+	nodes: List<FrontendAstNode>,
+	declarations: List<Int>,
+	alias: FrontendAstNode,
+) -> ProjectCompilerDiagnosticV1? {
+	let name = alias.text
+	if isBuiltinDataTypeName(name) {
+		return Some(sourceDiagnostic(path, parserDiagnostic("L1001", "Duplicate type name " + name, alias.span)))
+	}
+	if isBuiltinValueName(name) {
+		return Some(sourceDiagnostic(path, parserDiagnostic("L1002", "Name " + name + " is already defined", alias.span)))
+	}
+	for id in declarations {
+		let other = projectAstNodeAt(nodes, id)
+		if other.id == alias.id {
+			continue
+		}
+		if other.text == name {
+			let isType = other.kind == "TypeAliasDeclaration" || other.kind == "RecordDeclaration"
+				|| other.kind == "EnumDeclaration" || other.kind == "NewtypeDeclaration"
+			if isType {
+				return Some(sourceDiagnostic(path, parserDiagnostic("L1001", "Duplicate type name " + name, alias.span)))
+			}
+			let isValue = other.kind == "FunctionDeclaration" || other.kind == "ComponentDeclaration"
+				|| other.kind == "TopLevelValueDeclaration"
+			if isValue {
+				return Some(sourceDiagnostic(path, parserDiagnostic("L1005", "Name " + name + " is already defined", other.span)))
+			}
+		}
+		if other.kind == "EnumDeclaration" || other.kind == "ExternDeclaration" || other.kind == "ImportDeclaration" {
+			let binding = nestedModuleBinding(nodes, other, name)
+			let collision: ProjectCompilerDiagnosticV1? = match binding {
+				Some(item) => Some(sourceDiagnostic(path, parserDiagnostic("L1005", "Name " + name + " is already defined", item.span)))
+				None => None
+			}
+			if match collision { Some(_) => true, None => false } {
+				return collision
+			}
+		}
+	}
+	return None
 }
 
 fn localAliasReference(nodes: List<FrontendAstNode>, node: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> FrontendAstNode? {
@@ -789,10 +852,9 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		if alias.kind != "TypeAliasDeclaration" {
 			continue
 		}
-		if localAliasCollides(nodes, declarations, alias) {
-			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
-				"L1001", "Duplicate type name " + alias.text, alias.span,
-			)))
+		let collision = localAliasCollision(projectModule.path, nodes, declarations, alias)
+		if match collision { Some(_) => true, None => false } {
+			return match collision { Some(value) => Err(value), None => Ok(aliases) }
 		}
 		let start = alias.span.start.offset
 		let isPublic = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
