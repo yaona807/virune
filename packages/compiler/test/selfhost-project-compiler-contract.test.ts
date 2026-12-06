@@ -1042,3 +1042,36 @@ test('project preview rejects a repeated field in an unused record declaration',
 		assert.equal((await executeKernelOutputWithNode(separate, result)).returnValue, 42);
 	});
 });
+
+test('project preview validates record field names in a module-local type scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (declarations: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+		});
+		const invalid = request('record Box { value: List<Missing>? }\nrecord Other<Missing> { value: Missing }');
+		const stable = await compileWithLegacyKernel(invalid);
+		const preview = await kernel.compile(invalid);
+		assert.equal(stable.accepted, false);
+		assert.ok(stable.diagnostics.some(item => item.code === 'L2040' && item.message === 'Unknown type Missing'));
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(({ code, message, sourcePath }) => [code, message, sourcePath]),
+			[['L2040', 'Unknown type Missing', path]]);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const invalidScope = request('record Box { value: Missing }\nrecord Box {}');
+		const rejectedScope = await kernel.compile(invalidScope);
+		assert.equal(rejectedScope.accepted, false);
+		assert.deepEqual(rejectedScope.diagnostics.map(item => item.code), ['L1001']);
+
+		const valid = request('record Box<T> { value: List<T>? }\nrecord Before { after: After }\nrecord After { value: UInt64 }');
+		const stableValid = await compileWithLegacyKernel(valid);
+		const previewValid = await kernel.compile(valid);
+		assert.equal(stableValid.accepted, true, JSON.stringify(stableValid.diagnostics));
+		assert.equal(previewValid.accepted, true, JSON.stringify(previewValid.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, previewValid)).returnValue, 42);
+	});
+});
