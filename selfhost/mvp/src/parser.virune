@@ -27,9 +27,15 @@ record MvpLexTransport derives Json {
 	diagnostics: List<MvpDiagnostic>
 }
 
+pub record MvpLocalTypeAlias {
+	name: String
+	target: String
+}
+
 record Cursor {
 	tokens: List<MvpToken>
 	index: Int
+	aliases: List<MvpLocalTypeAlias>
 }
 
 record ParsedType {
@@ -140,7 +146,7 @@ fn addStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: Lis
 }
 
 fn advance(cursor: Cursor) -> Cursor {
-	return Cursor { tokens: cursor.tokens, index: cursor.index + 1 }
+	return Cursor { tokens: cursor.tokens, index: cursor.index + 1, aliases: cursor.aliases }
 }
 
 fn skipNewLines(cursor: Cursor) -> Cursor {
@@ -225,6 +231,23 @@ fn parseTupleType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	return Ok(ParsedType { cursor: expectText(current, ")")?, value: makeTupleType(elements) })
 }
 
+fn mvpScalarType(name: String) -> MvpType {
+	return if name == "Bool" then MvpType.BoolType else if name == "Int" then MvpType.IntType else if name == "Float" then MvpType.FloatType else if name == "String" then MvpType.StringType else if name == "Unit" then MvpType.UnitType else MvpType.ErrorType
+}
+
+pub fn isMvpScalarType(name: String) -> Bool {
+	return mvpScalarType(name) != MvpType.ErrorType
+}
+
+fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
+	for alias in aliases {
+		if alias.name == name {
+			return mvpScalarType(alias.target)
+		}
+	}
+	return MvpType.ErrorType
+}
+
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
@@ -239,12 +262,20 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 			None => Err(parseError("MVP List element type must be a scalar, tuple, or named type", token))
 		}
 	}
-	let parsed = if token.text == "Bool" then MvpType.BoolType else if token.text == "Int" then MvpType.IntType else if token.text == "Float" then MvpType.FloatType else if token.text == "String" then MvpType.StringType else if token.text == "Unit" then MvpType.UnitType else MvpType.ErrorType
+	let parsed = mvpScalarType(token.text)
 	if parsed != MvpType.ErrorType {
 		return Ok(ParsedType { cursor: advance(cursor), value: parsed })
 	}
 	if token.kind != MvpTokenKind.Identifier {
 		return Err(parseError("Expected type name", token))
+	}
+	let alias = localAliasType(cursor.aliases, token.text)
+	if alias != MvpType.ErrorType {
+		let next = advance(cursor)
+		if tokenAt(next).text == "<" {
+			return Err(errorDiagnostic("L2041", "Type alias " + token.text + " takes no type arguments", token.span))
+		}
+		return Ok(ParsedType { cursor: next, value: alias })
 	}
 	let named = parseNamedType(cursor)?
 	return Ok(ParsedType { cursor: named.cursor, value: MvpType.NamedType(named.text) })
@@ -1307,8 +1338,22 @@ fn validateImports(imports: List<MvpImport>) -> Result<Unit, MvpDiagnostic> {
 	return Ok(Unit)
 }
 
-fn parseModule(tokens: List<MvpToken>) -> Result<MvpModule, MvpDiagnostic> {
-	let mut cursor = skipNewLines(Cursor { tokens: tokens, index: 0 })
+fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
+	let name = tokenAt(advance(cursor))
+	let target = localAliasType(cursor.aliases, name.text)
+	if target == MvpType.ErrorType {
+		return Err(parseError("Unsupported type alias in the current lowering", name))
+	}
+	let targetCursor = expectText(advance(advance(cursor)), "=")?
+	let targetToken = tokenAt(targetCursor)
+	if mvpScalarType(targetToken.text) != target {
+		return Err(parseError("Type alias target does not match its resolved type", targetToken))
+	}
+	return consumeLineEnd(advance(targetCursor))
+}
+
+fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Result<MvpModule, MvpDiagnostic> {
+	let mut cursor = skipNewLines(Cursor { tokens: tokens, index: 0, aliases: aliases })
 	let mut imports: List<MvpImport> = []
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
@@ -1316,6 +1361,10 @@ fn parseModule(tokens: List<MvpToken>) -> Result<MvpModule, MvpDiagnostic> {
 			let parsedImport = parseImport(cursor)?
 			imports = List.append(imports, parsedImport.value)
 			cursor = skipNewLines(parsedImport.cursor)
+			continue
+		}
+		if tokenAt(cursor).text == "type" && List.isNotEmpty(aliases) {
+			cursor = consumeLocalAlias(cursor)?
 			continue
 		}
 		let parsed = parseFunction(cursor)?
@@ -1326,18 +1375,24 @@ fn parseModule(tokens: List<MvpToken>) -> Result<MvpModule, MvpDiagnostic> {
 	return Ok(MvpModule { imports: imports, functions: functions })
 }
 
-fn parseMvp(tokens: List<MvpToken>) -> MvpParseResult {
-	return match parseModule(tokens) {
+fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpParseResult {
+	return match parseModule(tokens, aliases) {
 		Ok(value) => MvpParseResult { parsedModule: Some(value), diagnostics: [] }
 		Err(diagnostic) => MvpParseResult { parsedModule: None, diagnostics: [diagnostic] }
 	}
 }
 
-pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let lexed = Json.decode<MvpLexTransport>(raw)?
 	if List.isNotEmpty(lexed.diagnostics) {
 		return Json.encode<MvpParseResult>(MvpParseResult { parsedModule: None, diagnostics: lexed.diagnostics })
 	}
-	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens))
+	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases))
+}
+
+
+pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+	let noAliases: List<MvpLocalTypeAlias> = []
+	return parseMvpWithAliasesJson(encoded, noAliases)
 }
