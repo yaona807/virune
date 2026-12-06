@@ -776,6 +776,12 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "CoverageBuildResult" && fieldName == "diagnostics" {
 		return typeFromName("List" + "<" + "SemanticDiagnostic" + ">")
 	}
+	if base == "Cursor" && fieldName == "aliases" {
+		return typeFromName("List" + "<" + "MvpLocalTypeAlias" + ">")
+	}
+	if base == "MvpLocalTypeAlias" && (fieldName == "name" || fieldName == "target") {
+		return typeFromName("String")
+	}
 	if base == "Cursor" && fieldName == "index" {
 		return typeFromName("Int")
 	}
