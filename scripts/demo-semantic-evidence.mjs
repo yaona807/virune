@@ -79,6 +79,9 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				visit(node.thenExpression);
 				visit(node.elseExpression);
 				return;
+			case 'ListExpression':
+				for (const item of node.items) visit(item);
+				return;
 			case 'BinaryExpression':
 				visit(node.left);
 				visit(node.right);
