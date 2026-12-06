@@ -159,6 +159,27 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			assert.equal(checked.stats.emittedModules, fresh.stats.emittedModules);
 			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, `checked and fresh products diverged at revision ${index}`);
 		}
+		const privateExport = { ...linkedEntry, text: linkedEntry.text.replace('pub fn main', '@jsExport\nfn main') };
+		const attributeRevisions = [
+			{ source: linkedEntry, codes: [], reused: 0 },
+			{ source: privateExport, codes: ['L2053'], reused: 1 },
+			{ source: privateExport, codes: ['L2053'], reused: 2 },
+			{ source: linkedEntry, codes: [], reused: 1 },
+		];
+		const attributeSessions = [materialized.openProjectFrontendSession(), materialized.openCheckedProjectSession()];
+		for (const { source, codes, reused } of attributeRevisions) {
+			const request = input([source, helper]);
+			const fresh = await materialized.compiler.compile(request);
+			assert.deepEqual(fresh.diagnostics.map(diagnostic => diagnostic.code), codes);
+			for (const session of attributeSessions) {
+				const result = session.compile(request);
+				assert.equal(result.accepted, codes.length === 0);
+				assert.equal(result.stats.reusedParsedModules, reused);
+				assert.deepEqual(result.diagnostics, fresh.diagnostics);
+				assert.deepEqual(result.emittedModules, fresh.emittedModules);
+			}
+		}
+
 		const candidate = await import(pathToFileURL(join(materialized.root, materialized.entryModulePath)).href);
 		const rawFrontend = candidate.compileProjectFrontendV1 as (request: string) => { $tag: string; $values: readonly [string] };
 		const { interopManifest: _interop, ...rawRequest } = input([helper, linkedEntry]);

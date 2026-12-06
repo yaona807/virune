@@ -9,10 +9,12 @@ import { checkMvpProjectJson } from "./checker.virune"
 import { emitMvpProjectJson } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import {
+	FrontendAstNode,
 	FrontendParseResult,
 	ParserDiagnostic,
 	ParserPosition,
 	ParserSpan,
+	parserDiagnostic,
 	parserPosition,
 	parserSpan,
 } from "./frontend-parser-model.virune"
@@ -1046,6 +1048,69 @@ fn rejectedFrontendBuild(request: ProjectCompilerRequestV1) -> Result<String, Li
 		emptyCompilerDependencies(), emptyCompilerExports(), ProjectParseCounts { parsed: 0, reused: 0 }, 0, 0)
 }
 
+fn attributeSourceDiagnostic(path: String, attribute: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
+	let start = attribute.span.start
+	let end = parserPosition(start.offset + 1, start.line, start.column + 1)
+	return sourceDiagnostic(path, parserDiagnostic(code, message, parserSpan(start, end)))
+}
+
+fn attributeNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
+	return match List.get(nodes, id) {
+		Some(value) => value
+		None => FrontendAstNode { id: -1, kind: "", text: "", span: fallbackSpan(), children: [], documentation: [] }
+	}
+}
+
+fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let nodes = projectModule.parse.nodes
+	let root = attributeNodeAt(nodes, projectModule.parse.root)
+	for declarationId in root.children {
+		let declaration = attributeNodeAt(nodes, declarationId)
+		let mut publicFunction = false
+		let mut genericFunction = false
+		let mut attributes: List<FrontendAstNode> = []
+		for childId in declaration.children {
+			let child = attributeNodeAt(nodes, childId)
+			if child.kind == "FunctionModifiers" {
+				publicFunction = child.text == "public" || child.text == "public async"
+			}
+			if child.kind == "TypeParameters" {
+				genericFunction = !List.isEmpty(child.children)
+			}
+			if child.kind == "Attribute" {
+				attributes = List.append(attributes, child)
+			}
+		}
+		for attribute in attributes {
+			if attribute.text == "jsExport" {
+				if declaration.kind != "FunctionDeclaration" {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2052", "@jsExport can be used only on functions"))
+				} else {
+					if !publicFunction {
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2053", "@jsExport function must be public"))
+					}
+					if genericFunction {
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2054", "@jsExport does not support generic functions"))
+					}
+					for argumentId in attribute.children {
+						let hasArguments = match List.get(nodes, argumentId) {
+							Some(value) => value.kind == "CallArguments" && !List.isEmpty(value.children)
+							None => false
+						}
+						if hasArguments {
+							diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2055", "@jsExport does not accept arguments"))
+						}
+					}
+				}
+			} else if attribute.text != "mustUse" && attribute.text != "json" && attribute.text != "repetitionHost" {
+				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn compileProjectWithFrontend(
 	request: ProjectCompilerRequestV1,
 	parsed: ProjectParseSummary,
@@ -1087,6 +1152,18 @@ fn compileProjectWithFrontend(
 			parsed.counts,
 			semantics.checkedModules,
 			0,
+		)?, [])
+	}
+
+	let mut attributes: List<ProjectCompilerDiagnosticV1> = []
+	for projectModule in parsed.modules {
+		for value in moduleAttributeDiagnostics(projectModule) {
+			attributes = List.append(attributes, value)
+		}
+	}
+	if !List.isEmpty(attributes) {
+		return checkedReply(rejectedResult(
+			request, attributes, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0,
 		)?, [])
 	}
 

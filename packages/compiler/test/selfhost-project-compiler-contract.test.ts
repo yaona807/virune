@@ -163,6 +163,35 @@ test('malformed project source returns path-aware frontend diagnostics before pr
 	});
 });
 
+test('project rejects unknown declaration attributes and invalid JS export targets', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const projectInput = focusedProjectInput(input);
+		const cases = [
+			{ text: '@unknown\nrecord Book {\n\ttitle: String\n}', codes: ['L2059'] },
+			{ text: '@jsExport\nfn greet() -> String => "hello"\n', codes: ['L2053'] },
+			{ text: '@jsExport\nrecord Book {\n\ttitle: String\n}', codes: ['L2052'] },
+			{ text: '@jsExport(strict)\npub fn echo<T>(value: T) -> T => value\n', codes: ['L2054', 'L2055'] },
+			{ text: '@jsExport\npub fn greet() -> String => "hello"\n', codes: [] },
+		];
+		for (const { text, codes } of cases) {
+			const result = compileWithProjectCompilerBoundary(module, {
+				...projectInput,
+				sources: projectInput.sources.map(source => source.path === projectInput.entryPath
+					? { ...source, text }
+					: source),
+			});
+			assert.equal(result.accepted, codes.length === 0, text);
+			assert.deepEqual(result.diagnostics.map(item => item.code), codes, text);
+			for (const diagnostic of result.diagnostics) {
+				assert.equal(diagnostic.sourcePath, projectInput.entryPath);
+				assert.deepEqual(diagnostic.span.start, { offset: 0, line: 1, column: 1 });
+				assert.deepEqual(diagnostic.span.end, { offset: 1, line: 1, column: 2 });
+			}
+			if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('type-only record declarations lower without losing frontend export metadata', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
