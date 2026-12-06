@@ -88,3 +88,25 @@ test "MVP rejects binding names that would shadow built-in variants" {
 	expect(String.contains(encoded(localSource), "\"code\":\"L1007\""))
 	expect(String.contains(encoded(parameterSource), "\"code\":\"L1006\""))
 }
+
+test "MVP checks Int literal range before JavaScript emission" {
+	let allowed = "pub fn main() -> Int {\n\treturn 9007199254740991\n}"
+	let tooLarge = "pub fn main() -> Int {\n\treturn 9007199254740992\n}"
+	let negativeTooLarge = "pub fn main() -> Int {\n\treturn -9007199254740992\n}"
+	let float = "pub fn main() -> Float {\n\treturn 9007199254740992.0\n}"
+	expect(!String.contains(encoded(allowed), "\"code\":\"L2065\""))
+	expect(String.contains(encoded(tooLarge), "\"code\":\"L2065\""))
+	expect(String.contains(encoded(negativeTooLarge), "\"code\":\"L2065\""))
+	expect(!String.contains(encoded(float), "\"code\":\"L2065\""))
+}
+
+test "MVP Option match requires both constructors or a catch-all" {
+	let missingNone = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t}\n}"
+	let missingSome = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tNone => \"missing\"\n\t}\n}"
+	let complete = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t\tNone => \"missing\"\n\t}\n}"
+	let catchAll = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t\t_ => \"missing\"\n\t}\n}"
+	expect(String.contains(encoded(missingNone), "Non-exhaustive match: missing None"))
+	expect(String.contains(encoded(missingSome), "Non-exhaustive match: missing Some"))
+	expect(String.contains(encoded(complete), "\"accepted\":true"))
+	expect(String.contains(encoded(catchAll), "\"accepted\":true"))
+}

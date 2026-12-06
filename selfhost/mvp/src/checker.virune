@@ -3705,8 +3705,23 @@ fn variantPayloadType(targetType: MvpType, variantName: String, index: Int) -> M
 	}
 }
 
+fn isSafeDecimalInt(text: String) -> Bool {
+	let limit = "9007199254740991"
+	let end = String.length(text)
+	let mut start = 0
+	while start < end && String.slice(text, start, start + 1) == "0" {
+		start = start + 1
+	}
+	let length = end - start
+	let limitLength = String.length(limit)
+	return length < limitLength || (length == limitLength && String.slice(text, start, end) <= limit)
+}
+
 fn checkLiteral(node: MvpExpression, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let valueType = literalType(node)?
+	if node.kind == "number" && valueType == MvpType.IntType && !isSafeDecimalInt(node.text) {
+		return Err(errorDiagnostic("L2065", "Int literal is outside the JavaScript safe integer range; use BigInt", node.span))
+	}
 	return Ok(addHir(expressions, MvpHirExpression {
 		kind: node.kind,
 		text: node.text,
@@ -4355,10 +4370,14 @@ fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context:
 	}, expectedType))
 }
 
-fn requireLiteralMatchCatchAll(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
-	if targetType != MvpType.IntType && targetType != MvpType.StringType {
+fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
+	let requiresWildcard = targetType == MvpType.IntType || targetType == MvpType.StringType
+	let isOption = match optionalElementType(targetType) { Some(_) => true, None => false }
+	if !requiresWildcard && !isOption {
 		return Ok(Unit)
 	}
+	let mut coversSome = false
+	let mut coversNone = false
 	let mut index = 1
 	while index < List.length(node.children) {
 		let arm = sourceExpressionAt(context, childAt(node, index)?)?
@@ -4366,10 +4385,21 @@ fn requireLiteralMatchCatchAll(node: MvpExpression, targetSourceId: Int, targetT
 		if pattern.kind == "patternWildcard" || pattern.kind == "patternBinding" {
 			return Ok(Unit)
 		}
+		if pattern.kind == "patternVariant" {
+			coversSome = coversSome || pattern.text == "Some"
+			coversNone = coversNone || pattern.text == "None"
+		}
 		index = index + 1
 	}
 	let target = sourceExpressionAt(context, targetSourceId)?
-	return Err(errorDiagnostic("L3005", "Int and String matches require a wildcard arm", target.span))
+	if requiresWildcard {
+		return Err(errorDiagnostic("L3005", "Int and String matches require a wildcard arm", target.span))
+	}
+	if !coversSome || !coversNone {
+		let missing = if !coversSome then "Some" else "None"
+		return Err(errorDiagnostic("L3004", "Non-exhaustive match: missing " + missing, target.span))
+	}
+	return Ok(Unit)
 }
 
 fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4410,7 +4440,7 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 		arena = checkedArm.expressions
 		index = index + 1
 	}
-	let coverageCheck = requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
+	let coverageCheck = checkMatchCoverage(node, targetSourceId, checkedTarget.valueType, context)?
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: "match",
 		text: node.text,
@@ -4728,7 +4758,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		Some(value) => if value == MvpType.ErrorType then context.returnType else value
 		None => context.returnType
 	}
-	let coverageCheck = requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
+	let coverageCheck = checkMatchCoverage(node, targetSourceId, checkedTarget.valueType, context)?
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: "match",
 		text: node.text,
