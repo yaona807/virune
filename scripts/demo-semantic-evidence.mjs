@@ -6,8 +6,20 @@ import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const sourcePath = 'example.virune';
-const profile = 'single-file-public-function-demo';
+const demoProfile = 'single-file-public-function-demo';
+const profiles = {
+	[demoProfile]: { sourcePath: 'example.virune', functionName: 'read' },
+	'official-hello-example': { sourcePath: 'examples/hello.virune', functionName: 'main' },
+};
+
+function resolveProfile(profile) {
+	if (!Object.hasOwn(profiles, profile)) throw new Error('Unknown experimental single-file profile.');
+	return profiles[profile];
+}
+
+function profileDigest(profile, sourcePath) {
+	return sha256(JSON.stringify({ profile, sourcePath }));
+}
 const binding = `extern js "./client.js" {
     fn request() -> Result<String, JsError> uses Network = "request"
 }`;
@@ -30,7 +42,7 @@ function compiledIdentity(directory) {
 	return sha256(JSON.stringify(files.map(path => [path, sha256(readFileSync(join(root, path)))])));
 }
 
-function evidenceSpan(node) {
+function evidenceSpan(node, sourcePath) {
 	return { sourcePath, startOffset: node.span.start.offset, endOffset: node.span.end.offset };
 }
 
@@ -42,7 +54,7 @@ function limited(coverage, sourceEvidence, reasons, assumptions = []) {
 	return { coverage, sourceEvidence, assumptions, reasons };
 }
 
-function inspectBody(body, semantic, externModules) {
+function inspectBody(body, semantic, externModules, sourcePath) {
 	const requiredEffects = new Set();
 	const boundaries = new Set();
 	const gaps = new Set();
@@ -90,7 +102,7 @@ function inspectBody(body, semantic, externModules) {
 				}
 				for (const effect of type.effects) requiredEffects.add(effect);
 				boundaries.add(module);
-				calls.push(evidenceSpan(node));
+				calls.push(evidenceSpan(node, sourcePath));
 				return;
 			}
 			default:
@@ -101,7 +113,11 @@ function inspectBody(body, semantic, externModules) {
 	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], calls, discarded };
 }
 
-export function snapshotDemoSource(source, identity) {
+export function snapshotDemoSource(source, identity, profile = demoProfile) {
+	const { sourcePath, functionName } = resolveProfile(profile);
+	if (identity.projectManifestSha256 !== profileDigest(profile, sourcePath)) {
+		throw new Error('Experimental identity does not match the selected single-file profile.');
+	}
 	const compiled = compileSource({ id: 1, path: sourcePath, text: source }, { emit: false, platform: 'neutral' });
 	const errors = compiled.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
 	if (errors.length !== 0 || !compiled.ast || !compiled.semantic) {
@@ -111,17 +127,17 @@ export function snapshotDemoSource(source, identity) {
 	const publicDeclarations = ast.declarations.filter(item => item.public === true);
 	const [declaration] = publicDeclarations;
 	if (publicDeclarations.length !== 1 || declaration?.kind !== 'FunctionDeclaration'
-		|| declaration.name !== 'read' || declaration.async || declaration.parameters.length !== 0
+		|| declaration.name !== functionName || declaration.async || declaration.parameters.length !== 0
 		|| declaration.typeParameters.length !== 0 || declaration.effects.includes('*')) {
-		throw new Error('The demo is scoped to one public, non-generic, synchronous read() function with concrete effects.');
+		throw new Error(`The demo is scoped to one public, non-generic, synchronous ${functionName}() function with concrete effects.`);
 	}
 	const symbol = semantic.symbols.get(declaration.symbolId);
 	if (symbol === undefined) throw new Error('Compiler did not resolve the public function.');
 	const externModules = new Map(ast.declarations
 		.filter(item => item.kind === 'ExternDeclaration')
 		.flatMap(item => item.functions.map(binding => [binding.symbolId, item.module])));
-	const body = inspectBody(declaration.body, semantic, externModules);
-	const bodySource = [evidenceSpan(declaration.body)];
+	const body = inspectBody(declaration.body, semantic, externModules, sourcePath);
+	const bodySource = [evidenceSpan(declaration.body, sourcePath)];
 	const effectSource = body.calls.length === 0 ? bodySource : body.calls;
 	const assumptions = ['Effects are requirements from checked call declarations across branches, not observations of runtime behavior.'];
 	const unknown = limited('unknown', bodySource, ['Not analyzed by the demo.']);
@@ -130,10 +146,10 @@ export function snapshotDemoSource(source, identity) {
 		closure: { ...identity, profile, platform: 'neutral', sourceManifestSha256: sha256(source) },
 		rootScope: { status: 'partial', includedRootClasses: ['single public function'], excludedRootClasses: ['other program roots'] },
 		roots: [{
-			root: 'read',
+			root: declaration.name,
 			implementationSha256: sha256(source),
 			dimensions: {
-				publicAbi: modeled([evidenceSpan(declaration)], ['Only the checked signature of read() is compared.']),
+				publicAbi: modeled([evidenceSpan(declaration, sourcePath)], [`Only the checked signature of ${functionName}() is compared.`]),
 				directEffects: body.gaps.length === 0 ? modeled(effectSource, assumptions) : limited('partial', effectSource, body.gaps, assumptions),
 				transitiveEffects: hasBoundary
 					? limited('partial', effectSource, ['External implementation and its transitive effects are opaque.', ...body.gaps], assumptions)
@@ -156,12 +172,13 @@ export function snapshotDemoSource(source, identity) {
 	});
 }
 
-export function buildDemoIdentity() {
+export function buildDemoIdentity(profile = demoProfile) {
+	const { sourcePath } = resolveProfile(profile);
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
 	return {
 		languageVersion: JSON.parse(lockfile).version,
 		analyzerSha256: sha256(JSON.stringify([compiledIdentity('packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
-		projectManifestSha256: sha256(JSON.stringify({ profile, sourcePath })),
+		projectManifestSha256: profileDigest(profile, sourcePath),
 		stdlibSha256: compiledIdentity('packages/stdlib/dist'),
 		runtimeSha256: compiledIdentity('packages/runtime/dist/src'),
 		dependencyArtifactsSha256: sha256(lockfile),
