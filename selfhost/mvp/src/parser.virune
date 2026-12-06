@@ -236,7 +236,7 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		let afterClose = expectText(elementType.cursor, ">")?
 		return match listType(elementType.value) {
 			Some(value) => Ok(ParsedType { cursor: afterClose, value: value })
-			None => Err(parseError("MVP List element type must be a scalar or named type", token))
+			None => Err(parseError("MVP List element type must be a scalar, tuple, or named type", token))
 		}
 	}
 	let parsed = if token.text == "Bool" then MvpType.BoolType else if token.text == "Int" then MvpType.IntType else if token.text == "Float" then MvpType.FloatType else if token.text == "String" then MvpType.StringType else if token.text == "Unit" then MvpType.UnitType else MvpType.ErrorType
@@ -257,7 +257,7 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 	return match optionalType(parsed.value) {
 		Some(value) => Ok(ParsedType { cursor: advance(parsed.cursor), value: value })
-		None => Err(parseError("MVP optional type must wrap a scalar, tuple, named, or scalar/named List type", tokenAt(parsed.cursor)))
+		None => Err(parseError("MVP optional type must wrap a scalar, tuple, named, or supported List type", tokenAt(parsed.cursor)))
 	}
 }
 
