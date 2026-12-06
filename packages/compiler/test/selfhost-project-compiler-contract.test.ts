@@ -388,6 +388,32 @@ test('async matches and indirect calls execute without flattening match values',
 	});
 });
 
+test('await propagates resolved Results and preserves Future types across call syntax', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const callResult of ['Ok(42)', 'Err("no value")']) {
+			for (const body of [
+				'let value = await load()?\n return Ok(value)',
+				'let pending = if true then load() else (load)()\n let value = await pending?\n return Ok(value)',
+			]) {
+				const text = `async fn load() -> Result<Int, String> => ${callResult}\n\npub async fn main() -> Result<Int, String> {\n ${body}\n}\n`;
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const actual = await kernel.compile(request);
+				const legacy = await compileWithLegacyKernel(request);
+				assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+				assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+				const [expected, execution] = await Promise.all([
+					executeKernelOutputWithNode(request, legacy),
+					executeKernelOutputWithNode(request, actual),
+				]);
+				assert.deepEqual(execution, expected, text);
+				assert.equal(execution.panic, null, text);
+			}
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {

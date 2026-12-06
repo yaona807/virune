@@ -5014,7 +5014,7 @@ fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 }
 
 fn callResultType(value: MvpType, isAsync: Bool) -> MvpType {
-	return if isAsync then MvpType.FutureType(typeName(value)) else value
+	return if isAsync then MvpType.FutureType(compactTypeName(typeName(value))) else value
 }
 
 fn checkAwait(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
