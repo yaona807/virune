@@ -156,3 +156,27 @@ async function loadFrontendParser(): Promise<{ readonly root: string; readonly m
 	const moduleUrl = pathToFileURL(join(root, 'main.js')).href + '?test=' + Date.now();
 	return { root, module: await import(moduleUrl) as FrontendParserModule };
 }
+
+test('a missing parameter-list close does not consume the return type or next declaration', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const parameters of ['', 'value: Int ']) {
+			const source = `pub fn broken(${parameters}-> Int {\n return 0\n}\npub fn after() -> Int => 1\n`;
+			const result = parse(loaded.module, source);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics.map(item => [item.code, item.message, item.span.start.offset]),
+				[['L0002', 'Expected ) to end parameters', source.indexOf('->')]]);
+			const broken = result.nodes.find(item => item.kind === 'FunctionDeclaration' && item.text === 'broken');
+			assert.ok(broken);
+			assert.ok(broken.children.some(id => result.nodes[id]?.kind === 'ReturnType'));
+			assert.ok(broken.children.some(id => result.nodes[id]?.kind === 'Block'));
+			assert.ok(result.nodes.some(item => item.kind === 'FunctionDeclaration' && item.text === 'after'));
+		}
+
+		const valid = parse(loaded.module, 'pub fn call(callback: (Int) -> Int) -> Int => callback(42)\n');
+		assert.equal(valid.accepted, true, JSON.stringify(valid.diagnostics));
+		assert.ok(valid.nodes.some(item => item.kind === 'FunctionTypeReference'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
