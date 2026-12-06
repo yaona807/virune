@@ -36,6 +36,15 @@ test('unsupported syntax and dynamic call targets do not count as effect-free', 
 	assert.equal(snapshot.roots[0].dimensions.interop.coverage, 'unknown');
 });
 
+test('an unresolved call in an alternate branch keeps static coverage partial', () => {
+	const source = 'fn helper() -> String => "ok"\npub fn read() -> String => if false then "local" else helper()\n';
+	const [root] = snapshotDemoSource(source, identity).roots;
+	assert.deepEqual(root.directEffects, []);
+	assert.equal(root.dimensions.directEffects.coverage, 'partial');
+	assert.equal(root.dimensions.transitiveEffects.coverage, 'unknown');
+	assert.equal(root.discard, 'unknown');
+});
+
 test('invalid source is rejected rather than producing evidence', () => {
 	assert.throws(() => snapshotDemoSource('pub fn read() -> String => missing\n', identity), /Cannot compare invalid Virune.*L1010/u);
 });

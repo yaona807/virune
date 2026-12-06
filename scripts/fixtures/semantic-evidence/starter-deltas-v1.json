@@ -7,6 +7,8 @@
     "literal-change-outside-tracked-facts": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
     "unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
     "known-effect-and-unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
+    "fee-threshold-regression-outside-tracked-facts": {"publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no"},
+    "network-call-in-alternate-branch": {"publicSignatureChanged": "no", "networkAdded": "yes", "networkRemoved": "no"},
     "identical-source": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
     "removed-external-call": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "yes" },
     "network-removal-obscured-by-callee": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "unknown" },
