@@ -6,7 +6,7 @@
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 
 import { checkMvpProjectJson } from "./checker.virune"
-import { emitMvpJson } from "./emitter.virune"
+import { emitMvpProjectJson } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import {
 	FrontendParseResult,
@@ -557,7 +557,7 @@ fn importedSignatures(
 fn compileMvpSource(
 	checkedJson: String,
 ) -> Result<MvpCompilation, List<JsonError>> {
-	let emitted = emitMvpJson(checkedJson)?
+	let emitted = emitMvpProjectJson(checkedJson)?
 	let raw = Json.parse(emitted)?
 	return Json.decode<MvpCompilation>(raw)
 }

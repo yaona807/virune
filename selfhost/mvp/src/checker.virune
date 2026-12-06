@@ -433,6 +433,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "EmitContext" && fieldName == "firstMatchNumber" {
 		return MvpType.IntType
 	}
+	if base == "EmitContext" && fieldName == "projectRuntimeVariants" {
+		return MvpType.BoolType
+	}
 	if base == "ControlFlowFunctionBuildResult" && fieldName == "functions" {
 		return typeFromName("List<SemanticFlowFunction>")
 	}
@@ -4210,7 +4213,7 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 		let sourceId = childAt(node, 0)?
 		let checked = checkExpression(sourceId, context, expressions)?
 		return match optionalType(checked.valueType) {
-			Some(valueType) => Ok(checkedVariant(node, constructorName, valueType, [checked.expressionId], checked.expressions))
+			Some(valueType) => Ok(checkedStandardVariant(node, constructorName, valueType, [checked.expressionId], checked.expressions))
 			None => Err(errorDiagnostic("L2020", "Cannot infer an Optional type for Some from " + typeName(checked.valueType), node.span))
 		}
 	}
@@ -4264,6 +4267,16 @@ fn checkedVariant(node: MvpExpression, constructorName: String, valueType: MvpTy
 	}, valueType)
 }
 
+fn checkedStandardVariant(node: MvpExpression, constructorName: String, valueType: MvpType, childIds: List<Int>, expressions: List<MvpHirExpression>) -> CheckedExpression {
+	return addHir(expressions, MvpHirExpression {
+		kind: "standardVariant",
+		text: constructorName,
+		valueType: valueType,
+		children: childIds,
+		span: node.span,
+	}, valueType)
+}
+
 fn resultPayloadType(expectedType: MvpType, constructorName: String) -> MvpType? {
 	let resultName = match expectedType {
 		NamedType(name) => name
@@ -4289,7 +4302,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			return Err(errorDiagnostic("L2012", "None is a value and does not accept arguments", node.span))
 		}
 		return match optionalElementType(expectedType) {
-			Some(_) => Ok(checkedVariant(node, constructorName, expectedType, [], expressions))
+			Some(_) => Ok(checkedStandardVariant(node, constructorName, expectedType, [], expressions))
 			None => Err(errorDiagnostic("L2043", "None requires an Optional expected type, received " + typeName(expectedType), node.span))
 		}
 	}
@@ -4304,7 +4317,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 		let expectedPayload = match payloadType { Some(value) => value, None => MvpType.ErrorType }
 		let sourceId = childAt(node, 0)?
 		let checked = checkExpectedExpression(sourceId, expectedPayload, context, expressions)?
-		return Ok(checkedVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
+		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	if constructorName == "Ok" || constructorName == "Err" {
 		if node.kind != "call" || List.length(node.children) != 1 {
@@ -4317,7 +4330,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 		let expectedPayload = match payloadType { Some(value) => value, None => MvpType.ErrorType }
 		let sourceId = childAt(node, 0)?
 		let checked = checkExpectedExpression(sourceId, expectedPayload, context, expressions)?
-		return Ok(checkedVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
+		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
 }
@@ -4630,6 +4643,9 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		return Ok(checkedPatternNode(node, patternType, [], context.bindings, expressions))
 	}
 	if node.kind == "patternBinding" {
+		if standardConstructorName(node.text) != "" {
+			return Err(errorDiagnostic("L1011", "Pattern name " + node.text + " shadows an existing name", node.span))
+		}
 		if match findBinding(context.bindings, node.text) { Some(_) => true, None => false } {
 			return Err(errorDiagnostic("L1007", "Pattern binding " + node.text + " shadows an existing name", node.span))
 		}
@@ -4943,7 +4959,7 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 }
 
 fn checkLet(name: String, mutable: Bool, annotation: MvpType?, sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	if match findBinding(context.bindings, name) { Some(_) => true, None => false } {
+	if standardConstructorName(name) != "" || match findBinding(context.bindings, name) { Some(_) => true, None => false } {
 		return Err(errorDiagnostic("L1007", "Local name " + name + " shadows an existing name", statementSpan))
 	}
 	let checked = (match annotation {
@@ -5001,7 +5017,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 }
 
 fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	if match findBinding(context.bindings, name) { Some(_) => true, None => false } {
+	if standardConstructorName(name) != "" || match findBinding(context.bindings, name) { Some(_) => true, None => false } {
 		return Err(errorDiagnostic("L1008", "Loop variable " + name + " shadows an existing name", statementSpan))
 	}
 	let checkedIterable = checkExpression(sourceIterableId, context, expressions)?
@@ -5121,6 +5137,9 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 fn parameterBindings(parameters: List<MvpParameter>) -> Result<List<Binding>, MvpDiagnostic> {
 	let mut bindings: List<Binding> = []
 	for parameter in parameters {
+		if standardConstructorName(parameter.name) != "" {
+			return Err(errorDiagnostic("L1006", "Parameter " + parameter.name + " shadows an existing name", parameter.span))
+		}
 		if match findBinding(bindings, parameter.name) { Some(_) => true, None => false } {
 			return Err(errorDiagnostic("L1003", "Duplicate parameter " + parameter.name, parameter.span))
 		}
@@ -5166,6 +5185,9 @@ fn registerSignatures(
 ) -> Result<List<Signature>, MvpDiagnostic> {
 	let mut signatures: List<Signature> = []
 	for externalValue in externalValues {
+		if standardConstructorName(externalValue.name) != "" {
+			return Err(errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
+		}
 		if match findSignature(signatures, externalValue.name) { Some(_) => true, None => false } {
 			return Err(errorDiagnostic("L1001", "Duplicate imported signature " + externalValue.name, externalValue.span))
 		}
@@ -5178,6 +5200,9 @@ fn registerSignatures(
 		})
 	}
 	for function in functions {
+		if standardConstructorName(function.name) != "" {
+			return Err(errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
+		}
 		if match findSignature(signatures, function.name) { Some(_) => true, None => false } {
 			return Err(errorDiagnostic("L1001", "Duplicate definition " + function.name, function.span))
 		}
