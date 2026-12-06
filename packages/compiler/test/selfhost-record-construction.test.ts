@@ -83,7 +83,9 @@ test('record construction lowers through Pure Core AST, HIR, and ES2022 emission
 		assert.equal(result.stats.emittedModules, 1);
 		const code = result.emittedModules[0]?.code ?? '';
 		assert.match(code, /function makeBox/u);
-		assert.match(code, /return \(\{point: \(\{x: 20, y: 22\}\), label: "answer"\}\);/u);
+		assert.ok(code.includes(
+			'return ({point: makeRecord({ x: 20, y: 22 }, "project:src\\u002Fmain.virune#Point"), label: "answer"});',
+		), code);
 		assert.match(code, /export function main/u);
 	});
 });

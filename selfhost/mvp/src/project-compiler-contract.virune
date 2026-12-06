@@ -5,7 +5,7 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 
-import { checkMvpProjectJson } from "./checker.virune"
+import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
 import { emitMvpProjectJson } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import {
@@ -693,6 +693,7 @@ fn hasCheckedPacket(
 
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
+	frontendModules: List<ProjectLinkModulePayload>,
 	dependencies: List<ProjectLinkDependency>,
 	cacheChecks: Bool,
 	oldChecks: List<ProjectCheckPacketV1>,
@@ -743,9 +744,10 @@ fn lowerProjectSources(
 		} else {
 			checkedModules = checkedModules + 1
 		}
+		let localFields = localRecordFieldsForPath(frontendModules, source.path)?
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkMvpProjectJson(source.parsedEncoded, externalJson)?
+			None => checkMvpProjectRecordsJson(source.parsedEncoded, externalJson, localFields)?
 		}
 		if cacheChecks {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -764,7 +766,7 @@ fn lowerProjectSources(
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
 				preamble: modulePreamble(source, parsedSources, dependencies)?,
-				statements: splitLines(compilation.codeBody),
+				statements: projectBodyStatements(compilation.codeBody, localFields),
 				sourceMap: "",
 			})
 		}
@@ -1154,6 +1156,111 @@ fn localRecordHasTypeParameters(nodes: List<FrontendAstNode>, declarations: List
 	return false
 }
 
+fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool) -> String {
+	let value = projectAstNodeAt(nodes, typeId)
+	if value.kind == "NamedTypeReference" {
+		let name = value.text
+		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" then name else ""
+	}
+	if allowOptional && value.kind == "OptionalTypeReference" {
+		let inner = match List.get(value.children, 0) {
+			Some(id) => supportedLocalFieldType(nodes, id, false)
+			None => ""
+		}
+		return if inner == "" then "" else inner + "?"
+	}
+	return ""
+}
+
+fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<JsonError>> {
+	let encoded = Json.encode<String>("project:" + path + "#" + name)?
+	let mut escaped = ""
+	for character in String.codePoints(encoded) {
+		let value = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == " " then "\\u2028" else if character == " " then "\\u2029" else character
+		escaped = escaped + value
+	}
+	return Ok(escaped)
+}
+
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String) -> List<MvpLocalRecordField> {
+	let body = projectAstNodeAt(nodes, bodyId)
+	let mut fields: List<MvpLocalRecordField> = []
+	let mut names: List<String> = []
+	for fieldId in body.children {
+		let field = projectAstNodeAt(nodes, fieldId)
+		if field.kind != "RecordField" || hasFieldName(names, field.text) {
+			return []
+		}
+		let annotationId = match List.get(field.children, 0) {
+			Some(id) => id
+			None => -1
+		}
+		let typeReference = supportedLocalFieldType(nodes, annotationId, true)
+		if typeReference == "" {
+			return []
+		}
+		fields = List.append(fields, MvpLocalRecordField { recordName: name, fieldName: field.text, typeReference: typeReference, identityLiteral: identityLiteral })
+		names = List.append(names, field.text)
+	}
+	return fields
+}
+
+fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>) -> List<String> {
+	let statements = splitLines(code)
+	return if List.isEmpty(statements) then statements else List.concat(localRecordPrologue(fields), statements)
+}
+
+fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
+	let mut names: List<String> = []
+	let mut lines: List<String> = []
+	for field in fields {
+		if !hasFieldName(names, field.recordName) {
+			lines = List.append(lines, "// record " + field.recordName)
+			lines = List.append(lines, "")
+			names = List.append(names, field.recordName)
+		}
+	}
+	return lines
+}
+
+fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+	let noFields: List<MvpLocalRecordField> = []
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	for id in declarations {
+		if projectAstNodeAt(nodes, id).kind == "ImportDeclaration" {
+			return Ok(noFields)
+		}
+	}
+	let mut fields: List<MvpLocalRecordField> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind != "RecordDeclaration" {
+			break
+		}
+		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
+			let body = localRecordBody(nodes, declarations, declaration.text)
+			let identity = recordIdentityLiteral(projectModule.path, declaration.text)?
+			let local: List<MvpLocalRecordField> = match body {
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity)
+				None => []
+			}
+			fields = List.concat(fields, local)
+		}
+	}
+	return Ok(fields)
+}
+
+fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+	for projectModule in modules {
+		if projectModule.path == path {
+			return localRecordFieldsForModule(projectModule)
+		}
+	}
+	let noFields: List<MvpLocalRecordField> = []
+	return Ok(noFields)
+}
+
 fn directRecordLiteralType(value: FrontendAstNode) -> String {
 	if value.kind != "LiteralExpression" {
 		return ""
@@ -1347,7 +1454,7 @@ fn compileProjectWithFrontend(
 		)?, [])
 	}
 
-	let lowered = lowerProjectSources(request.sources, linked.dependencies, cacheChecks, oldChecks)?
+	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, cacheChecks, oldChecks)?
 	if !List.isEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(
 			request,

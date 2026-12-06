@@ -249,7 +249,14 @@ fn emitStandardVariant(expression: MvpHirExpression, context: EmitContext) -> St
 }
 
 fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
-	return "(" + emitExpression(childAt(expression, 0), context) + ")." + expression.text
+	let id = childAt(expression, 0)
+	let receiver = emitExpression(id, context)
+	if expression.kind == "projectField" {
+		let target = expressionAt(context.expressions, id)
+		let base = if target.kind == "local" || target.kind == "projectField" then receiver else "(" + receiver + ")"
+		return base + "." + safeName(expression.text)
+	}
+	return "(" + receiver + ")." + expression.text
 }
 
 fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
@@ -290,6 +297,16 @@ fn emitRecordField(expression: MvpHirExpression, context: EmitContext) -> String
 
 fn emitRecord(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "({" + String.join(emitArguments(expression.children, context), ", ") + "})"
+}
+
+fn emitProjectRecord(expression: MvpHirExpression, context: EmitContext) -> String {
+	let mut fields: List<String> = []
+	for id in expression.children {
+		let field = expressionAt(context.expressions, id)
+		let value = emitExpression(childAt(field, 0), context)
+		fields = List.append(fields, safeName(field.text) + ": " + value)
+	}
+	return "makeRecord({ " + String.join(fields, ", ") + " }, " + expression.text + ")"
 }
 
 fn emitConditional(expression: MvpHirExpression, context: EmitContext) -> String {
@@ -422,7 +439,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "standardVariant" {
 		return emitStandardVariant(expression, context)
 	}
-	if expression.kind == "field" {
+	if expression.kind == "field" || expression.kind == "projectField" {
 		return emitField(expression, context)
 	}
 	if expression.kind == "invoke" {
@@ -439,6 +456,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "record" {
 		return emitRecord(expression, context)
+	}
+	if expression.kind == "projectRecord" {
+		return emitProjectRecord(expression, context)
 	}
 	if expression.kind == "if" {
 		return emitConditional(expression, context)
