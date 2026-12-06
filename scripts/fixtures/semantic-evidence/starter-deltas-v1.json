@@ -8,9 +8,13 @@
     "unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
     "known-effect-and-unmodeled-callee": { "publicSignatureChanged": "no", "networkAdded": "unknown", "networkRemoved": "no" },
     "identical-source": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "no" },
-    "removed-external-call": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "yes" }
+    "removed-external-call": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "yes" },
+    "network-removal-obscured-by-callee": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "unknown" },
+    "confirmed-network-removal-from-partial-base": { "publicSignatureChanged": "no", "networkAdded": "no", "networkRemoved": "yes" }
   },
   "extraPairs": [
-    { "id": "removed-external-call", "base": "external-call", "head": "local", "expected": { "sourceChanged": true } }
+    { "id": "removed-external-call", "base": "external-call", "head": "local", "expected": { "sourceChanged": true } },
+    { "id": "network-removal-obscured-by-callee", "base": "external-call", "head": "unknown-callee", "expected": { "sourceChanged": true } },
+    { "id": "confirmed-network-removal-from-partial-base", "base": "mixed-boundaries", "head": "local", "expected": { "sourceChanged": true } }
   ]
 }
