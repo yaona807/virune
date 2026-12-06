@@ -37,6 +37,22 @@ test "MVP reports unknown names with stable diagnostic codes and spans" {
 	expect(String.contains(result, "\"column\":9"))
 }
 
+test "MVP checks and emits an expression body like an explicit return" {
+	let short = encoded("pub fn value() -> Int => 20 + 22")
+	let block = encoded("pub fn value() -> Int {\n\treturn 20 + 22\n}\n")
+	expect(String.contains(short, "\"accepted\":true"))
+	expect(short == block)
+	let wrongType = encoded("pub fn value() -> Int => \"not an Int\"")
+	expect(String.contains(wrongType, "\"accepted\":false"))
+}
+
+test "MVP rejects split arrows and trailing tokens in expression bodies" {
+	let splitArrow = encoded("pub fn value() -> Int = > 42")
+	let trailingToken = encoded("pub fn value() -> Int => 42 13")
+	expect(String.contains(splitArrow, "\"accepted\":false"))
+	expect(String.contains(trailingToken, "\"accepted\":false"))
+}
+
 test "MVP emits the Virune panic as the match fallback" {
 	let source = "pub fn main() -> Int {\n\tlet value = 3\n\treturn match value {\n\t\t0 => 10\n\t\t_ => 30\n\t}\n}\n"
 	let result = encoded(source)

@@ -375,3 +375,36 @@ test('Nightly records non-blocking Project differential execution status before 
 	assert.ok(statusBlock.includes("            reportPresent: existsSync(join(output, 'report.json')),\n"));
 	assert.ok(statusBlock.includes("          writeFileSync(join(output, 'execution.json')"));
 });
+
+test('project differential adapts exclusive offsets without changing raw diagnostics', async () => {
+	const source = 'pub fn main() -> Int {\n\treturn missing\n}\n';
+	const legacy = await compileWithLegacyKernel({ ...input(), sources: [{ path: input().entryPath, text: source }] });
+	const [legacyDiagnostic] = legacy.diagnostics;
+	assert.ok(legacyDiagnostic);
+	assert.equal(legacyDiagnostic.code, 'L1010');
+	const exactEnd = source.indexOf('missing') + 'missing'.length;
+	assert.equal(legacyDiagnostic.span.end.offset, exactEnd - 1);
+	const raw = {
+		code: legacyDiagnostic.code,
+		message: legacyDiagnostic.message,
+		severity: 'error' as const,
+		sourcePath: input().entryPath,
+		span: { ...legacyDiagnostic.span, end: { ...legacyDiagnostic.span.end, offset: exactEnd } },
+		notes: [],
+	};
+	const point = { offset: 0, line: 1, column: 1 };
+	const output = projectCompilerResultToKernelOutput({
+		...acceptedProjectResult(),
+		accepted: false,
+		emittedModules: [],
+		diagnostics: [
+			raw,
+			{ ...raw, span: { start: point, end: point } },
+			{ ...raw, code: 'L0002', message: 'Unexpected token' },
+		],
+	});
+	assert.deepEqual(output.diagnostics[0], legacyDiagnostic);
+	assert.deepEqual(output.diagnostics[1]?.span, { start: point, end: point });
+	assert.equal(output.diagnostics[2]?.span.end.offset, exactEnd);
+	assert.equal(raw.span.end.offset, exactEnd);
+});

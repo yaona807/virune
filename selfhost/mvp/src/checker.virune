@@ -4333,16 +4333,16 @@ fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context:
 	}, expectedType))
 }
 
-fn requireLiteralMatchCatchAll(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Bool, MvpDiagnostic> {
+fn requireLiteralMatchCatchAll(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
 	if targetType != MvpType.IntType && targetType != MvpType.StringType {
-		return Ok(true)
+		return Ok(Unit)
 	}
 	let mut index = 1
 	while index < List.length(node.children) {
 		let arm = sourceExpressionAt(context, childAt(node, index)?)?
 		let pattern = sourceExpressionAt(context, childAt(arm, 0)?)?
 		if pattern.kind == "patternWildcard" || pattern.kind == "patternBinding" {
-			return Ok(true)
+			return Ok(Unit)
 		}
 		index = index + 1
 	}
@@ -4388,7 +4388,7 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 		arena = checkedArm.expressions
 		index = index + 1
 	}
-	requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
+	let coverageCheck = requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: "match",
 		text: node.text,
@@ -4703,7 +4703,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		Some(value) => if value == MvpType.ErrorType then context.returnType else value
 		None => context.returnType
 	}
-	requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
+	let coverageCheck = requireLiteralMatchCatchAll(node, targetSourceId, checkedTarget.valueType, context)?
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: "match",
 		text: node.text,
