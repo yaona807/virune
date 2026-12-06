@@ -55,6 +55,50 @@ pub fn read() -> String {
 	assert.equal(root.discard, 'unknown');
 });
 
+test('match evidence observes the target, guards, and arm values', () => {
+	const source = `extern js "./client.js" {
+    fn request() -> Result<String, JsError> uses Network = "request"
+}
+pub fn read() -> Result<String, JsError> uses Network {
+    return match request() {
+        Ok(_) if (match request() {
+            Ok(_) => true
+            Err(_) => false
+        }) => request()
+        other => other
+    }
+}
+`;
+	const [root] = snapshotDemoSource(source, identity).roots;
+	assert.deepEqual(root.directEffects, ['Network']);
+	assert.equal(root.dimensions.directEffects.coverage, 'modeled');
+	assert.equal(root.dimensions.interop.coverage, 'opaque');
+	assert.equal(root.dimensions.transitiveEffects.coverage, 'partial');
+	assert.deepEqual(
+		root.dimensions.directEffects.sourceEvidence.map(span => span.startOffset),
+		[...source.matchAll(/request\(\)/gu)].slice(1).map(match => match.index),
+	);
+});
+
+test('a match guard outside the modeled calls keeps other observed effects partial', () => {
+	const source = `extern js "./client.js" {
+    fn request() -> Result<String, JsError> uses Network = "request"
+}
+fn allowed() -> Bool => true
+pub fn read() -> String uses Network {
+    return match request() {
+        Ok(_) if allowed() => "remote"
+        _ => "local"
+    }
+}
+`;
+	const [root] = snapshotDemoSource(source, identity).roots;
+	assert.deepEqual(root.directEffects, ['Network']);
+	assert.equal(root.dimensions.directEffects.coverage, 'partial');
+	assert.equal(root.dimensions.interop.coverage, 'opaque');
+	assert.equal(root.discard, 'unknown');
+});
+
 test('a true local rename changes source, not the tracked API/effect facts', () => {
 	const [, rename] = demo.comparisons;
 	assert.equal(rename.publicSignatureChanged, false);
