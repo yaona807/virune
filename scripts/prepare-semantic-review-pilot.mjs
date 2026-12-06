@@ -63,7 +63,7 @@ export function prepareSemanticReviewPilot(cohort) {
 		manifestSha256: sha256(manifestBytes),
 		corpusSha256: sha256(corpusBytes),
 		analyzerSha256: identity.analyzerSha256,
-		prompt: 'For each case, record accept or reject, the first material finding, elapsed seconds to that finding, total elapsed seconds, and confidence. Explain any unchecked behavior.',
+		prompt: 'For each case, record accept or reject, the first material finding, elapsed milliseconds to that finding, total elapsed milliseconds, and decision confidence (1 = not at all confident, 5 = completely confident). Explain any unchecked behavior.',
 		// Evidence assignment is crossed with presentation order.
 		tasks: reverseOrder ? tasks.reverse() : tasks,
 	};
