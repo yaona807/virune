@@ -145,6 +145,13 @@ jobs:
       - run: npm ci
       - name: Build Host and compiler packages
         run: npm run build
+      - name: Compare incremental projects against independent fresh builds
+        continue-on-error: true
+        shell: bash
+        run: |
+          mkdir -p .cache/selfhost-incremental-shadow
+          node --test --test-timeout=120000 scripts/benchmark-selfhost-incremental.test.mjs 2>&1 \
+            | tee .cache/selfhost-incremental-shadow/incremental-correctness.log
       - name: Execute the Stage 0 compiler candidate
         run: >-
           node scripts/run-selfhost-nightly-shadow.mjs
@@ -226,6 +233,7 @@ jobs:
           name: selfhost-stage0-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             .cache/selfhost-nightly-shadow/
+            .cache/selfhost-incremental-shadow/
             .cache/selfhost-semantic-differential-fuzz-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: warn
           retention-days: 30
