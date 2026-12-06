@@ -1,3 +1,5 @@
+import { assembleSelfhostObservationLedgerDraft } from './assemble-selfhost-observation-ledger-draft.mjs';
+import { replaySelfhostObservationLedger } from './replay-selfhost-observation-ledger.mjs';
 import { collectSelfhostPromotionObservations, ObservationCollectionError } from './collect-selfhost-promotion-observations.mjs';
 import { createSelfhostObservationRejectionReport } from './create-selfhost-observation-rejection-report.mjs';
 import { ObservationDownloadError } from './read-selfhost-observation-download.mjs';
@@ -50,5 +52,39 @@ export async function inventorySelfhostObservationAggregation({ fetchImpl = fetc
 		else if (error instanceof ObservationDownloadError) kind = 'provider-unknown';
 		else if (error instanceof RetainedPromotionLedgerError) kind = 'invalid-parent';
 		return { kind: 'rejected', ...createSelfhostObservationRejectionReport(kind) };
+	}
+}
+
+/**
+ * Rehearse aggregation without a write or a publishable artifact. The caller
+ * must independently authenticate exact attempt completion receipts and any
+ * retained parent. Provider update times are never substituted for receipts.
+ */
+export async function rehearseSelfhostObservationAggregation({
+	fetchImpl = fetch, token, parentReport, completionReceipts = [],
+} = {}) {
+	const verified = await inventorySelfhostObservationAggregation({
+		fetchImpl, token, parentReport, verifyNewEvidence: true,
+	});
+	if (verified.kind === 'rejected') return verified;
+
+	let draft;
+	try {
+		draft = await assembleSelfhostObservationLedgerDraft({ verified, completionReceipts, parentReport });
+	} catch (error) {
+		const kind = error instanceof ObservationCollectionError ? error.kind
+			: error instanceof RetainedPromotionLedgerError ? 'invalid-parent' : 'internal-error';
+		return { kind: 'rejected', ...createSelfhostObservationRejectionReport(kind) };
+	}
+
+	try {
+		const replay = await replaySelfhostObservationLedger({
+			ledgerBytes: Buffer.from(draft.serialized, 'utf8'),
+			expectedLedgerSha256: draft.sha256,
+			expectedGeneration: draft.ledger.generation,
+		});
+		return { kind: 'offline-replay-only', ...replay };
+	} catch {
+		return { kind: 'rejected', ...createSelfhostObservationRejectionReport('policy-error') };
 	}
 }
