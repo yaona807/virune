@@ -41,6 +41,7 @@ record Signature {
 }
 
 record MvpExternalSignature derives Json {
+	isAsync: Bool
 	name: String
 	parameters: List<MvpType>
 	returnType: MvpType
@@ -61,6 +62,7 @@ pub record MvpLocalRecordField {
 }
 
 record CheckContext {
+	isAsync: Bool
 	localRecordFields: List<MvpLocalRecordField>
 	signatures: List<Signature>
 	bindings: List<Binding>
@@ -480,6 +482,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "VisibilitySymbolBuildResult" && fieldName == "diagnostics" {
 		return typeFromName("List<SemanticVisibilityDiagnostic>")
 	}
+	if base == "MvpExternalSignature" && fieldName == "isAsync" {
+		return MvpType.BoolType
+	}
 	if base == "MvpExternalSignature" && fieldName == "name" {
 		return typeFromName("String")
 	}
@@ -620,6 +625,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	}
 	if base == "MvpLocalRecordField" && (fieldName == "recordName" || fieldName == "fieldName" || fieldName == "typeReference" || fieldName == "identityLiteral") {
 		return MvpType.StringType
+	}
+	if base == "CheckContext" && fieldName == "isAsync" {
+		return MvpType.BoolType
 	}
 	if base == "CheckContext" && fieldName == "localRecordFields" {
 		return typeFromName("List" + "<" + "MvpLocalRecordField" + ">")
@@ -1530,6 +1538,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "MvpExpression" && fieldName == "text" {
 		return typeFromName("String")
 	}
+	if base == "MvpFunction" && fieldName == "isAsync" {
+		return MvpType.BoolType
+	}
 	if base == "MvpFunction" && fieldName == "expressions" {
 		return typeFromName("List" + "<" + "MvpExpression" + ">")
 	}
@@ -1568,6 +1579,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	}
 	if base == "MvpHirExpression" && fieldName == "valueType" {
 		return typeFromName("MvpType")
+	}
+	if base == "MvpHirFunction" && fieldName == "isAsync" {
+		return MvpType.BoolType
 	}
 	if base == "MvpHirFunction" && fieldName == "expressions" {
 		return typeFromName("List" + "<" + "MvpHirExpression" + ">")
@@ -3699,7 +3713,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "OptionalType" {
 			return MvpType.NamedType("MvpOptionalElementType")
 		}
-		if variantName == "NamedType" || variantName == "NamedListType" || variantName == "NamedOptionalType" || variantName == "NamedListOptionalType" {
+		if variantName == "NamedType" || variantName == "NamedListType" || variantName == "NamedOptionalType" || variantName == "NamedListOptionalType" || variantName == "FutureType" {
 			return MvpType.StringType
 		}
 	}
@@ -4442,6 +4456,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
 	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
+		isAsync: context.isAsync,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -4722,6 +4737,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		for sourceChildId in node.children {
 			let payloadType = variantPayloadType(targetType, node.text, index)
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
+				isAsync: context.isAsync,
 				localRecordFields: context.localRecordFields,
 				signatures: context.signatures,
 				bindings: bindings,
@@ -4749,6 +4765,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
 	let checkedBody = checkExpression(bodySourceId, CheckContext {
+		isAsync: context.isAsync,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -4982,6 +4999,30 @@ fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	}, valueType))
 }
 
+fn callResultType(value: MvpType, isAsync: Bool) -> MvpType {
+	return if isAsync then MvpType.FutureType(typeName(value)) else value
+}
+
+fn checkAwait(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if !context.isAsync {
+		return Err(errorDiagnostic("L2022", "await can only be used in an async function or test", node.span))
+	}
+	let checked = checkExpression(childAt(node, 0)?, context, expressions)?
+	let futureName = typeName(checked.valueType)
+	let name = match checked.valueType { FutureType(value) => value, _ => "" }
+	if name == "" {
+		return Err(errorDiagnostic("L2023", "await requires Future, received " + futureName, node.span))
+	}
+	let valueType = typeFromName(name)
+	return Ok(addHir(checked.expressions, MvpHirExpression {
+		kind: "await",
+		text: "",
+		valueType: valueType,
+		children: [checked.expressionId],
+		span: node.span,
+	}, valueType))
+}
+
 fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
 	if node.kind == "bool" || node.kind == "number" || node.kind == "string" || node.kind == "unit" {
@@ -5001,6 +5042,9 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 	}
 	if node.kind == "invoke" {
 		return checkInvoke(node, context, expressions)
+	}
+	if node.kind == "await" {
+		return checkAwait(node, context, expressions)
 	}
 	if node.kind == "unary" {
 		return checkUnary(node, context, expressions)
@@ -5075,6 +5119,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	let mut expressionArena = expressions
 	for sourceStatementId in sourceStatementIds {
 		let checked = checkStatement(sourceStatementId, CheckContext {
+			isAsync: context.isAsync,
 			localRecordFields: context.localRecordFields,
 			signatures: context.signatures,
 			bindings: blockBindings,
@@ -5106,6 +5151,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 		None => MvpType.ErrorType
 	}
 	let loopContext = CheckContext {
+		isAsync: context.isAsync,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: List.append(context.bindings, Binding { name: name, valueType: loopType, mutable: false }),
@@ -5130,6 +5176,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 		return Err(typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span))
 	}
 	let loopContext = CheckContext {
+		isAsync: context.isAsync,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: context.bindings,
@@ -5232,6 +5279,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 	let mut expressions: List<MvpHirExpression> = []
 	for sourceStatementId in function.statementIds {
 		let checked = checkStatement(sourceStatementId, CheckContext {
+			isAsync: function.isAsync,
 			localRecordFields: localRecordFields,
 			signatures: signatures,
 			bindings: bindings,
@@ -5247,6 +5295,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 	}
 	return Ok(MvpHirFunction {
 		isPublic: function.isPublic,
+		isAsync: function.isAsync,
 		name: function.name,
 		parameters: function.parameters,
 		returnType: function.returnType,
@@ -5272,7 +5321,7 @@ fn registerSignatures(
 		signatures = List.append(signatures, Signature {
 			name: externalValue.name,
 			parameters: externalValue.parameters,
-			returnType: externalValue.returnType,
+			returnType: callResultType(externalValue.returnType, externalValue.isAsync),
 			isPublic: false,
 			span: externalValue.span,
 		})
@@ -5287,7 +5336,7 @@ fn registerSignatures(
 		signatures = List.append(signatures, Signature {
 			name: function.name,
 			parameters: parameterTypes(function.parameters),
-			returnType: function.returnType,
+			returnType: callResultType(function.returnType, function.isAsync),
 			isPublic: function.isPublic,
 			span: function.span,
 		})

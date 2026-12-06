@@ -472,6 +472,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "index" {
 		return emitIndex(expression, context)
 	}
+	if expression.kind == "await" {
+		return "(await " + emitExpression(childAt(expression, 0), context) + ")"
+	}
 	if expression.kind == "unary" {
 		return emitUnary(expression, context)
 	}
@@ -518,7 +521,8 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
 	let prefix = if function.isPublic then "export " else ""
-	return prefix + "function " + safeName(function.name) + "(" + parameters + ") {\n" +
+	let asyncPrefix = if function.isAsync then "async " else ""
+	return prefix + asyncPrefix + "function " + safeName(function.name) + "(" + parameters + ") {\n" +
 		"\ttry {\n" +
 		emitStatements(function.statementIds, function.statements, context, 2) +
 		"\t} catch ($error) {\n" +

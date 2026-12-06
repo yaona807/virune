@@ -212,6 +212,7 @@ record ParsedMvpProjectSource {
 }
 
 record ProjectExternalSignature derives Json {
+	isAsync: Bool
 	name: String
 	parameters: List<MvpType>
 	returnType: MvpType
@@ -534,6 +535,7 @@ fn importedSignatures(
 						Some(value) => value
 						None => MvpFunction {
 							isPublic: false,
+							isAsync: false,
 							name: "",
 							parameters: [],
 							returnType: MvpType.ErrorType,
@@ -545,6 +547,7 @@ fn importedSignatures(
 					}
 					signatures = List.append(signatures, ProjectExternalSignature {
 						name: binding.localName,
+						isAsync: function.isAsync,
 						parameters: projectParameterTypes(function.parameters),
 						returnType: function.returnType,
 						span: binding.span,

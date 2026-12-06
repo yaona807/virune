@@ -311,6 +311,46 @@ test('type-only record declarations lower without losing frontend export metadat
 	});
 });
 
+test('project compilation preserves local and imported Future results across await', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'async fn helper(value: Int) -> Int {\n\treturn value + 2\n}\n';
+		const direct = 'pub async fn main() -> Int {\n\treturn await helper(40)\n}\n';
+		const stored = 'pub async fn main() -> Int {\n\tlet pending = helper(40)\n\treturn await pending\n}\n';
+		const projects = [
+			[{ path: entryPath, text: `${helper}\n${direct}` }],
+			[{ path: entryPath, text: `${helper}\n${stored}` }],
+			[
+				{ path: 'src/helper.virune', text: `pub ${helper}` },
+				{ path: entryPath, text: `import { helper } from "./helper.virune"\n\n${direct}` },
+			],
+		];
+		for (const sources of projects) {
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			const built = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(built.accepted, true, JSON.stringify(built.diagnostics));
+			assert.deepEqual(built.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code));
+		}
+
+		const rejected = [
+			{ text: `${helper}\n${direct.replace('pub async', 'pub')}`, code: 'L2022' },
+			{ text: `${helper.replace('async ', '')}\n${direct}`, code: 'L2023' },
+			{ text: `${helper}\n${direct.replace('await ', '')}`, code: 'L2043' },
+			{ text: `${helper}\n${direct.replace('40', '"40"')}`, code: 'L2043' },
+		];
+		for (const { text, code } of rejected) {
+			const built = compileWithProjectCompilerBoundary(module, {
+				...input, entryPath, sources: [{ path: entryPath, text }],
+			});
+			assert.equal(built.accepted, false, text);
+			assert.equal(built.diagnostics[0]?.code, code, text);
+			assert.deepEqual(built.emittedModules, []);
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
