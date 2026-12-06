@@ -618,6 +618,42 @@ pub fn main() -> Int => value()
 	});
 });
 
+test('private aliases cannot shadow the project value namespace', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			['type Count = Int\nfn Count() -> Int => 42\npub fn main() -> Int => Count()\n', 'L1005'],
+			['type Console = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Json = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Some = Int\npub fn main() -> Int => 42\n', 'L1002'],
+			['type Count = Int\nenum Counter { Count }\npub fn main() -> Int => 42\n', 'L1005'],
+		] as const;
+		for (const [text, code] of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, false, JSON.stringify(stable.diagnostics));
+			assert.ok(stable.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, false, JSON.stringify(preview.diagnostics));
+			assert.ok(preview.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const request = {
+			...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' },
+				{ path: entryPath, text: 'import { value as Count } from "./helper.virune"\ntype Count = Int\npub fn main() -> Int => Count()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(request);
+		const preview = await kernel.compile(request);
+		assert.equal(stable.accepted, false, JSON.stringify(stable.diagnostics));
+		assert.equal(preview.accepted, false, JSON.stringify(preview.diagnostics));
+		assert.ok(preview.diagnostics.some(diagnostic => diagnostic.code === 'L1005'), JSON.stringify(preview.diagnostics));
+		assert.deepEqual(preview.emittedModules, []);
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
