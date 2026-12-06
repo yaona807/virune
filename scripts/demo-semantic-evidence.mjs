@@ -58,8 +58,12 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 	const requiredEffects = new Set();
 	const boundaries = new Set();
 	const gaps = new Set();
-	const calls = [];
+	const locations = new Map();
 	let discarded = false;
+	function recordLocation(node) {
+		const span = evidenceSpan(node, sourcePath);
+		locations.set(`${span.startOffset}:${span.endOffset}`, span);
+	}
 	function visit(node) {
 		switch (node.kind) {
 			case 'BlockStatement':
@@ -108,19 +112,21 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				const module = symbol && externModules.get(symbol.id);
 				if (typeof module !== 'string' || type?.kind !== 'function' || type.effects.includes('*')) {
 					gaps.add('Call target is outside the demo’s modeled external declarations.');
+					recordLocation(node);
 					return;
 				}
 				for (const effect of type.effects) requiredEffects.add(effect);
 				boundaries.add(module);
-				calls.push(evidenceSpan(node, sourcePath));
+				recordLocation(node);
 				return;
 			}
 			default:
 				gaps.add(`Unsupported syntax in demo: ${node.kind}.`);
+				recordLocation(node);
 		}
 	}
 	visit(body);
-	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], calls, discarded };
+	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], locations: [...locations.values()], discarded };
 }
 
 export function snapshotDemoSource(source, identity, profile = demoProfile) {
@@ -148,8 +154,11 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 		.flatMap(item => item.functions.map(binding => [binding.symbolId, item.module])));
 	const body = inspectBody(declaration.body, semantic, externModules, sourcePath);
 	const bodySource = [evidenceSpan(declaration.body, sourcePath)];
-	const effectSource = body.calls.length === 0 ? bodySource : body.calls;
+	const effectSource = body.locations.length === 0 ? bodySource : body.locations;
+	const gapAssumptions = body.gaps.length > 0
+		? ['Source ranges mark both checked calls and places where analysis did not model the code.'] : [];
 	const assumptions = ['Effects are requirements from checked call declarations across branches, not observations of runtime behavior.'];
+	assumptions.push(...gapAssumptions);
 	const unknown = limited('unknown', bodySource, ['Not analyzed by the demo.']);
 	const hasBoundary = body.boundaries.length > 0;
 	return createExperimentalSemanticSnapshot({
@@ -165,8 +174,8 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 					? limited('partial', effectSource, ['External implementation and its transitive effects are opaque.', ...body.gaps], assumptions)
 					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps, assumptions) : modeled(effectSource, assumptions),
 				interop: hasBoundary
-					? limited('opaque', effectSource, ['External implementation and interop tier are not verified.', ...body.gaps])
-					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps) : modeled(effectSource),
+					? limited('opaque', effectSource, ['External implementation and interop tier are not verified.', ...body.gaps], gapAssumptions)
+					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps, gapAssumptions) : modeled(effectSource),
 				reachableFailures: unknown,
 				panic: unknown,
 				discard: body.gaps.length > 0 ? limited('unknown', bodySource, body.gaps) : modeled(bodySource),
