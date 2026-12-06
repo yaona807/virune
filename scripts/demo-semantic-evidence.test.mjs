@@ -53,6 +53,8 @@ pub fn read() -> String {
 	assert.equal(root.dimensions.directEffects.coverage, 'partial');
 	assert.equal(root.dimensions.interop.coverage, 'unknown');
 	assert.equal(root.discard, 'unknown');
+	const [span] = root.dimensions.directEffects.sourceEvidence;
+	assert.equal(source.slice(span.startOffset, span.endOffset + 1), 'helper()');
 });
 
 test('match evidence observes the target, guards, and arm values', () => {
@@ -97,6 +99,11 @@ pub fn read() -> String uses Network {
 	assert.equal(root.dimensions.directEffects.coverage, 'partial');
 	assert.equal(root.dimensions.interop.coverage, 'opaque');
 	assert.equal(root.discard, 'unknown');
+	const unresolvedCall = source.lastIndexOf('allowed()');
+	const checkedCall = source.lastIndexOf('request()');
+	for (const name of ['directEffects', 'transitiveEffects', 'interop']) {
+		assert.deepEqual(root.dimensions[name].sourceEvidence.map(span => span.startOffset), [checkedCall, unresolvedCall]);
+	}
 });
 
 test('a true local rename changes source, not the tracked API/effect facts', () => {
