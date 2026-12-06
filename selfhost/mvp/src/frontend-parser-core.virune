@@ -1910,7 +1910,8 @@ fn parseParametersNode(stateValue: CoreState, tokens: List<FrontendToken>) -> Co
 	} else {
 		state = addDiagnosticAt(state, tokens, "L0002", "Expected ( to begin parameters", state.index)
 	}
-	while !atEnd(state, tokens) && !isText(state, tokens, ")") {
+	// A return arrow belongs to the declaration, even after a missing closing parenthesis.
+	while !atEnd(state, tokens) && !isText(state, tokens, ")") && !isText(state, tokens, "->") {
 		let before = state.index
 		let validName = currentKind(state, tokens) == FrontendTokenKind.Identifier
 		let name = if validName then currentText(state, tokens) else ""
@@ -1940,11 +1941,12 @@ fn parseParametersNode(stateValue: CoreState, tokens: List<FrontendToken>) -> Co
 		children = List.append(children, parameter.id)
 		if isText(state, tokens, ",") {
 			state = skipNewLines(advance(state), tokens)
-		} else if !isText(state, tokens, ")") {
+		} else if !isText(state, tokens, ")") && !isText(state, tokens, "->") {
 			state = addDiagnosticAt(state, tokens, "L0002", "Expected , or ) after a parameter", state.index)
 			while !atEnd(state, tokens)
 				&& !isText(state, tokens, ",")
 				&& !isText(state, tokens, ")")
+				&& !isText(state, tokens, "->")
 				&& currentKind(state, tokens) != FrontendTokenKind.NewLine {
 				state = advance(state)
 			}
