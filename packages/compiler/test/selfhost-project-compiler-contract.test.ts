@@ -457,6 +457,32 @@ test('tuple construction and nested patterns match the stable compiler', async (
 	});
 });
 
+test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			{ helper: 'pub fn helper() -> (Int, Int) {\n return (40, 2)\n}\n', call: 'let pair = helper()\n return 42' },
+			{ helper: 'pub fn helper(pair: (Int, Int)) -> Int {\n return 42\n}\n', call: 'return helper((40, 2))' },
+		];
+		for (const { helper, call } of cases) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: helper },
+				{ path: entryPath, text: `import { helper } from "./helper.virune"\npub fn main() -> Int {\n ${call}\n}\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(legacy.accepted, false);
+			assert.equal(legacy.diagnostics[0]?.code, 'L4011');
+			assert.equal(candidate.accepted, false);
+			assert.equal(candidate.diagnostics[0]?.code, 'L4011');
+			assert.equal(candidate.diagnostics[0]?.message, legacy.diagnostics[0]?.message);
+			assert.equal(candidate.diagnostics[0]?.sourcePath, entryPath);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {

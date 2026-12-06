@@ -28,6 +28,8 @@ import {
 	MvpParameter,
 	MvpSpan,
 	MvpType,
+	errorDiagnostic,
+	typeName,
 } from "./model.virune"
 import { parseMvpJson } from "./parser.virune"
 import {
@@ -506,7 +508,7 @@ fn importedSignatures(
 	projectModule: ParsedMvpProjectSource,
 	modules: List<ParsedMvpProjectSource>,
 	dependencies: List<ProjectLinkDependency>,
-) -> List<ProjectExternalSignature> {
+) -> Result<List<ProjectExternalSignature>, MvpDiagnostic> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	for importValue in projectModule.moduleValue.imports {
 		let targetPath = dependencyTargetPath(
@@ -545,10 +547,15 @@ fn importedSignatures(
 							span: binding.span,
 						}
 					}
+					let parameters = projectParameterTypes(function.parameters)
+					// Legacy cannot resolve the internal tuple constructor in imported public signatures.
+					if usesTupleSignature(parameters, function.returnType) {
+						return Err(errorDiagnostic("L4011", "Public signature refers to imported or unavailable type $Tuple; re-exported signature types are not supported in Virune 1.0", importValue.span))
+					}
 					signatures = List.append(signatures, ProjectExternalSignature {
 						name: binding.localName,
 						isAsync: function.isAsync,
-						parameters: projectParameterTypes(function.parameters),
+						parameters: parameters,
 						returnType: function.returnType,
 						span: binding.span,
 					})
@@ -556,7 +563,19 @@ fn importedSignatures(
 			}
 		}
 	}
-	return signatures
+	return Ok(signatures)
+}
+
+fn usesTupleSignature(parameters: List<MvpType>, returnType: MvpType) -> Bool {
+	if String.contains(typeName(returnType), "$Tuple<") {
+		return true
+	}
+	for parameter in parameters {
+		if String.contains(typeName(parameter), "$Tuple<") {
+			return true
+		}
+	}
+	return false
 }
 
 fn compileMvpSource(
@@ -738,7 +757,17 @@ fn lowerProjectSources(
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	for source in parsedSources {
-		let signatures = importedSignatures(source, parsedSources, dependencies)
+		let imported = importedSignatures(source, parsedSources, dependencies)
+		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
+		let importErrors = match imported {
+			Ok(_) => noImportErrors
+			Err(value) => [mvpDiagnostic(source.path, value)]
+		}
+		if !List.isEmpty(importErrors) {
+			return Ok(rejectedLowering(importErrors))
+		}
+		let noSignatures: List<ProjectExternalSignature> = []
+		let signatures = match imported { Ok(values) => values, Err(_) => noSignatures }
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
 		let cached = hasCheckedPacket(oldChecks, source, externalJson)
 		let reused = match cached { Some(_) => true, None => false }
