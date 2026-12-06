@@ -22,6 +22,39 @@ test('compiler reports newly used Network permission without claiming a public s
 	assert.ok(change.after.roots[0].dimensions.directEffects.sourceEvidence.length > 0);
 });
 
+test('a call in a list literal carries its checked effect without marking a discard', () => {
+	const source = `extern js "./client.js" {
+    fn request() -> Result<String, JsError> uses Network = "request"
+}
+pub fn read() -> String uses Network {
+    let responses = [request()]
+    return "local"
+}
+`;
+	const [root] = snapshotDemoSource(source, identity).roots;
+	assert.deepEqual(root.directEffects, ['Network']);
+	assert.equal(root.dimensions.directEffects.coverage, 'modeled');
+	assert.equal(root.dimensions.interop.coverage, 'opaque');
+	assert.equal(root.dimensions.transitiveEffects.coverage, 'partial');
+	assert.equal(root.discard, 'no');
+	const [span] = root.dimensions.directEffects.sourceEvidence;
+	assert.equal(source.slice(span.startOffset, span.endOffset + 1), 'request()');
+});
+
+test('an unmodeled helper call in a list literal remains unknown', () => {
+	const source = `fn helper() -> String => "ok"
+pub fn read() -> String {
+    let values = [helper()]
+    return "local"
+}
+`;
+	const [root] = snapshotDemoSource(source, identity).roots;
+	assert.deepEqual(root.directEffects, []);
+	assert.equal(root.dimensions.directEffects.coverage, 'partial');
+	assert.equal(root.dimensions.interop.coverage, 'unknown');
+	assert.equal(root.discard, 'unknown');
+});
+
 test('a true local rename changes source, not the tracked API/effect facts', () => {
 	const [, rename] = demo.comparisons;
 	assert.equal(rename.publicSignatureChanged, false);
