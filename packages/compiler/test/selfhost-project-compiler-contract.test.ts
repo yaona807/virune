@@ -1044,6 +1044,40 @@ test('project preview rejects declarations that replace predeclared data types',
 	});
 });
 
+test('project preview rejects data declarations that collide with built-in values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const request = (declaration: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: `${declaration}\npub fn main() -> Int => 42\n` }],
+		});
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, name] of [
+			['record Result<T> {}', 'Result'],
+			['enum Stream { End }', 'Stream'],
+			['record Console {}', 'Console'],
+			['type List = Int', 'List'],
+		] as const) {
+			const project = request(declaration);
+			const message = `Name ${name} is already defined`;
+			const stable = await compileWithLegacyKernel(project);
+			assert.equal(stable.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.code === 'L1002' && item.message === message));
+			const preview = await kernel.compile(project);
+			assert.equal(preview.accepted, false, name);
+			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L1002', message, path]]);
+			assert.equal(preview.diagnostics[0]?.span.start.offset, 0);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+
+		const valid = request('record ResultValue<T> { value: T }');
+		const preview = await kernel.compile(valid);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, preview)).returnValue, 42);
+	});
+});
+
 test('project preview rejects a repeated field in an unused record declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
