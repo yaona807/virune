@@ -13,6 +13,7 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
+import { parserDiagnostic } from '../syntax/parser-diagnostic.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
@@ -182,14 +183,7 @@ export function parseSource(source: SourceFile): ParsedModule {
 	const lexed = lex(source.text);
 	for (const error of lexed.errors) diagnostics.error('L0001', error.message, spanAt(source.id, error.offset, error.length, error.line ?? 1, error.column ?? 1));
 	const parsed = parse(lexed.tokens);
-	for (const error of parsed.errors) {
-		const token = error.token;
-		const offset = finitePosition(token.startOffset, source.text.length);
-		const endOffset = Math.min(source.text.length, Math.max(offset, finitePosition(token.endOffset, offset)));
-		const line = finitePosition(token.startLine, lineAt(source.text, offset));
-		const column = finitePosition(token.startColumn, columnAt(source.text, offset));
-		diagnostics.error('L0002', error.message, spanAt(source.id, offset, endOffset - offset, line, column));
-	}
+	for (const error of parsed.errors) diagnostics.add(parserDiagnostic(source, error));
 	if (diagnostics.hasErrors) return { source, diagnostics: diagnostics.items };
 	try {
 		const ast = attachDocumentation(buildAst(source.id, parsed.cst), source, lexed.comments, lexed.tokens, diagnostics);
@@ -901,20 +895,6 @@ function validateImportedSignatureVisibility(
 			diagnostics.error('L4010', `${owner} declaration ${declaration.name} exposes internal type ${name}`, declaration.span);
 		}
 	}
-}
-
-function finitePosition(value: number | undefined, fallback: number): number {
-	return value !== undefined && Number.isFinite(value) ? value : fallback;
-}
-
-function lineAt(text: string, offset: number): number {
-	let line = 1;
-	for (let index = 0; index < offset; index++) if (text[index] === '\n') line++;
-	return line;
-}
-
-function columnAt(text: string, offset: number): number {
-	return offset - text.lastIndexOf('\n', Math.max(0, offset - 1));
 }
 
 function spanAt(fileId: FileId, offset: number, length: number, line: number, column: number): SourceSpan {
