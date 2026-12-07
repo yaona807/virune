@@ -11,6 +11,7 @@ const workloads = Object.freeze({
 	chain: 'transitive-module-edits-v1',
 	membership: 'module-removal-and-restoration-v1',
 	recovery: 'malformed-module-recovery-v1',
+	configuration: 'entry-configuration-changes-v1',
 });
 const paths = ['src/helper.virune', 'src/main.virune'];
 const main = 'import { value } from "./helper.virune"\npub fn main() -> Unit {\n\tlet result = value()\n\treturn Unit\n}\n';
@@ -83,11 +84,26 @@ function recoveryRevisions() {
 	];
 }
 
+function configurationRevisions() {
+	const alternate = { path: 'src/alternate.virune', text: main.replace('value()', 'value() + 1') };
+	const sources = [alternate, { path: paths[0], text: initial }, { path: paths[1], text: main }];
+	const original = requestSources(sources);
+	const changed = { ...original, entryPath: alternate.path };
+	return [
+		{ name: 'cold', accepted: true, input: original },
+		{ name: 'unchanged', accepted: true, input: original },
+		{ name: 'switch-entry', accepted: true, input: changed },
+		{ name: 'unchanged-alternate', accepted: true, input: changed },
+		{ name: 'restore-entry', accepted: true, input: original },
+	];
+}
+
 export function benchmarkRevisions(workload = 'linked') {
 	assert(Object.hasOwn(workloads, workload), 'unknown benchmark workload');
 	if (workload === 'chain') return chainRevisions();
 	if (workload === 'membership') return membershipRevisions();
 	if (workload === 'recovery') return recoveryRevisions();
+	if (workload === 'configuration') return configurationRevisions();
 	return [
 		{ name: 'cold', accepted: true, input: request(initial) },
 		{ name: 'unchanged', accepted: true, input: request(initial) },
@@ -122,10 +138,11 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		assert.deepEqual(measured.product, baseline.product, `${mode}/${name}: incremental product differs from fresh`);
 		validateCounts(measured.stats, input.sources.length, `${mode}/${name}`, { checkParseCoverage: mode !== 'legacy' });
 		const { stats } = measured;
-		if (name === 'cold') {
-			assert.equal(stats.reusedParsedModules, 0, `${mode}: cold parse reuse claim`);
-			assert.equal(stats.reusedCheckedModules, 0, `${mode}: cold checker reuse claim`);
-		} else if (name === 'unchanged' || name === 'implementation-edit') {
+		const restarted = mode !== 'legacy' && (name === 'switch-entry' || name === 'restore-entry');
+		if (name === 'cold' || restarted) {
+			assert.equal(stats.reusedParsedModules, 0, `${mode}/${name}: false parse reuse claim`);
+			assert.equal(stats.reusedCheckedModules, 0, `${mode}/${name}: false checker reuse claim`);
+		} else if (name === 'unchanged' || name === 'unchanged-alternate' || name === 'implementation-edit') {
 			assert(stats.reusedParsedModules > 0, `${mode}/${name}: no parser work was reused`);
 			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
 		}
@@ -168,15 +185,32 @@ function legacyHost(project, input) {
 }
 
 export function legacyProduct(result) {
+	// File IDs are local to the compiler session and may be allocated in
+	// a different order after changing the entry. Compare their source paths.
+	const pathsById = new Map(result.modules.map(({ source }) => [source.id, source.path]));
+	function sourceSpan({ fileId, ...range }) {
+		const sourcePath = pathsById.get(fileId);
+		assert(sourcePath !== undefined || fileId === 0, `unmapped Legacy file ID ${fileId}`);
+		return { ...range, sourcePath: sourcePath ?? null };
+	}
 	return {
 		accepted: !result.diagnostics.some(item => item.severity === 'error'),
-		diagnostics: result.diagnostics,
+		diagnostics: result.diagnostics.map(({ span, related, fixes, ...diagnostic }) => ({
+			...diagnostic,
+			span: sourceSpan(span),
+			related: related?.map(item => ({ ...item, span: sourceSpan(item.span) })),
+			fixes: fixes?.map(item => item.span === undefined ? item : { ...item, span: sourceSpan(item.span) }),
+		})),
 		modules: result.modules.map(item => ({
 			sourcePath: item.source.path,
 			outputPath: item.outputPath ?? null,
 			code: item.output?.code ?? null,
 			sourceMap: item.output?.map ?? null,
-			imports: item.ast?.imports ?? [],
+			imports: item.ast?.imports.map(declaration => ({
+				...declaration,
+				span: sourceSpan(declaration.span),
+				items: declaration.items.map(binding => ({ ...binding, span: sourceSpan(binding.span) })),
+			})) ?? [],
 			publicNames: item.ast?.declarations.filter(value => value.public === true && 'name' in value).map(value => [value.kind, value.name]) ?? [],
 		})),
 	};
@@ -240,7 +274,8 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 			const records = [];
 			for (let sample = 0; sample < samples; sample++) {
 				const legacy = new c.IncrementalProjectBuilder();
-				const selfhost = open();
+				let selfhost = open();
+				let entryPath = revisions[0].input.entryPath;
 				const runLegacy = async () => measureRevisions({
 					mode: 'legacy', revisions,
 					incremental: async input => {
@@ -254,7 +289,14 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 				});
 				const runSelfhost = async () => measureRevisions({
 					mode, revisions,
-					incremental: async input => selfhostProduct(await selfhost.compile(input)),
+					incremental: async input => {
+						// The verified session binds entryPath for its lifetime.
+						if (entryPath !== input.entryPath) {
+							selfhost = open();
+							entryPath = input.entryPath;
+						}
+						return selfhostProduct(await selfhost.compile(input));
+					},
 					fresh: async input => selfhostProduct(await loaded.compiler.compile(input)),
 				});
 				let legacyRows;
@@ -295,10 +337,10 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const args = process.argv.slice(2);
 	const sampleFlags = args.filter(arg => /^--samples=\d+$/u.test(arg));
-	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain|membership|recovery)$/u.test(arg));
+	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain|membership|recovery|configuration)$/u.test(arg));
 	if (args.some(arg => arg !== '--parse-only' && !sampleFlags.includes(arg) && !workloadFlags.includes(arg))
 		|| sampleFlags.length > 1 || workloadFlags.length > 1 || args.filter(arg => arg === '--parse-only').length > 1) {
-		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain|membership|recovery] [--parse-only]');
+		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain|membership|recovery|configuration] [--parse-only]');
 	}
 	const result = await runIncrementalBenchmark({
 		samples: sampleFlags.length ? Number(sampleFlags[0].slice('--samples='.length)) : 3,
