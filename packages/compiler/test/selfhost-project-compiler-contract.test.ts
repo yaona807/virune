@@ -1742,3 +1742,67 @@ test('project preview checks directly imported record literals before reusing ch
 		}
 	});
 });
+
+test('project preview distinguishes supported decimal literals in record entries', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (fieldType: string, literal: string, imported: boolean): ProjectInput => {
+			const declaration = `pub record Item { value: ${fieldType} }\n`;
+			const expression = `pub fn main() -> Item => Item { value: ${literal} }\n`;
+			return {
+				...input, entryPath,
+				sources: imported
+					? [{ path: helperPath, text: declaration }, { path: entryPath, text: 'import { Item } from "./helper.virune"\n' + expression }]
+					: [{ path: entryPath, text: declaration + expression }],
+			};
+		};
+		const cases = [
+			{ type: 'Int', literal: '42', value: 42 },
+			{ type: 'Float', literal: '42.25', value: 42.25 },
+			{ type: 'Float', literal: '42.0', value: 42 },
+			{ type: 'Float', literal: '42', error: 'Int cannot be used as Float' },
+			{ type: 'Int', literal: '42.25', error: 'Float cannot be used as Int' },
+			{ type: 'Int', literal: '42.0', error: 'Float cannot be used as Int' },
+			{ type: 'String', literal: '42', error: 'Int cannot be used as String' },
+		];
+		const diagnosticKey = (item: { code: string; message: string; sourcePath?: string | null }) =>
+			[item.code, item.message, item.sourcePath];
+		for (const imported of [false, true]) {
+			for (const example of cases) {
+				const candidate = request(example.type, example.literal, imported);
+				const stable = await compileWithLegacyKernel(candidate);
+				const preview = await kernel.compile(candidate);
+				if (example.error === undefined) {
+					assert.equal(stable.accepted, true);
+					assert.equal(preview.accepted, true);
+					assert.deepEqual((await executeKernelOutputWithNode(candidate, preview)).returnValue, { value: example.value });
+				} else {
+					const expected = [['L2043', example.error, entryPath]];
+					assert.equal(stable.accepted, false);
+					assert.equal(preview.accepted, false);
+					assert.deepEqual(stable.diagnostics.map(diagnosticKey), expected);
+					assert.deepEqual(preview.diagnostics.map(diagnosticKey), expected);
+					assert.deepEqual(preview.emittedModules, []);
+				}
+			}
+		}
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const original = request('Int', '42', true);
+		assert.equal(session.compile(original).accepted, true);
+		assert.equal(session.compile(original).stats.reusedCheckedModules, 2);
+		const revised = session.compile(request('String', '42', true));
+		assert.equal(revised.accepted, false);
+		assert.deepEqual(revised.diagnostics.map(diagnosticKey), [['L2043', 'Int cannot be used as String', entryPath]]);
+		assert.deepEqual(revised.emittedModules, []);
+		assert.equal(session.compile(original).accepted, true);
+	});
+});
