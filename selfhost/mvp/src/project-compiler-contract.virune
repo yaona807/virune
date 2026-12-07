@@ -319,16 +319,32 @@ fn projectParseDiagnostics(
 
 fn projectParseEofSpan(text: String) -> ParserSpan {
 	// Match Stable's UTF-16 offsets and LF-based line numbers at physical EOF.
-	let lines = String.split(text, "\n")
-	let line = List.length(lines)
-	let lastLine = match List.get(lines, line - 1) {
-		Some(value) => value
-		None => ""
+	let mut offset = 0
+	let mut line = 1
+	let mut column = 1
+	for character in String.codePoints(text) {
+		let width = utf16CharacterWidth(character)
+		offset = offset + width
+		if character == "\n" {
+			line = line + 1
+			column = 1
+		} else {
+			column = column + width
+		}
 	}
-	let offset = List.length(String.split(text, ""))
-	let column = List.length(String.split(lastLine, "")) + 1
 	let location = parserPosition(offset, line, column)
 	return parserSpan(location, location)
+}
+
+fn utf16CharacterWidth(character: String) -> Int {
+	if character < "𐀀" || character >= "" {
+		return 1
+	}
+	// The UTF-16 range also includes some lone surrogates, which JSON escapes.
+	return match Json.encode<String>(character) {
+		Ok(value) => if String.length(value) == 3 then 2 else 1
+		Err(_) => 1
+	}
 }
 
 fn mvpDiagnostic(path: String, value: MvpDiagnostic) -> ProjectCompilerDiagnosticV1 {
