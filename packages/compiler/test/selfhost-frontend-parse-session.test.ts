@@ -239,9 +239,21 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		assert.equal(JSON.parse(stale.$values[0]).diagnostics[0].code, 'SHP1013');
 
 		const danglingImport = input([signatureEntry]);
-		assert.throws(() => materialized.compiler.compile(danglingImport), /resolvedPath must identify a request source/u);
-		assert.throws(() => projectSession.compile(danglingImport), /resolvedPath must identify a request source/u);
+		const freshRejection = await materialized.compiler.compile(danglingImport);
+		assert.equal(freshRejection.accepted, false);
+		assert.deepEqual(freshRejection.diagnostics.map(item => item.code), ['SHP2104']);
+		assert.deepEqual(freshRejection.emittedModules, []);
+		assert.equal(freshRejection.dependencies.length, 1);
+		assert.equal(freshRejection.dependencies[0]?.resolvedPath, null);
+		for (const result of [projectSession.compile(danglingImport), checkedSession.compile(danglingImport)]) {
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics.map(item => item.code), ['SHP2104']);
+			assert.deepEqual(result.emittedModules, []);
+			assert.equal(result.dependencies.length, 1);
+			assert.equal(result.dependencies[0]?.resolvedPath, null);
+		}
 		assert.equal(projectSession.compile(input([signatureEntry, changedSignature])).accepted, true);
+		assert.equal(checkedSession.compile(input([signatureEntry, changedSignature])).accepted, true);
 		assert.throws(() => projectSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
 		assert.throws(() => checkedSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
 
