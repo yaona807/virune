@@ -620,6 +620,26 @@ pub fn main() -> Int => value()
 	});
 });
 
+test('local non-generic alias chains lower to their scalar type in either declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		for (const declarations of ['type Base = Int\ntype Mid = Base\ntype Count = Mid', 'type Count = Mid\ntype Mid = Base\ntype Base = Int']) {
+			const text = declarations + '\nfn value() -> Count => 42\npub fn main() -> Int => value()\n';
+			const source = request(text);
+			for (const output of [await compileWithLegacyKernel(source), await kernel.compile(source)]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(source, output)).returnValue, 42);
+			}
+			const rejected = await kernel.compile(request(text.replace('=> 42', '=> "wrong"')));
+			assert.equal(rejected.accepted, false);
+			assert.deepEqual(rejected.emittedModules, []);
+			assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.code === 'L2043'));
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -868,6 +868,59 @@ fn unsupportedLocalAliasReference(
 	return None
 }
 
+fn privateAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAstNode) -> FrontendAstNode? {
+	let start = alias.span.start.offset
+	if String.slice(projectModule.source, start, Some(start + 3)) == "pub" || List.length(alias.children) != 1 {
+		return None
+	}
+	return match List.get(alias.children, 0) {
+		Some(id) => Some(projectAstNodeAt(projectModule.parse.nodes, id))
+		None => None
+	}
+}
+
+fn aliasDeclarationByName(
+	nodes: List<FrontendAstNode>,
+	declarations: List<Int>,
+	name: String,
+) -> FrontendAstNode? {
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "TypeAliasDeclaration" && declaration.text == name {
+			return Some(declaration)
+		}
+	}
+	return None
+}
+
+fn privateAliasScalar(
+	projectModule: ProjectLinkModulePayload,
+	declarations: List<Int>,
+	alias: FrontendAstNode,
+) -> String? {
+	let mut next: FrontendAstNode? = Some(alias)
+	let mut seen: List<String> = []
+	while match next { Some(_) => true, None => false } {
+		let current = match next { Some(value) => value, None => alias }
+		if hasFieldName(seen, current.text) {
+			return None
+		}
+		seen = List.append(seen, current.text)
+		let target = match privateAliasTarget(projectModule, current) {
+			Some(value) => value
+			None => current
+		}
+		if target.kind != "NamedTypeReference" {
+			return None
+		}
+		if isMvpScalarType(target.text) {
+			return Some(target.text)
+		}
+		next = aliasDeclarationByName(projectModule.parse.nodes, declarations, target.text)
+	}
+	return None
+}
+
 fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -896,19 +949,14 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
 			}
 		}
-		let start = alias.span.start.offset
-		let isPublic = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
-		let target = match List.get(alias.children, 0) {
-			Some(targetId) => projectAstNodeAt(nodes, targetId)
-			None => projectAstNodeAt(nodes, -1)
-		}
-		let isScalarTarget = target.kind == "NamedTypeReference" && isMvpScalarType(target.text)
-		if isPublic || List.length(alias.children) != 1 || !isScalarTarget {
+		let scalar = privateAliasScalar(projectModule, declarations, alias)
+		let target = match scalar { Some(value) => value, None => "" }
+		if target == "" {
 			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
 				"SHP3310", "Self-host lowering only supports private aliases of primitive types", alias.span,
 			)))
 		}
-		aliases = List.append(aliases, MvpLocalTypeAlias { name: alias.text, target: target.text })
+		aliases = List.append(aliases, MvpLocalTypeAlias { name: alias.text, target: target })
 	}
 	return match unsupportedLocalAliasReference(projectModule, declarations, aliases) {
 		Some(value) => Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
