@@ -1132,6 +1132,37 @@ test('project preview checks built-in type argument counts in unused record fiel
 	});
 });
 
+test('project preview checks built-in record field arity in modules with imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (fieldType: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [
+				{ path, text: `import { answer } from "./helper.virune"\nrecord Box { value: ${fieldType} }\npub fn main() -> Int => answer()\n` },
+				{ path: 'src/helper.virune', text: 'pub fn answer() -> Int => 42\n' },
+			],
+		});
+		const invalid = request('Option<Result<Int>>');
+		const stable = await compileWithLegacyKernel(invalid);
+		const message = 'Result expects 2 type arguments, received 1';
+		assert.equal(stable.accepted, false);
+		assert.ok(stable.diagnostics.some(item => item.code === 'L2041' && item.message === message));
+		const preview = await kernel.compile(invalid);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L2041', message, path]]);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const valid = request('Option<Result<Int, String>>');
+		const stableValid = await compileWithLegacyKernel(valid);
+		const previewValid = await kernel.compile(valid);
+		assert.equal(stableValid.accepted, true, JSON.stringify(stableValid.diagnostics));
+		assert.equal(previewValid.accepted, true, JSON.stringify(previewValid.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, previewValid)).returnValue, 42);
+	});
+});
+
 test('project preview reports builtin type argument errors before alias lowering', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';

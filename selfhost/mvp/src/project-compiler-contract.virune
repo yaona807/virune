@@ -1719,25 +1719,23 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let localNames = moduleLocalTypeNames(nodes, declarations)
-	if match localNames { Some(_) => false, None => true } {
-		return []
-	}
-	let emptyNames: List<String> = []
-	let moduleNames = match localNames { Some(names) => names, None => emptyNames }
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind != "RecordDeclaration" {
 			continue
 		}
-		let mut visibleNames = moduleNames
+		let mut visibleNames = localNames
 		for childId in declaration.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
 				for parameterId in child.children {
 					let parameter = projectAstNodeAt(nodes, parameterId)
 					if parameter.kind == "TypeParameter" {
-						visibleNames = List.append(visibleNames, parameter.text)
+						visibleNames = match visibleNames {
+							Some(names) => Some(List.append(names, parameter.text)),
+							None => None,
+						}
 					}
 				}
 			}
@@ -1752,7 +1750,7 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 				if field.kind == "RecordField" {
 					let annotationId = match List.get(field.children, 0) { Some(value) => value, None => -1 }
 					let annotation = projectAstNodeAt(nodes, annotationId)
-					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, Some(visibleNames)))
+					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames))
 				}
 			}
 		}
