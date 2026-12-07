@@ -2082,6 +2082,21 @@ fn predeclaredProjectTypeName(name: String) -> Bool {
 	return name != "Future" && builtinGenericTypeArity(name) < 0 && isBuiltinDataTypeName(name)
 }
 
+fn duplicateTypeDiagnosticSpan(projectModule: ProjectLinkModulePayload, declaration: FrontendAstNode) -> ParserSpan {
+	if declaration.kind != "RecordDeclaration" {
+		return declaration.span
+	}
+	for id in declaration.children {
+		let child = projectAstNodeAt(projectModule.parse.nodes, id)
+		if child.kind == "RecordBody" {
+			let start = legacyDiagnosticPosition(projectModule.source, declaration.span.start, false)
+			let end = legacyDiagnosticPosition(projectModule.source, child.span.end, true)
+			return parserSpan(start, end)
+		}
+	}
+	return declaration.span
+}
+
 fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -2092,7 +2107,8 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> Li
 		if dataTypeDeclaration(declaration.kind) {
 			let name = declaration.text
 			if predeclaredProjectTypeName(name) || hasFieldName(names, name) {
-				let value = parserDiagnostic("L1001", "Duplicate type name " + name, declaration.span)
+				let span = duplicateTypeDiagnosticSpan(projectModule, declaration)
+				let value = parserDiagnostic("L1001", "Duplicate type name " + name, span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
 			} else {
 				names = List.append(names, name)
