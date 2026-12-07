@@ -1346,7 +1346,9 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	}
 	let targetCursor = expectText(advance(advance(cursor)), "=")?
 	let targetToken = tokenAt(targetCursor)
-	if mvpScalarType(targetToken.text) != target {
+	let scalar = mvpScalarType(targetToken.text)
+	let resolved = if scalar == MvpType.ErrorType then localAliasType(cursor.aliases, targetToken.text) else scalar
+	if resolved != target {
 		return Err(parseError("Type alias target does not match its resolved type", targetToken))
 	}
 	return consumeLineEnd(advance(targetCursor))
