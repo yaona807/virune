@@ -13,7 +13,7 @@ import {
 import { createFrontendParseSession } from '../src/selfhost/frontend-parse-session.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
-import { createSelfhostProjectKernel } from '../src/selfhost/project-differential-adapter.js';
+import { createSelfhostProjectKernel, projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -165,6 +165,51 @@ test('malformed project source returns path-aware frontend diagnostics before pr
 		assert.equal(entryDiagnostic.severity, 'error');
 		assert.ok(entryDiagnostic.span.start.line >= 1);
 		assert.ok(entryDiagnostic.span.end.offset >= entryDiagnostic.span.start.offset);
+	});
+});
+
+test('project preview aligns missing block closers at physical EOF', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text }],
+		});
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		for (const text of [
+			'pub fn main() -> Int {',
+			'pub fn main() -> Int {\n\treturn 42',
+			'//! 日本語😀\r\npub fn main() -> Int {\r\n\treturn 42\r\n',
+			'pub fn main() -> Int {\n\treturn 42 // 😀',
+		]) {
+			const broken = request(text);
+			const stable = await compileWithLegacyKernel(broken);
+			const lineEnd = text.lastIndexOf('\n');
+			const eof = { offset: text.length, line: text.split('\n').length, column: text.length - lineEnd };
+			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.span]), [
+				['L0002', 'Expected RBrace, received end of file', { start: eof, end: eof }],
+			]);
+			for (const result of [
+				await kernel.compile(broken),
+				projectCompilerResultToKernelOutput(session.compile(broken)),
+				projectCompilerResultToKernelOutput(session.compile(broken)),
+			]) {
+				assert.equal(result.accepted, false);
+				assert.deepEqual(result.diagnostics, stable.diagnostics);
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+		const repaired = request('pub fn main() -> Int {\n\treturn 42 // 😀\n}\n');
+		const result = session.compile(repaired);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(repaired, await kernel.compile(repaired))).returnValue, 42);
 	});
 });
 

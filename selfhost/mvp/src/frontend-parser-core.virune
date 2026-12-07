@@ -1620,7 +1620,7 @@ fn parseBlock(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedN
 	if isText(state, tokens, "}") {
 		state = advance(state)
 	} else {
-		state = addDiagnosticAt(state, tokens, "L0002", "Expected } to end a block", state.index)
+		state = addDiagnosticAt(state, tokens, "L0002", "Expected RBrace, received end of file", state.index)
 	}
 	return addNode(state, tokens, "Block", "", start, state.index, children, [])
 }

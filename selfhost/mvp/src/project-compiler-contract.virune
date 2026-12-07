@@ -294,6 +294,59 @@ fn sourceDiagnostic(path: String, value: ParserDiagnostic) -> ProjectCompilerDia
 	}
 }
 
+fn projectParseDiagnostics(
+	source: ProjectCompilerSourceV1,
+	values: List<ParserDiagnostic>,
+) -> List<ProjectCompilerDiagnosticV1> {
+	if List.isEmpty(values) {
+		return []
+	}
+	let sourceEnd = String.length(source.text)
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for value in values {
+		let start = value.span.start
+		let end = value.span.end
+		let positioned = if start.offset == sourceEnd && start == end then ParserDiagnostic {
+			code: value.code,
+			severity: value.severity,
+			message: value.message,
+			span: projectParseEofSpan(source.text),
+		} else value
+		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
+	}
+	return diagnostics
+}
+
+fn projectParseEofSpan(text: String) -> ParserSpan {
+	// Match Stable's UTF-16 offsets and LF-based line numbers at physical EOF.
+	let mut offset = 0
+	let mut line = 1
+	let mut column = 1
+	for character in String.codePoints(text) {
+		let width = utf16CharacterWidth(character)
+		offset = offset + width
+		if character == "\n" {
+			line = line + 1
+			column = 1
+		} else {
+			column = column + width
+		}
+	}
+	let location = parserPosition(offset, line, column)
+	return parserSpan(location, location)
+}
+
+fn utf16CharacterWidth(character: String) -> Int {
+	if character < "𐀀" || character >= "" {
+		return 1
+	}
+	// The UTF-16 range also includes some lone surrogates, which JSON escapes.
+	return match Json.encode<String>(character) {
+		Ok(value) => if String.length(value) == 3 then 2 else 1
+		Err(_) => 1
+	}
+}
+
 fn mvpDiagnostic(path: String, value: MvpDiagnostic) -> ProjectCompilerDiagnosticV1 {
 	return ProjectCompilerDiagnosticV1 {
 		code: value.code,
@@ -424,9 +477,7 @@ fn parseProjectSources(sources: List<ProjectCompilerSourceV1>) -> Result<Project
 		let raw = Json.parse(encoded)?
 		let parsed = Json.decode<FrontendParseResult>(raw)?
 		parsedModules = parsedModules + 1
-		for value in parsed.diagnostics {
-			diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, value))
-		}
+		diagnostics = List.concat(diagnostics, projectParseDiagnostics(source, parsed.diagnostics))
 		modules = List.append(modules, ProjectLinkModulePayload {
 			path: source.path,
 			source: source.text,
@@ -1474,9 +1525,7 @@ fn compilePreparedFrontend(
 		if parsed.accepted != List.isEmpty(parsed.diagnostics) {
 			return checkedReply(rejectedFrontendBuild(request)?, [])
 		}
-		for value in parsed.diagnostics {
-			diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, value))
-		}
+		diagnostics = List.concat(diagnostics, projectParseDiagnostics(source, parsed.diagnostics))
 		modules = List.append(modules, ProjectLinkModulePayload {
 			path: source.path,
 			source: source.text,
