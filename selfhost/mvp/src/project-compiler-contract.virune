@@ -930,7 +930,7 @@ fn localTypeAliasesForPath(
 	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
 }
 
-fn directImportedRecordArities(
+fn directImportedTypeArities(
 	source: ParsedMvpProjectSource,
 	frontendModules: List<ProjectLinkModulePayload>,
 	dependencies: List<ProjectLinkDependency>,
@@ -941,7 +941,9 @@ fn directImportedRecordArities(
 		let path = dependencyTargetPath(dependencies, source.path, importValue.specifier)
 		for binding in importValue.bindings {
 			for exported in exports {
-				if exported.modulePath != path || exported.name != binding.importedName || exported.declarationKind != "RecordDeclaration" {
+				let kind = exported.declarationKind
+				if exported.modulePath != path || exported.name != binding.importedName
+					|| (kind != "RecordDeclaration" && kind != "EnumDeclaration") {
 					continue
 				}
 				for target in frontendModules {
@@ -949,7 +951,7 @@ fn directImportedRecordArities(
 						let nodes = target.parse.nodes
 						for id in projectAstNodeAt(nodes, target.parse.root).children {
 							let declaration = projectAstNodeAt(nodes, id)
-							if declaration.kind == "RecordDeclaration" && declaration.text == binding.importedName {
+							if declaration.kind == kind && declaration.text == binding.importedName {
 								let count = List.length(declarationTypeParameterNames(nodes, declaration))
 								arities = List.append(arities, (binding.localName, count))
 							}
@@ -1026,8 +1028,8 @@ fn lowerProjectSources(
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
 		}
-		// Resolve imported record arity before consulting the cached executable checks.
-		let importedArities = directImportedRecordArities(source, frontendModules, dependencies, exports)
+		// Resolve imported type arity before consulting the cached executable checks.
+		let importedArities = directImportedTypeArities(source, frontendModules, dependencies, exports)
 		if List.isNotEmpty(importedArities) {
 			for frontendModule in frontendModules {
 				if frontendModule.path == source.path {

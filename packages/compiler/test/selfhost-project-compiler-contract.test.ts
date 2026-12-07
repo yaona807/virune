@@ -1609,62 +1609,79 @@ test('project preview rejects missing or private named imports even when unused'
 	});
 });
 
-test('project preview checks explicit arity for direct imported records in unused types', async () => {
-	await withGeneratedCompiler(async (module, input) => {
-		const path = 'src/main.virune';
-		const helper = { path: 'src/helper.virune', text: 'pub record Pair<A, B> { left: A, right: B }\n' };
-		const kernel = createSelfhostProjectKernel(module);
-		const request = (declaration: string): ProjectInput => ({
-			...input, entryPath: path,
-			sources: [helper, { path, text: `import { Pair as Box } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n` }],
-		});
-		const wrong = ['record Outer { value: Box<Int> }', 'enum Outer { Value(List<Box<Int>>) }'];
-		const expected = [['L2041', 'Box expects 2 type arguments, received 1', path]];
-		for (const declaration of wrong) {
-			const input = request(declaration);
-			const stable = await compileWithLegacyKernel(input);
-			const preview = await kernel.compile(input);
-			assert.equal(stable.accepted, false);
-			assert.equal(preview.accepted, false, declaration);
-			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
-			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
-			assert.deepEqual(preview.emittedModules, []);
-		}
-		const exports = module as GeneratedCompiler & {
-			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
-			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
-		};
-		const session = createCheckedProjectSession(
-			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
-			exports.compileProjectCheckedV1,
-		);
-		const previouslyValid = request('record Outer { value: Box<Int, String> }');
-		assert.equal(session.compile(previouslyValid).accepted, true);
-		const revised = {
-			...previouslyValid,
-			sources: previouslyValid.sources.map(source => source.path === helper.path
-				? { ...source, text: 'pub record Pair<T> { value: T }\n' }
-				: source),
-		};
-		const afterRevision = session.compile(revised);
-		assert.equal(afterRevision.accepted, false);
-		assert.deepEqual(afterRevision.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [
-			['L2041', 'Box expects 1 type arguments, received 2', path],
-		]);
-		assert.deepEqual(afterRevision.emittedModules, []);
+const importedArityTargets = [
+	{
+		kind: 'record',
+		name: 'Pair',
+		initial: 'pub record Pair<A, B> { left: A, right: B }\n',
+		revised: 'pub record Pair<T> { value: T }\n',
+	},
+	{
+		kind: 'enum',
+		name: 'Choice',
+		initial: 'pub enum Choice<A, B> { Left(A), Right(B) }\n',
+		revised: 'pub enum Choice<T> { Item(T) }\n',
+	},
+] as const;
 
-		for (const declaration of [
-			'record Outer { value: Box<Int, String> }',
-			'record Outer { value: Box }',
-			'record Outer<Box> { value: Box<Int> }',
-			'enum Outer<Box> { Value(Box<Int>) }',
-			'record Pair<T> { value: T }\nrecord Outer { value: Pair<Int> }',
-		]) {
-			const input = request(declaration);
-			assert.equal((await compileWithLegacyKernel(input)).accepted, true, declaration);
-			const preview = await kernel.compile(input);
-			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
-			assert.equal((await executeKernelOutputWithNode(input, preview)).returnValue, 42);
-		}
+for (const target of importedArityTargets) {
+	test(`project preview checks explicit arity for direct imported ${target.kind} types`, async () => {
+		await withGeneratedCompiler(async (module, input) => {
+			const path = 'src/main.virune';
+			const helper = { path: 'src/helper.virune', text: target.initial };
+			const kernel = createSelfhostProjectKernel(module);
+			const request = (declaration: string): ProjectInput => ({
+				...input, entryPath: path,
+				sources: [helper, { path, text: `import { ${target.name} as Box } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n` }],
+			});
+			const wrong = ['record Outer { value: Box<Int> }', 'enum Outer { Value(List<Box<Int>>) }'];
+			const expected = [['L2041', 'Box expects 2 type arguments, received 1', path]];
+			for (const declaration of wrong) {
+				const input = request(declaration);
+				const stable = await compileWithLegacyKernel(input);
+				const preview = await kernel.compile(input);
+				assert.equal(stable.accepted, false);
+				assert.equal(preview.accepted, false, declaration);
+				assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.emittedModules, []);
+			}
+			const exports = module as GeneratedCompiler & {
+				parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+				compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+			};
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+				exports.compileProjectCheckedV1,
+			);
+			const previouslyValid = request('record Outer { value: Box<Int, String> }');
+			assert.equal(session.compile(previouslyValid).accepted, true);
+			const revised = {
+				...previouslyValid,
+				sources: previouslyValid.sources.map(source => source.path === helper.path
+					? { ...source, text: target.revised }
+					: source),
+			};
+			const afterRevision = session.compile(revised);
+			assert.equal(afterRevision.accepted, false);
+			assert.deepEqual(afterRevision.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [
+				['L2041', 'Box expects 1 type arguments, received 2', path],
+			]);
+			assert.deepEqual(afterRevision.emittedModules, []);
+
+			for (const declaration of [
+				'record Outer { value: Box<Int, String> }',
+				'record Outer { value: Box }',
+				'record Outer<Box> { value: Box<Int> }',
+				'enum Outer<Box> { Value(Box<Int>) }',
+				'record Pair<T> { value: T }\nrecord Outer { value: Pair<Int> }',
+			]) {
+				const input = request(declaration);
+				assert.equal((await compileWithLegacyKernel(input)).accepted, true, declaration);
+				const preview = await kernel.compile(input);
+				assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(input, preview)).returnValue, 42);
+			}
+		});
 	});
-});
+}
