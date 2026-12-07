@@ -1295,3 +1295,36 @@ test('project preview validates built-in type arguments in unused enum payloads'
 		assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
 	});
 });
+
+test('project preview validates explicit type arguments of module-local records', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (outer: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: `record Pair<A, B> { left: A, right: B }\n${outer}\npub fn main() -> Int => 42\n` }],
+		});
+		const invalid = request('record Outer { value: Pair<Int> }');
+		const message = 'Pair expects 2 type arguments, received 1';
+		const stable = await compileWithLegacyKernel(invalid);
+		assert.equal(stable.accepted, false);
+		assert.ok(stable.diagnostics.some(item => item.code === 'L2041' && item.message === message));
+		const preview = await kernel.compile(invalid);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L2041', message, path]]);
+		assert.deepEqual(preview.emittedModules, []);
+
+		for (const declaration of [
+			'record Outer { value: Pair<Int, String> }',
+			'record Outer { value: Pair }',
+			'record Outer<Pair> { value: Pair<Int> }',
+		]) {
+			const valid = request(declaration);
+			assert.equal((await compileWithLegacyKernel(valid)).accepted, true, declaration);
+			const accepted = await kernel.compile(valid);
+			assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
+		}
+	});
+});
