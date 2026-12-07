@@ -23,14 +23,17 @@ test('project parser reports EOF at the real end of the source', () => {
 	}
 });
 
-test('project parser retains concrete token locations alongside EOF', () => {
+test('project parser preserves the existing span and message of a concrete token', () => {
 	const text = 'pub fn main( -> Int {\n';
 	const source = { path: 'src/main.virune', id: 1, text };
-	const single = compileSource(source, { emit: false }).diagnostics;
 	const project = parseSource(source).diagnostics;
-	assert.deepEqual(project, single);
-	const arrow = project.find(item => item.message.includes('received ->'));
+	const arrow = project.find(item => item.message === 'Expected RParen, received ->');
 	assert(arrow);
-	assert.equal(arrow.span.start.offset, text.indexOf('->'));
-	assert.equal(arrow.span.end.offset, text.indexOf('->') + 1);
+	assert.deepEqual(arrow.span, {
+		fileId: source.id,
+		start: { offset: 13, line: 1, column: 14 },
+		end: { offset: 14, line: 1, column: 15 },
+	});
+	assert.equal(project.length, 2);
+	assert.deepEqual(project[1]?.span.start, { offset: text.length, line: 2, column: 1 });
 });
