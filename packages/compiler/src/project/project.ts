@@ -1,3 +1,4 @@
+import { EOF } from 'chevrotain';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -184,6 +185,12 @@ export function parseSource(source: SourceFile): ParsedModule {
 	const parsed = parse(lexed.tokens);
 	for (const error of parsed.errors) {
 		const token = error.token;
+		if (token.tokenType === EOF) {
+			const offset = source.text.length;
+			const column = offset === 0 ? 1 : columnAt(source.text, offset);
+			diagnostics.error('L0002', error.message, spanAt(source.id, offset, 0, lineAt(source.text, offset), column));
+			continue;
+		}
 		const offset = finitePosition(token.startOffset, source.text.length);
 		const endOffset = Math.min(source.text.length, Math.max(offset, finitePosition(token.endOffset, offset)));
 		const line = finitePosition(token.startLine, lineAt(source.text, offset));
