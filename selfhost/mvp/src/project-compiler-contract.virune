@@ -1824,6 +1824,16 @@ fn isGlobalBuiltinValueName(name: String) -> Bool {
 fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut dataValueNames: List<String> = []
+	let mut functionNames: List<String> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" {
+			dataValueNames = List.append(dataValueNames, declaration.text)
+		} else if declaration.kind == "FunctionDeclaration" {
+			functionNames = List.append(functionNames, declaration.text)
+		}
+	}
 	let mut moduleNames: List<String> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
@@ -1840,14 +1850,14 @@ fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload
 			for variantId in body.children {
 				let variant = projectAstNodeAt(nodes, variantId)
 				let name = variant.text
-				let builtin = isGlobalBuiltinValueName(name)
-				if builtin || hasFieldName(names, name) {
+				let registeredData = isGlobalBuiltinValueName(name) || hasFieldName(dataValueNames, name)
+				if registeredData || hasFieldName(names, name) {
 					let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + name, variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, duplicate))
 				} else {
 					names = List.append(names, name)
 				}
-				if builtin || hasFieldName(moduleNames, name) {
+				if registeredData || hasFieldName(functionNames, name) || hasFieldName(moduleNames, name) {
 					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 				} else {

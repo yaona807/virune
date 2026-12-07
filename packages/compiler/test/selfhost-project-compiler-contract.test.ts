@@ -1464,3 +1464,46 @@ test('project preview rejects enum variants colliding with predeclared values, n
 		assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
 	});
 });
+
+test('project preview rejects enum variant collisions with local declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			{ declarations: 'fn Item() -> Int => 0\nenum Shape { Item }', codes: ['L1005'] },
+			{ declarations: 'enum Shape { Item }\nfn Item() -> Int => 0', codes: ['L1005'] },
+			{ declarations: 'record Item { value: Int }\nenum Shape { Item }', codes: ['L1004', 'L1005'] },
+			{ declarations: 'enum Item { Item }', codes: ['L1004', 'L1005'] },
+			{ declarations: 'enum Item { Other }\nenum Shape { Item }', codes: ['L1004', 'L1005'] },
+		];
+		for (const { declarations, codes } of cases) {
+			const request: ProjectInput = {
+				...input, entryPath: path,
+				sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const expected = codes.map(code => [
+				code, code === 'L1004' ? 'Duplicate enum variant Item' : 'Name Item is already defined', path,
+			]);
+			assert.equal(stable.accepted, false, declarations);
+			assert.equal(preview.accepted, false, declarations);
+			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]).sort(), expected);
+			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]).sort(), expected);
+			const variantOffset = declarations.indexOf('{ Item }') + 2;
+			for (const diagnostic of preview.diagnostics) assert.equal(diagnostic.span.start.offset, variantOffset);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const allowed: ProjectInput = {
+			...input, entryPath: path,
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub fn Item() -> Int => 42\npub fn answer() -> Int => Item()\n' },
+				{ path, text: 'import { answer } from "./helper.virune"\nenum Shape { Item }\npub fn main() -> Int => answer()\n' },
+			],
+		};
+		assert.equal((await compileWithLegacyKernel(allowed)).accepted, true);
+		const preview = await kernel.compile(allowed);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(allowed, preview)).returnValue, 42);
+	});
+});
