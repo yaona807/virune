@@ -83,8 +83,19 @@ export function legacyBuildModules(build) {
 
 export function selfhostResultModules(result, label = 'Stage 2') {
 	if (result.accepted !== true) {
-		const codes = result.diagnostics.map(diagnostic => diagnostic.code).join(', ') || 'none';
-		throw new Error(`${label} project compilation was rejected (${codes})`);
+		const errors = result.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
+		const diagnostics = errors.length > 0 ? errors : result.diagnostics;
+		const details = diagnostics.slice(0, 3).map(diagnostic => {
+			const start = diagnostic.span?.start;
+			const location = start && typeof diagnostic.sourcePath === 'string'
+				? ` ${JSON.stringify(diagnostic.sourcePath.slice(0, 160))}:${start.line}:${start.column}`
+				: '';
+			const code = diagnostic.code.replace(/[^\w-]/gu, '?').slice(0, 32);
+			return `${code}${location} ${JSON.stringify(diagnostic.message.slice(0, 160))}`;
+		});
+		const omitted = diagnostics.length - details.length;
+		if (omitted > 0) details.push(`${omitted} more`);
+		throw new Error(`${label} project compilation was rejected (${details.join('; ') || 'none'})`);
 	}
 	if (result.emittedModules.length === 0) throw new Error(`${label} project compilation emitted no modules`);
 	return result.emittedModules.map(module => ({
