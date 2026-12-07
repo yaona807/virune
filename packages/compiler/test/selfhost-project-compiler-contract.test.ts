@@ -213,6 +213,49 @@ test('project preview aligns missing block closers at physical EOF', async () =>
 	});
 });
 
+test('project preview aligns the missing parameter closer before a return arrow', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text }],
+		});
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		for (const text of ['pub fn main( -> Int {\n', '//! 日本語😀\r\npub fn main( -> Int {\r\n']) {
+			const broken = request(text);
+			const stable = await compileWithLegacyKernel(broken);
+			const offset = text.indexOf('->');
+			const preceding = text.slice(0, offset);
+			const line = preceding.split('\n').length;
+			const column = offset - preceding.lastIndexOf('\n');
+			assert.deepEqual(stable.diagnostics[0], {
+				code: 'L0002', severity: 'error', message: 'Expected RParen, received ->', sourcePath: entryPath,
+				span: { start: { offset, line, column }, end: { offset: offset + 1, line, column: column + 1 } },
+			});
+			for (const result of [
+				await kernel.compile(broken),
+				projectCompilerResultToKernelOutput(session.compile(broken)),
+				projectCompilerResultToKernelOutput(session.compile(broken)),
+			]) {
+				assert.equal(result.accepted, false);
+				assert.deepEqual(result.diagnostics, stable.diagnostics);
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+		const fixed = request('pub fn main() -> Int => 42\n');
+		const result = projectCompilerResultToKernelOutput(session.compile(fixed));
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(fixed, result)).returnValue, 42);
+	});
+});
+
 test('project preview preserves the JS-facing Option shape and Virune-facing value', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
