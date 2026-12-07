@@ -300,7 +300,11 @@ fn sourceSlice(source: String, node: FrontendAstNode) -> String {
 fn collectExports(projectModule: ProjectLinkModule) -> List<ProjectLinkExport> {
 	let mut exports: List<ProjectLinkExport> = []
 	for node in projectModule.parse.nodes {
-		if declarationKind(node.kind) && String.startsWith(sourceSlice(projectModule.source, node), "pub ") {
+		if !declarationKind(node.kind) {
+			continue
+		}
+		let declaration = sourceSlice(projectModule.source, node)
+		if String.startsWith(declaration, "pub ") || String.startsWith(declaration, "pub\t") {
 			exports = List.append(exports, ProjectLinkExport {
 				modulePath: projectModule.path,
 				name: node.text,
