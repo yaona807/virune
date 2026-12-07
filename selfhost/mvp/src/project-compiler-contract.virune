@@ -1714,7 +1714,7 @@ fn declaredRecordPrimitive(nodes: List<FrontendAstNode>, fieldIds: List<Int>, na
 	return ""
 }
 
-fn legacyRecordLiteralPosition(source: String, position: ParserPosition, inclusiveEnd: Bool) -> ParserPosition {
+fn legacyDiagnosticPosition(source: String, position: ParserPosition, inclusiveEnd: Bool) -> ParserPosition {
 	let mut index = 0
 	let mut extraOffset = 0
 	let mut extraColumn = 0
@@ -1776,8 +1776,8 @@ fn recordEntryDiagnostics(
 						let expected = if actual == "" then "" else declaredRecordPrimitive(declarationNodes, body.children, entry.text)
 						if actual != "" && expected != "" && actual != expected {
 							let message = actual + " cannot be used as " + expected
-							let start = legacyRecordLiteralPosition(projectModule.source, valueSpan.start, false)
-							let end = legacyRecordLiteralPosition(projectModule.source, valueSpan.end, true)
+							let start = legacyDiagnosticPosition(projectModule.source, valueSpan.start, false)
+							let end = legacyDiagnosticPosition(projectModule.source, valueSpan.end, true)
 							let legacySpan = parserSpan(start, end)
 							diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2043", message, legacySpan)))
 						}
@@ -2107,6 +2107,41 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> Li
 	return diagnostics
 }
 
+fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut names: List<String> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if !dataTypeDeclaration(declaration.kind) {
+			continue
+		}
+		if predeclaredProjectTypeName(declaration.text) || hasFieldName(names, declaration.text) {
+			continue
+		}
+		names = List.append(names, declaration.text)
+		if declaration.kind != "TypeAliasDeclaration" {
+			continue
+		}
+		for childId in declaration.children {
+			let child = projectAstNodeAt(nodes, childId)
+			if child.kind != "TypeParameters" {
+				let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None, [])
+				for value in errors {
+					if value.code == "L2041" {
+						let start = legacyDiagnosticPosition(projectModule.source, value.span.start, false)
+						let end = legacyDiagnosticPosition(projectModule.source, value.span.end, true)
+						let error = parserDiagnostic(value.code, value.message, parserSpan(start, end))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+					}
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn compileProjectWithFrontend(
 	request: ProjectCompilerRequestV1,
 	parsed: ProjectParseSummary,
@@ -2175,6 +2210,11 @@ fn compileProjectWithFrontend(
 		}
 	}
 	if !List.isEmpty(frontendDiagnostics) {
+		for projectModule in parsed.modules {
+			if hasFieldName(linked.reachableModules, projectModule.path) {
+				frontendDiagnostics = List.concat(frontendDiagnostics, moduleIndependentAliasArityDiagnostics(projectModule))
+			}
+		}
 		return checkedReply(rejectedResult(
 			request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0,
 		)?, [])
