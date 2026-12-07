@@ -964,6 +964,71 @@ fn directImportedTypeArities(
 	return arities
 }
 
+fn recordLiteralDiagnosticsFromTarget(
+	projectModule: ProjectLinkModulePayload,
+	expression: FrontendAstNode,
+	target: ProjectLinkModulePayload,
+	recordName: String,
+) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = target.parse.nodes
+	let declarations = projectAstNodeAt(nodes, target.parse.root).children
+	let body = localRecordBody(nodes, declarations, recordName)
+	return match body {
+		Some(id) => recordEntryDiagnostics(
+			projectModule, nodes, id, expression, !localRecordHasTypeParameters(nodes, declarations, recordName),
+		)
+		None => []
+	}
+}
+
+fn directImportedRecordLiteralDiagnostics(
+	source: ParsedMvpProjectSource,
+	projectModule: ProjectLinkModulePayload,
+	frontendModules: List<ProjectLinkModulePayload>,
+	dependencies: List<ProjectLinkDependency>,
+	exports: List<ProjectLinkExport>,
+) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for expression in nodes {
+		if expression.kind != "RecordExpression" {
+			continue
+		}
+		let localBody = localRecordBody(nodes, declarations, expression.text)
+		if match localBody { Some(_) => true, None => false } {
+			continue
+		}
+		for importValue in source.moduleValue.imports {
+			let path = dependencyTargetPath(dependencies, source.path, importValue.specifier)
+			for binding in importValue.bindings {
+				if binding.localName != expression.text {
+					continue
+				}
+				if !isPublicRecordExport(exports, path, binding.importedName) {
+					continue
+				}
+				for target in frontendModules {
+					if target.path == path {
+						let errors = recordLiteralDiagnosticsFromTarget(projectModule, expression, target, binding.importedName)
+						diagnostics = List.concat(diagnostics, errors)
+					}
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
+fn isPublicRecordExport(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
+	for exported in exports {
+		if exported.modulePath == path && exported.name == name && exported.declarationKind == "RecordDeclaration" {
+			return true
+		}
+	}
+	return false
+}
+
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
@@ -1027,6 +1092,17 @@ fn lowerProjectSources(
 		}
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
+		}
+		// The constructor can stay unchanged when the imported record's fields change.
+		if List.isNotEmpty(source.moduleValue.imports) {
+			for frontendModule in frontendModules {
+				if frontendModule.path == source.path {
+					let errors = directImportedRecordLiteralDiagnostics(source, frontendModule, frontendModules, dependencies, exports)
+					if List.isNotEmpty(errors) {
+						return Ok(rejectedLowering(errors))
+					}
+				}
+			}
 		}
 		// Resolve imported type arity before consulting the cached executable checks.
 		let importedArities = directImportedTypeArities(source, frontendModules, dependencies, exports)
@@ -1636,13 +1712,19 @@ fn legacyRecordLiteralPosition(source: String, position: ParserPosition, inclusi
 	return parserPosition(position.offset + extraOffset - adjustment, position.line, position.column + extraColumn)
 }
 
-fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, bodyId: Int, expression: FrontendAstNode, checkLiteralTypes: Bool) -> List<ProjectCompilerDiagnosticV1> {
+fn recordEntryDiagnostics(
+	projectModule: ProjectLinkModulePayload,
+	declarationNodes: List<FrontendAstNode>,
+	bodyId: Int,
+	expression: FrontendAstNode,
+	checkLiteralTypes: Bool,
+) -> List<ProjectCompilerDiagnosticV1> {
 	let path = projectModule.path
 	let nodes = projectModule.parse.nodes
-	let body = projectAstNodeAt(nodes, bodyId)
+	let body = projectAstNodeAt(declarationNodes, bodyId)
 	let mut required: List<String> = []
 	for fieldId in body.children {
-		let field = projectAstNodeAt(nodes, fieldId)
+		let field = projectAstNodeAt(declarationNodes, fieldId)
 		if field.kind == "RecordField" {
 			required = List.append(required, field.text)
 		}
@@ -1667,7 +1749,7 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, bodyId: Int, 
 						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan)))
 					} else if checkLiteralTypes {
 						let actual = directRecordLiteralType(value)
-						let expected = if actual == "" then "" else declaredRecordPrimitive(nodes, body.children, entry.text)
+						let expected = if actual == "" then "" else declaredRecordPrimitive(declarationNodes, body.children, entry.text)
 						if actual != "" && expected != "" && actual != expected {
 							let message = actual + " cannot be used as " + expected
 							let start = legacyRecordLiteralPosition(projectModule.source, valueSpan.start, false)
@@ -1719,7 +1801,7 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<Proj
 			if match bodyId { Some(_) => true, None => false } {
 				let foundBody = match bodyId { Some(value) => value, None => -1 }
 				let checkLiteralTypes = !localRecordHasTypeParameters(nodes, declarations, node.text)
-				let fields = recordEntryDiagnostics(projectModule, foundBody, node, checkLiteralTypes)
+				let fields = recordEntryDiagnostics(projectModule, nodes, foundBody, node, checkLiteralTypes)
 				diagnostics = List.concat(diagnostics, fields)
 			}
 		}

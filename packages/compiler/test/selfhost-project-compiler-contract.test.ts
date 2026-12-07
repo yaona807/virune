@@ -1685,3 +1685,60 @@ for (const target of importedArityTargets) {
 		});
 	});
 }
+
+test('project preview checks directly imported record literals before reusing checked modules', async () => {
+	await withGeneratedCompiler(async (module, buildInput) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const helper = 'pub record Item { value: String }\n';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (fields: string, target = helper, decoy = 'pub record Item { unused: Int }\n'): ProjectInput => ({
+			...buildInput, entryPath,
+			sources: [
+				{ path: 'src/decoy.virune', text: decoy },
+				{ path: helperPath, text: target },
+				{ path: entryPath, text: `//! 日本語\nimport { Item as Decoy } from "./decoy.virune"\nimport { Item as Payload } from "./helper.virune"\npub fn main() -> Payload => Payload { ${fields} }\n` },
+			],
+		});
+		const stableValid = request('value: "ok"');
+		assert.equal((await compileWithLegacyKernel(stableValid)).accepted, true);
+		const previewValid = await kernel.compile(stableValid);
+		assert.equal(previewValid.accepted, true, JSON.stringify(previewValid.diagnostics));
+		assert.deepEqual((await executeKernelOutputWithNode(stableValid, previewValid)).returnValue, { value: 'ok' });
+
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		assert.equal(session.compile(stableValid).accepted, true);
+		assert.equal(session.compile(stableValid).stats.reusedCheckedModules, 3);
+		assert.equal(session.compile(request('value: "ok"', helper, 'pub record Item { decoyChanged: Bool }\n')).accepted, true);
+
+		const diagnosticKey = (item: { code: string; message: string; sourcePath?: string | null }) => [item.code, item.message, item.sourcePath];
+		const invalid = [
+			[request('value: "ok"', 'pub record Item { renamed: String }\n'), ['L2027', 'L2026']],
+			[request('value: "ok"', 'pub record Item { value: Int }\n'), ['L2043']],
+			[request(''), ['L2027']],
+			[request('value: "ok", extra: 5'), ['L2026']],
+			[request('value: "ok", value: "duplicate"'), ['L2025']],
+		] as const;
+		for (const [input, codes] of invalid) {
+			const stable = await compileWithLegacyKernel(input);
+			const cold = await kernel.compile(input);
+			const warm = session.compile(input);
+			assert.equal(stable.accepted, false);
+			assert.equal(cold.accepted, false);
+			assert.equal(warm.accepted, false);
+			assert.deepEqual(cold.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(cold.diagnostics.map(diagnosticKey), stable.diagnostics.map(diagnosticKey));
+			const diagnosticWithSpan = (item: (typeof cold.diagnostics)[number] | (typeof warm.diagnostics)[number]) => [diagnosticKey(item), item.span];
+			assert.deepEqual(warm.diagnostics.map(diagnosticWithSpan), cold.diagnostics.map(diagnosticWithSpan));
+			assert.deepEqual(warm.emittedModules, []);
+			assert.equal(session.compile(stableValid).accepted, true);
+		}
+	});
+});
