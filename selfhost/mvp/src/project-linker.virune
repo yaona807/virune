@@ -189,7 +189,19 @@ fn dependencyKey(value: ProjectLinkDependency) -> String {
 }
 
 fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency) -> Bool {
-	return dependencyKey(left) < dependencyKey(right)
+	if left.modulePath != right.modulePath {
+		return left.modulePath < right.modulePath
+	}
+	if left.sourceKind != right.sourceKind {
+		return left.sourceKind < right.sourceKind
+	}
+	if left.specifier != right.specifier {
+		return left.specifier < right.specifier
+	}
+	if left.typeOnly != right.typeOnly {
+		return !left.typeOnly
+	}
+	return !left.public && right.public
 }
 
 fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {

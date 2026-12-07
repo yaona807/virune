@@ -338,11 +338,18 @@ function validateProjectCompilerResult(
 	for (const module of emittedModules) {
 		assertRequestSource(module.sourcePath, inputPaths, '$.emittedModules sourcePath');
 	}
+	const resolvedByLocation = new Map<string, string | null>();
 	for (const dependency of dependencies) {
 		assertRequestSource(dependency.modulePath, inputPaths, '$.dependencies modulePath');
 		if (dependency.sourceKind === 'virune' && dependency.resolvedPath !== null) {
 			assertRequestSource(dependency.resolvedPath, inputPaths, '$.dependencies resolvedPath');
 		}
+		const location = dependencyLocationKey(dependency);
+		const previousPath = resolvedByLocation.get(location);
+		if (previousPath !== undefined && previousPath !== dependency.resolvedPath) {
+			throw new SelfhostMvpError('$.dependencies disagree on resolvedPath for the same import location');
+		}
+		resolvedByLocation.set(location, dependency.resolvedPath);
 	}
 	for (const symbol of exportedSymbols) {
 		assertRequestSource(symbol.modulePath, inputPaths, '$.exportedSymbols modulePath');
@@ -352,7 +359,7 @@ function validateProjectCompilerResult(
 	assertCanonical(emittedModules, item => item.outputPath, '$.emittedModules');
 	assertCanonical(
 		dependencies,
-		item => `${item.modulePath}\0${item.sourceKind}\0${item.specifier}`,
+		item => `${dependencyLocationKey(item)}\0${Number(item.typeOnly)}\0${Number(item.public)}`,
 		'$.dependencies',
 	);
 	assertCanonical(
@@ -458,6 +465,10 @@ function validateEmittedModule(value: unknown, path: string): ProjectCompilerEmi
 		code: string(record.code, `${path}.code`),
 		sourceMap: string(record.sourceMap, `${path}.sourceMap`),
 	};
+}
+
+function dependencyLocationKey(dependency: ProjectCompilerDependencyV1): string {
+	return `${dependency.modulePath}\0${dependency.sourceKind}\0${dependency.specifier}`;
 }
 
 function validateDependency(value: unknown, path: string): ProjectCompilerDependencyV1 {
