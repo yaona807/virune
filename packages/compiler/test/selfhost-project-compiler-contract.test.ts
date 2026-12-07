@@ -1856,3 +1856,32 @@ test('project preview retains an independent alias arity error after a duplicate
 		}
 	});
 });
+
+test('duplicate record diagnostics cover the rejected declaration rather than a child or file start', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			{ before: 'record Twin {}\n', rejected: 'record Twin {}', name: 'Twin' },
+			{ before: 'record Twin<T> {}\n', rejected: 'record Twin<T> { value: T }', name: 'Twin' },
+			{ before: '//! 日本語😀\n', rejected: 'record Unknown {\n    value: Int\n}', name: 'Unknown' },
+		];
+		for (const { before, rejected, name } of cases) {
+			const text = before + rejected + '\n\npub fn main() -> Int => 42\n';
+			const request: ProjectInput = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const key = (result: typeof stable) => result.diagnostics
+				.filter(item => item.code === 'L1001').map(item => [item.message, item.sourcePath, item.span]);
+			const previewDiagnostic = preview.diagnostics.find(item => item.code === 'L1001');
+			assert(previewDiagnostic);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.emittedModules, []);
+			assert.deepEqual(key(preview), key(stable));
+			assert.equal(previewDiagnostic.message, `Duplicate type name ${name}`);
+			assert.equal(previewDiagnostic.sourcePath, entryPath);
+			assert.equal(previewDiagnostic.span.start.offset, before.length);
+			assert.equal(previewDiagnostic.span.end.offset, before.length + rejected.length - 1);
+		}
+	});
+});

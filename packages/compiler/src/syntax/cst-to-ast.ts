@@ -2,7 +2,7 @@ import type { CstNode, IToken } from 'chevrotain';
 import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
 import { baseCstVisitorConstructor } from './parser.js';
-import { setSyntaxStart } from './syntax-metadata.js';
+import { setRecordDeclarationSpan, setSyntaxStart } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
@@ -98,6 +98,9 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const child = name === undefined ? undefined : firstNode(ctx, name);
 		const declaration = this.visitNode<A.Declaration>(child);
 		const result = { ...declaration, attributes } as A.Declaration;
+		if (result.kind === 'RecordDeclaration' && child !== undefined) {
+			setRecordDeclarationSpan(result, contextSpan(this.#fileId, child.children));
+		}
 		return setSyntaxStart(result, nodeSpan(this.#fileId, child).start.offset);
 	}
 

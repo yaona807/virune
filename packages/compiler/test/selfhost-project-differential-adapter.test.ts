@@ -85,8 +85,8 @@ const semanticDiagnosticFixtures = [
 				severity: 'error',
 				sourcePath: 'src/main.virune',
 				span: {
-					start: { offset: 0, line: 1, column: 1 },
-					end: { offset: 0, line: 1, column: 1 },
+					start: { offset: 20, line: 2, column: 1 },
+					end: { offset: 38, line: 2, column: 20 },
 				},
 				help: null,
 			},
@@ -95,8 +95,8 @@ const semanticDiagnosticFixtures = [
 				severity: 'error',
 				sourcePath: 'src/main.virune',
 				span: {
-					start: { offset: 84, line: 5, column: 5 },
-					end: { offset: 97, line: 5, column: 19 },
+					start: { offset: 63, line: 4, column: 1 },
+					end: { offset: 99, line: 6, column: 2 },
 				},
 				help: null,
 			},

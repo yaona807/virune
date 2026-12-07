@@ -19,6 +19,7 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
+import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
@@ -253,7 +254,9 @@ export class TypeChecker {
 			if (declarationKind === undefined) continue;
 			const typeDeclaration = declaration as A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
 			if (this.#namedTypes.has(typeDeclaration.name)) {
-				this.diagnostics.error('L1001', `Duplicate type name ${typeDeclaration.name}`, typeDeclaration.span); continue;
+				const span = typeDeclaration.kind === 'RecordDeclaration' ? recordDeclarationSpanOf(typeDeclaration) : typeDeclaration.span;
+				this.diagnostics.error('L1001', `Duplicate type name ${typeDeclaration.name}`, span);
+				continue;
 			}
 			const typeId = this.arena.add({ kind: 'named', name: typeDeclaration.name, definitionId: typeDeclaration.definitionId ?? `${this.#moduleId}#${typeDeclaration.name}`, declarationKind, arguments: [] });
 			this.#namedTypes.set(typeDeclaration.name, typeId);
