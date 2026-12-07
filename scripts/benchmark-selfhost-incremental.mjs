@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('..', import.meta.url));
 const workloads = Object.freeze({
 	linked: 'linked-module-edits-v1',
 	chain: 'transitive-module-edits-v1',
-	membership: 'module-removal-and-restoration-v1',
+	membership: 'module-removal-and-restoration-v2',
 	recovery: 'malformed-module-recovery-v1',
 	configuration: 'entry-configuration-changes-v1',
 });
@@ -64,11 +64,15 @@ function membershipRevisions() {
 	const entry = 'import { adapted } from "./adapter.virune"\npub fn main() -> Int {\n\treturn adapted()\n}\n';
 	const removed = requestSources([{ path: adapterPath, text: independent }, { path: paths[1], text: entry }]);
 	const original = chainRequest(initial, linked, entry);
+	const edited = chainRequest(implementation, linked, entry);
+	const missing = requestSources([{ path: adapterPath, text: linked }, { path: paths[1], text: entry }]);
 	return [
 		{ name: 'cold', accepted: true, input: original },
 		{ name: 'unchanged', accepted: true, input: original },
 		{ name: 'remove-leaf', accepted: true, input: removed },
-		{ name: 'restore-leaf-edited', accepted: true, input: chainRequest(implementation, linked, entry) },
+		{ name: 'restore-leaf-edited', accepted: true, input: edited },
+		{ name: 'remove-leaf-with-import', accepted: false, input: missing },
+		{ name: 'restore-missing-leaf', accepted: true, input: edited },
 	];
 }
 
