@@ -865,16 +865,16 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		if match collision { Some(_) => true, None => false } {
 			return match collision { Some(value) => Err(value), None => Ok(aliases) }
 		}
-		let mut visibleTypes: List<ProjectLocalTypeBinding>? = None
+		let mut visibleNames: List<String>? = None
 		if List.length(alias.children) == 1 {
-			visibleTypes = moduleLocalTypes(nodes, declarations, false)
+			visibleNames = moduleLocalTypeNames(nodes, declarations)
 		}
 		for childId in alias.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
 				continue
 			}
-			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, visibleTypes)
+			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, visibleNames, [])
 			let firstError = List.get(errors, 0)
 			if match firstError { Some(_) => true, None => false } {
 				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
@@ -1666,27 +1666,28 @@ fn dataTypeDeclaration(kind: String) -> Bool {
 		|| kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration"
 }
 
-record ProjectLocalTypeBinding {
-	name: String
-	recordArity: Int
-}
-
-fn localTypeBinding(bindings: List<ProjectLocalTypeBinding>?, name: String) -> ProjectLocalTypeBinding? {
-	let empty: List<ProjectLocalTypeBinding> = []
-	let values = match bindings { Some(value) => value, None => empty }
-	for binding in values {
-		if binding.name == name {
-			return Some(binding)
+fn localRecordTypeArity(nodes: List<FrontendAstNode>, recordIds: List<Int>, name: String) -> Int {
+	for id in recordIds {
+		let recordNode = projectAstNodeAt(nodes, id)
+		if recordNode.text == name {
+			for childId in recordNode.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if child.kind == "TypeParameters" {
+					return List.length(child.children)
+				}
+			}
+			return 0
 		}
 	}
-	return None
+	return -1
 }
 
 fn projectTypeReferenceDiagnostics(
 	path: String,
 	nodes: List<FrontendAstNode>,
 	typeNode: FrontendAstNode,
-	localTypes: List<ProjectLocalTypeBinding>?,
+	visibleNames: List<String>?,
+	localRecordIds: List<Int>,
 ) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let named = typeNode.kind == "NamedTypeReference" || typeNode.kind == "GenericTypeReference"
@@ -1694,7 +1695,7 @@ fn projectTypeReferenceDiagnostics(
 	while index < List.length(typeNode.children) {
 		let childId = match List.get(typeNode.children, index) { Some(id) => id, None => -1 }
 		let child = projectAstNodeAt(nodes, childId)
-		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, localTypes))
+		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames, localRecordIds))
 		index = index + 1
 	}
 	if !named {
@@ -1702,18 +1703,15 @@ fn projectTypeReferenceDiagnostics(
 	}
 	let builtinArity = builtinGenericTypeArity(typeNode.text)
 	let actual = if typeNode.kind == "GenericTypeReference" then List.length(typeNode.children) - 1 else 0
-	let local = localTypeBinding(localTypes, typeNode.text)
-	// Stable resolves a bare local type as written, and gives type parameters priority.
-	let localArity = match local { Some(binding) => binding.recordArity, None => -1 }
-	let expected = if builtinArity >= 0 then builtinArity else if actual > 0 then localArity else -1
+	let expected = if builtinArity >= 0 then builtinArity
+		else if actual > 0 then localRecordTypeArity(nodes, localRecordIds, typeNode.text) else -1
 	if expected >= 0 && actual != expected {
 		let message = typeNode.text + " expects " + Debug.format(expected)
 			+ " type arguments, received " + Debug.format(actual)
 		let error = parserDiagnostic("L2041", message, typeNode.span)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 	} else if !isBuiltinDataTypeName(typeNode.text) {
-		let unknownLocalType = match local { Some(_) => false, None => true }
-		if unknownLocalType && match localTypes { Some(_) => true, None => false } {
+		if match visibleNames { Some(names) => !hasFieldName(names, typeNode.text), None => false } {
 			let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
 			diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 		}
@@ -1721,8 +1719,8 @@ fn projectTypeReferenceDiagnostics(
 	return diagnostics
 }
 
-fn moduleLocalTypes(nodes: List<FrontendAstNode>, declarations: List<Int>, includeRecordArity: Bool) -> List<ProjectLocalTypeBinding>? {
-	let mut bindings: List<ProjectLocalTypeBinding> = []
+fn moduleLocalTypeNames(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<String>? {
+	let mut names: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "ImportDeclaration" {
@@ -1730,44 +1728,55 @@ fn moduleLocalTypes(nodes: List<FrontendAstNode>, declarations: List<Int>, inclu
 			return None
 		}
 		if dataTypeDeclaration(declaration.kind) {
-			let mut arity = -1
-			if includeRecordArity && declaration.kind == "RecordDeclaration" {
-				arity = 0
-				for childId in declaration.children {
-					let child = projectAstNodeAt(nodes, childId)
-					if child.kind == "TypeParameters" {
-						arity = List.length(child.children)
-					}
-				}
-			}
-			bindings = List.append(bindings, ProjectLocalTypeBinding { name: declaration.text, recordArity: arity })
+			names = List.append(names, declaration.text)
 		}
 	}
-	return Some(bindings)
+	return Some(names)
 }
 
 fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let localTypes = moduleLocalTypes(nodes, declarations, true)
+	let localNames = moduleLocalTypeNames(nodes, declarations)
+	let mut recordIds: List<Int> = []
+	if match localNames { Some(_) => true, None => false } {
+		for id in declarations {
+			if projectAstNodeAt(nodes, id).kind == "RecordDeclaration" {
+				recordIds = List.append(recordIds, id)
+			}
+		}
+	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind != "RecordDeclaration" {
 			continue
 		}
-		let mut visibleTypes = localTypes
+		let mut visibleNames = localNames
+		let mut parameters: List<String> = []
 		for childId in declaration.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
 				for parameterId in child.children {
 					let parameter = projectAstNodeAt(nodes, parameterId)
 					if parameter.kind == "TypeParameter" {
-						visibleTypes = match visibleTypes {
-							Some(bindings) => Some(List.concat([ProjectLocalTypeBinding { name: parameter.text, recordArity: -1 }], bindings)),
+						parameters = List.append(parameters, parameter.text)
+						visibleNames = match visibleNames {
+							Some(names) => Some(List.append(names, parameter.text)),
 							None => None,
 						}
 					}
+				}
+			}
+		}
+		// A type parameter shadows any same-named local record.
+		let mut visibleRecords: List<Int> = []
+		if List.isEmpty(parameters) {
+			visibleRecords = recordIds
+		} else {
+			for recordId in recordIds {
+				if !hasFieldName(parameters, projectAstNodeAt(nodes, recordId).text) {
+					visibleRecords = List.append(visibleRecords, recordId)
 				}
 			}
 		}
@@ -1781,7 +1790,7 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 				if field.kind == "RecordField" {
 					let annotationId = match List.get(field.children, 0) { Some(value) => value, None => -1 }
 					let annotation = projectAstNodeAt(nodes, annotationId)
-					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleTypes))
+					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords))
 				}
 			}
 		}
@@ -1807,7 +1816,7 @@ fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload) ->
 				let variant = projectAstNodeAt(nodes, variantId)
 				for payloadId in variant.children {
 					let annotation = projectAstNodeAt(nodes, payloadId)
-					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, None))
+					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, None, []))
 				}
 			}
 		}
