@@ -36,6 +36,22 @@ test('legacy parity rejects a stale output path or source map even if the code m
 	}
 });
 
+test('Legacy spans match by source, not by build-local file ID', () => {
+	function product(fileId, diagnosticFileId = fileId) {
+		const span = { fileId: diagnosticFileId, start: { offset: 1 }, end: { offset: 2 } };
+		return legacyProduct({
+			modules: [
+				{ source: { id: fileId, path: 'src/main.virune' } },
+				{ source: { id: 7, path: 'src/other.virune' } },
+			],
+			diagnostics: [{ code: 'L2040', severity: 'error', span }],
+		});
+	}
+	assert.deepEqual(product(1), product(3));
+	assert.notDeepEqual(product(1), product(3, 7));
+	assert.throws(() => product(3, 9), /unmapped Legacy file ID/u);
+});
+
 test('a parse-only run cannot report checker reuse', async () => {
 	const product = { accepted: true };
 	await assert.rejects(measureRevisions({
@@ -129,4 +145,34 @@ test('a malformed dependency does not leave stale diagnostics or output after re
 	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 2, 1, 1, 2]);
 	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 2, 0, 0, 2]);
 	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
+});
+
+test('changing only the configured entry restarts Self-host reuse and agrees with fresh builds', async () => {
+	const revisions = benchmarkRevisions('configuration');
+	assert.ok(revisions.every(({ input }) => input.sources === revisions[0].input.sources));
+	const report = await runIncrementalBenchmark({ samples: 1, workload: 'configuration' });
+	assert.equal(report.workloadVersion, 'entry-configuration-changes-v1');
+	assert.equal(report.productionEligible, false);
+	const { legacy, selfhost } = report.records[0];
+	assert.deepEqual(legacy.map(row => row.sourceSha256), selfhost.map(row => row.sourceSha256));
+	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 3, 0, 3, 0]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 3, 0, 3, 0]);
+	const [cold, unchanged, alternate, unchangedAlternate, restored] = selfhost;
+	assert.equal(cold.productSha256, unchanged.productSha256);
+	assert.notEqual(cold.productSha256, alternate.productSha256);
+	assert.equal(alternate.productSha256, unchangedAlternate.productSha256);
+	assert.equal(restored.productSha256, cold.productSha256);
+});
+
+test('entry configuration changes cannot claim reuse across the restart', async () => {
+	const product = { accepted: true };
+	const revision = benchmarkRevisions('configuration')[2];
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [revision],
+		incremental: async () => ({
+			product,
+			stats: { ...counts, parsedModules: 2, reusedParsedModules: 1 },
+		}),
+		fresh: async () => ({ product }),
+	}), /switch-entry: false parse reuse claim/u);
 });
