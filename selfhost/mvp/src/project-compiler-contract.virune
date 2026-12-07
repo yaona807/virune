@@ -930,6 +930,38 @@ fn localTypeAliasesForPath(
 	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
 }
 
+fn directImportedRecordArities(
+	source: ParsedMvpProjectSource,
+	frontendModules: List<ProjectLinkModulePayload>,
+	dependencies: List<ProjectLinkDependency>,
+	exports: List<ProjectLinkExport>,
+) -> List<(String, Int)> {
+	let mut arities: List<(String, Int)> = []
+	for importValue in source.moduleValue.imports {
+		let path = dependencyTargetPath(dependencies, source.path, importValue.specifier)
+		for binding in importValue.bindings {
+			for exported in exports {
+				if exported.modulePath != path || exported.name != binding.importedName || exported.declarationKind != "RecordDeclaration" {
+					continue
+				}
+				for target in frontendModules {
+					if target.path == path {
+						let nodes = target.parse.nodes
+						for id in projectAstNodeAt(nodes, target.parse.root).children {
+							let declaration = projectAstNodeAt(nodes, id)
+							if declaration.kind == "RecordDeclaration" && declaration.text == binding.importedName {
+								let count = List.length(declarationTypeParameterNames(nodes, declaration))
+								arities = List.append(arities, (binding.localName, count))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return arities
+}
+
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
@@ -993,6 +1025,21 @@ fn lowerProjectSources(
 		}
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
+		}
+		// Resolve imported record arity before consulting the cached executable checks.
+		let importedArities = directImportedRecordArities(source, frontendModules, dependencies, exports)
+		if List.isNotEmpty(importedArities) {
+			for frontendModule in frontendModules {
+				if frontendModule.path == source.path {
+					let arityErrors = List.concat(
+						moduleRecordFieldTypeDiagnostics(frontendModule, importedArities),
+						moduleEnumPayloadArityDiagnostics(frontendModule, importedArities),
+					)
+					if List.isNotEmpty(arityErrors) {
+						return Ok(rejectedLowering(arityErrors))
+					}
+				}
+			}
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
 		let signatures = match imported { Ok(values) => values, Err(_) => noSignatures }
@@ -1683,17 +1730,13 @@ fn dataTypeDeclaration(kind: String) -> Bool {
 		|| kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration"
 }
 
-fn localRecordTypeArity(nodes: List<FrontendAstNode>, recordIds: List<Int>, name: String) -> Int {
-	for id in recordIds {
-		let recordNode = projectAstNodeAt(nodes, id)
-		if recordNode.text == name {
-			for childId in recordNode.children {
-				let child = projectAstNodeAt(nodes, childId)
-				if child.kind == "TypeParameters" {
-					return List.length(child.children)
-				}
-			}
-			return 0
+fn projectRecordArity(arities: List<(String, Int)>, name: String) -> Int {
+	for binding in arities {
+		let found = match binding {
+			(boundName, count) => if boundName == name then count else -1
+		}
+		if found >= 0 {
+			return found
 		}
 	}
 	return -1
@@ -1704,7 +1747,7 @@ fn projectTypeReferenceDiagnostics(
 	nodes: List<FrontendAstNode>,
 	typeNode: FrontendAstNode,
 	visibleNames: List<String>?,
-	localRecordIds: List<Int>,
+	recordArities: List<(String, Int)>,
 ) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let named = typeNode.kind == "NamedTypeReference" || typeNode.kind == "GenericTypeReference"
@@ -1712,7 +1755,7 @@ fn projectTypeReferenceDiagnostics(
 	while index < List.length(typeNode.children) {
 		let childId = match List.get(typeNode.children, index) { Some(id) => id, None => -1 }
 		let child = projectAstNodeAt(nodes, childId)
-		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames, localRecordIds))
+		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames, recordArities))
 		index = index + 1
 	}
 	if !named {
@@ -1721,7 +1764,7 @@ fn projectTypeReferenceDiagnostics(
 	let builtinArity = builtinGenericTypeArity(typeNode.text)
 	let actual = if typeNode.kind == "GenericTypeReference" then List.length(typeNode.children) - 1 else 0
 	let expected = if builtinArity >= 0 then builtinArity
-		else if actual > 0 then localRecordTypeArity(nodes, localRecordIds, typeNode.text) else -1
+		else if actual > 0 then projectRecordArity(recordArities, typeNode.text) else -1
 	if expected >= 0 && actual != expected {
 		let message = typeNode.text + " expects " + Debug.format(expected)
 			+ " type arguments, received " + Debug.format(actual)
@@ -1751,18 +1794,21 @@ fn moduleLocalTypeNames(nodes: List<FrontendAstNode>, declarations: List<Int>) -
 	return Some(names)
 }
 
-fn moduleLocalRecordIds(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<Int> {
-	let mut recordIds: List<Int> = []
+fn moduleLocalRecordArities(projectModule: ProjectLinkModulePayload) -> List<(String, Int)> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut arities: List<(String, Int)> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "ImportDeclaration" {
 			return []
 		}
 		if declaration.kind == "RecordDeclaration" {
-			recordIds = List.append(recordIds, id)
+			let count = List.length(declarationTypeParameterNames(nodes, declaration))
+			arities = List.append(arities, (declaration.text, count))
 		}
 	}
-	return recordIds
+	return arities
 }
 
 fn declarationTypeParameterNames(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> List<String> {
@@ -1781,24 +1827,29 @@ fn declarationTypeParameterNames(nodes: List<FrontendAstNode>, declaration: Fron
 	return names
 }
 
-fn recordIdsNotShadowedBy(nodes: List<FrontendAstNode>, recordIds: List<Int>, parameters: List<String>) -> List<Int> {
+fn recordAritiesNotShadowedBy(arities: List<(String, Int)>, parameters: List<String>) -> List<(String, Int)> {
 	if List.isEmpty(parameters) {
-		return recordIds
+		return arities
 	}
-	let mut visible: List<Int> = []
-	for id in recordIds {
-		if !hasFieldName(parameters, projectAstNodeAt(nodes, id).text) {
-			visible = List.append(visible, id)
+	let mut visible: List<(String, Int)> = []
+	for binding in arities {
+		let shadowed = match binding {
+			(boundName, _) => hasFieldName(parameters, boundName)
+		}
+		if !shadowed {
+			visible = List.append(visible, binding)
 		}
 	}
 	return visible
 }
 
-fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleRecordFieldTypeDiagnostics(
+	projectModule: ProjectLinkModulePayload,
+	arities: List<(String, Int)>,
+) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let localNames = moduleLocalTypeNames(nodes, declarations)
-	let recordIds = moduleLocalRecordIds(nodes, declarations)
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -1810,7 +1861,7 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 		for name in parameters {
 			visibleNames = match visibleNames { Some(names) => Some(List.append(names, name)), None => None }
 		}
-		let visibleRecords = recordIdsNotShadowedBy(nodes, recordIds, parameters)
+		let visibleRecords = recordAritiesNotShadowedBy(arities, parameters)
 		for childId in declaration.children {
 			let body = projectAstNodeAt(nodes, childId)
 			if body.kind != "RecordBody" {
@@ -1886,10 +1937,12 @@ fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload
 	return diagnostics
 }
 
-fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleEnumPayloadArityDiagnostics(
+	projectModule: ProjectLinkModulePayload,
+	arities: List<(String, Int)>,
+) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let recordIds = moduleLocalRecordIds(nodes, declarations)
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -1897,7 +1950,7 @@ fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload) ->
 			continue
 		}
 		let parameters = declarationTypeParameterNames(nodes, declaration)
-		let visibleRecords = recordIdsNotShadowedBy(nodes, recordIds, parameters)
+		let visibleRecords = recordAritiesNotShadowedBy(arities, parameters)
 		for childId in declaration.children {
 			let body = projectAstNodeAt(nodes, childId)
 			if body.kind != "EnumBody" {
@@ -2008,8 +2061,9 @@ fn compileProjectWithFrontend(
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
 		for projectModule in parsed.modules {
-			frontendDiagnostics = List.concat(frontendDiagnostics, moduleRecordFieldTypeDiagnostics(projectModule))
-			frontendDiagnostics = List.concat(frontendDiagnostics, moduleEnumPayloadArityDiagnostics(projectModule))
+			let arities = moduleLocalRecordArities(projectModule)
+			frontendDiagnostics = List.concat(frontendDiagnostics, moduleRecordFieldTypeDiagnostics(projectModule, arities))
+			frontendDiagnostics = List.concat(frontendDiagnostics, moduleEnumPayloadArityDiagnostics(projectModule, arities))
 		}
 	}
 	if !List.isEmpty(frontendDiagnostics) {
