@@ -1507,3 +1507,63 @@ test('project preview rejects enum variant collisions with local declarations', 
 		assert.equal((await executeKernelOutputWithNode(allowed, preview)).returnValue, 42);
 	});
 });
+
+test('project boundary retains distinct type and value imports of one module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const project: ProjectInput = {
+			...input, entryPath: path,
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub record Pair { value: Int }\npub fn answer() -> Int => 42\n' },
+				{ path, text: 'import type { Pair } from "./helper.virune"\nimport { answer } from "./helper.virune"\npub fn main() -> Int => answer()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(project);
+		assert.equal(stable.accepted, true);
+		const preview = compileWithProjectCompilerBoundary(module, project);
+		assert.deepEqual(preview.dependencies, stable.dependencies);
+		// Lowering support is separate from transporting parser/linker evidence.
+		assert.equal(preview.accepted, false);
+		assert.equal(preview.diagnostics[0]?.code, 'L0002');
+		assert.deepEqual(preview.emittedModules, []);
+	});
+});
+
+test('project boundary still rejects duplicate, unsorted, or conflicting dependency evidence', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const project = focusedProjectInput(input);
+		const valid = compileWithProjectCompilerBoundary(module, project);
+		const dependency = {
+			modulePath: 'src/main.virune', sourceKind: 'virune', specifier: './helper.virune',
+			resolvedPath: 'src/helper.virune', typeOnly: false, public: false,
+		};
+		const namedType = { ...dependency, typeOnly: true };
+		const reexport = { ...dependency, public: true };
+		const deliver = (dependencies: readonly unknown[]) =>
+			compileWithProjectCompilerBoundary(compilerReturning(module, { ...valid, dependencies }), project);
+		assert.deepEqual(deliver([dependency, reexport, namedType]).dependencies, [dependency, reexport, namedType]);
+		assert.throws(() => deliver([dependency, dependency]), /dependencies must be unique/u);
+		assert.throws(() => deliver([namedType, dependency]), /dependencies must be sorted/u);
+		assert.throws(() => deliver([dependency, { ...namedType, resolvedPath: 'src/main.virune' }]), /dependencies disagree on resolvedPath/u);
+	});
+});
+
+test('project dependencies order prefix specifiers as separate fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const project: ProjectInput = {
+			...input, entryPath: path,
+			sources: [
+				{ path: 'src/a.virune', text: 'pub fn a() -> Int => 20\n' },
+				{ path: 'src/a.virune-dir/b.virune', text: 'pub fn b() -> Int => 22\n' },
+				{ path, text: 'import { b } from "./a.virune-dir/b.virune"\nimport { a } from "./a.virune"\npub fn main() -> Int => a() + b()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(project);
+		assert.equal(stable.accepted, true);
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.deepEqual(preview.dependencies, stable.dependencies);
+		assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
+	});
+});
