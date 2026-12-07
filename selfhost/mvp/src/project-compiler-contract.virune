@@ -1758,6 +1758,32 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 	return diagnostics
 }
 
+fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind != "EnumDeclaration" {
+			continue
+		}
+		for childId in declaration.children {
+			let body = projectAstNodeAt(nodes, childId)
+			if body.kind != "EnumBody" {
+				continue
+			}
+			for variantId in body.children {
+				let variant = projectAstNodeAt(nodes, variantId)
+				for payloadId in variant.children {
+					let annotation = projectAstNodeAt(nodes, payloadId)
+					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, None))
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn predeclaredProjectTypeName(name: String) -> Bool {
 	// Match the Stable checker's predeclared named types. Generic constructors
 	// and Future are resolved separately, not registered as named types.
@@ -1845,10 +1871,11 @@ fn compileProjectWithFrontend(
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 	}
-	// Resolve record field types only after validating the declarations that define their scope.
+	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
 		for projectModule in parsed.modules {
 			frontendDiagnostics = List.concat(frontendDiagnostics, moduleRecordFieldTypeDiagnostics(projectModule))
+			frontendDiagnostics = List.concat(frontendDiagnostics, moduleEnumPayloadArityDiagnostics(projectModule))
 		}
 	}
 	if !List.isEmpty(frontendDiagnostics) {
