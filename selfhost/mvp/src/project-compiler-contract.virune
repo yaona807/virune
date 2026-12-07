@@ -1812,6 +1812,15 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 	return diagnostics
 }
 
+fn isGlobalBuiltinValueName(name: String) -> Bool {
+	// Some named types also have a binding in the Stable value namespace.
+	let namedValueBindings = [
+		"Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder",
+		"Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+	]
+	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || hasFieldName(namedValueBindings, name)
+}
+
 fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1831,13 +1840,14 @@ fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload
 			for variantId in body.children {
 				let variant = projectAstNodeAt(nodes, variantId)
 				let name = variant.text
-				if hasFieldName(names, name) {
+				let builtin = isGlobalBuiltinValueName(name)
+				if builtin || hasFieldName(names, name) {
 					let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + name, variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, duplicate))
 				} else {
 					names = List.append(names, name)
 				}
-				if hasFieldName(moduleNames, name) {
+				if builtin || hasFieldName(moduleNames, name) {
 					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 				} else {

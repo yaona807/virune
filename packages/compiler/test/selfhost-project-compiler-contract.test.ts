@@ -1433,3 +1433,34 @@ test('project preview rejects the same constructor name across enums in one modu
 		assert.equal((await executeKernelOutputWithNode(separateModules, accepted)).returnValue, 42);
 	});
 });
+
+test('project preview rejects enum variants colliding with predeclared values, not type-only names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (names: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: `enum Choice { ${names} }\npub fn main() -> Int => 42\n` }],
+		});
+		const names = ['Some', 'Console', 'List', 'Unit', 'Int', 'ByteOrder', 'UInt64'];
+		const invalid = request(names.join(', '));
+		const expected = names.flatMap(name => [
+			['L1004', `Duplicate enum variant ${name}`, path],
+			['L1005', `Name ${name} is already defined`, path],
+		]).sort();
+		const stable = await compileWithLegacyKernel(invalid);
+		assert.equal(stable.accepted, false);
+		assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]).sort(), expected);
+		const preview = await kernel.compile(invalid);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]).sort(), expected);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const valid = request('Bool, Unknown, Other');
+		assert.equal((await compileWithLegacyKernel(valid)).accepted, true);
+		const accepted = await kernel.compile(valid);
+		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
+	});
+});
