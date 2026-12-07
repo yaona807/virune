@@ -1806,3 +1806,53 @@ test('project preview distinguishes supported decimal literals in record entries
 		assert.equal(session.compile(original).accepted, true);
 	});
 });
+
+test('project preview retains an independent alias arity error after a duplicate declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const duplicate = '//! 日本語😀\nrecord Duplicate {}\nrecord Duplicate {}\n';
+		const checks = [
+			{ declarations: 'type Bad = Result<Int>', arityMessages: ['Result expects 2 type arguments, received 1'] },
+			{ declarations: 'type Bad = Map<Result<Int>>', arityMessages: [
+				'Map expects 2 type arguments, received 1', 'Result expects 2 type arguments, received 1',
+			] },
+			{ declarations: 'type Good = Int\ntype Good = Result<Int>', arityMessages: [] },
+			{ declarations: 'type Good = Result<Int, String>', arityMessages: [] },
+		];
+		for (const { declarations, arityMessages } of checks) {
+			const request: ProjectInput = {
+				...input, entryPath,
+				sources: [{ path: entryPath, text: `${duplicate}${declarations}\npub fn main() -> Int => 42\n` }],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const diagnosticKey = (item: (typeof preview.diagnostics)[number]) => [item.code, item.message, item.sourcePath];
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.emittedModules, []);
+			assert.deepEqual(preview.diagnostics.map(diagnosticKey), stable.diagnostics.map(diagnosticKey));
+			assert.deepEqual(preview.diagnostics.filter(item => item.code === 'L2041').map(item => item.message), arityMessages);
+			const projectArities = preview.diagnostics.filter(item => item.code === 'L2041');
+			const stableArities = stable.diagnostics.filter(item => item.code === 'L2041');
+			assert.deepEqual(projectArities.map(item => item.span), stableArities.map(item => item.span));
+			const source = request.sources[0]!.text;
+			for (const item of preview.diagnostics.filter(item => item.code === 'L2041')) {
+				assert.match(source.slice(item.span.start.offset, item.span.end.offset), /^(Map|Result)</);
+			}
+		}
+		for (const imported of [false, true]) {
+			const dependency = { path: 'src/helper.virune', text: 'type Bad = Result<Int>\npub fn helper() -> Int => 42\n' };
+			const importLine = imported ? 'import { helper } from "./helper.virune"\n' : '';
+			const request: ProjectInput = {
+				...input, entryPath,
+				sources: [dependency, { path: entryPath, text: importLine + 'record Duplicate {}\nrecord Duplicate {}\n' + 'pub fn main() -> Int => 42\n' }],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const arityPaths = (result: typeof preview) => result.diagnostics
+				.filter(item => item.code === 'L2041').map(item => item.sourcePath);
+			assert.deepEqual(arityPaths(stable), imported ? [dependency.path] : []);
+			assert.deepEqual(arityPaths(preview), arityPaths(stable));
+		}
+	});
+});
