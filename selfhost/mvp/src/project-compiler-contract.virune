@@ -1812,6 +1812,38 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 	return diagnostics
 }
 
+fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind != "EnumDeclaration" {
+			continue
+		}
+		for childId in declaration.children {
+			let body = projectAstNodeAt(nodes, childId)
+			if body.kind != "EnumBody" {
+				continue
+			}
+			let mut names: List<String> = []
+			for variantId in body.children {
+				let variant = projectAstNodeAt(nodes, variantId)
+				let name = variant.text
+				if hasFieldName(names, name) {
+					let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + name, variant.span)
+					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, duplicate))
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
+				} else {
+					names = List.append(names, name)
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1925,6 +1957,9 @@ fn compileProjectWithFrontend(
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		for value in moduleRecordDiagnostics(projectModule) {
+			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
+		for value in moduleDuplicateEnumVariantDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 	}
