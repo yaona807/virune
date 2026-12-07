@@ -1265,3 +1265,33 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 		}
 	});
 });
+
+test('project preview validates built-in type arguments in unused enum payloads', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (payload: string): ProjectInput => ({
+			...input,
+			entryPath: path,
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub fn answer() -> Int => 42\n' },
+				{ path, text: `import { answer } from "./helper.virune"\nenum Shape { Box(Int, Option<${payload}>) }\npub fn main() -> Int => answer()\n` },
+			],
+		});
+		const invalid = request('Result<Int>');
+		const message = 'Result expects 2 type arguments, received 1';
+		const stable = await compileWithLegacyKernel(invalid);
+		assert.equal(stable.accepted, false);
+		assert.ok(stable.diagnostics.some(item => item.code === 'L2041' && item.message === message));
+		const preview = await kernel.compile(invalid);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [['L2041', message, path]]);
+		assert.deepEqual(preview.emittedModules, []);
+
+		const valid = request('Result<Int, String>');
+		assert.equal((await compileWithLegacyKernel(valid)).accepted, true);
+		const accepted = await kernel.compile(valid);
+		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
+	});
+});
