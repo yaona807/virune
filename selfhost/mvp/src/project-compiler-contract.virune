@@ -1815,6 +1815,7 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> 
 fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut moduleNames: List<String> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -1832,11 +1833,15 @@ fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload
 				let name = variant.text
 				if hasFieldName(names, name) {
 					let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + name, variant.span)
-					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, duplicate))
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 				} else {
 					names = List.append(names, name)
+				}
+				if hasFieldName(moduleNames, name) {
+					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
+				} else {
+					moduleNames = List.append(moduleNames, name)
 				}
 			}
 		}

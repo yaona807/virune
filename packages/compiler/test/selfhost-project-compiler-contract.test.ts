@@ -1397,3 +1397,39 @@ test('project preview rejects repeated variants within an unused enum', async ()
 		assert.equal((await executeKernelOutputWithNode(valid, accepted)).returnValue, 42);
 	});
 });
+
+test('project preview rejects the same constructor name across enums in one module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const declarations = 'enum One { Shared }\nenum Two { Shared(Int) }';
+		const invalid: ProjectInput = {
+			...input,
+			entryPath: path,
+			sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+		};
+		const stable = await compileWithLegacyKernel(invalid);
+		const preview = await kernel.compile(invalid);
+		assert.equal(stable.accepted, false);
+		assert.equal(preview.accepted, false);
+		const expected = [['L1005', 'Name Shared is already defined', path]];
+		assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+		assert.equal(preview.diagnostics[0]?.span.start.offset, declarations.lastIndexOf('Shared'));
+		assert.deepEqual(preview.emittedModules, []);
+
+		const separateModules: ProjectInput = {
+			...input,
+			entryPath: path,
+			sources: [
+				{ path: 'src/helper.virune', text: 'enum One { Shared }\npub fn answer() -> Int => 42\n' },
+				{ path, text: 'import { answer } from "./helper.virune"\nenum Two { Shared(Int) }\npub fn main() -> Int => answer()\n' },
+			],
+		};
+		assert.equal((await compileWithLegacyKernel(separateModules)).accepted, true);
+		const accepted = await kernel.compile(separateModules);
+		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
+		assert.equal(accepted.emittedModules.length, 2);
+		assert.equal((await executeKernelOutputWithNode(separateModules, accepted)).returnValue, 42);
+	});
+});
