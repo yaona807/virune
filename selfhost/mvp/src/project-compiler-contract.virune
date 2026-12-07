@@ -311,10 +311,28 @@ fn projectParseDiagnostics(
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else value
+		} else projectParameterArrowDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
+}
+
+fn projectParameterArrowDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+	let start = value.span.start
+	let end = value.span.end
+	if value.code != "L0002" || value.message != "Expected ) to end parameters"
+		|| end.offset != start.offset + 2
+		|| String.slice(text, start.offset, Some(end.offset)) != "->" {
+		return value
+	}
+	let arrowStart = legacyDiagnosticPosition(text, start, false)
+	let arrowEnd = parserPosition(arrowStart.offset + 1, arrowStart.line, arrowStart.column + 1)
+	return ParserDiagnostic {
+		code: value.code,
+		severity: value.severity,
+		message: "Expected RParen, received ->",
+		span: parserSpan(arrowStart, arrowEnd),
+	}
 }
 
 fn projectParseEofSpan(text: String) -> ParserSpan {
