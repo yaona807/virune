@@ -6,7 +6,7 @@
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 
 import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
-import { emitMvpProjectJson } from "./emitter.virune"
+import { emitMvpProjectJson, nativeJsExportBinding } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import {
@@ -29,6 +29,7 @@ import {
 	MvpParameter,
 	MvpSpan,
 	MvpType,
+	isRepresentableMvpJsExport,
 	errorDiagnostic,
 	typeName,
 } from "./model.virune"
@@ -666,8 +667,10 @@ fn usesTupleSignature(parameters: List<MvpType>, returnType: MvpType) -> Bool {
 
 fn compileMvpSource(
 	checkedJson: String,
+	jsExports: List<String>,
+	nativeExports: List<String>,
 ) -> Result<MvpCompilation, List<JsonError>> {
-	let emitted = emitMvpProjectJson(checkedJson)?
+	let emitted = emitMvpProjectJson(checkedJson, jsExports, nativeExports)?
 	let raw = Json.parse(emitted)?
 	return Json.decode<MvpCompilation>(raw)
 }
@@ -722,6 +725,7 @@ fn functionImportLine(
 	modulePath: String,
 	importValue: MvpImport,
 	modules: List<ParsedMvpProjectSource>,
+	frontendModules: List<ProjectLinkModulePayload>,
 	dependencies: List<ProjectLinkDependency>,
 ) -> Result<String, List<JsonError>> {
 	let targetPath = dependencyTargetPath(dependencies, modulePath, importValue.specifier)
@@ -738,6 +742,7 @@ fn functionImportLine(
 			moduleValue: MvpModule { imports: [], functions: [] },
 		}
 	}
+	let jsExports = projectJsExports(frontendModules, target).names
 	let mut bindings = ""
 	let mut first = true
 	for binding in importValue.bindings {
@@ -746,10 +751,8 @@ fn functionImportLine(
 			if !first {
 				bindings = bindings + ", "
 			}
-			bindings = bindings + importBindingText(
-				binding.importedName,
-				binding.localName,
-			)
+			let emittedName = if hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else binding.importedName
+			bindings = bindings + importBindingText(emittedName, binding.localName)
 			first = false
 		}
 	}
@@ -763,11 +766,19 @@ fn functionImportLine(
 fn modulePreamble(
 	projectModule: ParsedMvpProjectSource,
 	modules: List<ParsedMvpProjectSource>,
+	frontendModules: List<ProjectLinkModulePayload>,
 	dependencies: List<ProjectLinkDependency>,
+	jsExports: List<String>,
 ) -> Result<List<String>, List<JsonError>> {
 	let mut lines: List<String> = [runtimeImportLine()]
+	if List.isNotEmpty(jsExports) {
+		lines = List.append(lines, "const $viruneEncodeSafeFfiValue = encodeFfiValue;")
+		lines = List.append(lines, "const $viruneValidateSafeFfiValue = validateFfiValue;")
+		lines = List.append(lines, "let $virunePanicConstructor;")
+		lines = List.append(lines, "function $viruneExternalizeInteropError($error) { if ($virunePanicConstructor === undefined) { try { panic('$virune.callback-boundary-probe'); } catch ($probe) { $virunePanicConstructor = $probe.constructor; } } if (isPropagation($error) || $error instanceof $virunePanicConstructor) return new Error('Virune callback failed'); return $error; }")
+	}
 	for importValue in projectModule.moduleValue.imports {
-		let line = functionImportLine(projectModule.path, importValue, modules, dependencies)?
+		let line = functionImportLine(projectModule.path, importValue, modules, frontendModules, dependencies)?
 		if String.length(line) > 0 {
 			lines = List.append(lines, line)
 		}
@@ -1146,6 +1157,70 @@ fn isPublicRecordExport(exports: List<ProjectLinkExport>, path: String, name: St
 	return false
 }
 
+record ProjectJsExports {
+	names: List<String>
+	diagnostics: List<ProjectCompilerDiagnosticV1>
+}
+
+fn projectJsExports(modules: List<ProjectLinkModulePayload>, source: ParsedMvpProjectSource) -> ProjectJsExports {
+	let mut names: List<String> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for projectModule in modules {
+		if projectModule.path == source.path {
+			let nodes = projectModule.parse.nodes
+			let root = projectAstNodeAt(nodes, projectModule.parse.root)
+			for declarationId in root.children {
+				let declaration = projectAstNodeAt(nodes, declarationId)
+				if declaration.kind == "FunctionDeclaration" {
+					for childId in declaration.children {
+						let child = projectAstNodeAt(nodes, childId)
+						if child.kind == "Attribute" && child.text == "jsExport" {
+							let mut supported = false
+							for function in source.moduleValue.functions {
+								if function.isPublic && function.name == declaration.text && isRepresentableMvpJsExport(function.parameters, function.returnType) {
+									supported = true
+								}
+							}
+							if supported {
+								names = List.append(names, declaration.text)
+							} else {
+								diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(
+									"SHP3311", "Self-host lowering does not support this @jsExport signature", child.span,
+								)))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ProjectJsExports { names: names, diagnostics: diagnostics }
+}
+
+fn requestedNativeJsExports(
+	targetPath: String,
+	jsExports: List<String>,
+	sources: List<ParsedMvpProjectSource>,
+	dependencies: List<ProjectLinkDependency>,
+) -> List<String> {
+	let mut names: List<String> = []
+	if List.isEmpty(jsExports) {
+		return names
+	}
+	for source in sources {
+		for imported in source.moduleValue.imports {
+			if dependencyTargetPath(dependencies, source.path, imported.specifier) == targetPath {
+				for binding in imported.bindings {
+					if hasFieldName(jsExports, binding.importedName) && !hasFieldName(names, binding.importedName) {
+						names = List.append(names, binding.importedName)
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
@@ -1259,15 +1334,21 @@ fn lowerProjectSources(
 				checkedJson: checkedJson,
 			})
 		}
-		let compilation = compileMvpSource(checkedJson)?
+		let jsExports = projectJsExports(frontendModules, source)
+		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies)
+		let compilation = compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		for value in compilation.diagnostics {
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
 		if compilation.accepted {
+			if List.isNotEmpty(jsExports.diagnostics) {
+				diagnostics = List.concat(diagnostics, jsExports.diagnostics)
+				continue
+			}
 			modules = List.append(modules, ProjectEmitterModule {
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
-				preamble: modulePreamble(source, parsedSources, dependencies)?,
+				preamble: modulePreamble(source, parsedSources, frontendModules, dependencies, jsExports.names)?,
 				statements: projectBodyStatements(compilation.codeBody, localFields),
 				sourceMap: "",
 			})

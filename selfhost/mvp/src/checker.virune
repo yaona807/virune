@@ -18,6 +18,9 @@ import {
 	MvpSpan,
 	MvpStatement,
 	MvpType,
+	compactTypeName,
+	genericArgument,
+	typeFromName,
 	errorDiagnostic,
 	listElementType,
 	listType,
@@ -247,133 +250,6 @@ fn literalType(node: MvpExpression) -> Result<MvpType, MvpDiagnostic> {
 	}
 }
 
-fn compactTypeName(value: String) -> String {
-	let mut result = ""
-	for character in String.codePoints(value) {
-		if character != " " && character != "\t" && character != "\r" && character != "\n" {
-			result = result + character
-		}
-	}
-	return result
-}
-
-fn genericArgument(value: String, requestedIndex: Int) -> String? {
-	let chars = String.codePoints(value)
-	let mut started = false
-	let mut depth = 0
-	let mut parentheses = 0
-	let mut previous = ""
-	let mut argumentIndex = 0
-	let mut result = ""
-	for character in chars {
-		let isArrow = character == ">" && previous == "-"
-		previous = character
-		if character == "<" {
-			if !started {
-				started = true
-				depth = 1
-				continue
-			}
-			depth = depth + 1
-			if argumentIndex == requestedIndex {
-				result = result + character
-			}
-			continue
-		}
-		if !started {
-			continue
-		}
-		if character == ">" && !isArrow {
-			depth = depth - 1
-			if depth == 0 {
-				return if argumentIndex == requestedIndex then Some(compactTypeName(result)) else None
-			}
-			if argumentIndex == requestedIndex {
-				result = result + character
-			}
-			continue
-		}
-		if character == "(" {
-			parentheses = parentheses + 1
-		} else if character == ")" {
-			parentheses = parentheses - 1
-		}
-		if character == "," && depth == 1 && parentheses == 0 {
-			if argumentIndex == requestedIndex {
-				return Some(compactTypeName(result))
-			}
-			argumentIndex = argumentIndex + 1
-			result = ""
-			continue
-		}
-		if argumentIndex == requestedIndex {
-			result = result + character
-		}
-	}
-	return None
-}
-
-fn typeFromName(value: String) -> MvpType {
-	let compact = compactTypeName(value)
-	if String.length(compact) > 1 && String.slice(compact, String.length(compact) - 1, None) == "?" {
-		let wrapped = typeFromName(String.slice(compact, 0, Some(String.length(compact) - 1)))
-		return match wrapped {
-			BoolType => MvpType.OptionalType(MvpOptionalElementType.BoolOptionalElement)
-			IntType => MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
-			FloatType => MvpType.OptionalType(MvpOptionalElementType.FloatOptionalElement)
-			StringType => MvpType.OptionalType(MvpOptionalElementType.StringOptionalElement)
-			UnitType => MvpType.OptionalType(MvpOptionalElementType.UnitOptionalElement)
-			ListType(BoolElement) => MvpType.OptionalType(MvpOptionalElementType.BoolListOptionalElement)
-			ListType(IntElement) => MvpType.OptionalType(MvpOptionalElementType.IntListOptionalElement)
-			ListType(FloatElement) => MvpType.OptionalType(MvpOptionalElementType.FloatListOptionalElement)
-			ListType(StringElement) => MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement)
-			ListType(UnitElement) => MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement)
-			NamedType(name) => MvpType.NamedOptionalType(name)
-			TupleType(shape) => MvpType.NamedOptionalType(shape)
-			NamedListType(name) => MvpType.NamedListOptionalType(name)
-			_ => MvpType.ErrorType
-		}
-	}
-	if compact == "Bool" {
-		return MvpType.BoolType
-	}
-	if compact == "Int" {
-		return MvpType.IntType
-	}
-	if compact == "Float" {
-		return MvpType.FloatType
-	}
-	if compact == "String" {
-		return MvpType.StringType
-	}
-	if compact == "Unit" {
-		return MvpType.UnitType
-	}
-	if String.startsWith(compact, "$Tuple<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
-		return MvpType.TupleType(compact)
-	}
-	if String.startsWith(compact, "Future<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
-		let inner = genericArgument(compact, 0)
-		let hasExtra = match genericArgument(compact, 1) { Some(_) => true, None => false }
-		return match inner {
-			Some(name) => if name != "" && !hasExtra then MvpType.FutureType(name) else MvpType.ErrorType
-			None => MvpType.ErrorType
-		}
-	}
-	if String.length(compact) >= 5 && String.slice(compact, 0, Some(5)) == "List<" {
-		let elementName = genericArgument(compact, 0)
-		if match elementName { Some(_) => true, None => false } {
-			let elementType = match elementName { Some(name) => typeFromName(name), None => MvpType.ErrorType }
-			return match listType(elementType) {
-				Some(result) => result
-				None => MvpType.ErrorType
-			}
-		}
-	}
-	return MvpType.NamedType(compact)
-}
-
-
 fn namedBaseTypeName(value: String) -> String {
 	let mut result = ""
 	for character in String.codePoints(value) {
@@ -481,6 +357,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	}
 	if base == "EmitContext" && fieldName == "projectRuntimeVariants" {
 		return MvpType.BoolType
+	}
+	if base == "EmitContext" && fieldName == "jsExports" {
+		return typeFromName("List<String>")
 	}
 	if base == "ControlFlowFunctionBuildResult" && fieldName == "functions" {
 		return typeFromName("List<SemanticFlowFunction>")
@@ -2533,6 +2412,12 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	}
 	if base == "ProjectLinkResult" && fieldName == "unreachableModules" {
 		return typeFromName("List" + "<" + "String" + ">")
+	}
+	if base == "ProjectJsExports" && fieldName == "names" {
+		return typeFromName("List<String>")
+	}
+	if base == "ProjectJsExports" && fieldName == "diagnostics" {
+		return typeFromName("List<ProjectCompilerDiagnosticV1>")
 	}
 	if base == "ProjectLoweringSummary" && (fieldName == "checkedModules" || fieldName == "reusedCheckedModules") {
 		return typeFromName("Int")

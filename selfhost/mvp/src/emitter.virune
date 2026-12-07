@@ -10,6 +10,8 @@ import {
 	MvpHirStatement,
 	MvpParameter,
 	MvpType,
+	boundaryDescriptor,
+	isRepresentableMvpJsExport,
 } from "./model.virune"
 
 record MvpCheckTransport derives Json {
@@ -24,6 +26,49 @@ record EmitContext {
 	matchIds: List<Int>
 	firstMatchNumber: Int
 	projectRuntimeVariants: Bool
+	jsExports: List<String>
+}
+
+fn containsExport(names: List<String>, name: String) -> Bool {
+	for value in names {
+		if name == value {
+			return true
+		}
+	}
+	return false
+}
+
+// Reserved generated binding, used only to link native calls in a Preview project.
+pub fn nativeJsExportBinding(name: String) -> String => "$virune_native_" + name
+
+fn emittedFunctionName(context: EmitContext, name: String) -> String {
+	return (if containsExport(context.jsExports, name) then "$impl_" else "") + safeName(name)
+}
+
+fn boundaryLiteral(value: MvpType) -> String {
+	let descriptor = match boundaryDescriptor(value) { Some(item) => item, None => panic("Export descriptor unavailable") }
+	return "{ version: 'virune-safe-ffi/v1', type: " + descriptor + " }"
+}
+
+fn emitJsExportWrapper(function: MvpHirFunction) -> String {
+	let mut raw: List<String> = []
+	let mut checked: List<String> = []
+	let mut validation = ""
+	let name = safeName(function.name)
+	let asyncPrefix = if function.isAsync then "async " else ""
+	let awaitPrefix = if function.isAsync then "await " else ""
+	for parameter in function.parameters {
+		let parameterName = safeName(parameter.name)
+		let input = "$js_" + parameterName
+		let output = "$arg_" + parameterName
+		raw = List.append(raw, input)
+		checked = List.append(checked, output)
+		validation = validation + "\tconst " + output + " = $viruneValidateSafeFfiValue(" + input + ", " + boundaryLiteral(parameter.valueType) + ", " + Debug.format("$." + parameterName) + ");\n"
+	}
+	checked = List.append(checked, "rootTaskContext()")
+	let call = awaitPrefix + "$impl_" + name + "(" + String.join(checked, ", ") + ")"
+	return "export " + asyncPrefix + "function " + name + "(" + String.join(raw, ", ") + ") {\n" + validation +
+		"\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
 }
 
 fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
@@ -223,7 +268,7 @@ fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 			None => ""
 		}
 	}
-	let callee = safeName(expression.text)
+	let callee = emittedFunctionName(context, expression.text)
 	if List.isEmpty(values) {
 		return callee + "($ctx)"
 	}
@@ -462,7 +507,10 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "unit" {
 		return "undefined"
 	}
-	if expression.kind == "local" || expression.kind == "function" {
+	if expression.kind == "function" {
+		return emittedFunctionName(context, expression.text)
+	}
+	if expression.kind == "local" {
 		return safeName(expression.text)
 	}
 	if expression.kind == "variant" {
@@ -558,19 +606,27 @@ fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, co
 fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
-	let prefix = if function.isPublic then "export " else ""
+	let jsExport = containsExport(context.jsExports, function.name)
+	let prefix = if function.isPublic && !jsExport then "export " else ""
 	let asyncPrefix = if function.isAsync then "async " else ""
-	return prefix + asyncPrefix + "function " + safeName(function.name) + "(" + parameters + ") {\n" +
+	let wrapper = if jsExport then emitJsExportWrapper(function) else ""
+	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" +
 		"\ttry {\n" +
 		emitStatements(function.statementIds, function.statements, context, 2) +
 		"\t} catch ($error) {\n" +
 		"\t\tif (isPropagation($error)) return $error.value;\n" +
 		"\t\tthrow $error;\n" +
 		"\t}\n" +
-		"}\n\n"
+		"}\n" + (if jsExport then wrapper else "\n")
 }
 
-fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool) -> String {
+fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
+	let mut jsExports: List<String> = []
+	for function in moduleValue.functions {
+		if function.isPublic && containsExport(requestedExports, function.name) && isRepresentableMvpJsExport(function.parameters, function.returnType) {
+			jsExports = List.append(jsExports, function.name)
+		}
+	}
 	let mut code = ""
 	let mut nextNumber = 0
 	for function in moduleValue.functions {
@@ -581,14 +637,18 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool) -> String {
 			matchIds: matchIds,
 			firstMatchNumber: nextNumber,
 			projectRuntimeVariants: projectRuntimeVariants,
+			jsExports: jsExports,
 		}
 		code = code + emitFunction(function, context)
+		if containsExport(jsExports, function.name) && containsExport(nativeExports, function.name) {
+			code = code + "export { " + emittedFunctionName(context, function.name) + " as " + nativeJsExportBinding(function.name) + " };\n"
+		}
 		nextNumber = nextNumber + List.length(matchIds)
 	}
 	return code
 }
 
-fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool) -> Result<String, List<JsonError>> {
+fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckTransport>(raw)?
 	if List.isNotEmpty(checked.diagnostics) || match checked.hirModule { Some(_) => false, None => true } {
@@ -606,16 +666,16 @@ fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool) -> Resu
 	return Json.encode<MvpCompilation>(MvpCompilation {
 		accepted: true,
 		diagnostics: [],
-		codeBody: emitMvp(hir, projectRuntimeVariants),
+		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports),
 		exports: checked.exports,
 	})
 }
 
 
 pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
-	return emitMvpWithRuntimeMode(encoded, false)
+	return emitMvpWithRuntimeMode(encoded, false, [], [])
 }
 
-pub fn emitMvpProjectJson(encoded: String) -> Result<String, List<JsonError>> {
-	return emitMvpWithRuntimeMode(encoded, true)
+pub fn emitMvpProjectJson(encoded: String, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, true, jsExports, nativeExports)
 }
