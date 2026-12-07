@@ -38,6 +38,9 @@ fn containsExport(names: List<String>, name: String) -> Bool {
 	return false
 }
 
+// Reserved generated binding, used only to link native calls in a Preview project.
+pub fn nativeJsExportBinding(name: String) -> String => "$virune_native_" + name
+
 fn emittedFunctionName(context: EmitContext, name: String) -> String {
 	return (if containsExport(context.jsExports, name) then "$impl_" else "") + safeName(name)
 }
@@ -617,7 +620,7 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 		"}\n" + (if jsExport then wrapper else "\n")
 }
 
-fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>) -> String {
+fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
 	let mut jsExports: List<String> = []
 	for function in moduleValue.functions {
 		if function.isPublic && containsExport(requestedExports, function.name) && isRepresentableMvpJsExport(function.parameters, function.returnType) {
@@ -637,12 +640,15 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 			jsExports: jsExports,
 		}
 		code = code + emitFunction(function, context)
+		if containsExport(jsExports, function.name) && containsExport(nativeExports, function.name) {
+			code = code + "export { " + emittedFunctionName(context, function.name) + " as " + nativeJsExportBinding(function.name) + " };\n"
+		}
 		nextNumber = nextNumber + List.length(matchIds)
 	}
 	return code
 }
 
-fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>) -> Result<String, List<JsonError>> {
+fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckTransport>(raw)?
 	if List.isNotEmpty(checked.diagnostics) || match checked.hirModule { Some(_) => false, None => true } {
@@ -660,16 +666,16 @@ fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExpor
 	return Json.encode<MvpCompilation>(MvpCompilation {
 		accepted: true,
 		diagnostics: [],
-		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports),
+		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports),
 		exports: checked.exports,
 	})
 }
 
 
 pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
-	return emitMvpWithRuntimeMode(encoded, false, [])
+	return emitMvpWithRuntimeMode(encoded, false, [], [])
 }
 
-pub fn emitMvpProjectJson(encoded: String, jsExports: List<String>) -> Result<String, List<JsonError>> {
-	return emitMvpWithRuntimeMode(encoded, true, jsExports)
+pub fn emitMvpProjectJson(encoded: String, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, true, jsExports, nativeExports)
 }

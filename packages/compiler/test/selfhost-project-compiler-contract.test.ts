@@ -248,6 +248,52 @@ test('project preview preserves the JS-facing Option shape and Virune-facing val
 	});
 });
 
+test('project preview keeps native imports and JS wrappers distinct in one build', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const helper = 'src/helper.virune';
+		const entryPath = 'src/main.virune';
+		const helperFunctions = [
+			'pub fn identity(value: Int?) -> Int? => value',
+			'pub fn main() -> Int? => Some(42)',
+		];
+		const request = (annotated: boolean): ProjectInput => ({
+			...input,
+			entryPath,
+			sources: [
+				{ path: helper, text: helperFunctions.map(fn => (annotated ? '@jsExport\n' : '') + fn).join('\n') + '\n' },
+				{ path: entryPath, text: 'import { identity as read, main as make } from "./helper.virune"\npub fn main() -> Int => match read(make()) { Some(value) => value, None => 0 }\n' },
+			],
+		});
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		for (const annotated of [false, true, true, false]) {
+			const project = request(annotated);
+			const fresh = await kernel.compile(project);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			const cached = projectCompilerResultToKernelOutput(session.compile(project));
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+			assert.doesNotMatch(JSON.stringify(fresh.exportedSymbols), /\$virune_native_/u);
+
+			const viruneCall = await executeKernelOutputWithNode(project, fresh);
+			assert.equal(viruneCall.panic, null);
+			assert.equal(viruneCall.returnValue, 42);
+
+			// Keep the compiled project and call the helper's public export from Node.
+			const jsCall = await executeKernelOutputWithNode({ ...project, entryPath: helper }, fresh);
+			assert.equal(jsCall.panic, null);
+			assert.deepEqual(jsCall.returnValue, annotated ? 42 : { $tag: 'Some', $values: [42] });
+		}
+	});
+});
+
 test('project preview preserves the compiler protocol Result with JsonError records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
