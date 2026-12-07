@@ -1651,6 +1651,30 @@ fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: Strin
 	return Ok(noFields)
 }
 
+fn plainNumericRecordLiteralType(text: String) -> String {
+	// Match only the compact lowering lexer's supported decimal number shape.
+	let mut beforeDecimal = false
+	let mut afterDecimal = false
+	let mut hasDecimal = false
+	for character in String.codePoints(text) {
+		if character == "." && beforeDecimal && !hasDecimal {
+			hasDecimal = true
+		} else if character >= "0" && character <= "9" {
+			if hasDecimal {
+				afterDecimal = true
+			} else {
+				beforeDecimal = true
+			}
+		} else {
+			return ""
+		}
+	}
+	if hasDecimal {
+		return if afterDecimal then "Float" else ""
+	}
+	return if beforeDecimal then "Int" else ""
+}
+
 fn directRecordLiteralType(value: FrontendAstNode) -> String {
 	if value.kind != "LiteralExpression" {
 		return ""
@@ -1661,7 +1685,7 @@ fn directRecordLiteralType(value: FrontendAstNode) -> String {
 	if String.startsWith(value.text, "\"") {
 		return "String"
 	}
-	return ""
+	return plainNumericRecordLiteralType(value.text)
 }
 
 fn declaredRecordPrimitive(nodes: List<FrontendAstNode>, fieldIds: List<Int>, name: String) -> String {
