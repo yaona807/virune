@@ -1778,6 +1778,11 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> Li
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
 			} else {
 				names = List.append(names, name)
+				// These names are values in the Stable global scope, not registered named types.
+				if builtinGenericTypeArity(name) >= 0 || isBuiltinValueName(name) {
+					let value = parserDiagnostic("L1002", "Name " + name + " is already defined", declaration.span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+				}
 			}
 		}
 	}
