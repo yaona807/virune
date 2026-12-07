@@ -272,3 +272,47 @@ test('main writes blocked fixed-point evidence and progress before failing', asy
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test('blocked Stage 2 evidence keeps actionable diagnostics without dumping the full list', async () => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-fixed-seed-stage2-diagnostics-'));
+	try {
+		await writeSeedManifest(root);
+		const diagnostics = [
+			{ severity: 'warning', code: 'W0001', message: 'unrelated warning' },
+			{
+				severity: 'error',
+				code: 'L2014',
+				sourcePath: 'src/project-compiler-contract.virune',
+				span: { start: { line: 1678, column: 6 } },
+				message: 'Type Binding has no field name',
+			},
+			{ severity: 'error', code: 'L2041', message: 'first line\nsecond line' },
+			{ severity: 'error', code: 'L2040', message: 'x'.repeat(1000) },
+			{ severity: 'error', code: 'L9999', message: 'not shown' },
+		];
+		await assert.rejects(() => main(['--output=.cache/report.json'], {
+			repositoryRoot: root,
+			dependencies: {
+				...dependencies(),
+				compileWithProjectCompilerBoundary: () => ({ accepted: false, diagnostics, emittedModules: [] }),
+			},
+			seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: join(root, '.cache/seed.tgz') }),
+			seedCompilerLoader: async () => ({
+				module: { buildProject: async () => stage1Build() },
+				dispose: async () => {},
+			}),
+		}), /fixed point/u);
+		const report = JSON.parse(await readFile(join(root, '.cache/report.json'), 'utf8'));
+		assert.equal(report.status, 'blocked');
+		assert.equal(report.equivalent, false);
+		assert.match(report.error, /Stage 2 project compilation was rejected/u);
+		assert.ok(report.error.includes('L2014 "src/project-compiler-contract.virune":1678:6 "Type Binding has no field name"'));
+		assert.ok(report.error.includes('first line\\nsecond line'));
+		assert.ok(!report.error.includes('\n'));
+		assert.match(report.error, /1 more/u);
+		assert.doesNotMatch(report.error, /W0001|L9999/u);
+		assert.ok(report.error.length < 450);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
