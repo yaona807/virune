@@ -213,6 +213,85 @@ test('project preview aligns missing block closers at physical EOF', async () =>
 	});
 });
 
+test('project preview preserves the JS-facing Option shape and Virune-facing value', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string): ProjectInput => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const unannotated = 'pub fn main() -> Int? => Some(42)\n';
+		for (const [text, value] of [
+			[unannotated, { $tag: 'Some', $values: [42] }],
+			['@jsExport\n' + unannotated, 42],
+			['@jsExport\npub fn main() -> Int? => None\n', { $type: 'undefined' }],
+			['@jsExport\npub fn value() -> Int? => Some(42)\npub fn main() -> Int? => value()\n', { $tag: 'Some', $values: [42] }],
+			[unannotated, { $tag: 'Some', $values: [42] }],
+		] as const) {
+			const project = request(text);
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = await kernel.compile(project);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			for (const result of [fresh, projectCompilerResultToKernelOutput(session.compile(project)), projectCompilerResultToKernelOutput(session.compile(project))]) {
+				assert.deepEqual(result.emittedModules, fresh.emittedModules);
+				assert.deepEqual((await executeKernelOutputWithNode(project, result)).returnValue, value);
+			}
+			assert.deepEqual((await executeKernelOutputWithNode(project, stable)).returnValue, value);
+		}
+	});
+});
+
+test('project preview preserves the compiler protocol Result with JsonError records', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [json, tag] of [['42', 'Ok'], ['not json', 'Err']] as const) {
+			const text = `@jsExport
+pub fn main() -> Result<String, List<JsonError>> {
+	let parsed = Json.parse("${json}")?
+	return Json.encode<String>("ok")
+}
+`;
+			const project: ProjectInput = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+			assert.match(preview.emittedModules[0]?.code ?? '', /std:JsonError/u);
+			const expected = await executeKernelOutputWithNode(project, stable);
+			assert.equal(expected.panic, null);
+			assert.equal((expected.returnValue as { readonly $tag: string }).$tag, tag);
+			const actual = await executeKernelOutputWithNode(project, preview);
+			assert.equal(actual.panic, null);
+			assert.deepEqual(actual.returnValue, expected.returnValue);
+		}
+	});
+});
+
+test('project preview reports unsupported JS export signatures without publishing raw output', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const project: ProjectInput = {
+			...input,
+			entryPath,
+			sources: [{ path: entryPath, text: 'pub record Point {\n value: Int\n}\n@jsExport\npub fn point() -> Point => Point { value: 42 }\n' }],
+		};
+		const stable = await compileWithLegacyKernel(project);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		const result = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.diagnostics.map(item => [item.code, item.sourcePath]), [['SHP3311', entryPath]]);
+		assert.deepEqual(result.emittedModules, []);
+	});
+});
+
 test('project rejects unknown declaration attributes and invalid JS export targets', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

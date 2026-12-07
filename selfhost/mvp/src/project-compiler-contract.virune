@@ -29,6 +29,7 @@ import {
 	MvpParameter,
 	MvpSpan,
 	MvpType,
+	isRepresentableMvpJsExport,
 	errorDiagnostic,
 	typeName,
 } from "./model.virune"
@@ -648,8 +649,9 @@ fn usesTupleSignature(parameters: List<MvpType>, returnType: MvpType) -> Bool {
 
 fn compileMvpSource(
 	checkedJson: String,
+	jsExports: List<String>,
 ) -> Result<MvpCompilation, List<JsonError>> {
-	let emitted = emitMvpProjectJson(checkedJson)?
+	let emitted = emitMvpProjectJson(checkedJson, jsExports)?
 	let raw = Json.parse(emitted)?
 	return Json.decode<MvpCompilation>(raw)
 }
@@ -746,8 +748,15 @@ fn modulePreamble(
 	projectModule: ParsedMvpProjectSource,
 	modules: List<ParsedMvpProjectSource>,
 	dependencies: List<ProjectLinkDependency>,
+	jsExports: List<String>,
 ) -> Result<List<String>, List<JsonError>> {
 	let mut lines: List<String> = [runtimeImportLine()]
+	if List.isNotEmpty(jsExports) {
+		lines = List.append(lines, "const $viruneEncodeSafeFfiValue = encodeFfiValue;")
+		lines = List.append(lines, "const $viruneValidateSafeFfiValue = validateFfiValue;")
+		lines = List.append(lines, "let $virunePanicConstructor;")
+		lines = List.append(lines, "function $viruneExternalizeInteropError($error) { if ($virunePanicConstructor === undefined) { try { panic('$virune.callback-boundary-probe'); } catch ($probe) { $virunePanicConstructor = $probe.constructor; } } if (isPropagation($error) || $error instanceof $virunePanicConstructor) return new Error('Virune callback failed'); return $error; }")
+	}
 	for importValue in projectModule.moduleValue.imports {
 		let line = functionImportLine(projectModule.path, importValue, modules, dependencies)?
 		if String.length(line) > 0 {
@@ -1128,6 +1137,46 @@ fn isPublicRecordExport(exports: List<ProjectLinkExport>, path: String, name: St
 	return false
 }
 
+record ProjectJsExports {
+	names: List<String>
+	diagnostics: List<ProjectCompilerDiagnosticV1>
+}
+
+fn projectJsExports(modules: List<ProjectLinkModulePayload>, source: ParsedMvpProjectSource) -> ProjectJsExports {
+	let mut names: List<String> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for projectModule in modules {
+		if projectModule.path == source.path {
+			let nodes = projectModule.parse.nodes
+			let root = projectAstNodeAt(nodes, projectModule.parse.root)
+			for declarationId in root.children {
+				let declaration = projectAstNodeAt(nodes, declarationId)
+				if declaration.kind == "FunctionDeclaration" {
+					for childId in declaration.children {
+						let child = projectAstNodeAt(nodes, childId)
+						if child.kind == "Attribute" && child.text == "jsExport" {
+							let mut supported = false
+							for function in source.moduleValue.functions {
+								if function.isPublic && function.name == declaration.text && isRepresentableMvpJsExport(function.parameters, function.returnType) {
+									supported = true
+								}
+							}
+							if supported {
+								names = List.append(names, declaration.text)
+							} else {
+								diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(
+									"SHP3311", "Self-host lowering does not support this @jsExport signature", child.span,
+								)))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ProjectJsExports { names: names, diagnostics: diagnostics }
+}
+
 fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
@@ -1241,15 +1290,20 @@ fn lowerProjectSources(
 				checkedJson: checkedJson,
 			})
 		}
-		let compilation = compileMvpSource(checkedJson)?
+		let jsExports = projectJsExports(frontendModules, source)
+		let compilation = compileMvpSource(checkedJson, jsExports.names)?
 		for value in compilation.diagnostics {
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
 		if compilation.accepted {
+			if List.isNotEmpty(jsExports.diagnostics) {
+				diagnostics = List.concat(diagnostics, jsExports.diagnostics)
+				continue
+			}
 			modules = List.append(modules, ProjectEmitterModule {
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
-				preamble: modulePreamble(source, parsedSources, dependencies)?,
+				preamble: modulePreamble(source, parsedSources, dependencies, jsExports.names)?,
 				statements: projectBodyStatements(compilation.codeBody, localFields),
 				sourceMap: "",
 			})
