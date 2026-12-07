@@ -505,10 +505,20 @@ fn dependencyTargetPath(
 	return ""
 }
 
+fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
+	for exported in exports {
+		if exported.modulePath == path && exported.name == name {
+			return true
+		}
+	}
+	return false
+}
+
 fn importedSignatures(
 	projectModule: ParsedMvpProjectSource,
 	modules: List<ParsedMvpProjectSource>,
 	dependencies: List<ProjectLinkDependency>,
+	exports: List<ProjectLinkExport>,
 ) -> Result<List<ProjectExternalSignature>, MvpDiagnostic> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	for importValue in projectModule.moduleValue.imports {
@@ -560,6 +570,12 @@ fn importedSignatures(
 						returnType: function.returnType,
 						span: binding.span,
 					})
+				} else if !hasDirectProjectExport(exports, targetPath, binding.importedName) {
+					return Err(errorDiagnostic(
+						"L4004",
+						"Module " + importValue.specifier + " does not export " + binding.importedName,
+						binding.span,
+					))
 				}
 			}
 		}
@@ -918,6 +934,7 @@ fn lowerProjectSources(
 	sources: List<ProjectCompilerSourceV1>,
 	frontendModules: List<ProjectLinkModulePayload>,
 	dependencies: List<ProjectLinkDependency>,
+	exports: List<ProjectLinkExport>,
 	cacheChecks: Bool,
 	oldChecks: List<ProjectCheckPacketV1>,
 ) -> Result<ProjectLoweringSummary, List<JsonError>> {
@@ -968,7 +985,7 @@ fn lowerProjectSources(
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	for source in parsedSources {
-		let imported = importedSignatures(source, parsedSources, dependencies)
+		let imported = importedSignatures(source, parsedSources, dependencies, exports)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
@@ -2001,7 +2018,7 @@ fn compileProjectWithFrontend(
 		)?, [])
 	}
 
-	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, cacheChecks, oldChecks)?
+	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, cacheChecks, oldChecks)?
 	if !List.isEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(
 			request,

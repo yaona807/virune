@@ -1567,3 +1567,42 @@ test('project dependencies order prefix specifiers as separate fields', async ()
 		assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
 	});
 });
+
+test('project preview rejects missing or private named imports even when unused', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const helper = {
+			path: 'src/helper.virune',
+			text: 'pub\trecord Pair<T> { value: T }\npub\tfn answer() -> Int => 42\nfn secret() -> Int => 0\n',
+		};
+		for (const [name, binding] of [['Missing', 'Missing'], ['Missing', 'Missing as Alias'], ['secret', 'secret']]) {
+			const request: ProjectInput = {
+				...input, entryPath: path,
+				sources: [helper, { path, text: `import { ${binding} } from "./helper.virune"\npub fn main() -> Int => 42\n` }],
+			};
+			const expected = [['L4004', `Module ./helper.virune does not export ${name}`, path, 9]];
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, false);
+			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span.start.offset]), expected);
+			const preview = await kernel.compile(request);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span.start.offset]), expected);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const valid: ProjectInput = {
+			...input, entryPath: path,
+			sources: [
+				helper,
+				{ path, text: 'import { Pair as Box, answer as get } from "./helper.virune"\nenum Payload { Value(Box<Int>) }\npub fn main() -> Int => get()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(valid);
+		assert.equal(stable.accepted, true);
+		const preview = await kernel.compile(valid);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.deepEqual(new Set(preview.exportedSymbols.map(item => JSON.stringify(item))),
+			new Set(stable.exportedSymbols.map(item => JSON.stringify(item))));
+		assert.equal((await executeKernelOutputWithNode(valid, preview)).returnValue, 42);
+	});
+});
