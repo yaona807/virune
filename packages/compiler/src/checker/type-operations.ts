@@ -18,18 +18,37 @@ export class TypeOperations {
 	}
 
 	public isAssignable(source: TypeId, target: TypeId): boolean {
+		return this.isAssignableAlongAliasPath(source, target);
+	}
+
+	private isAssignableAlongAliasPath(source: TypeId, target: TypeId, activeAliases?: Set<string>): boolean {
 		if (source === this.#arena.error || target === this.#arena.error || this.#arena.equals(source, target) || source === this.#arena.never || target === this.#arena.unknown) return true;
-		const targetType = this.#arena.get(target); if (targetType.kind === 'option' && this.isAssignable(source, targetType.value)) return true;
+		const targetType = this.#arena.get(target);
+		if (targetType.kind === 'option' && this.isAssignableAlongAliasPath(source, targetType.value, activeAliases)) return true;
 		const sourceType = this.#arena.get(source);
 		if (sourceType.kind === 'function' && targetType.kind === 'function') {
 			if (sourceType.async !== targetType.async || sourceType.parameters.length !== targetType.parameters.length) return false;
-			if (!sourceType.parameters.every((parameter, index) => this.isAssignable(targetType.parameters[index]!, parameter))) return false;
-			if (!this.isAssignable(sourceType.result, targetType.result)) return false;
+			if (!sourceType.parameters.every((parameter, index) => this.isAssignableAlongAliasPath(targetType.parameters[index]!, parameter, activeAliases))) return false;
+			if (!this.isAssignableAlongAliasPath(sourceType.result, targetType.result, activeAliases)) return false;
 			return targetType.effects.includes('*') || sourceType.effects.every(effect => targetType.effects.includes(effect));
 		}
-		if (sourceType.kind === 'named' && sourceType.declarationKind === 'alias' && sourceType.underlying !== undefined) return this.isAssignable(sourceType.underlying, target);
-		if (targetType.kind === 'named' && targetType.declarationKind === 'alias' && targetType.underlying !== undefined) return this.isAssignable(source, targetType.underlying);
-		return false;
+		const sourceAlias = sourceType.kind === 'named' && sourceType.declarationKind === 'alias' ? sourceType.underlying : undefined;
+		const targetAlias = targetType.kind === 'named' && targetType.declarationKind === 'alias' ? targetType.underlying : undefined;
+		if (sourceAlias === undefined && targetAlias === undefined) return false;
+
+		// A repeated comparison has not established assignability along this alias path.
+		const path = activeAliases ?? new Set<string>();
+		const comparison = `${source}:${target}`;
+		if (path.has(comparison)) return false;
+		path.add(comparison);
+		try {
+			// Preserve the existing order: unwrap the source alias before the target.
+			return sourceAlias !== undefined
+				? this.isAssignableAlongAliasPath(sourceAlias, target, path)
+				: this.isAssignableAlongAliasPath(source, targetAlias!, path);
+		} finally {
+			path.delete(comparison);
+		}
 	}
 
 	public listElementOf(typeId: TypeId | undefined): TypeId | undefined { if (typeId === undefined) return undefined; const type = this.#arena.get(typeId); return type.kind === 'list' ? type.element : undefined; }
