@@ -78,17 +78,20 @@ test('large files keep closing braces and trailing comments around inserted comm
 	const padding = Array.from({ length: 220 }, (_, index) =>
 		`fn padding${index}() -> Int {\n\treturn 1\n}`,
 	).join('\n');
-	const source = `fn nested() -> Unit {
-	let value = Outer { inner: Inner { value: 1 } } // keep
+	for (const depth of [2, 8, 24]) {
+		const literal = `${'R { value: '.repeat(depth)}1${' }'.repeat(depth)}`;
+		const source = `fn nested() -> Unit {
+	let value = ${literal} // keep
 	return Unit
 }
 ${padding}
 `;
-	const first = formatSource(source);
-	assert.deepEqual(first.errors, []);
-	assert.equal(first.changed, true);
-	assert.match(first.text, /value: 1,\n\s*\},\n\s*\} \/\/ keep\n\s*return Unit/u);
-	const second = formatSource(first.text);
-	assert.deepEqual(second.errors, []);
-	assert.equal(second.text, first.text);
+		const first = formatSource(source);
+		assert.deepEqual(first.errors, [], `depth ${depth}`);
+		assert.equal(first.changed, true);
+		assert.match(first.text, /\n\t\} \/\/ keep\n\treturn Unit/u);
+		const second = formatSource(first.text);
+		assert.deepEqual(second.errors, []);
+		assert.equal(second.text, first.text);
+	}
 });

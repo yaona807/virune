@@ -40,6 +40,8 @@ class Printer {
 	public result(): string { return `${this.#lines.join('\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`; }
 }
 
+const maxFullAlignmentCells = 4_000_000;
+
 export function formatSource(source: string): FormatResult {
 	const sourceFile: SourceFile = { id: 1, path: '<format>.virune', text: source };
 	const parsed = parseSource(sourceFile);
@@ -49,10 +51,11 @@ export function formatSource(source: string): FormatResult {
 	const base = printer.result();
 	const comments = lex(source).comments as readonly CommentLike[];
 	const text = comments.length === 0 ? base : restoreComments(source, base, comments);
+	if (text === undefined) return { text: source, changed: false, errors: ['Could not safely restore comments after formatting'] };
 	return { text, changed: text !== (source.endsWith('\n') ? source : `${source}\n`), errors: [] };
 }
 
-function restoreComments(source: string, formatted: string, comments: readonly CommentLike[]): string {
+function restoreComments(source: string, formatted: string, comments: readonly CommentLike[]): string | undefined {
 	const originalTokens = significantTokens(lex(source).tokens as readonly TokenLike[]);
 	const formattedTokens = significantTokens(lex(formatted).tokens as readonly TokenLike[]);
 	const mapping = alignTokens(originalTokens, formattedTokens);
@@ -61,7 +64,16 @@ function restoreComments(source: string, formatted: string, comments: readonly C
 	const grouped = groupEdits(edits);
 	let output = formatted;
 	for (const edit of grouped.sort((left, right) => right.start - left.start || right.end - left.end)) output = `${output.slice(0, edit.start)}${edit.text}${output.slice(edit.end)}`;
-	return `${output.replace(/[ \t]+\n/gu, '\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`;
+	const restored = `${output.replace(/[ \t]+\n/gu, '\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`;
+	if ((originalTokens.length + 1) * (formattedTokens.length + 1) > maxFullAlignmentCells) {
+		const result = significantTokens(lex(restored).tokens);
+		if (result.length !== formattedTokens.length || result.some((token, index) =>
+			token.image !== formattedTokens[index]!.image || token.tokenType.name !== formattedTokens[index]!.tokenType.name,
+		)) return undefined;
+		const parsed = parseSource({ id: 1, path: '<format>.virune', text: restored });
+		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) return undefined;
+	}
+	return restored;
 }
 
 function significantTokens(tokens: readonly TokenLike[]): readonly TokenLike[] {
@@ -183,7 +195,7 @@ function mergeEditText(merged: string, text: string): string {
 
 function alignTokens(original: readonly TokenLike[], formatted: readonly TokenLike[]): ReadonlyMap<number, number> {
 	const cells = (original.length + 1) * (formatted.length + 1);
-	if (cells > 4_000_000) return alignTokensGreedy(original, formatted);
+	if (cells > maxFullAlignmentCells) return alignTokensGreedy(original, formatted);
 	const width = formatted.length + 1;
 	const scores = new Uint16Array(cells);
 	for (let left = original.length - 1; left >= 0; left--) {
@@ -212,6 +224,13 @@ function alignTokensGreedy(original: readonly TokenLike[], formatted: readonly T
 	while (left < original.length && right < formatted.length) {
 		if (tokenMatches(original[left]!, formatted[right]!)) {
 			mapping.set(left++, right++);
+			continue;
+		}
+		// Inserted trailing commas are common between nested closing braces.
+		// Match the adjacent token before a truncated window can shift the braces.
+		const next = formatted[right + 1];
+		if (formatted[right]!.tokenType.name === 'Comma' && next !== undefined && tokenMatches(original[left]!, next)) {
+			right++;
 			continue;
 		}
 		// Recover across nearby edits without requiring an uninterrupted
