@@ -194,6 +194,32 @@ test('frontend parser preserves patterns around the transport window and recover
 	}
 });
 
+test('frontend parser preserves lambda headers on both sides of the transport window', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = (header: string) => `//! 😀\r\npub fn main() -> Int {\r\n  let f = ${header}\r\n  return 42\r\n}\r\n`;
+		for (const count of [1, 6, 7, 8, 24]) {
+			const names = Array.from({ length: count }, (_, index) => `p${index}: Int`).join(', ');
+			const header = `async fn(${names}) -> Int => 42`;
+			const text = source(header);
+			const parsed = parse(loaded.module, text);
+			assert.equal(parsed.accepted, true, JSON.stringify(parsed.diagnostics));
+			const lambda = parsed.nodes.find(node => node.kind === 'LambdaExpression');
+			assert.equal(lambda?.text, 'async fn');
+			const parameters = parsed.nodes[lambda!.children[0]!]!;
+			assert.equal(parameters.kind, 'LambdaParameters');
+			assert.equal(parameters.children.length, count);
+			assert.equal(lambda!.span.start.offset, Array.from(text.slice(0, text.indexOf(header))).length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = parse(loaded.module, source('fn(a: Int -> Int => a'));
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.some(diagnostic => diagnostic.code === 'L0002'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser preserves documented declarations across bounded token transport', async () => {
 	const loaded = await loadFrontendParser();
 	try {
