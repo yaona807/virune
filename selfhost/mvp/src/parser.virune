@@ -243,14 +243,21 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 	for alias in aliases {
 		if alias.name == name {
 			let length = String.length(alias.target)
-			if length == 0 || String.slice(alias.target, length - 1, None) != "?" {
-				return mvpScalarType(alias.target)
+			if length > 0 && String.slice(alias.target, length - 1, None) == "?" {
+				let element = String.slice(alias.target, 0, Some(length - 1))
+				return match optionalType(mvpScalarType(element)) {
+					Some(value) => value
+					None => MvpType.ErrorType
+				}
 			}
-			let element = String.slice(alias.target, 0, Some(length - 1))
-			return match optionalType(mvpScalarType(element)) {
-				Some(value) => value
-				None => MvpType.ErrorType
+			if length > 6 && String.startsWith(alias.target, "List<") && String.slice(alias.target, length - 1, None) == ">" {
+				let element = String.slice(alias.target, 5, Some(length - 1))
+				return match listType(mvpScalarType(element)) {
+					Some(value) => value
+					None => MvpType.ErrorType
+				}
 			}
+			return mvpScalarType(alias.target)
 		}
 	}
 	return MvpType.ErrorType
@@ -1347,15 +1354,18 @@ fn validateImports(imports: List<MvpImport>) -> Result<Unit, MvpDiagnostic> {
 }
 
 fn parseLocalAliasTarget(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
-	if tokenAt(cursor).text != "Option" {
+	let wrapper = tokenAt(cursor).text
+	if wrapper != "Option" && wrapper != "List" {
 		return parseType(cursor)
 	}
 	let elementCursor = skipNewLines(expectText(advance(cursor), "<")?)
 	let elementToken = tokenAt(elementCursor)
 	let afterClose = expectText(advance(elementCursor), ">")?
-	return match optionalType(mvpScalarType(elementToken.text)) {
+	let element = mvpScalarType(elementToken.text)
+	let resolved = if wrapper == "List" then listType(element) else optionalType(element)
+	return match resolved {
 		Some(value) => Ok(ParsedType { cursor: afterClose, value: value })
-		None => Err(parseError("Expected primitive Option element type", elementToken))
+		None => Err(parseError("Expected primitive " + wrapper + " element type", elementToken))
 	}
 }
 
