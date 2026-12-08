@@ -194,6 +194,32 @@ test('frontend parser preserves patterns around the transport window and recover
 	}
 });
 
+test('frontend parser preserves documented declarations across bounded token transport', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const count of [2, 14, 15, 16, 35]) {
+			const fields = Array.from({ length: count }, (_, index) => `\tfield${index}: Int`);
+			const source = ['//! 😀', '/// Record docs', 'pub record R {', ...fields, '}', '', 'pub fn tail() -> Int { return 42 }'].join('\r\n');
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true);
+			assert.deepEqual(parsed.diagnostics, []);
+			const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
+			assert.deepEqual(record?.documentation, ['Record docs']);
+			assert.equal(record?.span.start.offset, Array.from(source.slice(0, source.indexOf('pub record'))).length);
+			const body = record?.children.map(id => parsed.nodes[id]).find(node => node?.kind === 'RecordBody');
+			assert.equal(body?.children.length, count);
+			assert.ok(parsed.nodes.some(node => node.text === 'tail'));
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const rejected = parse(loaded.module, '/// Alias docs\ntype Alias = Option<)\npub fn tail() -> Int { return 42 }');
+		assert.equal(rejected.accepted, false);
+		assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.code === 'L0002'));
+		assert.ok(rejected.nodes.some(node => node.text === 'tail'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {
