@@ -901,6 +901,32 @@ pub fn main() -> Int => match get() { Some(value) => value, None => 0 }
 	});
 });
 
+test('an explicit Option alias has the same preview lowering as its optional shorthand', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const body = 'fn get() -> Maybe => Some(42)\npub fn main() -> Int => match get() { Some(value) => value, None => 0 }\n';
+		const shorthand = await kernel.compile(request('type Maybe = Int?\n' + body));
+		assert.equal(shorthand.accepted, true, JSON.stringify(shorthand.diagnostics));
+		const explicit = request('type Maybe = Option<Int>\n' + body);
+		for (const result of [await compileWithLegacyKernel(explicit), await kernel.compile(explicit)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(explicit, result)).returnValue, 42);
+		}
+		for (const [target, code] of [
+			['Option<Int, String>', 'L2041'],
+			['Option<Option<Int>>', 'SHP3310'],
+			['Option<Maybe>', 'SHP3310'],
+		] as const) {
+			const result = await kernel.compile(request(`type Maybe = ${target}\npub fn main() -> Int => 42\n`));
+			assert.equal(result.accepted, false, target);
+			assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

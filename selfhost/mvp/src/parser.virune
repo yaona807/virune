@@ -1346,6 +1346,19 @@ fn validateImports(imports: List<MvpImport>) -> Result<Unit, MvpDiagnostic> {
 	return Ok(Unit)
 }
 
+fn parseLocalAliasTarget(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
+	if tokenAt(cursor).text != "Option" {
+		return parseType(cursor)
+	}
+	let elementCursor = expectText(advance(cursor), "<")?
+	let elementToken = tokenAt(elementCursor)
+	let afterClose = expectText(advance(elementCursor), ">")?
+	return match optionalType(mvpScalarType(elementToken.text)) {
+		Some(value) => Ok(ParsedType { cursor: afterClose, value: value })
+		None => Err(parseError("Expected primitive Option element type", elementToken))
+	}
+}
+
 fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	let name = tokenAt(advance(cursor))
 	let target = localAliasType(cursor.aliases, name.text)
@@ -1354,7 +1367,7 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	}
 	let targetCursor = expectText(advance(advance(cursor)), "=")?
 	let targetToken = tokenAt(targetCursor)
-	let resolved = parseType(targetCursor)?
+	let resolved = parseLocalAliasTarget(targetCursor)?
 	if resolved.value != target {
 		return Err(parseError("Type alias target does not match its resolved type", targetToken))
 	}

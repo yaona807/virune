@@ -974,8 +974,10 @@ fn aliasDeclarationByName(
 }
 
 fn optionalPrimitiveAliasTarget(nodes: List<FrontendAstNode>, target: FrontendAstNode) -> String? {
-	if target.kind == "OptionalTypeReference" && List.length(target.children) == 1 {
-		let inner = match List.get(target.children, 0) {
+	let option = target.kind == "GenericTypeReference" && target.text == "Option"
+	let elementIndex = if option then 1 else 0
+	if (target.kind == "OptionalTypeReference" || option) && List.length(target.children) == elementIndex + 1 {
+		let inner = match List.get(target.children, elementIndex) {
 			Some(id) => projectAstNodeAt(nodes, id)
 			None => target
 		}
