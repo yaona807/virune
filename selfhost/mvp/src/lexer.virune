@@ -250,6 +250,22 @@ fn isSingleSymbol(value: String) -> Bool {
 	return value == "(" || value == ")" || value == "{" || value == "}" || value == "[" || value == "]" || value == ":" || value == "," || value == "." || value == "?" || value == "@" || value == "+" || value == "-" || value == "*" || value == "/" || value == "%" || value == "<" || value == ">" || value == "=" || value == "!"
 }
 
+fn joinMvpTokenChunks(chunks: List<MvpLexResult>, start: Int, end: Int) -> List<MvpToken> {
+	if start == end {
+		return []
+	}
+	if start + 1 == end {
+		return match List.get(chunks, start) {
+			Some(chunk) => chunk.tokens
+			None => panic("Missing MVP token chunk")
+		}
+	}
+	let middle = start + (end - start) / 2
+	let left = joinMvpTokenChunks(chunks, start, middle)
+	let right = joinMvpTokenChunks(chunks, middle, end)
+	return List.concat(left, right)
+}
+
 fn lexMvp(source: String) -> MvpLexResult {
 	let chars = String.codePoints(lowerTypeOnlyDeclarations(source))
 	let mut index = 0
@@ -407,12 +423,9 @@ fn lexMvp(source: String) -> MvpLexResult {
 	}
 	let end = position(index, line, column)
 	tokens = List.append(tokens, token(MvpTokenKind.EndOfFile, "", end, end))
-	let mut complete: List<MvpToken> = []
-	for chunk in chunks {
-		complete = List.concat(complete, chunk.tokens)
-	}
+	let complete = if List.isEmpty(chunks) then tokens else List.concat(joinMvpTokenChunks(chunks, 0, List.length(chunks)), tokens)
 	return MvpLexResult {
-		tokens: List.concat(complete, tokens),
+		tokens: complete,
 		diagnostics: diagnostics,
 	}
 }
