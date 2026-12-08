@@ -1673,6 +1673,13 @@ fn parseTypeReferenceNode(
 	stateValue: CoreState,
 	tokens: List<FrontendToken>,
 ) -> CoreParsedNode {
+	let start = stateValue.index
+	let name = tokenAt(tokens, start)
+	let next = tokenAt(tokens, start + 1)
+	if name.kind == FrontendTokenKind.Identifier && next.text != "<" && next.text != "?" {
+		let state = advance(stateValue)
+		return addNode(state, tokens, "NamedTypeReference", name.text, start, state.index, [], [])
+	}
 	return match loadTypeReference(stateValue, tokens) {
 		Ok(value) => mergeTypeReference(stateValue, value)
 		Err(_) => typeReferenceFailure(stateValue, tokens)
