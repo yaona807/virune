@@ -220,6 +220,29 @@ test('frontend parser preserves documented declarations across bounded token tra
 	}
 });
 
+test('frontend parser preserves attribute order across large ASTs', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const statements = Array.from({ length: 50 }, (_, index) => `\tlet value${index} = ${index}`);
+		const source = [
+			'pub fn before() -> Int {', ...statements, '\treturn 0', '}',
+			'@trace("record")', '@bench', 'pub record R {', '\tvalue: Int', '}',
+			'pub fn after() -> Int { return 42 }',
+		].join('\n');
+		const parsed = parse(loaded.module, source);
+		assert.equal(parsed.accepted, true);
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
+		assert.deepEqual(record?.children.map(id => parsed.nodes[id]).map(node => [node?.kind, node?.text]), [
+			['Attribute', 'trace'], ['Attribute', 'bench'], ['RecordBody', ''],
+		]);
+		assert.ok(parsed.nodes.some(node => node.kind === 'FunctionDeclaration' && node.text === 'after'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {

@@ -2604,6 +2604,47 @@ fn parseDetailedDeclaration(
 	}
 }
 
+fn nodeWithPrependedChildren(value: FrontendAstNode, id: Int, prefix: List<Int>) -> FrontendAstNode {
+	if value.id != id {
+		return value
+	}
+	return frontendAstNode(
+		value.id,
+		value.kind,
+		value.text,
+		value.span,
+		List.concat(prefix, value.children),
+		value.documentation,
+	)
+}
+
+fn prependNodeChildrenInRange(
+	nodes: List<FrontendAstNode>,
+	id: Int,
+	prefix: List<Int>,
+	start: Int,
+	end: Int,
+) -> List<FrontendAstNode> {
+	// Only copy small leaves sequentially. Balanced joins never copy a
+	// growing prefix of the full AST for each node.
+	if end - start > 32 {
+		let middle = start + (end - start) / 2
+		let left = prependNodeChildrenInRange(nodes, id, prefix, start, middle)
+		let right = prependNodeChildrenInRange(nodes, id, prefix, middle, end)
+		return List.concat(left, right)
+	}
+	let mut result: List<FrontendAstNode> = []
+	let mut index = start
+	while index < end {
+		result = match List.get(nodes, index) {
+			Some(value) => List.append(result, nodeWithPrependedChildren(value, id, prefix))
+			None => result
+		}
+		index = index + 1
+	}
+	return result
+}
+
 fn prependNodeChildren(
 	stateValue: CoreState,
 	id: Int,
@@ -2612,22 +2653,7 @@ fn prependNodeChildren(
 	if id < 0 || List.length(prefix) == 0 {
 		return stateValue
 	}
-	let mut nodes: List<FrontendAstNode> = []
-	for value in stateValue.nodes {
-		if value.id == id {
-			let updated = frontendAstNode(
-				value.id,
-				value.kind,
-				value.text,
-				value.span,
-				List.concat(prefix, value.children),
-				value.documentation,
-			)
-			nodes = List.append(nodes, updated)
-		} else {
-			nodes = List.append(nodes, value)
-		}
-	}
+	let nodes = prependNodeChildrenInRange(stateValue.nodes, id, prefix, 0, List.length(stateValue.nodes))
 	return withNodes(stateValue, nodes)
 }
 
