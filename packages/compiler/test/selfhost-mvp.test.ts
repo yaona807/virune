@@ -68,6 +68,40 @@ test('Stage 0 builds the Virune MVP and Legacy/Self-host accepted semantics and 
 	}
 });
 
+test('MVP lexer retains token order, spans and EOF across chunk boundaries', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
+			readonly lexMvpJson: (source: string) => { readonly $tag: string; readonly $values: readonly [string] };
+		};
+		for (const count of [0, 127, 128, 129, 255, 256, 257, 640]) {
+			const names = Array.from({ length: count }, (_, index) => `x${index}`);
+			const source = names.join(' ');
+			const encoded = lexMvpJson(source);
+			assert.equal(encoded.$tag, 'Ok');
+			const { tokens, diagnostics } = JSON.parse(encoded.$values[0]) as {
+				tokens: { kind: string; text: string; span: { start: { offset: number }; end: { offset: number } } }[];
+				diagnostics: unknown[];
+			};
+			assert.deepEqual(diagnostics, []);
+			let start = 0;
+			const expected = names.map(name => {
+				const offset = start;
+				start += name.length + 1;
+				return [name, offset, offset + name.length];
+			});
+			assert.deepEqual(tokens.slice(0, -1).map(token => [token.text, token.span.start.offset, token.span.end.offset]), expected);
+			const eof = tokens.at(-1);
+			assert.ok(eof);
+			assert.equal(eof.text, '');
+			assert.equal(eof.span.start.offset, source.length);
+			assert.equal(eof.span.end.offset, source.length);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('Legacy/Self-host rejected output has identical diagnostic code, message, and span', async () => {
 	const loaded = await loadMvpModule();
 	try {
