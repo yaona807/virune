@@ -695,14 +695,39 @@ fn parseMatchExpression(stateValue: CoreState, tokens: List<FrontendToken>) -> C
 	return addNode(state, tokens, "MatchExpression", "match", start, state.index, children, [])
 }
 
+fn decodeLambdaHeader(
+	tokens: List<FrontendToken>,
+	index: Int,
+	baseId: Int,
+) -> Result<LambdaHeaderTransport, List<JsonError>> {
+	let tokensEncoded = Json.encode<List<FrontendToken>>(tokens)?
+	let encoded = parseLambdaHeaderJson(tokensEncoded, index, baseId)?
+	let raw = Json.parse(encoded)?
+	return Json.decode<LambdaHeaderTransport>(raw)
+}
+
 fn loadLambdaHeader(
 	state: CoreState,
 	tokens: List<FrontendToken>,
 ) -> Result<LambdaHeaderTransport, List<JsonError>> {
-	let tokensEncoded = Json.encode<List<FrontendToken>>(tokens)?
-	let encoded = parseLambdaHeaderJson(tokensEncoded, state.index, List.length(state.nodes))?
-	let raw = Json.parse(encoded)?
-	return Json.decode<LambdaHeaderTransport>(raw)
+	let baseId = List.length(state.nodes)
+	let window = parserTokenWindow(tokens, state.index, 32)
+	let bounded = decodeLambdaHeader(window, 0, baseId)
+	// The delegate advances monotonically and may peek one token ahead at an async type.
+	let hit: LambdaHeaderTransport? = match bounded {
+		Ok(value) => if value.nextIndex > 0 && value.nextIndex + 1 < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Err(_) => None
+	}
+	return match hit {
+		Some(value) => Ok(LambdaHeaderTransport {
+			nextIndex: state.index + value.nextIndex,
+			nodes: value.nodes,
+			diagnostics: value.diagnostics,
+			children: value.children,
+			isAsync: value.isAsync,
+		})
+		None => decodeLambdaHeader(tokens, state.index, baseId)
+	}
 }
 
 fn mergeLambdaHeaderValue(stateValue: CoreState, value: LambdaHeaderTransport) -> LoadedLambdaHeader {
