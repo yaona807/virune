@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
+
+async function project(context, helperText, mainText) {
+	const root = await mkdtemp(join(tmpdir(), 'virune-project-review-'));
+	context.after(() => rm(root, { recursive: true, force: true }));
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), JSON.stringify({
+		languageVersion: '1.0', platform: 'node', sourceDir: 'src', outDir: 'dist', entry: 'src/main.virune',
+		target: 'es2022', sourceMap: false, sourcesContent: false,
+	}));
+	await writeFile(join(root, 'src', 'helper.virune'), helperText);
+	await writeFile(join(root, 'src', 'main.virune'), mainText);
+	return root;
+}
+
+const application = `import { calculate as fromHelper } from "./helper.virune"
+fn calculate(value: Int) -> Int => value + 100
+pub fn compiler(value: Int) -> Int {
+	let decoy = calculate(value)
+	return fromHelper(value) + decoy
+}
+pub fn opaque(fnValue: fn (Int) -> Int) -> Int => fnValue(42)
+`;
+const helper = amount => `pub fn calculate(value: Int) -> Int {
+	return value + ${amount}
+}
+`;
+
+test('body-only changes are visible through a checked cross-module alias without changing ABI', async t => {
+	const before = await project(t, helper(1), application);
+	const after = await project(t, helper(2), application);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.implementationTextChanged, ['src/helper.virune#calculate']);
+	assert.deepEqual(result.checkedPublicSignatureChanged, []);
+	assert.deepEqual(result.declaredPublicEffectsChanged, []);
+	assert.deepEqual(result.headPaths, [
+		['src/helper.virune#calculate'],
+		['src/main.virune#compiler', 'src/helper.virune#calculate'],
+	]);
+	assert.deepEqual(result.basePaths, result.headPaths);
+	assert.deepEqual(result.coverage.head.unresolvedCallSites, { parameter: 1 });
+});
+
+test('a same-source control does not depend on the project directory', async t => {
+	const before = await project(t, helper(1), application);
+	const after = await project(t, helper(1), application);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.equal(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.implementationTextChanged, []);
+	assert.deepEqual(result.headPaths, []);
+	assert.deepEqual(result, await compareExperimentalProjectReview(after, before));
+});
+
+test('an invalid project fails closed rather than returning an empty comparison', async t => {
+	const valid = await project(t, helper(1), application);
+	const invalid = await project(t, helper(1), 'pub fn compiler() -> Int => missing\n');
+	await assert.rejects(compareExperimentalProjectReview(valid, invalid), /Invalid project/u);
+});
+
+test('pipeline calls include bare targets and do not double-count explicit calls', async t => {
+	const piped = `import { calculate as fromHelper } from "./helper.virune"
+pub fn bare(value: Int) -> Int => value |> fromHelper
+pub fn explicit(value: Int) -> Int => value |> fromHelper()
+pub fn indirectBare(fnValue: fn (Int) -> Int) -> Int => 42 |> fnValue
+pub fn indirectExplicit(fnValue: fn (Int) -> Int) -> Int => 42 |> fnValue()
+`;
+	const before = await project(t, helper(1), piped);
+	const after = await project(t, helper(2), piped);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(result.headPaths, [
+		['src/helper.virune#calculate'],
+		['src/main.virune#bare', 'src/helper.virune#calculate'],
+		['src/main.virune#explicit', 'src/helper.virune#calculate'],
+	]);
+	assert.deepEqual(result.basePaths, result.headPaths);
+	assert.equal(result.coverage.head.knownDistinctEdges, 2);
+	assert.deepEqual(result.coverage.head.unresolvedCallSites, { parameter: 2 });
+});

@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { buildProject } from '../packages/compiler/dist/src/project/project.js';
+import { lex } from '../packages/compiler/dist/src/syntax/tokens.js';
+import { parse } from '../packages/compiler/dist/src/syntax/parser.js';
+
+const digest = value => createHash('sha256').update(value).digest('hex');
+const anchor = span => [span.fileId, span.start.offset, span.end.offset].join(':');
+const sorted = values => [...values].sort();
+
+function declarationsWithSource(module) {
+	const lexed = lex(module.source.text);
+	assert.equal(lexed.errors.length, 0, 'Cannot bind declaration ranges in invalid source');
+	const parsed = parse(lexed.tokens);
+	assert.equal(parsed.errors.length, 0, 'Cannot bind declaration ranges in invalid syntax');
+	const declarations = parsed.cst.children.declaration ?? [];
+	assert.equal(declarations.length, module.ast.declarations.length, 'Cannot uniquely bind declaration ranges');
+	return module.ast.declarations.flatMap((checked, index) => {
+		if (checked.kind !== 'FunctionDeclaration') return [];
+		const cst = declarations[index];
+		const functionRange = cst.children.functionDeclaration?.[0]?.location;
+		assert.ok(functionRange && Number.isInteger(functionRange.startOffset) && Number.isInteger(functionRange.endOffset));
+		assert.ok(functionRange.startOffset <= checked.span.start.offset && functionRange.endOffset >= checked.span.end.offset,
+			'Mismatched checked function anchor');
+		const range = cst.location;
+		assert.ok(range.startOffset <= functionRange.startOffset && range.endOffset >= functionRange.endOffset);
+		// The checked node can point only at its parameters. The enclosing CST
+		// declaration includes the body and attributes without changing source maps.
+		return [{ checked, declarationText: module.source.text.slice(range.startOffset, range.endOffset + 1) }];
+	});
+}
+
+function visitCalls(body, visit) {
+	if (!body || typeof body !== 'object') return;
+	if (body.kind === 'CallExpression') visit(body.callee, body.foreignCall === true);
+	// A bare pipeline target is an invocation too. An explicit call on the
+	// right is handled by the normal traversal, exactly once.
+	if (body.kind === 'PipelineExpression' && body.right.kind !== 'CallExpression') visit(body.right, false);
+	for (const child of Object.values(body)) visitCalls(child, visit);
+}
+
+async function sample(dir) {
+	const project = await buildProject(dir, { write: false });
+	const errors = project.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
+	if (errors.length > 0) throw new Error(`Invalid project (${errors.length} errors): ${errors[0].code}: ${errors[0].message}`);
+	const facts = new Map();
+	const sourceHashes = new Map();
+	const byAnchor = new Map();
+	for (const module of project.modules) {
+		assert.ok(module.ast && module.semantic, 'Expected a checked module');
+		const path = relative(project.root, module.source.path).split(sep).join('/');
+		assert.ok(!isAbsolute(path) && path !== '..' && !path.startsWith('../'), 'A module is outside the local project');
+		sourceHashes.set(path, digest(module.source.text));
+		for (const { checked, declarationText } of declarationsWithSource(module)) {
+			const symbol = module.semantic.symbols.get(checked.symbolId);
+			assert.ok(symbol?.kind === 'function', 'Expected a checked function signature');
+			const key = path + '#' + checked.name;
+			const declarationAnchor = anchor(checked.span);
+			assert.ok(!byAnchor.has(declarationAnchor) && !facts.has(key), 'Duplicate function identity');
+			byAnchor.set(declarationAnchor, key);
+			facts.set(key, {
+				checked, symbols: module.semantic.symbols, public: checked.public === true,
+				declaredEffects: sorted(new Set(checked.effects)).join(','),
+				signature: module.semantic.arena.display(symbol.typeId),
+				content: digest(declarationText), targets: new Set(), unknown: new Map(),
+			});
+		}
+	}
+	for (const fact of facts.values()) {
+		visitCalls(fact.checked.body, (callee, foreignCall) => {
+			const symbol = callee.kind === 'IdentifierExpression' ? fact.symbols.get(callee.symbolId) : undefined;
+			// Imported functions retain their origin span in the checked signature.
+			// An unrecognized span is unknown rather than matched by spelling.
+			const target = symbol?.kind === 'function' ? byAnchor.get(anchor(symbol.span)) : undefined;
+			if (target !== undefined && !foreignCall) fact.targets.add(target);
+			else {
+				const kind = foreignCall ? 'foreign' : (symbol?.kind ?? callee.kind);
+				fact.unknown.set(kind, (fact.unknown.get(kind) ?? 0) + 1);
+			}
+		});
+	}
+	const sourceSha256 = digest(JSON.stringify(sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)])));
+	return { facts, sourceSha256 };
+}
+
+function shortestObservedPath(facts, root, changed) {
+	const seen = new Set([root]);
+	const queue = [[root]];
+	for (let index = 0; index < queue.length; index++) {
+		const path = queue[index];
+		const last = path.at(-1);
+		if (changed.has(last)) return path;
+		for (const next of sorted(facts.get(last).targets)) {
+			if (seen.has(next)) continue;
+			seen.add(next);
+			queue.push([...path, next]);
+		}
+	}
+	return null;
+}
+
+function summarizeCoverage(facts) {
+	const unknown = new Map();
+	let knownDistinctEdges = 0;
+	for (const fact of facts.values()) {
+		knownDistinctEdges += fact.targets.size;
+		for (const [kind, count] of fact.unknown) unknown.set(kind, (unknown.get(kind) ?? 0) + count);
+	}
+	const unresolvedCallSites = Object.fromEntries(sorted(unknown.keys()).map(kind => [kind, unknown.get(kind)]));
+	return { functions: facts.size, knownDistinctEdges, unresolvedCallSites };
+}
+
+function compareFacts(base, head) {
+	const common = sorted([...base.keys()].filter(key => head.has(key)));
+	const added = sorted([...head.keys()].filter(key => !base.has(key)));
+	const removed = sorted([...base.keys()].filter(key => !head.has(key)));
+	const implementationTextChanged = common.filter(key => base.get(key).content !== head.get(key).content);
+	const publicOnBothSides = common.filter(key => base.get(key).public && head.get(key).public);
+	const checkedPublicSignatureChanged = publicOnBothSides.filter(key => base.get(key).signature !== head.get(key).signature);
+	const declaredPublicEffectsChanged = publicOnBothSides.filter(key => base.get(key).declaredEffects !== head.get(key).declaredEffects);
+	const publicFunctionMembershipChanged = sorted([
+		...added.filter(key => head.get(key).public), ...removed.filter(key => base.get(key).public),
+		...common.filter(key => base.get(key).public !== head.get(key).public),
+	]);
+	const changed = new Set([...implementationTextChanged, ...added, ...removed, ...checkedPublicSignatureChanged]);
+	const publicPaths = facts => sorted(facts.keys()).filter(key => facts.get(key).public)
+		.map(key => shortestObservedPath(facts, key, changed)).filter(Boolean);
+	return {
+		implementationTextChanged, added, removed, checkedPublicSignatureChanged,
+		declaredPublicEffectsChanged, publicFunctionMembershipChanged,
+		basePaths: publicPaths(base), headPaths: publicPaths(head),
+		coverage: { base: summarizeCoverage(base), head: summarizeCoverage(head) },
+	};
+}
+
+// Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
+export async function compareExperimentalProjectReview(baseDir, headDir) {
+	const base = await sample(baseDir);
+	const head = await sample(headDir);
+	return {
+		prototype: 'checked-project-review-probe-v1',
+		scope: 'Source functions and checked direct identifier calls. One possible path per public function and side. A missing path is not proof of no impact.',
+		notAnalyzed: ['runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets'],
+		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
+		...compareFacts(base.facts, head.facts),
+	};
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+	const dirs = process.argv.slice(2);
+	if (dirs.length !== 2) throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir>');
+	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(...dirs), null, 2) + '\n');
+}
