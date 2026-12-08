@@ -15,10 +15,6 @@ record MvpLexResult derives Json {
 	diagnostics: List<MvpDiagnostic>
 }
 
-record MvpTokenChunk {
-	tokens: List<MvpToken>
-}
-
 fn isDigit(value: String) -> Bool {
 	return value >= "0" && value <= "9"
 }
@@ -251,11 +247,11 @@ fn lexMvp(source: String) -> MvpLexResult {
 	let mut line = 1
 	let mut column = 1
 	let mut tokens: List<MvpToken> = []
-	let mut chunks: List<MvpTokenChunk> = []
+	let mut chunks: List<MvpLexResult> = []
 	let mut diagnostics: List<MvpDiagnostic> = []
 	while index < List.length(chars) {
 		if List.length(tokens) == 128 {
-			chunks = List.append(chunks, MvpTokenChunk { tokens: tokens })
+			chunks = List.append(chunks, MvpLexResult { tokens: tokens, diagnostics: [] })
 			tokens = []
 		}
 		let value = match current(chars, index) {
