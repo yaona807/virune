@@ -909,12 +909,15 @@ test('an explicit Option alias has the same preview lowering as its optional sho
 		const body = 'fn get() -> Maybe => Some(42)\npub fn main() -> Int => match get() { Some(value) => value, None => 0 }\n';
 		const shorthand = await kernel.compile(request('type Maybe = Int?\n' + body));
 		assert.equal(shorthand.accepted, true, JSON.stringify(shorthand.diagnostics));
-		const explicit = request('type Maybe = Option<Int>\n' + body);
-		for (const result of [await compileWithLegacyKernel(explicit), await kernel.compile(explicit)]) {
-			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
-			assert.equal((await executeKernelOutputWithNode(explicit, result)).returnValue, 42);
+		for (const target of ['Option<Int>', 'Option<\nInt>']) {
+			const explicit = request(`type Maybe = ${target}\n` + body);
+			for (const result of [await compileWithLegacyKernel(explicit), await kernel.compile(explicit)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(explicit, result)).returnValue, 42);
+			}
 		}
 		for (const [target, code] of [
+			['Option<Int,>', 'L0002'],
 			['Option<Int, String>', 'L2041'],
 			['Option<Option<Int>>', 'SHP3310'],
 			['Option<Maybe>', 'SHP3310'],

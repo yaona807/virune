@@ -1350,7 +1350,7 @@ fn parseLocalAliasTarget(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	if tokenAt(cursor).text != "Option" {
 		return parseType(cursor)
 	}
-	let elementCursor = expectText(advance(cursor), "<")?
+	let elementCursor = skipNewLines(expectText(advance(cursor), "<")?)
 	let elementToken = tokenAt(elementCursor)
 	let afterClose = expectText(advance(elementCursor), ">")?
 	return match optionalType(mvpScalarType(elementToken.text)) {
