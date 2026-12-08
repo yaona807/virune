@@ -112,6 +112,18 @@ function summarizeCoverage(facts) {
 	return { functions: facts.size, knownDistinctEdges, unresolvedCallSites };
 }
 
+function compareObservedTargets(base, head, common) {
+	return common.flatMap(caller => {
+		const before = base.get(caller).targets;
+		const after = head.get(caller).targets;
+		const removed = sorted([...before].filter(target => !after.has(target)));
+		const added = sorted([...after].filter(target => !before.has(target)));
+		// These are changes to a caller's observed set, not paired call-site
+		// replacements or proof about targets outside the checked graph.
+		return removed.length || added.length ? [{ caller, removed, added }] : [];
+	});
+}
+
 function compareFacts(base, head) {
 	const common = sorted([...base.keys()].filter(key => head.has(key)));
 	const added = sorted([...head.keys()].filter(key => !base.has(key)));
@@ -124,12 +136,16 @@ function compareFacts(base, head) {
 		...added.filter(key => head.get(key).public), ...removed.filter(key => base.get(key).public),
 		...common.filter(key => base.get(key).public !== head.get(key).public),
 	]);
-	const changed = new Set([...implementationTextChanged, ...added, ...removed, ...checkedPublicSignatureChanged]);
+	const observedDirectTargetChanges = compareObservedTargets(base, head, common);
+	const changed = new Set([
+		...implementationTextChanged, ...added, ...removed, ...checkedPublicSignatureChanged,
+		...observedDirectTargetChanges.map(change => change.caller),
+	]);
 	const publicPaths = facts => sorted(facts.keys()).filter(key => facts.get(key).public)
 		.map(key => shortestObservedPath(facts, key, changed)).filter(Boolean);
 	return {
 		implementationTextChanged, added, removed, checkedPublicSignatureChanged,
-		declaredPublicEffectsChanged, publicFunctionMembershipChanged,
+		declaredPublicEffectsChanged, publicFunctionMembershipChanged, observedDirectTargetChanges,
 		basePaths: publicPaths(base), headPaths: publicPaths(head),
 		coverage: { base: summarizeCoverage(base), head: summarizeCoverage(head) },
 	};
