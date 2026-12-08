@@ -190,6 +190,49 @@ test('project linker reports cycles, duplicate imports, and missing targets dete
 	}
 });
 
+test('export prefixes preserve code-point offsets, separators, and invalid span handling', async () => {
+	const loaded = await loadLinker();
+	try {
+		const source = [
+			'// Non-BMP until the declarations: 🐈',
+			'fn privateValue() -> Int {',
+			'\treturn 1',
+			'}',
+			'pub fn spaced() -> Int {',
+			'\treturn 2',
+			'}',
+			'pub\tfn tabbed() -> Int {',
+			'\treturn 3',
+			'}',
+			'',
+		].join('\r\n');
+		const path = 'src/main.virune';
+		const parsed = parse(loaded.parser, source);
+		const exported = (parseResult: ParseResult) =>
+			link(loaded, path, [{ path, source, parse: parseResult }]).exportedSymbols.map(item => item.name);
+		assert.deepEqual(exported(parsed), ['spaced', 'tabbed']);
+		type Position = { readonly offset: number };
+		type Node = { readonly kind: string; readonly text: string; readonly span: { readonly start: Position; readonly end: Position } };
+		const nodes = parsed.nodes as readonly Node[];
+		const spaced = nodes.find(node => node.kind === 'FunctionDeclaration' && node.text === 'spaced');
+		assert.ok(spaced);
+		for (const [start, end] of [
+			[spaced.span.start.offset, spaced.span.start.offset + 3],
+			[spaced.span.start.offset, [...source].length + 1],
+			[spaced.span.start.offset, spaced.span.start.offset - 1],
+			[-1, spaced.span.end.offset],
+		] as const) {
+			const revised: readonly Node[] = nodes.map((node): Node => node !== spaced ? node : {
+				...node,
+				span: { start: { ...node.span.start, offset: start }, end: { ...node.span.end, offset: end } },
+			});
+			assert.deepEqual(exported({ ...parsed, nodes: revised }), ['tabbed']);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 function parse(module: ParserApi, source: string): ParseResult {
 	const encoded = module.parseFrontendContract(source);
 	assert.equal(encoded.$tag, 'Ok');
