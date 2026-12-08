@@ -168,6 +168,7 @@ const groups = platformSmoke ? platformGroups : [
 			files: [
 				'scripts/demo-semantic-evidence.test.mjs',
 				'scripts/compare-semantic-evidence.test.mjs',
+				'scripts/probe-project-semantic-review.test.mjs',
 				'scripts/semantic-evidence-starter-corpus.test.mjs',
 				'scripts/measure-semantic-evidence-starter.test.mjs',
 				'scripts/benchmark-semantic-evidence-starter.test.mjs',
