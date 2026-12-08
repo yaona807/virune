@@ -32,6 +32,7 @@ import {
 record CoreState {
 	index: Int
 	nodes: List<FrontendAstNode>
+	nodeChunks: List<FrontendParseResult>
 	diagnostics: List<ParserDiagnostic>
 	commentIndex: Int
 	pendingDocumentation: List<String>
@@ -86,6 +87,7 @@ fn stateWith(
 	state: CoreState,
 	index: Int,
 	nodes: List<FrontendAstNode>,
+	nodeChunks: List<FrontendParseResult>,
 	diagnostics: List<ParserDiagnostic>,
 	commentIndex: Int,
 	pendingDocumentation: List<String>,
@@ -95,6 +97,7 @@ fn stateWith(
 	return CoreState {
 		index: index,
 		nodes: nodes,
+		nodeChunks: nodeChunks,
 		diagnostics: diagnostics,
 		commentIndex: commentIndex,
 		pendingDocumentation: pendingDocumentation,
@@ -108,6 +111,7 @@ fn withIndex(state: CoreState, index: Int) -> CoreState {
 		state,
 		index,
 		state.nodes,
+		state.nodeChunks,
 		state.diagnostics,
 		state.commentIndex,
 		state.pendingDocumentation,
@@ -116,11 +120,16 @@ fn withIndex(state: CoreState, index: Int) -> CoreState {
 	)
 }
 
-fn withNodes(state: CoreState, nodes: List<FrontendAstNode>) -> CoreState {
+fn withNodeBuffers(
+	state: CoreState,
+	nodes: List<FrontendAstNode>,
+	nodeChunks: List<FrontendParseResult>,
+) -> CoreState {
 	return stateWith(
 		state,
 		state.index,
 		nodes,
+		nodeChunks,
 		state.diagnostics,
 		state.commentIndex,
 		state.pendingDocumentation,
@@ -134,6 +143,7 @@ fn withDiagnostics(state: CoreState, diagnostics: List<ParserDiagnostic>) -> Cor
 		state,
 		state.index,
 		state.nodes,
+		state.nodeChunks,
 		diagnostics,
 		state.commentIndex,
 		state.pendingDocumentation,
@@ -152,6 +162,7 @@ fn withComments(
 		state,
 		state.index,
 		state.nodes,
+		state.nodeChunks,
 		state.diagnostics,
 		commentIndex,
 		pendingDocumentation,
@@ -165,6 +176,7 @@ fn withSignificant(state: CoreState, significantSeen: Bool) -> CoreState {
 		state,
 		state.index,
 		state.nodes,
+		state.nodeChunks,
 		state.diagnostics,
 		state.commentIndex,
 		state.pendingDocumentation,
@@ -222,6 +234,51 @@ fn spanBetween(tokens: List<FrontendToken>, startIndex: Int, endIndex: Int) -> P
 	return parserSpan(convertPosition(first.span.start), convertPosition(last.span.end))
 }
 
+fn coreNodeCount(state: CoreState) -> Int {
+	return List.length(state.nodeChunks) * 128 + List.length(state.nodes)
+}
+
+fn coreNodeChunk(nodes: List<FrontendAstNode>) -> FrontendParseResult {
+	// Only the node list is used; this shape is already recognized by Fixed Seed.
+	return FrontendParseResult { accepted: true, root: -1, nodes: nodes, diagnostics: [] }
+}
+
+fn appendCoreNodes(state: CoreState, additions: List<FrontendAstNode>) -> CoreState {
+	let mut nodes = state.nodes
+	let mut chunks = state.nodeChunks
+	for value in additions {
+		if List.length(nodes) == 128 {
+			chunks = List.append(chunks, coreNodeChunk(nodes))
+			nodes = []
+		}
+		nodes = List.append(nodes, value)
+	}
+	return withNodeBuffers(state, nodes, chunks)
+}
+
+fn joinCoreNodeChunks(chunks: List<FrontendParseResult>, start: Int, end: Int) -> List<FrontendAstNode> {
+	if start == end {
+		return []
+	}
+	if start + 1 == end {
+		return match List.get(chunks, start) {
+			Some(chunk) => chunk.nodes
+			None => panic("Missing frontend node chunk")
+		}
+	}
+	let middle = start + (end - start) / 2
+	let left = joinCoreNodeChunks(chunks, start, middle)
+	let right = joinCoreNodeChunks(chunks, middle, end)
+	return List.concat(left, right)
+}
+
+fn completeCoreNodes(state: CoreState) -> List<FrontendAstNode> {
+	if List.isEmpty(state.nodeChunks) {
+		return state.nodes
+	}
+	return List.concat(joinCoreNodeChunks(state.nodeChunks, 0, List.length(state.nodeChunks)), state.nodes)
+}
+
 fn addNode(
 	state: CoreState,
 	tokens: List<FrontendToken>,
@@ -232,7 +289,7 @@ fn addNode(
 	children: List<Int>,
 	documentation: List<String>,
 ) -> CoreParsedNode {
-	let id = List.length(state.nodes)
+	let id = coreNodeCount(state)
 	let value = frontendAstNode(
 		id,
 		kind,
@@ -242,7 +299,7 @@ fn addNode(
 		documentation,
 	)
 	return CoreParsedNode {
-		state: withNodes(state, List.append(state.nodes, value)),
+		state: appendCoreNodes(state, [value]),
 		id: id,
 	}
 }
@@ -558,7 +615,7 @@ fn loadPattern(
 	state: CoreState,
 	tokens: List<FrontendToken>,
 ) -> Result<PatternTransport, List<JsonError>> {
-	let baseId = List.length(state.nodes)
+	let baseId = coreNodeCount(state)
 	let window = parserTokenWindow(tokens, state.index, 24)
 	let bounded = decodePattern(window, 0, baseId)
 	// The delegate does not rewind and peeks one token ahead for integer ranges.
@@ -579,9 +636,11 @@ fn loadPattern(
 }
 
 fn mergePatternValue(stateValue: CoreState, value: PatternTransport) -> CoreParsedNode {
+	let buffered = appendCoreNodes(stateValue, value.nodes)
 	let state = CoreState {
 		index: value.nextIndex,
-		nodes: List.concat(stateValue.nodes, value.nodes),
+		nodes: buffered.nodes,
+		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
 		commentIndex: stateValue.commentIndex,
 		pendingDocumentation: stateValue.pendingDocumentation,
@@ -710,7 +769,7 @@ fn loadLambdaHeader(
 	state: CoreState,
 	tokens: List<FrontendToken>,
 ) -> Result<LambdaHeaderTransport, List<JsonError>> {
-	let baseId = List.length(state.nodes)
+	let baseId = coreNodeCount(state)
 	let window = parserTokenWindow(tokens, state.index, 32)
 	let bounded = decodeLambdaHeader(window, 0, baseId)
 	// The delegate advances monotonically and may peek one token ahead at an async type.
@@ -731,9 +790,11 @@ fn loadLambdaHeader(
 }
 
 fn mergeLambdaHeaderValue(stateValue: CoreState, value: LambdaHeaderTransport) -> LoadedLambdaHeader {
+	let buffered = appendCoreNodes(stateValue, value.nodes)
 	let state = CoreState {
 		index: value.nextIndex,
-		nodes: List.concat(stateValue.nodes, value.nodes),
+		nodes: buffered.nodes,
+		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
 		commentIndex: stateValue.commentIndex,
 		pendingDocumentation: stateValue.pendingDocumentation,
@@ -1701,7 +1762,7 @@ fn loadTypeReference(
 	state: CoreState,
 	tokens: List<FrontendToken>,
 ) -> Result<DetailedDeclarationTransport, List<JsonError>> {
-	let baseId = List.length(state.nodes)
+	let baseId = coreNodeCount(state)
 	let window = parserTokenWindow(tokens, state.index, 24)
 	let bounded = decodeTypeReference(window, 0, baseId)
 	// The delegate never rewinds its cursor. A clean result which leaves
@@ -1725,9 +1786,11 @@ fn mergeTypeReference(
 	stateValue: CoreState,
 	value: DetailedDeclarationTransport,
 ) -> CoreParsedNode {
+	let buffered = appendCoreNodes(stateValue, value.nodes)
 	let state = CoreState {
 		index: value.nextIndex,
-		nodes: List.concat(stateValue.nodes, value.nodes),
+		nodes: buffered.nodes,
+		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
 		commentIndex: stateValue.commentIndex,
 		pendingDocumentation: stateValue.pendingDocumentation,
@@ -2567,7 +2630,7 @@ fn loadDetailedDeclaration(
 	kind: String,
 	documentation: List<String>,
 ) -> Result<DetailedDeclarationTransport, List<JsonError>> {
-	let baseId = List.length(state.nodes)
+	let baseId = coreNodeCount(state)
 	let documentationEncoded = Json.encode<List<String>>(documentation)?
 	let window = parserTokenWindow(tokens, state.index, 64)
 	let bounded = decodeDetailedDeclaration(window, 0, baseId, kind, documentationEncoded)
@@ -2591,9 +2654,11 @@ fn mergeDetailedDeclaration(
 	stateValue: CoreState,
 	value: DetailedDeclarationTransport,
 ) -> CoreParsedNode {
+	let buffered = appendCoreNodes(stateValue, value.nodes)
 	let state = CoreState {
 		index: value.nextIndex,
-		nodes: List.concat(stateValue.nodes, value.nodes),
+		nodes: buffered.nodes,
+		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
 		commentIndex: stateValue.commentIndex,
 		pendingDocumentation: stateValue.pendingDocumentation,
@@ -2678,8 +2743,23 @@ fn prependNodeChildren(
 	if id < 0 || List.length(prefix) == 0 {
 		return stateValue
 	}
-	let nodes = prependNodeChildrenInRange(stateValue.nodes, id, prefix, 0, List.length(stateValue.nodes))
-	return withNodes(stateValue, nodes)
+	let chunkIndex = id / 128
+	if chunkIndex >= List.length(stateValue.nodeChunks) {
+		let nodes = prependNodeChildrenInRange(stateValue.nodes, id, prefix, 0, List.length(stateValue.nodes))
+		return withNodeBuffers(stateValue, nodes, stateValue.nodeChunks)
+	}
+	let mut chunks: List<FrontendParseResult> = []
+	let mut index = 0
+	for chunk in stateValue.nodeChunks {
+		if index == chunkIndex {
+			let nodes = prependNodeChildrenInRange(chunk.nodes, id, prefix, 0, List.length(chunk.nodes))
+			chunks = List.append(chunks, coreNodeChunk(nodes))
+		} else {
+			chunks = List.append(chunks, chunk)
+		}
+		index = index + 1
+	}
+	return withNodeBuffers(stateValue, stateValue.nodes, chunks)
 }
 
 fn parseAttribute(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
@@ -2911,6 +2991,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 	let mut state = CoreState {
 		index: 0,
 		nodes: [],
+		nodeChunks: [],
 		diagnostics: convertDiagnostics(lexed.diagnostics),
 		commentIndex: 0,
 		pendingDocumentation: [],
@@ -3013,7 +3094,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 	return FrontendParseResult {
 		accepted: accepted,
 		root: root.id,
-		nodes: state.nodes,
+		nodes: completeCoreNodes(state),
 		diagnostics: state.diagnostics,
 	}
 }
