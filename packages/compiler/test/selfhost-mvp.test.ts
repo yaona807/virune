@@ -217,8 +217,11 @@ function semanticCompilerEnvelope(output: KernelOutputV1) {
 	};
 }
 
+let mvpBuild: ReturnType<typeof buildProject> | undefined;
+
 async function loadMvpModule(): Promise<{ readonly root: string; readonly module: SelfhostMvpModule }> {
-	const result = await buildProject(mvpRoot, { write: false });
+	// The fixture inputs are fixed; each test still writes, checks, and imports its own copy.
+	const result = await (mvpBuild ??= buildProject(mvpRoot, { write: false }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 
