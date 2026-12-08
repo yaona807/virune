@@ -51,3 +51,25 @@ test('formatter remains idempotent when adjacent comments produce overlapping ed
 		assert.doesNotMatch(first.text, /\/\/ first\n\s*\n/u, `fixture ${index}`);
 	}
 });
+
+test('large files retain declaration documentation after removed punctuation', () => {
+	// More than 2,000 significant tokens exercise the large-file alignment.
+	const padding = Array.from({ length: 220 }, (_, index) =>
+		`fn padding${index}() -> Int {\n\treturn 1\n}`,
+	).join('\n');
+	const codeBeforePadding = [
+		'fn first() -> Int {\n\treturn (1)\n}',
+		'import {\n\tfoo,\n} from "./foo.virune"',
+	];
+	for (const prefix of codeBeforePadding) {
+		const source = `${prefix}\n${padding}\n/// Keep with last.\nfn last() -> Int {\n\treturn 2\n}\n`;
+		const result = formatSource(source);
+		assert.deepEqual(result.errors, []);
+		assert.equal(result.changed, true);
+		assert.match(result.text, /\/\/\/ Keep with last\.\nfn last\(\)/u);
+		const second = formatSource(result.text);
+		assert.deepEqual(second.errors, []);
+		assert.equal(second.text, result.text);
+		assert.equal(second.changed, false);
+	}
+});

@@ -207,15 +207,40 @@ function alignTokens(original: readonly TokenLike[], formatted: readonly TokenLi
 
 function alignTokensGreedy(original: readonly TokenLike[], formatted: readonly TokenLike[]): ReadonlyMap<number, number> {
 	const mapping = new Map<number, number>();
+	let left = 0;
 	let right = 0;
-	for (let left = 0; left < original.length; left++) {
-		for (; right < formatted.length; right++) {
-			if (!tokenMatches(original[left]!, formatted[right]!)) continue;
-			mapping.set(left, right++);
-			break;
+	while (left < original.length && right < formatted.length) {
+		if (tokenMatches(original[left]!, formatted[right]!)) {
+			mapping.set(left++, right++);
+			continue;
 		}
+		// Printing inserts and removes punctuation. Do not let one missing token
+		// consume the entire formatted suffix while looking for a match.
+		let aligned = false;
+		for (let distance = 1; distance <= 16; distance++) {
+			if (matchesTokenRun(original, left + distance, formatted, right)) {
+				left += distance;
+				aligned = true;
+				break;
+			}
+			if (matchesTokenRun(original, left, formatted, right + distance)) {
+				right += distance;
+				aligned = true;
+				break;
+			}
+		}
+		if (!aligned) { left++; right++; }
 	}
 	return mapping;
+}
+
+function matchesTokenRun(left: readonly TokenLike[], leftStart: number, right: readonly TokenLike[], rightStart: number): boolean {
+	const length = Math.min(3, left.length - leftStart, right.length - rightStart);
+	if (length <= 0) return false;
+	for (let offset = 0; offset < length; offset++) {
+		if (!tokenMatches(left[leftStart + offset]!, right[rightStart + offset]!)) return false;
+	}
+	return true;
 }
 
 function tokenMatches(left: TokenLike, right: TokenLike): boolean {
