@@ -79,19 +79,47 @@ test('large files keep closing braces and trailing comments around inserted comm
 		`fn padding${index}() -> Int {\n\treturn 1\n}`,
 	).join('\n');
 	for (const depth of [2, 8, 24]) {
+		const locals = depth === 24 ? Array.from({ length: 420 }, (_, index) => `\tlet local${index} = 1\n`).join('') : '';
 		const literal = `${'R { value: '.repeat(depth)}1${' }'.repeat(depth)}`;
 		const source = `fn nested() -> Unit {
 	let value = ${literal} // keep
-	return Unit
+${locals}	return Unit
 }
 ${padding}
 `;
 		const first = formatSource(source);
 		assert.deepEqual(first.errors, [], `depth ${depth}`);
 		assert.equal(first.changed, true);
-		assert.match(first.text, /\n\t\} \/\/ keep\n\treturn Unit/u);
+		assert.match(first.text, /\n\t\} \/\/ keep\n\t(?:return Unit|let local0)/u);
 		const second = formatSource(first.text);
 		assert.deepEqual(second.errors, []);
 		assert.equal(second.text, first.text);
 	}
+});
+
+test('large files preserve field commas before trailing comments', () => {
+	const padding = Array.from({ length: 220 }, (_, index) => `fn padding${index}() -> Int {\n\treturn 1\n}`).join('\n');
+	const source = `fn make() -> R {
+	return R {
+		value: 1, // keep
+	}
+}
+${padding}
+`;
+	const first = formatSource(source);
+	assert.deepEqual(first.errors, []);
+	assert.match(first.text, /value: 1, \/\/ keep/u);
+	assert.deepEqual(formatSource(first.text), { text: first.text, changed: false, errors: [] });
+});
+
+test('large files keep declaration documentation after a long else-if chain', () => {
+	const chain = Array.from({ length: 11 }, () => 'if a {\n\t\treturn 1\n\t}').join(' else ');
+	const padding = Array.from({ length: 220 }, (_, index) =>
+		`${index === 2 ? '/// Only padding2.\n' : ''}fn padding${index}() -> Int {\n\treturn 1\n}`,
+	).join('\n');
+	const source = `fn choose(a: Bool) -> Int {\n\t${chain} else {\n\t\treturn 2\n\t}\n}\n${padding}\n`;
+	const first = formatSource(source);
+	assert.deepEqual(first.errors, []);
+	assert.match(first.text, /\/\/\/ Only padding2\.\nfn padding2\(/u);
+	assert.deepEqual(formatSource(first.text), { text: first.text, changed: false, errors: [] });
 });
