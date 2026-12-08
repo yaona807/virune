@@ -37,6 +37,7 @@ test('body-only changes are visible through a checked cross-module alias without
 	const result = await compareExperimentalProjectReview(before, after);
 	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
 	assert.deepEqual(result.implementationTextChanged, ['src/helper.virune#calculate']);
+	assert.deepEqual(result.observedDirectTargetChanges, []);
 	assert.deepEqual(result.checkedPublicSignatureChanged, []);
 	assert.deepEqual(result.declaredPublicEffectsChanged, []);
 	assert.deepEqual(result.headPaths, [
@@ -81,4 +82,25 @@ pub fn indirectExplicit(fnValue: fn (Int) -> Int) -> Int => 42 |> fnValue()
 	assert.deepEqual(result.basePaths, result.headPaths);
 	assert.equal(result.coverage.head.knownDistinctEdges, 2);
 	assert.deepEqual(result.coverage.head.unresolvedCallSites, { parameter: 2 });
+});
+
+test('an import-only retarget is visible through unchanged callers', async t => {
+	const helpers = `${helper(1)}${helper(2).replace('calculate', 'alternate')}`;
+	const callers = `import { calculate as chosen } from "./helper.virune"
+fn forward(value: Int) -> Int => chosen(value)
+pub fn entry(value: Int) -> Int => forward(value)
+`;
+	const before = await project(t, helpers, callers);
+	const after = await project(t, helpers, callers.replace('calculate as', 'alternate as'));
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(result.implementationTextChanged, []);
+	assert.deepEqual(result.checkedPublicSignatureChanged, []);
+	assert.equal(result.coverage.base.knownDistinctEdges, result.coverage.head.knownDistinctEdges);
+	assert.deepEqual(result.observedDirectTargetChanges, [{
+		caller: 'src/main.virune#forward',
+		removed: ['src/helper.virune#calculate'],
+		added: ['src/helper.virune#alternate'],
+	}]);
+	assert.deepEqual(result.basePaths, [['src/main.virune#entry', 'src/main.virune#forward']]);
+	assert.deepEqual(result.headPaths, result.basePaths);
 });
