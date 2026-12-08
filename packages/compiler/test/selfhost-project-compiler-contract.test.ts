@@ -982,6 +982,39 @@ test('private List aliases with primitive elements lower like direct List types'
 	});
 });
 
+test('private tuple aliases of primitive elements lower like direct tuple types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const body = 'fn get() -> Pair => (42, "answer")\npub fn main() -> Int {\n return match get() {\n (value, _) => value\n }\n}\n';
+		const direct = request(body.replace('Pair', '(Int, String)'));
+		const unaliased = await kernel.compile(direct);
+		assert.equal(unaliased.accepted, true, JSON.stringify(unaliased.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(direct, unaliased)).returnValue, 42);
+		const source = request('type Pair = (Int, String)\n' + body);
+		const stable = await compileWithLegacyKernel(source);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(source, stable)).returnValue, 42);
+		const preview = await kernel.compile(source);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(source, preview)).returnValue, 42);
+		for (const [text, code] of [
+			['type Pair = (Int, String)\n' + body.replace('(42, "answer")', '(42, 7)'), 'L2043'],
+			['type Pair = (Int, (Int, String))\n' + body, 'SHP3310'],
+			['type Element = Int\ntype Pair = (Element, String)\n' + body, 'SHP3310'],
+			['type Pair = (Int)\n' + body, 'SHP3310'],
+			['pub type Pair = (Int, String)\n' + body, 'SHP3310'],
+			['type Pair = (Int, String)\npub fn get() -> Pair => (42, "answer")\n', 'SHP3310'],
+		] as const) {
+			const result = await kernel.compile(request(text));
+			assert.equal(result.accepted, false, text);
+			assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

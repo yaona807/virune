@@ -257,6 +257,9 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 					None => MvpType.ErrorType
 				}
 			}
+			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
+				return MvpType.TupleType(alias.target)
+			}
 			return mvpScalarType(alias.target)
 		}
 	}
