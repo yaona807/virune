@@ -242,7 +242,15 @@ pub fn isMvpScalarType(name: String) -> Bool {
 fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 	for alias in aliases {
 		if alias.name == name {
-			return mvpScalarType(alias.target)
+			let length = String.length(alias.target)
+			if length == 0 || String.slice(alias.target, length - 1, None) != "?" {
+				return mvpScalarType(alias.target)
+			}
+			let element = String.slice(alias.target, 0, Some(length - 1))
+			return match optionalType(mvpScalarType(element)) {
+				Some(value) => value
+				None => MvpType.ErrorType
+			}
 		}
 	}
 	return MvpType.ErrorType
@@ -1346,12 +1354,11 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	}
 	let targetCursor = expectText(advance(advance(cursor)), "=")?
 	let targetToken = tokenAt(targetCursor)
-	let scalar = mvpScalarType(targetToken.text)
-	let resolved = if scalar == MvpType.ErrorType then localAliasType(cursor.aliases, targetToken.text) else scalar
-	if resolved != target {
+	let resolved = parseType(targetCursor)?
+	if resolved.value != target {
 		return Err(parseError("Type alias target does not match its resolved type", targetToken))
 	}
-	return consumeLineEnd(advance(targetCursor))
+	return consumeLineEnd(resolved.cursor)
 }
 
 fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Result<MvpModule, MvpDiagnostic> {

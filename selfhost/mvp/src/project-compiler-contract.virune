@@ -973,6 +973,19 @@ fn aliasDeclarationByName(
 	return None
 }
 
+fn optionalPrimitiveAliasTarget(nodes: List<FrontendAstNode>, target: FrontendAstNode) -> String? {
+	if target.kind == "OptionalTypeReference" && List.length(target.children) == 1 {
+		let inner = match List.get(target.children, 0) {
+			Some(id) => projectAstNodeAt(nodes, id)
+			None => target
+		}
+		if inner.kind == "NamedTypeReference" && isMvpScalarType(inner.text) {
+			return Some(inner.text + "?")
+		}
+	}
+	return None
+}
+
 fn privateAliasScalar(
 	projectModule: ProjectLinkModulePayload,
 	declarations: List<Int>,
@@ -1029,11 +1042,20 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
 			}
 		}
-		let scalar = privateAliasScalar(projectModule, declarations, alias)
-		let target = match scalar { Some(value) => value, None => "" }
+		let optional: String? = match privateAliasTarget(projectModule, alias) {
+			Some(value) => optionalPrimitiveAliasTarget(nodes, value)
+			None => None
+		}
+		let target = match optional {
+			Some(value) => value
+			None => match privateAliasScalar(projectModule, declarations, alias) {
+				Some(value) => value
+				None => ""
+			}
+		}
 		if target == "" {
 			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
-				"SHP3310", "Self-host lowering only supports private aliases of primitive types", alias.span,
+				"SHP3310", "Self-host lowering only supports private aliases of primitive types or optional primitives", alias.span,
 			)))
 		}
 		aliases = List.append(aliases, MvpLocalTypeAlias { name: alias.text, target: target })

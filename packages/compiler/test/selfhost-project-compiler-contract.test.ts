@@ -853,6 +853,54 @@ test('local non-generic alias chains lower to their scalar type in either declar
 	});
 });
 
+test('private aliases of optional primitives retain their type in fresh and checked project builds', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const source = request(`type Maybe = Int?
+fn get() -> Maybe {
+	let result: Maybe = Some(42)
+	return result
+}
+pub fn main() -> Int => match get() { Some(value) => value, None => 0 }
+`);
+		const stable = await compileWithLegacyKernel(source);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(source, stable)).returnValue, 42);
+		const preview = await kernel.compile(source);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(source, preview)).returnValue, 42);
+		const first = session.compile(source);
+		const warm = session.compile(source);
+		assert.equal(first.accepted, true, JSON.stringify(first.diagnostics));
+		assert.deepEqual(warm.emittedModules, first.emittedModules);
+		assert.equal(warm.stats.reusedCheckedModules, 1);
+
+		for (const [text, code] of [
+			[source.sources[0]!.text.replace('Some(42)', 'Some("wrong")'), 'L2043'],
+			[source.sources[0]!.text.replace('type Maybe = Int?', 'type Maybe = Maybe?'), 'SHP3310'],
+			[source.sources[0]!.text.replace('type Maybe = Int?', 'type Maybe = Base\ntype Base = Int?'), 'SHP3310'],
+			[source.sources[0]!.text.replace('type Maybe = Int?', 'pub type Maybe = Int?'), 'SHP3310'],
+		] as const) {
+			const invalid = request(text);
+			for (const result of [await kernel.compile(invalid), session.compile(invalid)]) {
+				assert.equal(result.accepted, false, text);
+				assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
