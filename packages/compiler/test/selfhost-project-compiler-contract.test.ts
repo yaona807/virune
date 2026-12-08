@@ -36,12 +36,19 @@ const snapshotOptions = {
 type ProjectInput = ReturnType<typeof kernelInputFromProjectBuild>;
 type GeneratedCompiler = Awaited<ReturnType<typeof loadBootstrapCompilerCandidate>>;
 
+async function buildCompilerFixture() {
+	const build = await buildProject(mvpRoot, { write: false });
+	return { build, artifact: snapshotProjectBuild(build, snapshotOptions) };
+}
+
+let compilerFixture: ReturnType<typeof buildCompilerFixture> | undefined;
+
 async function withGeneratedCompiler<T>(
 	run: (module: GeneratedCompiler, input: ProjectInput) => T | Promise<T>,
 ): Promise<T> {
 	await mkdir(temporaryRoot, { recursive: true });
-	const build = await buildProject(mvpRoot, { write: false });
-	const artifact = snapshotProjectBuild(build, snapshotOptions);
+	// Reuse the build of the same sources, but load a fresh compiler for each test.
+	const { build, artifact } = await (compilerFixture ??= buildCompilerFixture());
 	const root = await materializeBootstrapCompilerCandidate(artifact, temporaryRoot);
 	try {
 		const module = await loadBootstrapCompilerCandidate(root, 'dist/main.js');
