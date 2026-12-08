@@ -165,6 +165,35 @@ test('frontend parser preserves deeply nested type nodes and missing closers acr
 	}
 });
 
+test('frontend parser preserves patterns around the transport window and recovers from malformed ranges', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const list = (count: number) => '[' + Array(count).fill('1').join(', ') + ']';
+		const patterns = [list(10), `Some(${list(9)})`, list(11), `Some(${list(10)})`, '1..=5'];
+		const sourceFor = (pattern: string) =>
+			`//! 😀\r\npub fn f(value: Int) -> Int {\r\n\treturn match value {\r\n\t\t${pattern} => 1\r\n\t\t_ => 0\r\n\t}\r\n}`;
+		for (const pattern of patterns) {
+			const source = sourceFor(pattern);
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, pattern);
+			assert.deepEqual(parsed.diagnostics, []);
+			const arm = parsed.nodes.find(node => node.kind === 'MatchArm');
+			const root = arm === undefined ? undefined : parsed.nodes[arm.children[0]!];
+			assert.equal(root?.kind, pattern.startsWith('Some') ? 'VariantPattern' : pattern.startsWith('[') ? 'ListPattern' : 'RangePattern');
+			const patternOffset = Array.from(source.slice(0, source.indexOf(pattern))).length;
+			assert.equal(root?.span.start.offset, patternOffset);
+			assert.equal(root?.span.end.offset, patternOffset + pattern.length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = parse(loaded.module, sourceFor('1..= nope'));
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.some(diagnostic => diagnostic.message.includes('Expected an integer after ..=')));
+		assert.ok(malformed.nodes.some(node => node.kind === 'WildcardPattern'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {
