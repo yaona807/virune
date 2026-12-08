@@ -2,7 +2,7 @@ import { Err, None, Ok, Some, type Option, type Result, viruneEquals, viruneHash
 
 export interface IndexError { readonly kind: 'IndexError'; readonly index: number; readonly length: number; }
 
-interface MapEntry<K, V> { readonly key: K; readonly value: V; readonly hash: number; }
+interface MapEntry<K, V> { key: K; value: V; }
 
 export class ViruneMap<K, V> implements ReadonlyMap<K, V> {
 	public readonly $viruneCollection = 'Map' as const;
@@ -11,18 +11,21 @@ export class ViruneMap<K, V> implements ReadonlyMap<K, V> {
 	public readonly size: number;
 	public constructor(entries: Iterable<readonly [K, V]> = []) {
 		const ordered: MapEntry<K, V>[] = [];
+		const buckets = new Map<number, MapEntry<K, V>[]>();
 		for (const [key, value] of entries) {
 			const hash = viruneHash(key);
-			const index = ordered.findIndex(entry => entry.hash === hash && viruneEquals(entry.key, key));
-			const next = { key, value, hash };
-			if (index >= 0) ordered[index] = next;
-			else ordered.push(next);
-		}
-		const buckets = new Map<number, MapEntry<K, V>[]>();
-		for (const entry of ordered) {
-			const bucket = buckets.get(entry.hash) ?? [];
-			bucket.push(entry);
-			buckets.set(entry.hash, bucket);
+			const bucket = buckets.get(hash);
+			const existing = bucket?.find(entry => viruneEquals(entry.key, key));
+			if (existing !== undefined) {
+				// Both indexes own the same entry; replacing its contents preserves the first slot.
+				existing.key = key;
+				existing.value = value;
+			} else {
+				const entry = { key, value };
+				ordered.push(entry);
+				if (bucket === undefined) buckets.set(hash, [entry]);
+				else bucket.push(entry);
+			}
 		}
 		this.#ordered = ordered;
 		this.#buckets = buckets;
