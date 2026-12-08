@@ -4,7 +4,7 @@
 //! full span, code, message, and notes. Keep that normalization in Virune so
 //! Stage artifacts do not depend on incidental traversal order.
 import { ParserSpan } from "./frontend-parser-model.virune"
-import { ProjectCheckedReplyV1, compileProjectCheckedFrontend, compileProjectFrontendJson, compileProjectMvpJson } from "./project-compiler-contract.virune"
+import { ProjectCheckedReplyV1, ProjectCheckedReplyV2, compileProjectCheckedFrontend, compileProjectCheckedFrontendV2, compileProjectFrontendJson, compileProjectMvpJson } from "./project-compiler-contract.virune"
 
 record CanonicalProjectCompilerDiagnosticV1 derives Eq, Debug, Json {
 	code: String
@@ -211,5 +211,14 @@ pub fn compileProjectCheckedCanonicalJson(request: String) -> Result<String, Lis
 	return Json.encode<ProjectCheckedReplyV1>(ProjectCheckedReplyV1 {
 		resultJson: canonicalizeProjectCompilerResultJson(output.resultJson)?,
 		checks: output.checks,
+	})
+}
+
+pub fn compileProjectCheckedCanonicalJsonV2(request: String) -> Result<String, List<JsonError>> {
+	let output = compileProjectCheckedFrontendV2(request)?
+	return Json.encode<ProjectCheckedReplyV2>(ProjectCheckedReplyV2 {
+		resultJson: canonicalizeProjectCompilerResultJson(output.resultJson)?,
+		checks: output.checks,
+		loweringParses: output.loweringParses,
 	})
 }

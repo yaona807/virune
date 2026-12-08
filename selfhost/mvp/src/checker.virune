@@ -2280,16 +2280,25 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectInteropModuleValidation" && fieldName == "moduleValue" {
 		return typeFromName("ProjectInteropModule")
 	}
-	if base == "ProjectCheckedFrontendBuildV1" && fieldName == "schema" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2") && fieldName == "schema" {
 		return typeFromName("String")
 	}
-	if base == "ProjectCheckedFrontendBuildV1" && fieldName == "frontend" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2") && fieldName == "frontend" {
 		return typeFromName("ProjectFrontendBuildV1")
 	}
-	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedReplyV1" || base == "ProjectLoweringSummary") && fieldName == "checks" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedReplyV1" || base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "checks" {
 		return typeFromName("List" + "<" + "ProjectCheckPacketV1" + ">")
 	}
-	if base == "ProjectCheckedReplyV1" && fieldName == "resultJson" {
+	if (base == "ProjectCheckedReplyV1" || base == "ProjectCheckedReplyV2") && fieldName == "resultJson" {
+		return typeFromName("String")
+	}
+	if (base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "loweringParses" {
+		return typeFromName("List" + "<" + "ProjectLoweringParsePacketV1" + ">")
+	}
+	if base == "ProjectSessionCache" && (fieldName == "checkEnabled" || fieldName == "parseEnabled") {
+		return typeFromName("Bool")
+	}
+	if base == "ProjectLoweringParsePacketV1" && (fieldName == "path" || fieldName == "text" || fieldName == "aliasesJson" || fieldName == "parsedJson") {
 		return typeFromName("String")
 	}
 	if base == "ProjectCheckPacketV1" && (fieldName == "path" || fieldName == "text" || fieldName == "externalJson" || fieldName == "checkedJson") {

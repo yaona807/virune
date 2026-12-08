@@ -2312,3 +2312,75 @@ test('duplicate record diagnostics cover the rejected declaration rather than a 
 		}
 	});
 });
+
+test('checked V2 only carries exact-source lowering parses within the accepted session', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const main = 'import { value } from "./helper.virune"\npub fn main() -> Int => value()\n';
+		const helper = (target: string, value: number) =>
+			`type Local = ${target}\npub fn value() -> Int {\n\tlet n: Local = ${value}\n\treturn n\n}\n`;
+		const withHelper = (text: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: helperPath, text }, { path: entryPath, text: main }],
+		});
+		const withoutHelper: ProjectInput = {
+			...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => 7\n' }],
+		};
+		type ParsePacket = { path: string; text: string; aliasesJson: string; parsedJson: string };
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const requests: ParsePacket[][] = [];
+		const replies: ParsePacket[][] = [];
+		const open = () => createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
+				const payload = JSON.parse(request) as { schema: string; loweringParses: ParsePacket[] };
+				assert.equal(payload.schema, 'virune.selfhost.project-checked.v2');
+				requests.push(payload.loweringParses);
+				const result = exports.compileProjectCheckedV2(request);
+				assert.equal(result.$tag, 'Ok');
+				if (result.$tag !== 'Ok') throw new Error('checked V2 did not return a reply');
+				const encoded = result.$values[0];
+				assert.equal(typeof encoded, 'string');
+				if (typeof encoded !== 'string') throw new Error('checked V2 returned a non-string reply');
+				replies.push((JSON.parse(encoded) as { loweringParses: ParsePacket[] }).loweringParses);
+				return result;
+			}, { reuseLoweringParses: true },
+		);
+		const one = withHelper(helper('Int', 42));
+		const two = withHelper(helper('Int', 43));
+		const broken = withHelper(helper('UnknownAlias', 43));
+		const session = open();
+		for (const [request, accepted] of [[one, true], [two, true], [broken, false], [two, true], [withoutHelper, true], [one, true]] as const) {
+			const { stats: actualStats, ...actual } = session.compile(request);
+			const { stats: freshStats, ...fresh } = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(actual.accepted, accepted);
+			assert.deepEqual(actual, fresh);
+			assert.ok(actualStats.parsedModules <= freshStats.parsedModules);
+		}
+		assert.deepEqual(requests.map(packets => packets.map(p => p.path)), [[], [entryPath], [entryPath], [], [], []]);
+		assert.deepEqual(replies[0]?.map(p => [p.path, JSON.parse(p.aliasesJson)]), [[helperPath, ['Local', 'Int']], [entryPath, []]]);
+		assert.deepEqual(replies[2], []);
+		assert.deepEqual(open().compile(one), compileWithProjectCompilerBoundary(module, one));
+		assert.deepEqual(requests.at(-1), []);
+		let corrupt = true;
+		const corrupting = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
+				assert.deepEqual((JSON.parse(request) as { loweringParses: ParsePacket[] }).loweringParses, []);
+				const reply = exports.compileProjectCheckedV2(request);
+				if (!corrupt) return reply;
+				const encoded = reply.$values[0];
+				if (reply.$tag !== 'Ok' || typeof encoded !== 'string') throw new Error('checked V2 did not return a reply');
+				const payload = JSON.parse(encoded) as { loweringParses: ParsePacket[] };
+				const first = payload.loweringParses[0];
+				assert.ok(first);
+				first.parsedJson = '{"parsedModule": null, "diagnostics": []}';
+				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
+			}, { reuseLoweringParses: true },
+		);
+		assert.throws(() => corrupting.compile(one), /parsedModule/u);
+		corrupt = false;
+		assert.equal(corrupting.compile(one).accepted, true);
+	});
+});

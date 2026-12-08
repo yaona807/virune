@@ -107,9 +107,10 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		let disposed = false;
-		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1 } = loaded as {
+		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1, compileProjectCheckedV2 } = loaded as {
 			readonly parseFrontendContract?: (source: string) => ViruneResultValue<string>;
 			readonly compileProjectCheckedV1?: (request: string) => ViruneResultValue<string>;
+		readonly compileProjectCheckedV2?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
 		};
 		const assertActive = () => {
@@ -130,6 +131,12 @@ export async function materializeBootstrapStageCompiler(
 			openFrontendParseSession,
 			openCheckedProjectSession: () => {
 				assertActive();
+				if (typeof compileProjectCheckedV2 === 'function') {
+					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV2, {
+						reuseUnchangedResult: true,
+						reuseLoweringParses: true,
+					});
+				}
 				if (typeof compileProjectCheckedV1 !== 'function') {
 					throw new Error('Self-host artifact has no checked project build export');
 				}
