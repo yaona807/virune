@@ -242,10 +242,11 @@ pub fn isMvpScalarType(name: String) -> Bool {
 fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 	for alias in aliases {
 		if alias.name == name {
-			if !String.endsWith(alias.target, "?") {
+			let length = String.length(alias.target)
+			if length == 0 || String.slice(alias.target, length - 1, None) != "?" {
 				return mvpScalarType(alias.target)
 			}
-			let element = String.slice(alias.target, 0, Some(String.length(alias.target) - 1))
+			let element = String.slice(alias.target, 0, Some(length - 1))
 			return match optionalType(mvpScalarType(element)) {
 				Some(value) => value
 				None => MvpType.ErrorType
