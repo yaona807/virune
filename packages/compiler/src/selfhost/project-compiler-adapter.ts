@@ -196,12 +196,31 @@ interface CheckedPacket {
 export function createCheckedProjectSession(
 	parseSession: FrontendParseSession,
 	compileChecked: (request: string) => ViruneResultValue<string>,
+	options: { readonly reuseUnchangedResult?: boolean } = {},
 ) {
 	let previous: readonly CheckedPacket[] = [];
+	let acceptedSnapshot: { readonly requestJson: string; readonly resultJson: string } | undefined;
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
+			const snapshot = acceptedSnapshot;
+			acceptedSnapshot = undefined;
 			const input = validateProjectCompilerInput(value);
 			const frontend = prepareFrontend(input, parseSession);
+			const requestJson = options.reuseUnchangedResult === true ? JSON.stringify(frontend.request) : undefined;
+			if (snapshot !== undefined && snapshot.requestJson === requestJson && frontend.parsedModules === 0) {
+				// Re-decode the validated snapshot so callers never share mutable outputs.
+				const result = validateProjectCompilerResult(JSON.parse(snapshot.resultJson) as unknown, input);
+				acceptedSnapshot = snapshot;
+				return { ...result, stats: {
+					parsedModules: 0,
+					reusedParsedModules: frontend.packets.length,
+					checkedModules: 0,
+					reusedCheckedModules: previous.length,
+					emittedModules: 0,
+					reusedEmittedModules: result.emittedModules.length,
+					invalidatedModules: 0,
+				} };
+			}
 			const encoded = unwrapResult(compileChecked(JSON.stringify({
 				schema: 'virune.selfhost.project-checked.v1',
 				frontend,
@@ -209,7 +228,8 @@ export function createCheckedProjectSession(
 			})), 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
 			exactKeys(reply, ['resultJson', 'checks'], '$');
-			const result = validateProjectCompilerResult(JSON.parse(text(reply.resultJson, '$.resultJson')) as unknown, input);
+			const resultJson = text(reply.resultJson, '$.resultJson');
+			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
 			const sources = new Map(input.sources.map(source => [source.path, source.text]));
 			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, index));
@@ -233,6 +253,7 @@ export function createCheckedProjectSession(
 				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
 			previous = checks;
+			if (requestJson !== undefined && result.accepted) acceptedSnapshot = { requestJson, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
 		},
 	};

@@ -86,7 +86,8 @@ test('checked benchmark measures real checker reuse and stops reusing the change
 	const rows = result.records[0].selfhost;
 	assert.deepEqual(rows.map(row => row.stats.reusedCheckedModules), [0, 2, 1, 0, 1]);
 	assert.deepEqual(rows.map(row => row.accepted), [true, true, true, false, true]);
-	assert.ok(rows.every(row => row.stats.reusedEmittedModules === 0));
+	assert.deepEqual(rows.map(row => row.stats.reusedEmittedModules), [0, 2, 0, 0, 0]);
+	assert.equal(rows[1].stats.emittedModules, 0);
 });
 
 test('transitive chain rechecks consumers at each changed public boundary', async () => {
@@ -99,7 +100,8 @@ test('transitive chain rechecks consumers at each changed public boundary', asyn
 	for (const row of selfhost.filter(row => !row.accepted)) {
 		assert.ok(row.diagnosticCount > 0);
 	}
-	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
+	assert.deepEqual(selfhost.map(row => row.stats.reusedEmittedModules), [0, 3, 0, 0, 0, 0, 0]);
+	assert.equal(selfhost[1].stats.emittedModules, 0);
 });
 
 test('removing a module with or without a remaining import agrees with fresh builds', async () => {
@@ -118,8 +120,8 @@ test('removing a module with or without a remaining import agrees with fresh bui
 	assert.equal(report.productionEligible, false);
 	assert.deepEqual(selfhost.map(row => row.sourceSha256), legacy.map(row => row.sourceSha256));
 	assert.deepEqual(selfhost.slice(0, 4).map(row => row.stats.reusedCheckedModules), [0, 3, 1, 1]);
-	assert.deepEqual(selfhost.map(row => row.stats.emittedModules), [3, 3, 2, 3, 0, 3]);
-	assert.equal(selfhost[4].stats.reusedEmittedModules, 0);
+	assert.deepEqual(selfhost.map(row => row.stats.emittedModules), [3, 0, 2, 3, 0, 3]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedEmittedModules), [0, 3, 0, 0, 0, 0]);
 	for (const rows of [legacy, selfhost]) {
 		assert.deepEqual(rows.map(row => row.accepted), [true, true, true, true, false, true]);
 		const [, , , edited, missing, restored] = rows;
@@ -151,7 +153,7 @@ test('a malformed dependency does not leave stale diagnostics or output after re
 	}
 	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 2, 1, 1, 2]);
 	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 2, 0, 0, 2]);
-	assert.ok(selfhost.every(row => row.stats.reusedEmittedModules === 0));
+	assert.deepEqual(selfhost.map(row => row.stats.reusedEmittedModules), [0, 2, 0, 0, 2]);
 });
 
 test('changing only the configured entry restarts Self-host reuse and agrees with fresh builds', async () => {
@@ -164,6 +166,7 @@ test('changing only the configured entry restarts Self-host reuse and agrees wit
 	assert.deepEqual(legacy.map(row => row.sourceSha256), selfhost.map(row => row.sourceSha256));
 	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 3, 0, 3, 0]);
 	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 3, 0, 3, 0]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedEmittedModules), [0, 3, 0, 3, 0]);
 	const [cold, unchanged, alternate, unchangedAlternate, restored] = selfhost;
 	assert.equal(cold.productSha256, unchanged.productSha256);
 	assert.notEqual(cold.productSha256, alternate.productSha256);

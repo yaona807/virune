@@ -321,18 +321,6 @@ fn nextNonNewLine(tokens: List<FrontendToken>, startIndex: Int) -> FrontendToken
 	return None
 }
 
-fn previousNonNewLine(tokens: List<FrontendToken>) -> FrontendToken? {
-	let mut index = List.length(tokens) - 1
-	while index >= 0 {
-		let value = tokenAt(tokens, index)
-		if value.kind != FrontendTokenKind.NewLine {
-			return Some(value)
-		}
-		index = index - 1
-	}
-	return None
-}
-
 fn softAfter(value: String) -> Bool {
 	return value == "|>" || value == "==" || value == "!=" || value == "<=" || value == ">=" || value == "&&" || value == "||" || value == "=" || value == "<" || value == ">" || value == "+" || value == "-" || value == "*" || value == "/" || value == "%" || value == "," || value == "(" || value == "["
 }
@@ -494,8 +482,33 @@ fn lastIntOr(values: List<Int>, fallback: Int) -> Int {
 	}
 }
 
+fn joinTokenChunks(chunks: List<FrontendLexResult>, start: Int, end: Int) -> List<FrontendToken> {
+	if start == end {
+		return []
+	}
+	if start + 1 == end {
+		return match List.get(chunks, start) {
+			Some(chunk) => chunk.tokens
+			None => panic("Missing frontend token chunk")
+		}
+	}
+	let middle = start + (end - start) / 2
+	let left = joinTokenChunks(chunks, start, middle)
+	let right = joinTokenChunks(chunks, middle, end)
+	return List.concat(left, right)
+}
+
+fn finishTokenChunks(chunks: List<FrontendLexResult>, tail: List<FrontendToken>) -> List<FrontendToken> {
+	if List.length(chunks) == 0 {
+		return tail
+	}
+	return List.concat(joinTokenChunks(chunks, 0, List.length(chunks)), tail)
+}
+
 fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 	let mut result: List<FrontendToken> = []
+	let mut chunks: List<FrontendLexResult> = []
+	let mut previous: FrontendToken? = None
 	let mut lambdaBraceDepths: List<Int> = []
 	let mut lambdaParenFloors: List<Int> = []
 	let mut lambdaBracketFloors: List<Int> = []
@@ -504,9 +517,12 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 	let mut braceDepth = 0
 	let mut index = 0
 	while index < List.length(rawTokens) {
+		if List.length(result) == 128 {
+			chunks = List.append(chunks, FrontendLexResult { tokens: result, comments: [], diagnostics: [] })
+			result = []
+		}
 		let value = tokenAt(rawTokens, index)
 		if value.kind == FrontendTokenKind.NewLine {
-			let previous = previousNonNewLine(result)
 			let next = nextNonNewLine(rawTokens, index + 1)
 			let previousText = match previous { Some(item) => item.text, None => "" }
 			let nextText = match next { Some(item) => item.text, None => "" }
@@ -544,18 +560,24 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 			}
 		}
 		result = List.append(result, value)
+		previous = Some(value)
 		index = index + 1
 	}
-	return result
+	return finishTokenChunks(chunks, result)
 }
 
 fn scanFrontend(source: String) -> FrontendLexResult {
 	let chars = String.codePoints(source)
 	let mut state = ScannerState { index: 0, line: 1, column: 1 }
 	let mut rawTokens: List<FrontendToken> = []
+	let mut chunks: List<FrontendLexResult> = []
 	let mut comments: List<FrontendComment> = []
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	while state.index < List.length(chars) {
+		if List.length(rawTokens) == 128 {
+			chunks = List.append(chunks, FrontendLexResult { tokens: rawTokens, comments: [], diagnostics: [] })
+			rawTokens = []
+		}
 		let value = characterOrEmpty(chars, state.index)
 		if isHorizontalWhitespace(value) {
 			state = advance(state, 1)
@@ -624,7 +646,7 @@ fn scanFrontend(source: String) -> FrontendLexResult {
 	let end = position(state)
 	rawTokens = List.append(rawTokens, token(FrontendTokenKind.EndOfFile, "", end, end))
 	return FrontendLexResult {
-		tokens: normalizeNewLines(rawTokens),
+		tokens: normalizeNewLines(finishTokenChunks(chunks, rawTokens)),
 		comments: comments,
 		diagnostics: diagnostics,
 	}
