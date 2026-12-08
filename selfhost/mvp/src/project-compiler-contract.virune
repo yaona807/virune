@@ -974,6 +974,17 @@ fn aliasDeclarationByName(
 }
 
 fn wrappedPrimitiveAliasTarget(nodes: List<FrontendAstNode>, target: FrontendAstNode) -> String? {
+	if target.kind == "TupleTypeReference" && List.length(target.children) >= 2 {
+		let mut elements: List<String> = []
+		for id in target.children {
+			let element = projectAstNodeAt(nodes, id)
+			if element.kind != "NamedTypeReference" || !isMvpScalarType(element.text) {
+				return None
+			}
+			elements = List.append(elements, element.text)
+		}
+		return Some("$Tuple<" + String.join(elements, ",") + ">")
+	}
 	let generic = target.kind == "GenericTypeReference" && (target.text == "Option" || target.text == "List")
 	let elementIndex = if generic then 1 else 0
 	if (target.kind == "OptionalTypeReference" || generic) && List.length(target.children) == elementIndex + 1 {
@@ -1057,7 +1068,7 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		}
 		if target == "" {
 			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
-				"SHP3310", "Self-host lowering only supports private aliases of primitive types, optional primitives, or lists of primitives", alias.span,
+				"SHP3310", "Self-host lowering only supports private aliases of primitive types, optional primitives, or lists and tuples of primitives", alias.span,
 			)))
 		}
 		aliases = List.append(aliases, MvpLocalTypeAlias { name: alias.text, target: target })
