@@ -1040,10 +1040,9 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 		if match collision { Some(_) => true, None => false } {
 			return match collision { Some(value) => Err(value), None => Ok(aliases) }
 		}
-		let mut visibleNames: List<String>? = None
-		if List.length(alias.children) == 1 {
-			visibleNames = moduleLocalTypeNames(nodes, declarations)
-		}
+		// Stable resolves alias targets in module scope, without alias type parameters.
+		let visibleNames = moduleLocalTypeNames(nodes, declarations)
+		let generic = List.length(alias.children) > 1
 		for childId in alias.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
@@ -1052,7 +1051,15 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 			let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, visibleNames, [])
 			let firstError = List.get(errors, 0)
 			if match firstError { Some(_) => true, None => false } {
-				return match firstError { Some(error) => Err(error), None => Ok(aliases) }
+				return match firstError {
+					Some(error) => if generic && error.code == "L2040" then Err(sourceDiagnostic(projectModule.path, parserDiagnostic(
+						error.code, error.message, parserSpan(
+							legacyDiagnosticPosition(projectModule.source, error.span.start, false),
+							legacyDiagnosticPosition(projectModule.source, error.span.end, true),
+						),
+					))) else Err(error)
+					None => Ok(aliases)
+				}
 			}
 		}
 		let wrapped: String? = match privateAliasTarget(projectModule, alias) {
