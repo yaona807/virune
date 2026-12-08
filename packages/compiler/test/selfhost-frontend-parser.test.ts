@@ -316,8 +316,11 @@ function parse(module: FrontendParserModule, source: string): ParseResult {
 	return JSON.parse(encoded.$values[0]) as ParseResult;
 }
 
+let frontendParserBuild: ReturnType<typeof buildProject> | undefined;
+
 async function loadFrontendParser(): Promise<{ readonly root: string; readonly module: FrontendParserModule }> {
-	const result = await buildProject(mvpRoot, { write: false });
+	// The inputs are unchanged; each test still writes, checks, and loads its own copy.
+	const result = await (frontendParserBuild ??= buildProject(mvpRoot, { write: false }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 
