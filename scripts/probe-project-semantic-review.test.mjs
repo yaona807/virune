@@ -62,3 +62,23 @@ test('an invalid project fails closed rather than returning an empty comparison'
 	const invalid = await project(t, helper(1), 'pub fn compiler() -> Int => missing\n');
 	await assert.rejects(compareExperimentalProjectReview(valid, invalid), /Invalid project/u);
 });
+
+test('pipeline calls include bare targets and do not double-count explicit calls', async t => {
+	const piped = `import { calculate as fromHelper } from "./helper.virune"
+pub fn bare(value: Int) -> Int => value |> fromHelper
+pub fn explicit(value: Int) -> Int => value |> fromHelper()
+pub fn indirectBare(fnValue: fn (Int) -> Int) -> Int => 42 |> fnValue
+pub fn indirectExplicit(fnValue: fn (Int) -> Int) -> Int => 42 |> fnValue()
+`;
+	const before = await project(t, helper(1), piped);
+	const after = await project(t, helper(2), piped);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(result.headPaths, [
+		['src/helper.virune#calculate'],
+		['src/main.virune#bare', 'src/helper.virune#calculate'],
+		['src/main.virune#explicit', 'src/helper.virune#calculate'],
+	]);
+	assert.deepEqual(result.basePaths, result.headPaths);
+	assert.equal(result.coverage.head.knownDistinctEdges, 2);
+	assert.deepEqual(result.coverage.head.unresolvedCallSites, { parameter: 2 });
+});

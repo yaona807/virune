@@ -34,7 +34,10 @@ function declarationsWithSource(module) {
 
 function visitCalls(body, visit) {
 	if (!body || typeof body !== 'object') return;
-	if (body.kind === 'CallExpression') visit(body);
+	if (body.kind === 'CallExpression') visit(body.callee, body.foreignCall === true);
+	// A bare pipeline target is an invocation too. An explicit call on the
+	// right is handled by the normal traversal, exactly once.
+	if (body.kind === 'PipelineExpression' && body.right.kind !== 'CallExpression') visit(body.right, false);
 	for (const child of Object.values(body)) visitCalls(child, visit);
 }
 
@@ -66,14 +69,14 @@ async function sample(dir) {
 		}
 	}
 	for (const fact of facts.values()) {
-		visitCalls(fact.checked.body, call => {
-			const symbol = call.callee.kind === 'IdentifierExpression' ? fact.symbols.get(call.callee.symbolId) : undefined;
+		visitCalls(fact.checked.body, (callee, foreignCall) => {
+			const symbol = callee.kind === 'IdentifierExpression' ? fact.symbols.get(callee.symbolId) : undefined;
 			// Imported functions retain their origin span in the checked signature.
 			// An unrecognized span is unknown rather than matched by spelling.
 			const target = symbol?.kind === 'function' ? byAnchor.get(anchor(symbol.span)) : undefined;
-			if (target !== undefined && !call.foreignCall) fact.targets.add(target);
+			if (target !== undefined && !foreignCall) fact.targets.add(target);
 			else {
-				const kind = call.foreignCall ? 'foreign' : (symbol?.kind ?? call.callee.kind);
+				const kind = foreignCall ? 'foreign' : (symbol?.kind ?? callee.kind);
 				fact.unknown.set(kind, (fact.unknown.get(kind) ?? 0) + 1);
 			}
 		});
