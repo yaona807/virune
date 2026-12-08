@@ -246,14 +246,15 @@ test('frontend parser preserves documented declarations across bounded token tra
 	}
 });
 
-test('frontend parser preserves attribute order across large ASTs', async () => {
+test('frontend parser preserves node IDs and attribute order across AST chunks', async () => {
 	const loaded = await loadFrontendParser();
 	try {
-		const statements = Array.from({ length: 50 }, (_, index) => `\tlet value${index} = ${index}`);
+		const statements = Array.from({ length: 70 }, (_, index) => `\tlet value${index} = ${index}`);
+		const fields = Array.from({ length: 140 }, (_, index) => `\tfield${index}: Option<Int>`);
 		const source = [
 			'pub fn before() -> Int {', ...statements, '\treturn 0', '}',
-			'@trace("record")', '@bench', 'pub record R {', '\tvalue: Int', '}',
-			'pub fn after() -> Int { return 42 }',
+			'@trace("record")', '@bench', 'pub record R {', ...fields, '}',
+			'pub fn after() -> Int {', '\tlet add = fn(a: Int) -> Int => a + 1', '\treturn add(41)', '}',
 		].join('\n');
 		const parsed = parse(loaded.module, source);
 		assert.equal(parsed.accepted, true);
@@ -263,6 +264,11 @@ test('frontend parser preserves attribute order across large ASTs', async () => 
 		assert.deepEqual(record?.children.map(id => parsed.nodes[id]).map(node => [node?.kind, node?.text]), [
 			['Attribute', 'trace'], ['Attribute', 'bench'], ['RecordBody', ''],
 		]);
+		const body = record?.children.map(id => parsed.nodes[id]).find(node => node?.kind === 'RecordBody');
+		assert.equal(body?.children.length, fields.length);
+		assert.ok(parsed.nodes.length > 128 * 4);
+		assert.equal(parsed.nodes[parsed.root]?.kind, 'Module');
+		assert.ok(parsed.nodes.every(node => node.children.every(id => parsed.nodes[id]?.id === id)));
 		assert.ok(parsed.nodes.some(node => node.kind === 'FunctionDeclaration' && node.text === 'after'));
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });

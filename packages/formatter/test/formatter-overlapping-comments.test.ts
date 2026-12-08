@@ -73,3 +73,22 @@ test('large files retain declaration documentation after removed punctuation', (
 		assert.equal(second.changed, false);
 	}
 });
+
+test('large files keep closing braces and trailing comments around inserted commas', () => {
+	const padding = Array.from({ length: 220 }, (_, index) =>
+		`fn padding${index}() -> Int {\n\treturn 1\n}`,
+	).join('\n');
+	const source = `fn nested() -> Unit {
+	let value = Outer { inner: Inner { value: 1 } } // keep
+	return Unit
+}
+${padding}
+`;
+	const first = formatSource(source);
+	assert.deepEqual(first.errors, []);
+	assert.equal(first.changed, true);
+	assert.match(first.text, /value: 1,\n\s*\},\n\s*\} \/\/ keep\n\s*return Unit/u);
+	const second = formatSource(first.text);
+	assert.deepEqual(second.errors, []);
+	assert.equal(second.text, first.text);
+});

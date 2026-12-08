@@ -640,6 +640,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "CoreState" && fieldName == "moduleDocumentation" {
 		return typeFromName("List" + "<" + "String" + ">")
 	}
+	if base == "CoreState" && fieldName == "nodeChunks" {
+		return typeFromName("List" + "<" + "FrontendParseResult" + ">")
+	}
 	if base == "CoreState" && fieldName == "nodes" {
 		return typeFromName("List" + "<" + "FrontendAstNode" + ">")
 	}

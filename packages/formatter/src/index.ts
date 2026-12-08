@@ -214,33 +214,22 @@ function alignTokensGreedy(original: readonly TokenLike[], formatted: readonly T
 			mapping.set(left++, right++);
 			continue;
 		}
-		// Printing inserts and removes punctuation. Do not let one missing token
-		// consume the entire formatted suffix while looking for a match.
-		let aligned = false;
-		for (let distance = 1; distance <= 16; distance++) {
-			if (matchesTokenRun(original, left + distance, formatted, right)) {
-				left += distance;
-				aligned = true;
-				break;
-			}
-			if (matchesTokenRun(original, left, formatted, right + distance)) {
-				right += distance;
-				aligned = true;
-				break;
-			}
+		// Recover across nearby edits without requiring an uninterrupted
+		// anchor. The printer may insert commas between successive braces.
+		const window = 16;
+		const nearby = alignTokens(original.slice(left, left + window), formatted.slice(right, right + window));
+		const first = nearby.entries().next();
+		if (first.done) {
+			left++;
+			right++;
+		} else {
+			const [leftOffset, rightOffset] = first.value;
+			left += leftOffset;
+			right += rightOffset;
+			mapping.set(left++, right++);
 		}
-		if (!aligned) { left++; right++; }
 	}
 	return mapping;
-}
-
-function matchesTokenRun(left: readonly TokenLike[], leftStart: number, right: readonly TokenLike[], rightStart: number): boolean {
-	const length = Math.min(3, left.length - leftStart, right.length - rightStart);
-	if (length <= 0) return false;
-	for (let offset = 0; offset < length; offset++) {
-		if (!tokenMatches(left[leftStart + offset]!, right[rightStart + offset]!)) return false;
-	}
-	return true;
 }
 
 function tokenMatches(left: TokenLike, right: TokenLike): boolean {
