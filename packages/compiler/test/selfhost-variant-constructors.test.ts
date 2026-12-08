@@ -225,8 +225,11 @@ test('project emission uses bound runtime constructors without changing standalo
 	}
 });
 
+let mvpBuild: ReturnType<typeof buildProject> | undefined;
+
 async function loadMvpModule(): Promise<{ readonly root: string; readonly module: SelfhostMvpModule }> {
-	const result = await buildProject(mvpRoot, { write: false });
+	// Each test still writes, checks, and loads the same artifact independently.
+	const result = await (mvpBuild ??= buildProject(mvpRoot, { write: false }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => item.code + ':' + item.message), []);
 
