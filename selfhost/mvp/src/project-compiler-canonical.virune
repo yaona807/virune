@@ -3,16 +3,8 @@
 //! The Host contract requires diagnostics to be unique and ordered by source,
 //! full span, code, message, and notes. Keep that normalization in Virune so
 //! Stage artifacts do not depend on incidental traversal order.
-
-import {
-	ParserSpan,
-} from "./frontend-parser-model.virune"
-import {
-	ProjectCheckedReplyV1,
-	compileProjectCheckedFrontend,
-	compileProjectFrontendJson,
-	compileProjectMvpJson,
-} from "./project-compiler-contract.virune"
+import { ParserSpan } from "./frontend-parser-model.virune"
+import { ProjectCheckedReplyV1, compileProjectCheckedFrontend, compileProjectFrontendJson, compileProjectMvpJson } from "./project-compiler-contract.virune"
 
 record CanonicalProjectCompilerDiagnosticV1 derives Eq, Debug, Json {
 	code: String
@@ -99,8 +91,14 @@ fn compareNotes(left: List<String>, right: List<String>) -> Int {
 	let common = if List.length(left) < List.length(right) then List.length(left) else List.length(right)
 	let mut index = 0
 	while index < common {
-		let leftValue = match List.get(left, index) { Some(value) => value, None => "" }
-		let rightValue = match List.get(right, index) { Some(value) => value, None => "" }
+		let leftValue = match List.get(left, index) {
+			Some(value) => value
+			None => ""
+		}
+		let rightValue = match List.get(right, index) {
+			Some(value) => value
+			None => ""
+		}
 		let comparison = compareText(leftValue, rightValue)
 		if comparison != 0 {
 			return comparison
@@ -110,10 +108,7 @@ fn compareNotes(left: List<String>, right: List<String>) -> Int {
 	return compareInt(List.length(left), List.length(right))
 }
 
-fn compareDiagnostic(
-	left: CanonicalProjectCompilerDiagnosticV1,
-	right: CanonicalProjectCompilerDiagnosticV1,
-) -> Int {
+fn compareDiagnostic(left: CanonicalProjectCompilerDiagnosticV1, right: CanonicalProjectCompilerDiagnosticV1) -> Int {
 	let sourceComparison = compareText(optionText(left.sourcePath), optionText(right.sourcePath))
 	if sourceComparison != 0 {
 		return sourceComparison
@@ -153,10 +148,7 @@ fn compareDiagnostic(
 	return compareNotes(left.notes, right.notes)
 }
 
-fn insertDiagnostic(
-	values: List<CanonicalProjectCompilerDiagnosticV1>,
-	value: CanonicalProjectCompilerDiagnosticV1,
-) -> List<CanonicalProjectCompilerDiagnosticV1> {
+fn insertDiagnostic(values: List<CanonicalProjectCompilerDiagnosticV1>, value: CanonicalProjectCompilerDiagnosticV1) -> List<CanonicalProjectCompilerDiagnosticV1> {
 	let mut result: List<CanonicalProjectCompilerDiagnosticV1> = []
 	let mut inserted = false
 	let mut duplicate = false
@@ -177,9 +169,7 @@ fn insertDiagnostic(
 	return result
 }
 
-fn canonicalDiagnostics(
-	values: List<CanonicalProjectCompilerDiagnosticV1>,
-) -> List<CanonicalProjectCompilerDiagnosticV1> {
+fn canonicalDiagnostics(values: List<CanonicalProjectCompilerDiagnosticV1>) -> List<CanonicalProjectCompilerDiagnosticV1> {
 	let mut result: List<CanonicalProjectCompilerDiagnosticV1> = []
 	for value in values {
 		result = insertDiagnostic(result, value)

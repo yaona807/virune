@@ -1,5 +1,4 @@
 //! Data-only lexical model for the Virune 1.0 self-host frontend.
-
 pub record FrontendPosition derives Eq, Hash, Debug, Json {
 	offset: Int
 	line: Int
@@ -55,11 +54,18 @@ pub record FrontendLexResult derives Eq, Debug, Json {
 }
 
 pub fn frontendPosition(offset: Int, line: Int, column: Int) -> FrontendPosition {
-	return FrontendPosition { offset: offset, line: line, column: column }
+	return FrontendPosition {
+		offset: offset,
+		line: line,
+		column: column,
+	}
 }
 
 pub fn frontendSpan(start: FrontendPosition, end: FrontendPosition) -> FrontendSpan {
-	return FrontendSpan { start: start, end: end }
+	return FrontendSpan {
+		start: start,
+		end: end,
+	}
 }
 
 pub fn frontendError(message: String, valueSpan: FrontendSpan) -> FrontendDiagnostic {

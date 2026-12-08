@@ -1,18 +1,5 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-
-import {
-	MvpCompilation,
-	MvpDiagnostic,
-	MvpExport,
-	MvpHirExpression,
-	MvpHirFunction,
-	MvpHirModule,
-	MvpHirStatement,
-	MvpParameter,
-	MvpType,
-	boundaryDescriptor,
-	isRepresentableMvpJsExport,
-} from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 
 record MvpCheckTransport derives Json {
 	hirModule: MvpHirModule?
@@ -46,7 +33,10 @@ fn emittedFunctionName(context: EmitContext, name: String) -> String {
 }
 
 fn boundaryLiteral(value: MvpType) -> String {
-	let descriptor = match boundaryDescriptor(value) { Some(item) => item, None => panic("Export descriptor unavailable") }
+	let descriptor = match boundaryDescriptor(value) {
+		Some(item) => item
+		None => panic("Export descriptor unavailable")
+	}
 	return "{ version: 'virune-safe-ffi/v1', type: " + descriptor + " }"
 }
 
@@ -67,8 +57,7 @@ fn emitJsExportWrapper(function: MvpHirFunction) -> String {
 	}
 	checked = List.append(checked, "rootTaskContext()")
 	let call = awaitPrefix + "$impl_" + name + "(" + String.join(checked, ", ") + ")"
-	return "export " + asyncPrefix + "function " + name + "(" + String.join(raw, ", ") + ") {\n" + validation +
-		"\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
+	return "export " + asyncPrefix + "function " + name + "(" + String.join(raw, ", ") + ") {\n" + validation + "\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
 }
 
 fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
@@ -112,8 +101,7 @@ fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, ex
 			HirAssign(_, _, value, _) => collectExpressionMatches(value, expressions, ordered)
 			HirFor(_, _, value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
 			HirWhile(value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
-			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions,
-				collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
+			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions, collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
 			HirReturn(value, _) => collectExpressionMatches(value, expressions, ordered)
 			_ => ordered
 		}
@@ -122,13 +110,7 @@ fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, ex
 }
 
 fn safeName(name: String) -> String {
-	let reservedNames = [
-		"await", "break", "case", "catch", "class", "const", "continue", "debugger",
-		"default", "delete", "do", "else", "export", "extends", "false", "finally",
-		"for", "function", "if", "import", "in", "instanceof", "let", "new", "null",
-		"return", "static", "super", "switch", "this", "throw", "true", "try", "typeof",
-		"var", "void", "while", "with", "yield",
-	]
+	let reservedNames = ["await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
 	for reservedName in reservedNames {
 		if name == reservedName {
 			return "$v_" + name
@@ -262,7 +244,10 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 	let values = emitArguments(expression.children, context)
 	let builtin = emitBuiltinCall(expression.text, values)
-	if match builtin { Some(_) => true, None => false } {
+	if match builtin {
+		Some(_) => true
+		None => false
+	} {
 		return match builtin {
 			Some(value) => value
 			None => ""
@@ -610,14 +595,7 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let prefix = if function.isPublic && !jsExport then "export " else ""
 	let asyncPrefix = if function.isAsync then "async " else ""
 	let wrapper = if jsExport then emitJsExportWrapper(function) else ""
-	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" +
-		"\ttry {\n" +
-		emitStatements(function.statementIds, function.statements, context, 2) +
-		"\t} catch ($error) {\n" +
-		"\t\tif (isPropagation($error)) return $error.value;\n" +
-		"\t\tthrow $error;\n" +
-		"\t}\n" +
-		"}\n" + (if jsExport then wrapper else "\n")
+	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitStatements(function.statementIds, function.statements, context, 2) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n")
 }
 
 fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
@@ -651,7 +629,10 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckTransport>(raw)?
-	if List.isNotEmpty(checked.diagnostics) || match checked.hirModule { Some(_) => false, None => true } {
+	if List.isNotEmpty(checked.diagnostics) || (match checked.hirModule {
+		Some(_) => false
+		None => true
+	}) {
 		return Json.encode<MvpCompilation>(MvpCompilation {
 			accepted: false,
 			diagnostics: checked.diagnostics,
@@ -661,7 +642,9 @@ fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExpor
 	}
 	let hir = match checked.hirModule {
 		Some(value) => value
-		None => MvpHirModule { functions: [] }
+		None => MvpHirModule {
+		functions: [],
+	}
 	}
 	return Json.encode<MvpCompilation>(MvpCompilation {
 		accepted: true,
@@ -670,7 +653,6 @@ fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExpor
 		exports: checked.exports,
 	})
 }
-
 
 pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	return emitMvpWithRuntimeMode(encoded, false, [], [])

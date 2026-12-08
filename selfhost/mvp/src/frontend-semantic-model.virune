@@ -1,5 +1,4 @@
 //! Canonical data-only semantic model for the Virune-authored checker.
-
 pub record SemanticPosition derives Eq, Debug, Json {
 	offset: Int
 	line: Int
@@ -77,19 +76,21 @@ pub record FrontendSemanticResult derives Eq, Debug, Json {
 }
 
 pub fn semanticPosition(offset: Int, line: Int, column: Int) -> SemanticPosition {
-	return SemanticPosition { offset: offset, line: line, column: column }
+	return SemanticPosition {
+		offset: offset,
+		line: line,
+		column: column,
+	}
 }
 
 pub fn semanticSpan(start: SemanticPosition, end: SemanticPosition) -> SemanticSpan {
-	return SemanticSpan { start: start, end: end }
+	return SemanticSpan {
+		start: start,
+		end: end,
+	}
 }
 
-pub fn semanticDiagnostic(
-	code: String,
-	message: String,
-	span: SemanticSpan,
-	help: String?,
-) -> SemanticDiagnostic {
+pub fn semanticDiagnostic(code: String, message: String, span: SemanticSpan, help: String?) -> SemanticDiagnostic {
 	return SemanticDiagnostic {
 		code: code,
 		severity: "error",

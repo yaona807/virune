@@ -6,7 +6,6 @@
 //! operations, symbol scopes, module visibility, pattern coverage, local
 //! must-use analysis, effect requirements, control-flow termination, defer,
 //! async／await, parallel, and FFI validation cross module boundaries only as JSON.
-
 import { checkMvpJson } from "./checker.virune"
 import { emitMvpJson } from "./emitter.virune"
 import { checkFrontendAsyncAwaitJson } from "./frontend-async-await.virune"

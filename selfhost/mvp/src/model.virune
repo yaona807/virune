@@ -1,5 +1,4 @@
 //! Data-only model for the minimal self-host compiler slice.
-
 pub record MvpPosition derives Eq, Hash, Debug, Json {
 	offset: Int
 	line: Int
@@ -177,7 +176,10 @@ pub record MvpCompilation derives Eq, Debug, Json {
 }
 
 pub fn span(start: MvpPosition, end: MvpPosition) -> MvpSpan {
-	return MvpSpan { start: start, end: end }
+	return MvpSpan {
+		start: start,
+		end: end,
+	}
 }
 
 fn listElementTypeName(value: MvpListElementType) -> String {
@@ -357,8 +359,10 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 		}
 		if character == "(" {
 			parentheses = parentheses + 1
-		} else if character == ")" {
-			parentheses = parentheses - 1
+		} else {
+			if character == ")" {
+				parentheses = parentheses - 1
+			}
 		}
 		if character == "," && depth == 1 && parentheses == 0 {
 			if argumentIndex == requestedIndex {
@@ -416,7 +420,10 @@ pub fn typeFromName(value: String) -> MvpType {
 	}
 	if String.startsWith(compact, "Future<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
 		let inner = genericArgument(compact, 0)
-		let hasExtra = match genericArgument(compact, 1) { Some(_) => true, None => false }
+		let hasExtra = match genericArgument(compact, 1) {
+			Some(_) => true
+			None => false
+		}
 		return match inner {
 			Some(name) => if name != "" && !hasExtra then MvpType.FutureType(name) else MvpType.ErrorType
 			None => MvpType.ErrorType
@@ -424,8 +431,14 @@ pub fn typeFromName(value: String) -> MvpType {
 	}
 	if String.length(compact) >= 5 && String.slice(compact, 0, Some(5)) == "List<" {
 		let elementName = genericArgument(compact, 0)
-		if match elementName { Some(_) => true, None => false } {
-			let elementType = match elementName { Some(name) => typeFromName(name), None => MvpType.ErrorType }
+		if match elementName {
+			Some(_) => true
+			None => false
+		} {
+			let elementType = match elementName {
+				Some(name) => typeFromName(name)
+				None => MvpType.ErrorType
+			}
 			return match listType(elementType) {
 				Some(result) => result
 				None => MvpType.ErrorType
@@ -450,17 +463,26 @@ pub fn boundaryDescriptor(value: MvpType) -> String? {
 	if primitive != "" {
 		return Some("{ kind: '" + primitive + "' }")
 	}
-	if match value { TupleType(_) => true, _ => false } {
+	if match value {
+		TupleType(_) => true
+		_ => false
+	} {
 		let mut descriptors: List<String> = []
 		let name = typeName(value)
 		let mut index = 0
 		while true {
 			let argument = genericArgument(name, index)
-			let text = match argument { Some(item) => item, None => "" }
+			let text = match argument {
+				Some(item) => item
+				None => ""
+			}
 			if text == "" {
 				break
 			}
-			let nested = match boundaryDescriptor(typeFromName(text)) { Some(item) => item, None => "" }
+			let nested = match boundaryDescriptor(typeFromName(text)) {
+				Some(item) => item
+				None => ""
+			}
 			if nested == "" {
 				return None
 			}
@@ -471,13 +493,19 @@ pub fn boundaryDescriptor(value: MvpType) -> String? {
 	}
 	let name = typeName(value)
 	if String.startsWith(name, "Result<") && String.slice(name, String.length(name) - 1, None) == ">" {
-		let inner: String? = match genericArgument(name, 0) { Some(item) => boundaryDescriptor(typeFromName(item)), None => None }
-		let error: String? = match genericArgument(name, 1) { Some(item) => boundaryDescriptor(typeFromName(item)), None => None }
+		let inner: String? = match genericArgument(name, 0) {
+			Some(item) => boundaryDescriptor(typeFromName(item))
+			None => None
+		}
+		let error: String? = match genericArgument(name, 1) {
+			Some(item) => boundaryDescriptor(typeFromName(item))
+			None => None
+		}
 		return match inner {
 			Some(innerDescriptor) => match error {
-				Some(errorDescriptor) => Some("{ kind: 'result', value: " + innerDescriptor + ", error: " + errorDescriptor + " }")
-				None => None
-			}
+			Some(errorDescriptor) => Some("{ kind: 'result', value: " + innerDescriptor + ", error: " + errorDescriptor + " }")
+			None => None
+		}
 			None => None
 		}
 	}
@@ -485,24 +513,30 @@ pub fn boundaryDescriptor(value: MvpType) -> String? {
 	let list = listElementType(value)
 	return match optional {
 		Some(item) => match boundaryDescriptor(item) {
-			Some(descriptor) => Some("{ kind: 'option', value: " + descriptor + " }")
-			None => None
-		}
+		Some(descriptor) => Some("{ kind: 'option', value: " + descriptor + " }")
+		None => None
+	}
 		None => match list {
-			Some(item) => match boundaryDescriptor(item) {
-				Some(descriptor) => Some("{ kind: 'list', item: " + descriptor + " }")
-				None => None
-			}
-			None => None
-		}
+		Some(item) => match boundaryDescriptor(item) {
+		Some(descriptor) => Some("{ kind: 'list', item: " + descriptor + " }")
+		None => None
+	}
+		None => None
+	}
 	}
 }
 
 pub fn isRepresentableMvpJsExport(parameters: List<MvpParameter>, returnType: MvpType) -> Bool {
 	for parameter in parameters {
-		if match boundaryDescriptor(parameter.valueType) { Some(_) => false, None => true } {
+		if match boundaryDescriptor(parameter.valueType) {
+			Some(_) => false
+			None => true
+		} {
 			return false
 		}
 	}
-	return match boundaryDescriptor(returnType) { Some(_) => true, None => false }
+	return match boundaryDescriptor(returnType) {
+		Some(_) => true
+		None => false
+	}
 }

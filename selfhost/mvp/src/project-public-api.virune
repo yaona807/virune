@@ -4,7 +4,6 @@
 //! visibility, and extracting referenced type names in Legacy insertion order.
 //! The self-host Kernel consumes only versioned, data-only facts and reproduces
 //! the stable `L4010` diagnostics without filesystem or TypeScript AST access.
-
 import { MvpSpan } from "./model.virune"
 
 pub record ProjectPublicApiTypeFact derives Eq, Debug, Json {
@@ -49,12 +48,7 @@ record ProjectPublicApiTypeLookup {
 	isPublic: Bool
 }
 
-fn diagnostic(
-	request: ProjectPublicApiRequest,
-	code: String,
-	message: String,
-	valueSpan: MvpSpan,
-) -> ProjectPublicApiDiagnostic {
+fn diagnostic(request: ProjectPublicApiRequest, code: String, message: String, valueSpan: MvpSpan) -> ProjectPublicApiDiagnostic {
 	return ProjectPublicApiDiagnostic {
 		code: code,
 		severity: "error",
@@ -64,10 +58,7 @@ fn diagnostic(
 	}
 }
 
-fn result(
-	request: ProjectPublicApiRequest,
-	diagnostics: List<ProjectPublicApiDiagnostic>,
-) -> ProjectPublicApiResult {
+fn result(request: ProjectPublicApiRequest, diagnostics: List<ProjectPublicApiDiagnostic>) -> ProjectPublicApiResult {
 	return ProjectPublicApiResult {
 		accepted: List.isEmpty(diagnostics),
 		version: request.version,
@@ -77,12 +68,7 @@ fn result(
 }
 
 fn declarationKindSupported(kind: String) -> Bool {
-	return kind == "FunctionDeclaration"
-		|| kind == "RecordDeclaration"
-		|| kind == "EnumDeclaration"
-		|| kind == "NewtypeDeclaration"
-		|| kind == "TypeAliasDeclaration"
-		|| kind == "TopLevelLetDeclaration"
+	return kind == "FunctionDeclaration" || kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" || kind == "TopLevelLetDeclaration"
 }
 
 fn containsString(values: List<String>, expected: String) -> Bool {
@@ -94,10 +80,7 @@ fn containsString(values: List<String>, expected: String) -> Bool {
 	return false
 }
 
-fn lookupLocalType(
-	values: List<ProjectPublicApiTypeFact>,
-	name: String,
-) -> ProjectPublicApiTypeLookup {
+fn lookupLocalType(values: List<ProjectPublicApiTypeFact>, name: String) -> ProjectPublicApiTypeLookup {
 	let mut found = false
 	let mut isPublic = false
 	for value in values {
@@ -106,25 +89,19 @@ fn lookupLocalType(
 			isPublic = value.isPublic
 		}
 	}
-	return ProjectPublicApiTypeLookup { found: found, isPublic: isPublic }
+	return ProjectPublicApiTypeLookup {
+		found: found,
+		isPublic: isPublic,
+	}
 }
 
-fn malformed(
-	request: ProjectPublicApiRequest,
-	message: String,
-	valueSpan: MvpSpan,
-) -> ProjectPublicApiResult {
+fn malformed(request: ProjectPublicApiRequest, message: String, valueSpan: MvpSpan) -> ProjectPublicApiResult {
 	return result(request, [diagnostic(request, "SHP2411", message, valueSpan)])
 }
 
 pub fn validateProjectPublicApi(request: ProjectPublicApiRequest) -> ProjectPublicApiResult {
 	if request.version != "1" {
-		return result(request, [diagnostic(
-			request,
-			"SHP2410",
-			"Unsupported public API contract version " + request.version,
-			request.moduleSpan,
-		)])
+		return result(request, [diagnostic(request, "SHP2410", "Unsupported public API contract version " + request.version, request.moduleSpan)])
 	}
 	if String.length(request.sourcePath) == 0 {
 		return malformed(request, "Public API contract source path must be non-empty", request.moduleSpan)
@@ -134,7 +111,6 @@ pub fn validateProjectPublicApi(request: ProjectPublicApiRequest) -> ProjectPubl
 			return malformed(request, "Public API local type names must be non-empty", request.moduleSpan)
 		}
 	}
-
 	let mut expectedId = 0
 	for declaration in request.declarations {
 		if declaration.id != expectedId {
@@ -153,7 +129,6 @@ pub fn validateProjectPublicApi(request: ProjectPublicApiRequest) -> ProjectPubl
 		}
 		expectedId = expectedId + 1
 	}
-
 	let mut diagnostics: List<ProjectPublicApiDiagnostic> = []
 	for declaration in request.declarations {
 		if declaration.isPublic && declaration.kind != "NewtypeDeclaration" {
@@ -163,12 +138,7 @@ pub fn validateProjectPublicApi(request: ProjectPublicApiRequest) -> ProjectPubl
 					seen = List.append(seen, referencedTypeName)
 					let visibility = lookupLocalType(request.localTypes, referencedTypeName)
 					if visibility.found && !visibility.isPublic {
-						diagnostics = List.append(diagnostics, diagnostic(
-							request,
-							"L4010",
-							"Public declaration " + declaration.name + " exposes private type " + referencedTypeName,
-							declaration.span,
-						))
+						diagnostics = List.append(diagnostics, diagnostic(request, "L4010", "Public declaration " + declaration.name + " exposes private type " + referencedTypeName, declaration.span))
 					}
 				}
 			}
