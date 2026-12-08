@@ -133,7 +133,7 @@ export async function materializeBootstrapStageCompiler(
 				if (typeof compileProjectCheckedV1 !== 'function') {
 					throw new Error('Self-host artifact has no checked project build export');
 				}
-				return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV1);
+				return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV1, { reuseUnchangedResult: true });
 			},
 			openProjectFrontendSession: () => {
 				assertActive();
