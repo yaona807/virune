@@ -826,7 +826,7 @@ pub fn main() -> Int => value()
 			[source.replace('type Count = Int', 'type Int = Bool'), 'L1001'],
 			[source.replace('type Count = Int', 'type HttpResponse = Int'), 'L1001'],
 			[source.replace('type Count = Int', 'pub type Count = Int'), 'SHP3310'],
-			[source.replace('type Count = Int', 'type Count<T> = T'), 'SHP3310'],
+			[source.replace('type Count = Int', 'type Count<T> = T'), 'L2040'],
 			[source.replace('type Count = Int', 'type Count = Count'), 'SHP3310'],
 			[source.replace('result: Count', 'result: Count<Int>'), 'L2041'],
 			[source + '\nrecord Box { amount: Count }\n', 'SHP3310'],
@@ -837,6 +837,31 @@ pub fn main() -> Int => value()
 			assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(rejected.diagnostics));
 			assert.deepEqual(rejected.emittedModules, []);
 		}
+	});
+});
+
+test('generic alias targets report unknown module-scope names before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const request = (text: string): ProjectInput => ({ ...input, entryPath: path, sources: [{ path, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		for (const text of [
+			'type Loop<T> = Loop<T>\ntype IntLoop = Loop<Int>\n',
+			'//! 😀\r\ntype Wrap<T> = List<Missing>\r\n',
+		]) {
+			const invalid = request(text);
+			const stable = await compileWithLegacyKernel(invalid);
+			const preview = await kernel.compile(invalid);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2040']);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const bound = request('type T = Int\ntype Loop<T> = Loop<T>\n');
+		assert.equal((await compileWithLegacyKernel(bound)).accepted, true);
+		const preview = await kernel.compile(bound);
+		assert.deepEqual(preview.diagnostics.map(item => item.code), ['SHP3310']);
+		assert.deepEqual(preview.emittedModules, []);
 	});
 });
 
