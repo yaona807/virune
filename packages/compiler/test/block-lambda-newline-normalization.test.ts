@@ -78,3 +78,14 @@ test('ordinary aggregate and call continuation newlines remain soft without trai
 }
 `);
 });
+
+test('blank lines preserve the first hard newline and leave continuations soft', () => {
+	const source = 'type Items = List<Int>\r\n\r\nfn count() -> Int => (\r\n\r\n\t42\r\n\r\n)\r\n\r\n';
+	const lexed = lex(source);
+	assert.deepEqual(lexed.errors, []);
+	assert.deepEqual(
+		lexed.tokens.filter(token => token.tokenType.name === 'NewLine').map(token => token.startOffset),
+		[source.indexOf('\r\n'), source.lastIndexOf(')') + 1],
+	);
+	assert.deepEqual(parse(lexed.tokens).errors, []);
+});
