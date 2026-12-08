@@ -247,8 +247,13 @@ fn lexMvp(source: String) -> MvpLexResult {
 	let mut line = 1
 	let mut column = 1
 	let mut tokens: List<MvpToken> = []
+	let mut chunks: List<MvpLexResult> = []
 	let mut diagnostics: List<MvpDiagnostic> = []
 	while index < List.length(chars) {
+		if List.length(tokens) == 128 {
+			chunks = List.append(chunks, MvpLexResult { tokens: tokens, diagnostics: [] })
+			tokens = []
+		}
 		let value = match current(chars, index) {
 			Some(character) => character
 			None => ""
@@ -363,7 +368,11 @@ fn lexMvp(source: String) -> MvpLexResult {
 	}
 	let end = position(index, line, column)
 	tokens = List.append(tokens, token(MvpTokenKind.EndOfFile, "", end, end))
-	return MvpLexResult { tokens: tokens, diagnostics: diagnostics }
+	let mut complete: List<MvpToken> = []
+	for chunk in chunks {
+		complete = List.concat(complete, chunk.tokens)
+	}
+	return MvpLexResult { tokens: List.concat(complete, tokens), diagnostics: diagnostics }
 }
 
 pub fn lexMvpJson(source: String) -> Result<String, List<JsonError>> {

@@ -64,6 +64,36 @@ test('Pure Core lowering erases attribute annotations without shifting following
 	}
 });
 
+test('Pure Core lexer preserves token order and spans across token chunks', async () => {
+	const loaded = await loadLexerModule();
+	try {
+		for (const count of [127, 128, 129, 255, 256, 257]) {
+			const identifiers = Array.from({ length: count }, (_, index) => `value${index}`);
+			const source = identifiers.join(' ');
+			const result = loaded.module.lexMvpJson(source);
+			assert.equal(result.$tag, 'Ok');
+			const encoded = result.$values[0];
+			assert.equal(typeof encoded, 'string');
+			const lexed = JSON.parse(encoded as string) as LexTransport;
+			assert.deepEqual(lexed.diagnostics, []);
+
+			let offset = 0;
+			const expected = identifiers.map(text => {
+				const start = { offset, line: 1, column: offset + 1 };
+				offset += text.length;
+				const end = { offset, line: 1, column: offset + 1 };
+				offset++;
+				return { kind: { tag: 'Identifier', values: [] }, text, span: { start, end } };
+			});
+			const end = { offset: source.length, line: 1, column: source.length + 1 };
+			expected.push({ kind: { tag: 'EndOfFile', values: [] }, text: '', span: { start: end, end } });
+			assert.deepEqual(lexed.tokens, expected);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 async function loadLexerModule(): Promise<{ readonly root: string; readonly module: LexerModule }> {
 	const result = await buildProject(mvpRoot, { write: false });
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
