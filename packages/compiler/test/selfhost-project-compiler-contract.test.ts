@@ -930,6 +930,58 @@ test('an explicit Option alias has the same preview lowering as its optional sho
 	});
 });
 
+test('private List aliases with primitive elements lower like direct List types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const body = 'fn values() -> Items => [42]\npub fn main() -> Int => List.length(values())\n';
+		for (const target of ['List<Int>', 'List<\nInt>']) {
+			const source = request(`type Items = ${target}\n` + body);
+			const stable = await compileWithLegacyKernel(source);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(source, stable)).returnValue, 1);
+			const preview = await kernel.compile(source);
+			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(source, preview)).returnValue, 1);
+			if (target === 'List<Int>') {
+				const direct = request(body.replace('Items', target));
+				const withoutAlias = await kernel.compile(direct);
+				assert.equal(withoutAlias.accepted, true, JSON.stringify(withoutAlias.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(direct, withoutAlias)).returnValue, 1);
+				const cold = session.compile(source);
+				const warm = session.compile(source);
+				assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
+				assert.deepEqual(warm.emittedModules, cold.emittedModules);
+				assert.equal(warm.stats.reusedCheckedModules, 1);
+			}
+		}
+		for (const [text, code] of [
+			['type Items = List<Int>\n' + body.replace('[42]', '["wrong"]'), 'L2043'],
+			['type Element = Int\ntype Items = List<Element>\n' + body, 'SHP3310'],
+			['type Items = List<Int, String>\n' + body, 'L2041'],
+			['type Items = List<List<Int>>\n' + body, 'SHP3310'],
+			['pub type Items = List<Int>\n' + body, 'SHP3310'],
+			['type Items = List<Int>\npub fn values() -> Items => [42]\n', 'SHP3310'],
+		] as const) {
+			const invalid = request(text);
+			for (const result of [await kernel.compile(invalid), session.compile(invalid)]) {
+				assert.equal(result.accepted, false, text);
+				assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
