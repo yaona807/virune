@@ -141,6 +141,24 @@ test('frontend lexer retains token order and newline context at chunk boundaries
 	}
 });
 
+test('frontend lexer reuses lookahead across long soft and hard newline runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const gap = '\r\n'.repeat(512);
+		const source = 'left +' + gap + 'right' + gap + 'tail' + gap + '+ end';
+		const result = lex(loaded.module, source);
+		assert.deepEqual(result.tokens.filter(item => enumTag(item.kind) !== 'NewLine').map(item => item.text),
+			['left', '+', 'right', 'tail', '+', 'end', '']);
+		const breaks = result.tokens.filter(item => enumTag(item.kind) === 'NewLine');
+		assert.equal(breaks.length, 512);
+		assert.deepEqual(breaks[0]?.span.start, { offset: 1035, line: 513, column: 6 });
+		assert.deepEqual(breaks.at(-1)?.span.end, { offset: 2059, line: 1025, column: 1 });
+		assert.deepEqual(result.diagnostics, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 function enumTag(value: ViruneEnum | undefined): string | undefined {
 	return typeof value === 'string' ? value : value?.tag;
 }

@@ -309,16 +309,16 @@ fn scanComment(chars: List<String>, initial: ScannerState) -> ScannedComment {
 	}
 }
 
-fn nextNonNewLine(tokens: List<FrontendToken>, startIndex: Int) -> FrontendToken? {
+fn nextNonNewLineIndex(tokens: List<FrontendToken>, startIndex: Int) -> Int {
 	let mut index = startIndex
 	while index < List.length(tokens) {
 		let value = tokenAt(tokens, index)
 		if value.kind != FrontendTokenKind.NewLine {
-			return Some(value)
+			return index
 		}
 		index = index + 1
 	}
-	return None
+	return index
 }
 
 fn softAfter(value: String) -> Bool {
@@ -509,6 +509,8 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 	let mut result: List<FrontendToken> = []
 	let mut chunks: List<FrontendLexResult> = []
 	let mut previous: FrontendToken? = None
+	let mut next: FrontendToken? = None
+	let mut nextIndex = 0
 	let mut lambdaBraceDepths: List<Int> = []
 	let mut lambdaParenFloors: List<Int> = []
 	let mut lambdaBracketFloors: List<Int> = []
@@ -523,7 +525,10 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 		}
 		let value = tokenAt(rawTokens, index)
 		if value.kind == FrontendTokenKind.NewLine {
-			let next = nextNonNewLine(rawTokens, index + 1)
+			if nextIndex <= index {
+				nextIndex = nextNonNewLineIndex(rawTokens, index + 1)
+				next = if nextIndex < List.length(rawTokens) then Some(tokenAt(rawTokens, nextIndex)) else None
+			}
 			let previousText = match previous { Some(item) => item.text, None => "" }
 			let nextText = match next { Some(item) => item.text, None => "" }
 			let lambdaActive = List.length(lambdaBraceDepths) > 0
