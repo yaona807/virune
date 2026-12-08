@@ -71,12 +71,7 @@ export function parseJson(text: string): Result<unknown, readonly JsonError[]> {
 	catch (error) { return Err([{ path: '$', expected: 'valid JSON', actual: 'invalid JSON', message: error instanceof Error ? error.message : String(error) }]); }
 }
 
-import type { FfiRecordFieldDescriptor, FfiTypeDescriptor } from './ffi.js';
-
-function normalizeRecordField(name: string, field: FfiTypeDescriptor | FfiRecordFieldDescriptor): { readonly type: FfiTypeDescriptor; readonly jsonName: string; readonly hasDefault: boolean; readonly defaultValue?: unknown } {
-	if ('type' in field) return { type: field.type, jsonName: field.jsonName ?? name, hasDefault: field.hasDefault === true, ...(field.hasDefault === true ? { defaultValue: field.defaultValue } : {}) };
-	return { type: field, jsonName: name, hasDefault: false };
-}
+import type { FfiTypeDescriptor } from './ffi.js';
 
 
 function isMapIterable(value: unknown): value is Iterable<readonly [unknown, unknown]> {
@@ -133,14 +128,17 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 		case 'record': {
 			if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, descriptor.name, value);
 			const source = value as Record<string, unknown>; const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
-			const acceptedNames = new Set<string>();
+			const acceptedNames = descriptor.strict === true ? new Set<string>() : undefined;
 			for (const [name, rawField] of Object.entries(descriptor.fields)) {
-				const field = normalizeRecordField(name, rawField); acceptedNames.add(field.jsonName);
-				if (!Object.hasOwn(source, field.jsonName) && field.hasDefault) { output[name] = field.defaultValue; continue; }
-				const decoded = decodeDescriptor(source[field.jsonName], field.type, `${path}.${field.jsonName}`);
+				const mapped = 'type' in rawField;
+				const type = mapped ? rawField.type : rawField;
+				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
+				acceptedNames?.add(jsonName);
+				if (mapped && rawField.hasDefault === true && !Object.hasOwn(source, jsonName)) { output[name] = rawField.defaultValue; continue; }
+				const decoded = decodeDescriptor(source[jsonName], type, `${path}.${jsonName}`);
 				if (decoded.$tag === 'Ok') output[name] = decoded.$values[0]; else errors.push(...decoded.$values[0]);
 			}
-			if (descriptor.strict === true) for (const name of Object.keys(source)) if (!acceptedNames.has(name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
+			if (acceptedNames !== undefined) for (const name of Object.keys(source)) if (!acceptedNames.has(name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
 			return errors.length > 0 ? Err(errors) : Ok(makeRecord(output, descriptor.typeId ?? descriptor.name));
 		}
 		case 'result': return decodeTagged(value, path, { Ok: [descriptor.value], Err: [descriptor.error] });
@@ -201,9 +199,11 @@ function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 			if (value === null || typeof value !== 'object') return failure(path, descriptor.name, value);
 			const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
 			for (const [name, rawField] of Object.entries(descriptor.fields)) {
-				const field = normalizeRecordField(name, rawField);
-				const encoded = encodeDescriptor((value as Record<string, unknown>)[name], field.type, `${path}.${field.jsonName}`);
-				if (encoded.$tag === 'Ok') output[field.jsonName] = encoded.$values[0]; else errors.push(...encoded.$values[0]);
+				const mapped = 'type' in rawField;
+				const type = mapped ? rawField.type : rawField;
+				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
+				const encoded = encodeDescriptor((value as Record<string, unknown>)[name], type, `${path}.${jsonName}`);
+				if (encoded.$tag === 'Ok') output[jsonName] = encoded.$values[0]; else errors.push(...encoded.$values[0]);
 			}
 			return errors.length > 0 ? Err(errors) : Ok(output);
 		}

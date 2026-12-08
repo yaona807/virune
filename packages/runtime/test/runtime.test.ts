@@ -308,6 +308,30 @@ test('JSON and FFI preserve Bytes, collection semantics, and nominal runtime typ
 	assert.equal(ffi.$type, 'test:Payload');
 });
 
+test('JSON records preserve renamed fields, defaults, and strict diagnostic paths', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/index.js');
+	const descriptor = {
+		kind: 'record' as const,
+		name: 'Payload',
+		fields: {
+			label: { type: { kind: 'string' as const }, jsonName: 'display_name' },
+			count: { type: { kind: 'int' as const }, hasDefault: true, defaultValue: 0 },
+			active: { kind: 'bool' as const },
+		},
+	};
+	const input = { display_name: 'test', active: false, extra: true };
+	const decoded = decodeJsonValue(input, descriptor);
+	assert.equal(decoded.$tag, 'Ok');
+	if (decoded.$tag === 'Ok') {
+		assert.deepEqual(encodeJsonValue(decoded.$values[0], descriptor), Ok('{"display_name":"test","count":0,"active":false}'));
+	}
+	const rejected = decodeJsonValue({ ...input, display_name: 1 }, { ...descriptor, strict: true });
+	assert.equal(rejected.$tag, 'Err');
+	if (rejected.$tag === 'Err') {
+		assert.deepEqual(rejected.$values[0].map(error => error.path), ['$.display_name', '$.extra']);
+	}
+});
+
 test('nominal runtime types remain distinct and hashed collections preserve insertion order', async () => {
 	const { makeRecord, mapEmpty, mapEntries, mapGet, mapSet, viruneEquals: equals } = await import('../src/index.js');
 	const leftType = makeRecord({ value: 1 }, 'test:Left');
