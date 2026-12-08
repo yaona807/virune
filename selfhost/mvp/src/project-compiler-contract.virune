@@ -2409,6 +2409,31 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 	return diagnostics
 }
 
+fn linkerModules(modules: List<ProjectLinkModulePayload>) -> List<ProjectLinkModulePayload> {
+	let mut result: List<ProjectLinkModulePayload> = []
+	for projectModule in modules {
+		let mut nodes: List<FrontendAstNode> = []
+		// The linker reads declaration nodes and import-source children, not
+		// expression or body nodes. Keep original IDs, order, and spans.
+		for node in projectModule.parse.nodes {
+			if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
+				nodes = List.append(nodes, node)
+			}
+		}
+		result = List.append(result, ProjectLinkModulePayload {
+			path: projectModule.path,
+			source: projectModule.source,
+			parse: FrontendParseResult {
+				accepted: projectModule.parse.accepted,
+				root: projectModule.parse.root,
+				nodes: nodes,
+				diagnostics: projectModule.parse.diagnostics,
+			},
+		})
+	}
+	return result
+}
+
 fn compileProjectWithFrontend(
 	request: ProjectCompilerRequestV1,
 	parsed: ProjectParseSummary,
@@ -2421,7 +2446,7 @@ fn compileProjectWithFrontend(
 
 	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
 		entryPath: request.entryPath,
-		modules: parsed.modules,
+		modules: linkerModules(parsed.modules),
 	})?
 	let linkEncoded = linkProjectJson(linkRequest)?
 	let linkRaw = Json.parse(linkEncoded)?
