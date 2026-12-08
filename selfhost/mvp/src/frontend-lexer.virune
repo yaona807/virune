@@ -482,11 +482,7 @@ fn lastIntOr(values: List<Int>, fallback: Int) -> Int {
 	}
 }
 
-record FrontendTokenChunk {
-	tokens: List<FrontendToken>,
-}
-
-fn joinTokenChunks(chunks: List<FrontendTokenChunk>, start: Int, end: Int) -> List<FrontendToken> {
+fn joinTokenChunks(chunks: List<FrontendLexResult>, start: Int, end: Int) -> List<FrontendToken> {
 	if start == end {
 		return []
 	}
@@ -502,7 +498,7 @@ fn joinTokenChunks(chunks: List<FrontendTokenChunk>, start: Int, end: Int) -> Li
 	return List.concat(left, right)
 }
 
-fn finishTokenChunks(chunks: List<FrontendTokenChunk>, tail: List<FrontendToken>) -> List<FrontendToken> {
+fn finishTokenChunks(chunks: List<FrontendLexResult>, tail: List<FrontendToken>) -> List<FrontendToken> {
 	if List.length(chunks) == 0 {
 		return tail
 	}
@@ -511,7 +507,7 @@ fn finishTokenChunks(chunks: List<FrontendTokenChunk>, tail: List<FrontendToken>
 
 fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 	let mut result: List<FrontendToken> = []
-	let mut chunks: List<FrontendTokenChunk> = []
+	let mut chunks: List<FrontendLexResult> = []
 	let mut previous: FrontendToken? = None
 	let mut lambdaBraceDepths: List<Int> = []
 	let mut lambdaParenFloors: List<Int> = []
@@ -522,7 +518,7 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 	let mut index = 0
 	while index < List.length(rawTokens) {
 		if List.length(result) == 128 {
-			chunks = List.append(chunks, FrontendTokenChunk { tokens: result })
+			chunks = List.append(chunks, FrontendLexResult { tokens: result, comments: [], diagnostics: [] })
 			result = []
 		}
 		let value = tokenAt(rawTokens, index)
@@ -574,12 +570,12 @@ fn scanFrontend(source: String) -> FrontendLexResult {
 	let chars = String.codePoints(source)
 	let mut state = ScannerState { index: 0, line: 1, column: 1 }
 	let mut rawTokens: List<FrontendToken> = []
-	let mut chunks: List<FrontendTokenChunk> = []
+	let mut chunks: List<FrontendLexResult> = []
 	let mut comments: List<FrontendComment> = []
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	while state.index < List.length(chars) {
 		if List.length(rawTokens) == 128 {
-			chunks = List.append(chunks, FrontendTokenChunk { tokens: rawTokens })
+			chunks = List.append(chunks, FrontendLexResult { tokens: rawTokens, comments: [], diagnostics: [] })
 			rawTokens = []
 		}
 		let value = characterOrEmpty(chars, state.index)
