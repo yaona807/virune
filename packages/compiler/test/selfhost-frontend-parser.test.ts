@@ -141,6 +141,30 @@ test('frontend parser preserves simple type positions and still parses generic a
 	}
 });
 
+test('frontend parser preserves deeply nested type nodes and missing closers across its token window', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const depth of [1, 10, 11, 12, 13, 30]) {
+			const type = 'Option< '.repeat(depth) + 'Int' + ' >'.repeat(depth);
+			const source = `pub fn f() -> Int {\n\tlet value: ${type} = 0\n\treturn value\n}`;
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, type);
+			assert.deepEqual(parsed.diagnostics, []);
+			const generic = parsed.nodes.filter(node => node.kind === 'GenericTypeReference');
+			assert.equal(generic.length, depth);
+			assert.equal(generic.at(-1)?.span.start.offset, source.indexOf(type));
+			assert.equal(generic.at(-1)?.span.end.offset, source.indexOf(type) + type.length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = 'pub fn f() -> Int {\n\tlet value: ' + 'Option< '.repeat(14) + 'Int\n}';
+		const rejected = parse(loaded.module, malformed);
+		assert.equal(rejected.accepted, false);
+		assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.message.includes('generic arguments')));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {
