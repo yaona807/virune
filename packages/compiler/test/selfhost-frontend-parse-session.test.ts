@@ -155,19 +155,31 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 				`checker work at revision ${index}`,
 			);
 			assert.equal(checked.stats.invalidatedModules, invalidated[index]);
-			assert.equal(checked.stats.reusedEmittedModules, 0);
-			assert.equal(checked.stats.emittedModules, fresh.stats.emittedModules);
+			const unchanged = index === 1;
+			assert.equal(checked.stats.reusedEmittedModules, unchanged ? fresh.stats.emittedModules : 0);
+			assert.equal(checked.stats.emittedModules, unchanged ? 0 : fresh.stats.emittedModules);
 			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, `checked and fresh products diverged at revision ${index}`);
 		}
 		const alternateEntry = { ...linkedEntry, path: 'src/alternate.virune' };
 		const originalProfile = input([linkedEntry, alternateEntry, helper]);
 		const changedProfile = { ...originalProfile, entryPath: alternateEntry.path };
 		const originalSession = materialized.openCheckedProjectSession();
-		assert.equal(originalSession.compile(originalProfile).accepted, true);
+		const original = originalSession.compile(originalProfile);
+		assert.equal(original.accepted, true);
+		const untouched = await materialized.compiler.compile(originalProfile);
+		const firstModule = original.emittedModules[0];
+		assert.ok(firstModule);
+		Object.assign(firstModule, { code: 'caller-mutated output' });
+		const reused = originalSession.compile(originalProfile);
+		assert.equal(reused.stats.emittedModules, 0);
+		assert.equal(reused.stats.reusedEmittedModules, untouched.emittedModules.length);
+		assert.deepEqual({ ...reused, stats: untouched.stats }, untouched);
 		assert.throws(() => originalSession.compile(changedProfile), /profile changed/u);
 		const originalAgain = originalSession.compile(originalProfile);
 		assert.equal(originalAgain.accepted, true);
 		assert.equal(originalAgain.stats.reusedCheckedModules, 3);
+		assert.equal(originalAgain.stats.reusedEmittedModules, 0);
+		assert.equal(originalAgain.stats.emittedModules, untouched.emittedModules.length);
 		const changed = materialized.openCheckedProjectSession().compile(changedProfile);
 		const freshChanged = await materialized.compiler.compile(changedProfile);
 		assert.equal(changed.accepted, true);
@@ -261,6 +273,7 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		assert.throws(() => session.parseRevision(input()), /compiler has been disposed/u);
 		assert.throws(() => materialized.openFrontendParseSession(), /compiler has been disposed/u);
 		assert.throws(() => projectSession.compile(input()), /compiler has been disposed/u);
+		assert.throws(() => originalSession.compile(originalProfile), /compiler has been disposed/u);
 	} finally {
 		await rm(temporaryRoot, { recursive: true, force: true });
 	}
