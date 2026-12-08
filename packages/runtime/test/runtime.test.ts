@@ -349,6 +349,30 @@ test('nominal runtime types remain distinct and hashed collections preserve inse
 	assert.deepEqual(mapGet(map, makeRecord({ id: 2 }, 'test:Key')), Some('second'));
 });
 
+test('Map and Set construction distinguish hash collisions without reordering duplicates', async () => {
+	const { ViruneMap, ViruneSet } = await import('../src/collections.js');
+	const { makeRecord, viruneHash } = await import('../src/index.js');
+	// These distinct string keys have the same Virune hash.
+	const left = 'costarring';
+	const right = 'liquid';
+	assert.equal(viruneHash(left), viruneHash(right));
+	const map = new ViruneMap([[left, 1], ['middle', 2], [right, 3], [left, 4]]);
+	assert.deepEqual([...map], [[left, 4], ['middle', 2], [right, 3]]);
+	assert.equal(map.get(left), 4);
+	assert.equal(map.get(right), 3);
+	assert.deepEqual([...new ViruneSet([left, 'middle', right, left])], [left, 'middle', right]);
+
+	const first = makeRecord({ id: 1 }, 'test:Key');
+	const last = makeRecord({ id: 1 }, 'test:Key');
+	const other = makeRecord({ id: 1 }, 'test:OtherKey');
+	const structural = new ViruneMap([[first, 1], [other, 2], [last, 3]]);
+	assert.equal(structural.size, 2);
+	assert.equal(structural.keys().next().value, last);
+	assert.equal(structural.get(first), 3);
+	assert.equal(structural.get(other), 2);
+	assert.equal(new ViruneSet([first, other, last]).values().next().value, last);
+});
+
 test('Task.timeout cancels and settles the child before returning', async () => {
 	const { durationMilliseconds, taskTimeoutBuiltin } = await import('../src/index.js');
 	let aborted = false;
