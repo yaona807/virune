@@ -3,7 +3,6 @@
 //! The Host remains responsible for package and declaration discovery. This
 //! module validates only canonical data: module specifiers, import shapes, and
 //! module-resolution witnesses.
-
 pub record ProjectInteropImport derives Eq, Debug, Json {
 	kind: String
 	importedName: String?
@@ -214,10 +213,7 @@ fn sortDiagnostics(values: List<ProjectInteropManifestDiagnostic>) -> List<Proje
 	return result
 }
 
-fn appendDiagnostics(
-	current: List<ProjectInteropManifestDiagnostic>,
-	additional: List<ProjectInteropManifestDiagnostic>,
-) -> List<ProjectInteropManifestDiagnostic> {
+fn appendDiagnostics(current: List<ProjectInteropManifestDiagnostic>, additional: List<ProjectInteropManifestDiagnostic>) -> List<ProjectInteropManifestDiagnostic> {
 	let mut result = current
 	for value in additional {
 		result = List.append(result, value)
@@ -263,7 +259,10 @@ fn validateImports(specifier: String, values: List<ProjectInteropImport>) -> Pro
 			seen = List.append(seen, key)
 		}
 	}
-	return ProjectInteropImportValidation { imports: imports, diagnostics: diagnostics }
+	return ProjectInteropImportValidation {
+		imports: imports,
+		diagnostics: diagnostics,
+	}
 }
 
 fn runtimeFormatDiagnostics(specifier: String, value: String?) -> List<ProjectInteropManifestDiagnostic> {
@@ -274,11 +273,7 @@ fn runtimeFormatDiagnostics(specifier: String, value: String?) -> List<ProjectIn
 	return []
 }
 
-fn validateWitness(
-	specifier: String,
-	platform: String,
-	value: ProjectResolutionWitness,
-) -> ProjectResolutionWitnessValidation {
+fn validateWitness(specifier: String, platform: String, value: ProjectResolutionWitness) -> ProjectResolutionWitnessValidation {
 	let mut diagnostics: List<ProjectInteropManifestDiagnostic> = []
 	if value.moduleSpecifier != specifier {
 		diagnostics = List.append(diagnostics, diagnostic("SHP2310", "Resolution witness moduleSpecifier must match module specifier", Some(specifier)))
@@ -314,10 +309,7 @@ fn validateWitness(
 	}
 }
 
-fn validateModule(
-	platform: String,
-	value: ProjectInteropModule,
-) -> ProjectInteropModuleValidation {
+fn validateModule(platform: String, value: ProjectInteropModule) -> ProjectInteropModuleValidation {
 	let mut diagnostics: List<ProjectInteropManifestDiagnostic> = []
 	if String.length(value.specifier) == 0 {
 		diagnostics = List.append(diagnostics, diagnostic("SHP2303", "Interop module specifier cannot be empty", None))
@@ -325,16 +317,19 @@ fn validateModule(
 	let importValidation = validateImports(value.specifier, value.imports)
 	diagnostics = appendDiagnostics(diagnostics, importValidation.diagnostics)
 	let mut witness = value.resolutionWitness
-	if match value.resolutionWitness { Some(_) => true, None => false } {
+	if match value.resolutionWitness {
+		Some(_) => true
+		None => false
+	} {
 		let currentWitness = match value.resolutionWitness {
 			Some(foundWitness) => foundWitness
 			None => ProjectResolutionWitness {
-				moduleSpecifier: value.specifier,
-				runtimeFormat: None,
-				conditions: [],
-				platform: platform,
-				providerVersion: "",
-			}
+			moduleSpecifier: value.specifier,
+			runtimeFormat: None,
+			conditions: [],
+			platform: platform,
+			providerVersion: "",
+		}
 		}
 		let witnessValidation = validateWitness(value.specifier, platform, currentWitness)
 		witness = Some(witnessValidation.witness)

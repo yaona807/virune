@@ -1,27 +1,7 @@
 //! Canonical data-type semantic registration and type-reference resolution.
-
-import {
-	FrontendAstNode,
-	FrontendParseResult,
-	ParserDiagnostic,
-	ParserPosition,
-	ParserSpan,
-	parserPosition,
-	parserSpan,
-} from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
-import {
-	FrontendSemanticResult,
-	SemanticDeclaration,
-	SemanticDiagnostic,
-	SemanticInstantiation,
-	SemanticInstantiatedMember,
-	SemanticMember,
-	SemanticSpan,
-	SemanticType,
-	semanticPosition,
-	semanticSpan,
-} from "./frontend-semantic-model.virune"
+import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 
 record SemanticState {
 	declarations: List<SemanticDeclaration>
@@ -48,18 +28,10 @@ record CollectedParameters {
 }
 
 fn toSemanticSpan(value: ParserSpan) -> SemanticSpan {
-	return semanticSpan(
-		semanticPosition(value.start.offset, value.start.line, value.start.column),
-		semanticPosition(value.end.offset, value.end.line, value.end.column),
-	)
+	return semanticSpan(semanticPosition(value.start.offset, value.start.line, value.start.column), semanticPosition(value.end.offset, value.end.line, value.end.column))
 }
 
-fn semanticDiagnostic(
-	code: String,
-	message: String,
-	span: ParserSpan,
-	help: String?,
-) -> SemanticDiagnostic {
+fn semanticDiagnostic(code: String, message: String, span: ParserSpan, help: String?) -> SemanticDiagnostic {
 	return SemanticDiagnostic {
 		code: code,
 		severity: "error",
@@ -172,14 +144,7 @@ fn instantiationAt(values: List<SemanticInstantiation>, index: Int) -> SemanticI
 	}
 }
 
-fn stateWith(
-	declarations: List<SemanticDeclaration>,
-	members: List<SemanticMember>,
-	types: List<SemanticType>,
-	instantiations: List<SemanticInstantiation>,
-	instantiatedMembers: List<SemanticInstantiatedMember>,
-	diagnostics: List<SemanticDiagnostic>,
-) -> SemanticState {
+fn stateWith(declarations: List<SemanticDeclaration>, members: List<SemanticMember>, types: List<SemanticType>, instantiations: List<SemanticInstantiation>, instantiatedMembers: List<SemanticInstantiatedMember>, diagnostics: List<SemanticDiagnostic>) -> SemanticState {
 	return SemanticState {
 		declarations: declarations,
 		members: members,
@@ -229,19 +194,11 @@ fn parserSemanticDiagnostic(value: ParserDiagnostic) -> SemanticDiagnostic {
 }
 
 fn isDataDeclaration(kind: String) -> Bool {
-	return kind == "RecordDeclaration"
-		|| kind == "EnumDeclaration"
-		|| kind == "NewtypeDeclaration"
-		|| kind == "TypeAliasDeclaration"
+	return kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration"
 }
 
 fn isTypeReference(kind: String) -> Bool {
-	return kind == "NamedTypeReference"
-		|| kind == "GenericTypeReference"
-		|| kind == "OptionalTypeReference"
-		|| kind == "ListTypeReference"
-		|| kind == "TupleTypeReference"
-		|| kind == "FunctionTypeReference"
+	return kind == "NamedTypeReference" || kind == "GenericTypeReference" || kind == "OptionalTypeReference" || kind == "ListTypeReference" || kind == "TupleTypeReference" || kind == "FunctionTypeReference"
 }
 
 fn declarationKind(kind: String) -> String {
@@ -300,18 +257,16 @@ fn collectTypeParameters(node: FrontendAstNode, nodes: List<FrontendAstNode>) ->
 		for childId in container.children {
 			let parameter = nodeAt(nodes, childId)
 			if containsName(names, parameter.text) {
-				diagnostics = List.append(diagnostics, semanticDiagnostic(
-					"L1003",
-					"Duplicate type parameter " + parameter.text,
-					parameter.span,
-					Some("Rename or remove the duplicate type parameter."),
-				))
+				diagnostics = List.append(diagnostics, semanticDiagnostic("L1003", "Duplicate type parameter " + parameter.text, parameter.span, Some("Rename or remove the duplicate type parameter.")))
 			} else {
 				names = List.append(names, parameter.text)
 			}
 		}
 	}
-	return CollectedParameters { names: names, diagnostics: diagnostics }
+	return CollectedParameters {
+		names: names,
+		diagnostics: diagnostics,
+	}
 }
 
 fn registerDeclarations(source: String, parsed: FrontendParseResult) -> SemanticState {
@@ -324,12 +279,7 @@ fn registerDeclarations(source: String, parsed: FrontendParseResult) -> Semantic
 		let node = nodeAt(parsed.nodes, childId)
 		if isDataDeclaration(node.kind) {
 			if declarationIndex(state.declarations, node.text) >= 0 {
-				state = addDiagnostic(state, semanticDiagnostic(
-					"L1001",
-					"Duplicate definition " + node.text,
-					node.span,
-					Some("Use a unique type declaration name in this module."),
-				))
+				state = addDiagnostic(state, semanticDiagnostic("L1001", "Duplicate definition " + node.text, node.span, Some("Use a unique type declaration name in this module.")))
 			} else {
 				let parameters = collectTypeParameters(node, parsed.nodes)
 				for diagnostic in parameters.diagnostics {
@@ -376,22 +326,14 @@ fn builtinArity(name: String) -> Int {
 	if generic >= 0 {
 		return generic
 	}
-	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt"
-		|| name == "String" || name == "Unit" || name == "Unknown" || name == "Never"
-		|| name == "JsError" || name == "JsonError" || name == "Duration"
-		|| name == "Byte" || name == "Int8" || name == "UInt8" || name == "Int16"
-		|| name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64"
-		|| name == "UInt64" || name == "Bytes" || name == "MutableBytes" {
+	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Unknown" || name == "Never" || name == "JsError" || name == "JsonError" || name == "Duration" || name == "Byte" || name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64" || name == "Bytes" || name == "MutableBytes" {
 		return 0
 	}
 	return -1
 }
 
 pub fn isBuiltinDataTypeName(name: String) -> Bool {
-	return builtinArity(name) >= 0 || name == "Future"
-		|| name == "TaskTimeoutError" || name == "SupervisorRestartLimitError"
-		|| name == "HttpResponse" || name == "HttpBody" || name == "FileHandle"
-		|| name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError"
+	return builtinArity(name) >= 0 || name == "Future" || name == "TaskTimeoutError" || name == "SupervisorRestartLimitError" || name == "HttpResponse" || name == "HttpBody" || name == "FileHandle" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError"
 }
 
 fn expectedArity(name: String, declaration: SemanticDeclaration, state: SemanticState) -> Int {
@@ -420,14 +362,7 @@ fn targetDeclarationId(name: String, declaration: SemanticDeclaration, state: Se
 	return None
 }
 
-fn appendType(
-	state: SemanticState,
-	kind: String,
-	name: String,
-	declarationId: Int?,
-	typeArguments: List<Int>,
-	span: ParserSpan,
-) -> ResolvedType {
+fn appendType(state: SemanticState, kind: String, name: String, declarationId: Int?, typeArguments: List<Int>, span: ParserSpan) -> ResolvedType {
 	let id = List.length(state.types)
 	let value = SemanticType {
 		id: id,
@@ -438,69 +373,54 @@ fn appendType(
 		instantiationId: None,
 		span: toSemanticSpan(span),
 	}
-	return ResolvedType { state: withTypes(state, List.append(state.types, value)), id: id }
+	return ResolvedType {
+		state: withTypes(state, List.append(state.types, value)),
+		id: id,
+	}
 }
 
-fn resolveChildren(
-	node: FrontendAstNode,
-	startIndex: Int,
-	parsed: FrontendParseResult,
-	declaration: SemanticDeclaration,
-	stateValue: SemanticState,
-) -> ResolvedTypes {
+fn resolveChildren(node: FrontendAstNode, startIndex: Int, parsed: FrontendParseResult, declaration: SemanticDeclaration, stateValue: SemanticState) -> ResolvedTypes {
 	let mut state = stateValue
 	let mut ids: List<Int> = []
 	let mut index = startIndex
 	while index < List.length(node.children) {
-		let childId = match List.get(node.children, index) { Some(value) => value, None => -1 }
+		let childId = match List.get(node.children, index) {
+			Some(value) => value
+			None => -1
+		}
 		let resolved = resolveType(childId, parsed, declaration, state)
 		state = resolved.state
 		ids = List.append(ids, resolved.id)
 		index = index + 1
 	}
-	return ResolvedTypes { state: state, ids: ids }
+	return ResolvedTypes {
+		state: state,
+		ids: ids,
+	}
 }
 
-fn resolveNamed(
-	node: FrontendAstNode,
-	typeArguments: List<Int>,
-	declaration: SemanticDeclaration,
-	stateValue: SemanticState,
-) -> ResolvedType {
+fn resolveNamed(node: FrontendAstNode, typeArguments: List<Int>, declaration: SemanticDeclaration, stateValue: SemanticState) -> ResolvedType {
 	let mut state = stateValue
 	let expected = expectedArity(node.text, declaration, state)
 	if expected < 0 {
-		state = addDiagnostic(state, semanticDiagnostic(
-			"L2040",
-			"Unknown type " + node.text,
-			node.span,
-			Some("Declare the type, import it, or use a supported builtin type."),
-		))
+		state = addDiagnostic(state, semanticDiagnostic("L2040", "Unknown type " + node.text, node.span, Some("Declare the type, import it, or use a supported builtin type.")))
 		return appendType(state, "error", node.text, None, typeArguments, node.span)
 	}
 	if expected != List.length(typeArguments) {
-		state = addDiagnostic(state, semanticDiagnostic(
-			"L2041",
-			node.text + " expects " + Debug.format(expected) + " type arguments, received " + Debug.format(List.length(typeArguments)),
-			node.span,
-			Some("Supply exactly the declared number of type arguments."),
-		))
+		state = addDiagnostic(state, semanticDiagnostic("L2041", node.text + " expects " + Debug.format(expected) + " type arguments, received " + Debug.format(List.length(typeArguments)), node.span, Some("Supply exactly the declared number of type arguments.")))
 	}
 	let mut kind = "named"
 	if containsName(declaration.typeParameters, node.text) {
 		kind = "type-parameter"
-	} else if builtinArity(node.text) >= 0 {
-		kind = "builtin"
+	} else {
+		if builtinArity(node.text) >= 0 {
+			kind = "builtin"
+		}
 	}
 	return appendType(state, kind, node.text, targetDeclarationId(node.text, declaration, state), typeArguments, node.span)
 }
 
-fn resolveType(
-	nodeId: Int,
-	parsed: FrontendParseResult,
-	declaration: SemanticDeclaration,
-	stateValue: SemanticState,
-) -> ResolvedType {
+fn resolveType(nodeId: Int, parsed: FrontendParseResult, declaration: SemanticDeclaration, stateValue: SemanticState) -> ResolvedType {
 	let node = nodeAt(parsed.nodes, nodeId)
 	if node.kind == "NamedTypeReference" {
 		return resolveNamed(node, [], declaration, stateValue)
@@ -525,12 +445,7 @@ fn resolveType(
 		let values = resolveChildren(node, 0, parsed, declaration, stateValue)
 		return appendType(values.state, "function", "fn", None, values.ids, node.span)
 	}
-	let state = addDiagnostic(stateValue, semanticDiagnostic(
-		"L9001",
-		"Unsupported semantic type node " + node.kind,
-		node.span,
-		Some("Report this internal self-host checker error."),
-	))
+	let state = addDiagnostic(stateValue, semanticDiagnostic("L9001", "Unsupported semantic type node " + node.kind, node.span, Some("Report this internal self-host checker error.")))
 	return appendType(state, "error", node.text, None, [], node.span)
 }
 
@@ -543,21 +458,10 @@ fn memberExists(state: SemanticState, declarationId: Int, name: String) -> Bool 
 	return false
 }
 
-fn addMember(
-	stateValue: SemanticState,
-	declaration: SemanticDeclaration,
-	kind: String,
-	node: FrontendAstNode,
-	typeIds: List<Int>,
-) -> SemanticState {
+fn addMember(stateValue: SemanticState, declaration: SemanticDeclaration, kind: String, node: FrontendAstNode, typeIds: List<Int>) -> SemanticState {
 	let mut state = stateValue
 	if memberExists(state, declaration.id, node.text) {
-		return addDiagnostic(state, semanticDiagnostic(
-			"L1001",
-			"Duplicate definition " + node.text,
-			node.span,
-			Some("Use a unique field or variant name within the declaration."),
-		))
+		return addDiagnostic(state, semanticDiagnostic("L1001", "Duplicate definition " + node.text, node.span, Some("Use a unique field or variant name within the declaration.")))
 	}
 	let member = SemanticMember {
 		id: List.length(state.members),
@@ -585,13 +489,7 @@ fn attachMemberId(state: SemanticState, declarationId: Int, memberId: Int) -> Se
 	})
 }
 
-fn processMembers(
-	container: FrontendAstNode,
-	kind: String,
-	parsed: FrontendParseResult,
-	declaration: SemanticDeclaration,
-	stateValue: SemanticState,
-) -> SemanticState {
+fn processMembers(container: FrontendAstNode, kind: String, parsed: FrontendParseResult, declaration: SemanticDeclaration, stateValue: SemanticState) -> SemanticState {
 	let mut state = stateValue
 	for childId in container.children {
 		let memberNode = nodeAt(parsed.nodes, childId)
@@ -621,11 +519,7 @@ fn setTargetType(state: SemanticState, declarationId: Int, targetType: Int) -> S
 	})
 }
 
-fn processDeclaration(
-	parsed: FrontendParseResult,
-	declarationValue: SemanticDeclaration,
-	stateValue: SemanticState,
-) -> SemanticState {
+fn processDeclaration(parsed: FrontendParseResult, declarationValue: SemanticDeclaration, stateValue: SemanticState) -> SemanticState {
 	let node = nodeAt(parsed.nodes, declarationValue.sourceNodeId)
 	if declarationValue.kind == "record" {
 		let bodyId = childOfKindId(node, parsed.nodes, "RecordBody")
@@ -645,12 +539,7 @@ fn processDeclaration(
 	return stateValue
 }
 
-fn semanticArenaDiagnostic(
-	code: String,
-	message: String,
-	span: SemanticSpan,
-	help: String?,
-) -> SemanticDiagnostic {
+fn semanticArenaDiagnostic(code: String, message: String, span: SemanticSpan, help: String?) -> SemanticDiagnostic {
 	return SemanticDiagnostic {
 		code: code,
 		severity: "error",
@@ -666,8 +555,14 @@ fn intListsEqual(left: List<Int>, right: List<Int>) -> Bool {
 	}
 	let mut index = 0
 	while index < List.length(left) {
-		let leftValue = match List.get(left, index) { Some(value) => value, None => -1 }
-		let rightValue = match List.get(right, index) { Some(value) => value, None => -2 }
+		let leftValue = match List.get(left, index) {
+			Some(value) => value
+			None => -1
+		}
+		let rightValue = match List.get(right, index) {
+			Some(value) => value
+			None => -2
+		}
 		if leftValue != rightValue {
 			return false
 		}
@@ -679,7 +574,10 @@ fn intListsEqual(left: List<Int>, right: List<Int>) -> Bool {
 fn nameIndex(values: List<String>, name: String) -> Int {
 	let mut index = 0
 	while index < List.length(values) {
-		let value = match List.get(values, index) { Some(item) => item, None => "" }
+		let value = match List.get(values, index) {
+			Some(item) => item
+			None => ""
+		}
 		if value == name {
 			return index
 		}
@@ -704,12 +602,7 @@ fn replaceInstantiation(state: SemanticState, replacement: SemanticInstantiation
 	return withInstantiations(state, values)
 }
 
-fn typesEquivalent(
-	leftId: Int,
-	rightId: Int,
-	state: SemanticState,
-	depth: Int,
-) -> Bool {
+fn typesEquivalent(leftId: Int, rightId: Int, state: SemanticState, depth: Int) -> Bool {
 	if leftId == rightId {
 		return true
 	}
@@ -718,17 +611,19 @@ fn typesEquivalent(
 	}
 	let left = typeAt(state.types, leftId)
 	let right = typeAt(state.types, rightId)
-	if left.id < 0 || right.id < 0
-		|| left.kind != right.kind
-		|| left.name != right.name
-		|| left.declarationId != right.declarationId
-		|| List.length(left.arguments) != List.length(right.arguments) {
+	if left.id < 0 || right.id < 0 || left.kind != right.kind || left.name != right.name || left.declarationId != right.declarationId || List.length(left.arguments) != List.length(right.arguments) {
 		return false
 	}
 	let mut index = 0
 	while index < List.length(left.arguments) {
-		let leftArgument = match List.get(left.arguments, index) { Some(value) => value, None => -1 }
-		let rightArgument = match List.get(right.arguments, index) { Some(value) => value, None => -2 }
+		let leftArgument = match List.get(left.arguments, index) {
+			Some(value) => value
+			None => -1
+		}
+		let rightArgument = match List.get(right.arguments, index) {
+			Some(value) => value
+			None => -2
+		}
 		if !typesEquivalent(leftArgument, rightArgument, state, depth + 1) {
 			return false
 		}
@@ -743,8 +638,14 @@ fn typeListsEquivalent(left: List<Int>, right: List<Int>, state: SemanticState) 
 	}
 	let mut index = 0
 	while index < List.length(left) {
-		let leftId = match List.get(left, index) { Some(value) => value, None => -1 }
-		let rightId = match List.get(right, index) { Some(value) => value, None => -2 }
+		let leftId = match List.get(left, index) {
+			Some(value) => value
+			None => -1
+		}
+		let rightId = match List.get(right, index) {
+			Some(value) => value
+			None => -2
+		}
 		if !typesEquivalent(leftId, rightId, state, 0) {
 			return false
 		}
@@ -778,18 +679,19 @@ fn attachInstantiationToType(state: SemanticState, typeId: Int, instantiationId:
 	})
 }
 
-fn substituteType(
-	sourceTypeId: Int,
-	declaration: SemanticDeclaration,
-	typeArguments: List<Int>,
-	stateValue: SemanticState,
-) -> ResolvedType {
+fn substituteType(sourceTypeId: Int, declaration: SemanticDeclaration, typeArguments: List<Int>, stateValue: SemanticState) -> ResolvedType {
 	let sourceType = typeAt(stateValue.types, sourceTypeId)
 	if sourceType.kind == "type-parameter" && sourceType.declarationId == Some(declaration.id) {
 		let parameterIndex = nameIndex(declaration.typeParameters, sourceType.name)
 		if parameterIndex >= 0 {
-			let replacement = match List.get(typeArguments, parameterIndex) { Some(value) => value, None => sourceTypeId }
-			return ResolvedType { state: stateValue, id: replacement }
+			let replacement = match List.get(typeArguments, parameterIndex) {
+				Some(value) => value
+				None => sourceTypeId
+			}
+			return ResolvedType {
+				state: stateValue,
+				id: replacement,
+			}
 		}
 	}
 	let mut state = stateValue
@@ -809,15 +711,13 @@ fn substituteType(
 		instantiationId: None,
 		span: sourceType.span,
 	}
-	return ResolvedType { state: withTypes(state, List.append(state.types, value)), id: id }
+	return ResolvedType {
+		state: withTypes(state, List.append(state.types, value)),
+		id: id,
+	}
 }
 
-fn attachInstantiatedMember(
-	stateValue: SemanticState,
-	instantiationId: Int,
-	sourceMember: SemanticMember,
-	typeIds: List<Int>,
-) -> SemanticState {
+fn attachInstantiatedMember(stateValue: SemanticState, instantiationId: Int, sourceMember: SemanticMember, typeIds: List<Int>) -> SemanticState {
 	let mut state = stateValue
 	let id = List.length(state.instantiatedMembers)
 	let member = SemanticInstantiatedMember {
@@ -866,7 +766,10 @@ fn hasInstantiation(value: SemanticType) -> Bool {
 
 fn internInstantiation(stateValue: SemanticState, typeId: Int) -> SemanticState {
 	let typeValue = typeAt(stateValue.types, typeId)
-	let declarationId = match typeValue.declarationId { Some(value) => value, None => -1 }
+	let declarationId = match typeValue.declarationId {
+		Some(value) => value
+		None => -1
+	}
 	if declarationId < 0 {
 		return stateValue
 	}
@@ -903,12 +806,7 @@ fn internInstantiation(stateValue: SemanticState, typeId: Int) -> SemanticState 
 		state = setInstantiationTarget(state, instantiationId, resolved.id)
 		let target = typeAt(state.types, resolved.id)
 		if declaration.kind == "alias" && target.declarationId == Some(declaration.id) && typeListsEquivalent(target.arguments, typeValue.arguments, state) {
-			state = addDiagnostic(state, semanticArenaDiagnostic(
-				"L2042",
-				"Recursive generic alias " + declaration.name,
-				typeValue.span,
-				Some("Break the alias cycle with a concrete data declaration."),
-			))
+			state = addDiagnostic(state, semanticArenaDiagnostic("L2042", "Recursive generic alias " + declaration.name, typeValue.span, Some("Break the alias cycle with a concrete data declaration.")))
 		}
 	}
 	return state
@@ -932,14 +830,15 @@ fn shouldInstantiate(typeId: Int, state: SemanticState) -> Bool {
 	if value.kind != "named" || hasInstantiation(value) {
 		return false
 	}
-	let declarationId = match value.declarationId { Some(item) => item, None => -1 }
+	let declarationId = match value.declarationId {
+		Some(item) => item
+		None => -1
+	}
 	if declarationId < 0 {
 		return false
 	}
 	let declaration = declarationAt(state.declarations, declarationId)
-	return List.length(declaration.typeParameters) > 0
-		&& List.length(declaration.typeParameters) == List.length(value.arguments)
-		&& !containsOpenType(typeId, state)
+	return List.length(declaration.typeParameters) > 0 && List.length(declaration.typeParameters) == List.length(value.arguments) && !containsOpenType(typeId, state)
 }
 
 fn buildInstantiations(stateValue: SemanticState) -> SemanticState {
@@ -954,12 +853,7 @@ fn buildInstantiations(stateValue: SemanticState) -> SemanticState {
 		steps = steps + 1
 	}
 	if index < List.length(state.types) {
-		state = addDiagnostic(state, semanticArenaDiagnostic(
-			"L9001",
-			"Generic instantiation exceeded the bounded expansion limit",
-			toSemanticSpan(fallbackSpan()),
-			Some("Report the generic type graph that exceeded the self-host checker limit."),
-		))
+		state = addDiagnostic(state, semanticArenaDiagnostic("L9001", "Generic instantiation exceeded the bounded expansion limit", toSemanticSpan(fallbackSpan()), Some("Report the generic type graph that exceeded the self-host checker limit.")))
 	}
 	return state
 }

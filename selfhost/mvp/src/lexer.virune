@@ -1,14 +1,5 @@
 //! Minimal deterministic lexer for the self-host compiler MVP.
-
-import {
-	MvpDiagnostic,
-	MvpPosition,
-	MvpSpan,
-	MvpToken,
-	MvpTokenKind,
-	errorDiagnostic,
-	span,
-} from "./model.virune"
+import { MvpDiagnostic, MvpPosition, MvpSpan, MvpToken, MvpTokenKind, errorDiagnostic, span } from "./model.virune"
 
 record MvpLexResult derives Json {
 	tokens: List<MvpToken>
@@ -20,7 +11,7 @@ fn isDigit(value: String) -> Bool {
 }
 
 fn isLetter(value: String) -> Bool {
-	return (value >= "a" && value <= "z") || (value >= "A" && value <= "Z") || value == "_"
+	return value >= "a" && value <= "z" || value >= "A" && value <= "Z" || value == "_"
 }
 
 fn isIdentifierPart(value: String) -> Bool {
@@ -36,11 +27,19 @@ fn isWhitespace(value: String) -> Bool {
 }
 
 fn position(offset: Int, line: Int, column: Int) -> MvpPosition {
-	return MvpPosition { offset: offset, line: line, column: column }
+	return MvpPosition {
+		offset: offset,
+		line: line,
+		column: column,
+	}
 }
 
 fn token(kind: MvpTokenKind, text: String, start: MvpPosition, end: MvpPosition) -> MvpToken {
-	return MvpToken { kind: kind, text: text, span: span(start, end) }
+	return MvpToken {
+		kind: kind,
+		text: text,
+		span: span(start, end),
+	}
 }
 
 fn current(chars: List<String>, index: Int) -> String? {
@@ -151,10 +150,12 @@ fn typeOnlyDeclarationEnd(chars: List<String>, index: Int) -> Int? {
 		if value == "{" {
 			opened = true
 			depth = depth + 1
-		} else if value == "}" && opened {
-			depth = depth - 1
-			if depth == 0 {
-				return Some(cursor + 1)
+		} else {
+			if value == "}" && opened {
+				depth = depth - 1
+				if depth == 0 {
+					return Some(cursor + 1)
+				}
 			}
 		}
 		cursor = cursor + 1
@@ -200,11 +201,17 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 		}
 		if braceDepth == 0 && isTypeOnlyDeclarationStart(chars, index) {
 			let declarationEnd = typeOnlyDeclarationEnd(chars, index)
-			if match declarationEnd { Some(_) => true, None => false } {
-				let end = match declarationEnd { Some(declarationLimit) => declarationLimit, None => index }
+			if match declarationEnd {
+				Some(_) => true
+				None => false
+			} {
+				let end = match declarationEnd {
+					Some(declarationLimit) => declarationLimit
+					None => index
+				}
 				while index < end {
 					let skipped = charAtOrEmpty(chars, index)
-					result = result + if skipped == "\n" then "\n" else " "
+					result = result + (if skipped == "\n" then "\n" else " ")
 					index = index + 1
 				}
 				continue
@@ -213,8 +220,10 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 		result = result + value
 		if value == "{" {
 			braceDepth = braceDepth + 1
-		} else if value == "}" && braceDepth > 0 {
-			braceDepth = braceDepth - 1
+		} else {
+			if value == "}" && braceDepth > 0 {
+				braceDepth = braceDepth - 1
+			}
 		}
 		index = index + 1
 	}
@@ -251,7 +260,10 @@ fn lexMvp(source: String) -> MvpLexResult {
 	let mut diagnostics: List<MvpDiagnostic> = []
 	while index < List.length(chars) {
 		if List.length(tokens) == 128 {
-			chunks = List.append(chunks, MvpLexResult { tokens: tokens, diagnostics: [] })
+			chunks = List.append(chunks, MvpLexResult {
+				tokens: tokens,
+				diagnostics: [],
+			})
 			tokens = []
 		}
 		let value = match current(chars, index) {
@@ -272,10 +284,16 @@ fn lexMvp(source: String) -> MvpLexResult {
 			continue
 		}
 		let next = current(chars, index + 1)
-		if value == "/" && match next { Some(character) => character == "/", None => false } {
+		if value == "/" && (match next {
+			Some(character) => character == "/"
+			None => false
+		}) {
 			index = index + 2
 			column = column + 2
-			while index < List.length(chars) && match current(chars, index) { Some(character) => character != "\n", None => false } {
+			while index < List.length(chars) && (match current(chars, index) {
+				Some(character) => character != "\n"
+				None => false
+			}) {
 				index = index + 1
 				column = column + 1
 			}
@@ -284,8 +302,14 @@ fn lexMvp(source: String) -> MvpLexResult {
 		let start = position(index, line, column)
 		if isLetter(value) {
 			let mut text = ""
-			while index < List.length(chars) && match current(chars, index) { Some(character) => isIdentifierPart(character), None => false } {
-				let character = match current(chars, index) { Some(item) => item, None => "" }
+			while index < List.length(chars) && (match current(chars, index) {
+				Some(character) => isIdentifierPart(character)
+				None => false
+			}) {
+				let character = match current(chars, index) {
+					Some(item) => item
+					None => ""
+				}
 				text = text + character
 				index = index + 1
 				column = column + 1
@@ -297,14 +321,20 @@ fn lexMvp(source: String) -> MvpLexResult {
 			let mut text = ""
 			let mut decimalSeen = false
 			while index < List.length(chars) {
-				let character = match current(chars, index) { Some(item) => item, None => "" }
+				let character = match current(chars, index) {
+					Some(item) => item
+					None => ""
+				}
 				if isDigit(character) {
 					text = text + character
 					index = index + 1
 					column = column + 1
 					continue
 				}
-				if character == "." && !decimalSeen && match current(chars, index + 1) { Some(item) => isDigit(item), None => false } {
+				if character == "." && !decimalSeen && (match current(chars, index + 1) {
+					Some(item) => isDigit(item)
+					None => false
+				}) {
 					decimalSeen = true
 					text = text + character
 					index = index + 1
@@ -323,7 +353,10 @@ fn lexMvp(source: String) -> MvpLexResult {
 			index = index + 1
 			column = column + 1
 			while index < List.length(chars) {
-				let character = match current(chars, index) { Some(item) => item, None => "" }
+				let character = match current(chars, index) {
+					Some(item) => item
+					None => ""
+				}
 				if character == "\n" {
 					break
 				}
@@ -349,8 +382,14 @@ fn lexMvp(source: String) -> MvpLexResult {
 			continue
 		}
 		let combined = twoCharacterSymbol(value, next)
-		if match combined { Some(_) => true, None => false } {
-			let text = match combined { Some(item) => item, None => "" }
+		if match combined {
+			Some(_) => true
+			None => false
+		} {
+			let text = match combined {
+				Some(item) => item
+				None => ""
+			}
 			index = index + 2
 			column = column + 2
 			tokens = List.append(tokens, token(MvpTokenKind.Symbol, text, start, position(index, line, column)))
@@ -372,7 +411,10 @@ fn lexMvp(source: String) -> MvpLexResult {
 	for chunk in chunks {
 		complete = List.concat(complete, chunk.tokens)
 	}
-	return MvpLexResult { tokens: List.concat(complete, tokens), diagnostics: diagnostics }
+	return MvpLexResult {
+		tokens: List.concat(complete, tokens),
+		diagnostics: diagnostics,
+	}
 }
 
 pub fn lexMvpJson(source: String) -> Result<String, List<JsonError>> {

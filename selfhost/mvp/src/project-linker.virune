@@ -1,9 +1,5 @@
 //! Module declaration, import, export, and graph collection for the self-host compiler.
-
-import {
-	FrontendAstNode,
-	FrontendParseResult,
-} from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult } from "./frontend-parser-model.virune"
 
 pub record ProjectLinkModule derives Eq, Debug, Json {
 	path: String
@@ -146,8 +142,10 @@ fn resolveViruneImport(modulePath: String, specifierValue: String) -> String? {
 	let mut rest = specifier
 	if String.startsWith(rest, "./") {
 		rest = String.slice(rest, 2, None)
-	} else if !String.startsWith(rest, "../") {
-		return None
+	} else {
+		if !String.startsWith(rest, "../") {
+			return None
+		}
 	}
 	while String.startsWith(rest, "../") {
 		if String.length(base) == 0 {
@@ -294,9 +292,7 @@ fn hasPublicPrefix(characters: List<String>, node: FrontendAstNode) -> Bool {
 	if start < 0 || end < start || end > List.length(characters) || end - start < 4 {
 		return false
 	}
-	if optionText(List.get(characters, start)) != "p"
-		|| optionText(List.get(characters, start + 1)) != "u"
-		|| optionText(List.get(characters, start + 2)) != "b" {
+	if optionText(List.get(characters, start)) != "p" || optionText(List.get(characters, start + 1)) != "u" || optionText(List.get(characters, start + 2)) != "b" {
 		return false
 	}
 	let separator = optionText(List.get(characters, start + 3))
@@ -389,12 +385,18 @@ fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkD
 			let targetPath = optionText(dependency.resolvedPath)
 			if String.length(targetPath) == 0 {
 				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2106", "Virune import specifier must be a resolvable relative path", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if targetPath == dependency.modulePath {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2103", "Module cannot import itself", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if !moduleExists(request.modules, targetPath) {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if reachable(dependencies, targetPath, dependency.modulePath, emptyTextList()) {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
+			} else {
+				if targetPath == dependency.modulePath {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2103", "Module cannot import itself", Some(dependency.modulePath), Some(dependency.specifier)))
+				} else {
+					if !moduleExists(request.modules, targetPath) {
+						diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
+					} else {
+						if reachable(dependencies, targetPath, dependency.modulePath, emptyTextList()) {
+							diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
+						}
+					}
+				}
 			}
 		}
 	}

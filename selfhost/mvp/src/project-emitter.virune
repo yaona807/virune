@@ -1,5 +1,4 @@
 //! Deterministic project module emission for the self-host compiler.
-
 pub record ProjectEmitterDependency derives Eq, Debug, Json {
 	modulePath: String
 	sourceKind: String
@@ -54,12 +53,7 @@ pub record ProjectEmitterResult derives Eq, Debug, Json {
 	diagnostics: List<ProjectEmitterDiagnostic>
 }
 
-fn emitterDiagnostic(
-	code: String,
-	message: String,
-	sourcePath: String?,
-	outputPath: String?,
-) -> ProjectEmitterDiagnostic {
+fn emitterDiagnostic(code: String, message: String, sourcePath: String?, outputPath: String?) -> ProjectEmitterDiagnostic {
 	return ProjectEmitterDiagnostic {
 		code: code,
 		severity: "error",
@@ -121,22 +115,14 @@ fn sortModules(values: List<ProjectEmitterModule>) -> List<ProjectEmitterModule>
 }
 
 fn dependencyKey(value: ProjectEmitterDependency) -> String {
-	return value.modulePath + "|" +
-		value.sourceKind + "|" +
-		value.specifier + "|" +
-		optionText(value.resolvedPath) + "|" +
-		boolText(value.typeOnly) + "|" +
-		boolText(value.public)
+	return value.modulePath + "|" + value.sourceKind + "|" + value.specifier + "|" + optionText(value.resolvedPath) + "|" + boolText(value.typeOnly) + "|" + boolText(value.public)
 }
 
 fn dependencyLessThan(left: ProjectEmitterDependency, right: ProjectEmitterDependency) -> Bool {
 	return dependencyKey(left) < dependencyKey(right)
 }
 
-fn insertDependency(
-	values: List<ProjectEmitterDependency>,
-	value: ProjectEmitterDependency,
-) -> List<ProjectEmitterDependency> {
+fn insertDependency(values: List<ProjectEmitterDependency>, value: ProjectEmitterDependency) -> List<ProjectEmitterDependency> {
 	let mut result: List<ProjectEmitterDependency> = []
 	let mut inserted = false
 	for current in values {
@@ -201,49 +187,27 @@ fn moduleExists(values: List<ProjectEmitterModule>, sourcePath: String) -> Bool 
 	return false
 }
 
-fn validateMetadata(
-	modules: List<ProjectEmitterModule>,
-	dependencies: List<ProjectEmitterDependency>,
-	exportedSymbols: List<ProjectEmitterExport>,
-) -> List<ProjectEmitterDiagnostic> {
+fn validateMetadata(modules: List<ProjectEmitterModule>, dependencies: List<ProjectEmitterDependency>, exportedSymbols: List<ProjectEmitterExport>) -> List<ProjectEmitterDiagnostic> {
 	let mut diagnostics: List<ProjectEmitterDiagnostic> = []
 	let mut seenDependencies: List<String> = []
 	for dependency in dependencies {
 		let key = dependencyKey(dependency)
 		if containsText(seenDependencies, key) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4012",
-				"Duplicate emitter dependency metadata " + key,
-				Some(dependency.modulePath),
-				None,
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4012", "Duplicate emitter dependency metadata " + key, Some(dependency.modulePath), None))
 		} else {
 			seenDependencies = List.append(seenDependencies, key)
 		}
 		if !moduleExists(modules, dependency.modulePath) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4009",
-				"Emitter dependency module path is not present in the module set " + dependency.modulePath,
-				Some(dependency.modulePath),
-				None,
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4009", "Emitter dependency module path is not present in the module set " + dependency.modulePath, Some(dependency.modulePath), None))
 		}
 		if dependency.sourceKind == "virune" {
 			let targetPath = optionText(dependency.resolvedPath)
 			if String.length(targetPath) == 0 {
-				diagnostics = List.append(diagnostics, emitterDiagnostic(
-					"SHP4010",
-					"Emitter Virune dependency target must be resolved for " + dependency.specifier,
-					Some(dependency.modulePath),
-					None,
-				))
-			} else if !moduleExists(modules, targetPath) {
-				diagnostics = List.append(diagnostics, emitterDiagnostic(
-					"SHP4010",
-					"Emitter Virune dependency target is not present in the module set " + targetPath,
-					Some(dependency.modulePath),
-					None,
-				))
+				diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4010", "Emitter Virune dependency target must be resolved for " + dependency.specifier, Some(dependency.modulePath), None))
+			} else {
+				if !moduleExists(modules, targetPath) {
+					diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4010", "Emitter Virune dependency target is not present in the module set " + targetPath, Some(dependency.modulePath), None))
+				}
 			}
 		}
 	}
@@ -251,22 +215,12 @@ fn validateMetadata(
 	for exported in exportedSymbols {
 		let key = exportKey(exported)
 		if containsText(seenExports, key) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4013",
-				"Duplicate emitter exported symbol metadata " + key,
-				Some(exported.modulePath),
-				None,
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4013", "Duplicate emitter exported symbol metadata " + key, Some(exported.modulePath), None))
 		} else {
 			seenExports = List.append(seenExports, key)
 		}
 		if !moduleExists(modules, exported.modulePath) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4011",
-				"Emitter export module path is not present in the module set " + exported.modulePath,
-				Some(exported.modulePath),
-				None,
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4011", "Emitter export module path is not present in the module set " + exported.modulePath, Some(exported.modulePath), None))
 		}
 	}
 	return diagnostics
@@ -285,14 +239,7 @@ fn appendLines(value: String, lines: List<String>) -> String {
 }
 
 fn isRelativeImportLine(line: String) -> Bool {
-	return String.contains(line, " from './") ||
-		String.contains(line, " from '../") ||
-		String.contains(line, " from \"./") ||
-		String.contains(line, " from \"../") ||
-		String.startsWith(line, "import './") ||
-		String.startsWith(line, "import '../") ||
-		String.startsWith(line, "import \"./") ||
-		String.startsWith(line, "import \"../")
+	return String.contains(line, " from './") || String.contains(line, " from '../") || String.contains(line, " from \"./") || String.contains(line, " from \"../") || String.startsWith(line, "import './") || String.startsWith(line, "import '../") || String.startsWith(line, "import \"./") || String.startsWith(line, "import \"../")
 }
 
 fn emitPreamble(lines: List<String>) -> String {
@@ -336,71 +283,32 @@ fn emitModule(projectModule: ProjectEmitterModule) -> ProjectEmittedModule {
 	}
 }
 
-fn validateModule(
-	projectModule: ProjectEmitterModule,
-	seenSources: List<String>,
-	seenOutputs: List<String>,
-) -> List<ProjectEmitterDiagnostic> {
+fn validateModule(projectModule: ProjectEmitterModule, seenSources: List<String>, seenOutputs: List<String>) -> List<ProjectEmitterDiagnostic> {
 	let mut diagnostics: List<ProjectEmitterDiagnostic> = []
 	if String.length(projectModule.sourcePath) == 0 {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4001",
-			"Emitter source path must not be empty",
-			Some(projectModule.sourcePath),
-			Some(projectModule.outputPath),
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4001", "Emitter source path must not be empty", Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 	}
 	if String.length(projectModule.outputPath) == 0 {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4002",
-			"Emitter output path must not be empty",
-			Some(projectModule.sourcePath),
-			Some(projectModule.outputPath),
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4002", "Emitter output path must not be empty", Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 	}
 	if containsText(seenSources, projectModule.sourcePath) {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4003",
-			"Duplicate emitter source path " + projectModule.sourcePath,
-			Some(projectModule.sourcePath),
-			Some(projectModule.outputPath),
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4003", "Duplicate emitter source path " + projectModule.sourcePath, Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 	}
 	if containsText(seenOutputs, projectModule.outputPath) {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4004",
-			"Duplicate emitter output path " + projectModule.outputPath,
-			Some(projectModule.sourcePath),
-			Some(projectModule.outputPath),
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4004", "Duplicate emitter output path " + projectModule.outputPath, Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 	}
 	for line in projectModule.preamble {
 		if !validLine(line) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4005",
-				"Emitter preamble entries must contain exactly one normalized line",
-				Some(projectModule.sourcePath),
-				Some(projectModule.outputPath),
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4005", "Emitter preamble entries must contain exactly one normalized line", Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 		}
 	}
 	for line in projectModule.statements {
 		if !validLine(line) {
-			diagnostics = List.append(diagnostics, emitterDiagnostic(
-				"SHP4006",
-				"Emitter statement entries must contain exactly one normalized line",
-				Some(projectModule.sourcePath),
-				Some(projectModule.outputPath),
-			))
+			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4006", "Emitter statement entries must contain exactly one normalized line", Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 		}
 	}
 	if String.contains(projectModule.sourceMap, "\r") {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4007",
-			"Emitter source map must use LF line endings",
-			Some(projectModule.sourcePath),
-			Some(projectModule.outputPath),
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4007", "Emitter source map must use LF line endings", Some(projectModule.sourcePath), Some(projectModule.outputPath)))
 	}
 	return diagnostics
 }
@@ -426,12 +334,7 @@ pub fn emitProject(request: ProjectEmitterRequest) -> ProjectEmitterResult {
 		emittedModules = List.append(emittedModules, emitModule(projectModule))
 	}
 	if !entryFound {
-		diagnostics = List.append(diagnostics, emitterDiagnostic(
-			"SHP4008",
-			"Emitter entry path is not present in the module set",
-			Some(request.entryPath),
-			None,
-		))
+		diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4008", "Emitter entry path is not present in the module set", Some(request.entryPath), None))
 	}
 	for diagnostic in validateMetadata(modules, dependencies, exportedSymbols) {
 		diagnostics = List.append(diagnostics, diagnostic)

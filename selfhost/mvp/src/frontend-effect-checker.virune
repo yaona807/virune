@@ -1,5 +1,4 @@
 //! Deterministic effect declaration and requirement validation.
-
 record FrontendEffectFunction derives Eq, Debug, Json {
 	name: String
 	declaredEffects: List<String>
@@ -57,19 +56,7 @@ record RequirementBuildResult {
 }
 
 fn knownEffects() -> List<String> {
-	return [
-		"Console",
-		"Task",
-		"File",
-		"Process",
-		"Network",
-		"Timer",
-		"Clock",
-		"Storage",
-		"Dom",
-		"Random",
-		"JavaScript",
-	]
+	return ["Console", "Task", "File", "Process", "Network", "Timer", "Clock", "Storage", "Dom", "Random", "JavaScript"]
 }
 
 fn containsString(values: List<String>, expected: String) -> Bool {
@@ -95,13 +82,7 @@ fn canonicalEffects(values: List<String>) -> List<String> {
 	return result
 }
 
-fn effectDiagnostic(
-	code: String,
-	message: String,
-	functionId: Int?,
-	effect: String?,
-	help: String?,
-) -> SemanticEffectDiagnostic {
+fn effectDiagnostic(code: String, message: String, functionId: Int?, effect: String?, help: String?) -> SemanticEffectDiagnostic {
 	return SemanticEffectDiagnostic {
 		code: code,
 		severity: "error",
@@ -137,22 +118,12 @@ fn duplicateName(values: List<SemanticEffectFunction>, name: String) -> Bool {
 	return false
 }
 
-fn appendUnknownEffectDiagnostics(
-	values: List<String>,
-	functionId: Int,
-	diagnosticsValue: List<SemanticEffectDiagnostic>,
-) -> List<SemanticEffectDiagnostic> {
+fn appendUnknownEffectDiagnostics(values: List<String>, functionId: Int, diagnosticsValue: List<SemanticEffectDiagnostic>) -> List<SemanticEffectDiagnostic> {
 	let mut diagnostics = diagnosticsValue
 	let mut seen: List<String> = []
 	for effect in values {
 		if effect != "*" && !knownEffect(effect) && !containsString(seen, effect) {
-			diagnostics = List.append(diagnostics, effectDiagnostic(
-				"L2085",
-				"Unknown effect " + effect + "; Virune supports only built-in effects",
-				Some(functionId),
-				Some(effect),
-				Some("Use a built-in effect name or remove the effect from the uses clause."),
-			))
+			diagnostics = List.append(diagnostics, effectDiagnostic("L2085", "Unknown effect " + effect + "; Virune supports only built-in effects", Some(functionId), Some(effect), Some("Use a built-in effect name or remove the effect from the uses clause.")))
 			seen = List.append(seen, effect)
 		}
 	}
@@ -165,22 +136,10 @@ fn buildFunctions(values: List<FrontendEffectFunction>) -> EffectFunctionBuildRe
 	let mut id = 0
 	for value in values {
 		if String.length(value.name) == 0 {
-			diagnostics = List.append(diagnostics, effectDiagnostic(
-				"L9001",
-				"Effect function name cannot be empty",
-				Some(id),
-				None,
-				Some("Use the canonical enclosing function name."),
-			))
+			diagnostics = List.append(diagnostics, effectDiagnostic("L9001", "Effect function name cannot be empty", Some(id), None, Some("Use the canonical enclosing function name.")))
 		}
 		if String.length(value.name) > 0 && duplicateName(functions, value.name) {
-			diagnostics = List.append(diagnostics, effectDiagnostic(
-				"L1001",
-				"Duplicate effect function " + value.name,
-				Some(id),
-				None,
-				Some("Use a unique function entry in this effect-checking request."),
-			))
+			diagnostics = List.append(diagnostics, effectDiagnostic("L1001", "Duplicate effect function " + value.name, Some(id), None, Some("Use a unique function entry in this effect-checking request.")))
 		}
 		diagnostics = appendUnknownEffectDiagnostics(value.declaredEffects, id, diagnostics)
 		functions = List.append(functions, SemanticEffectFunction {
@@ -191,13 +150,13 @@ fn buildFunctions(values: List<FrontendEffectFunction>) -> EffectFunctionBuildRe
 		})
 		id = id + 1
 	}
-	return EffectFunctionBuildResult { functions: functions, diagnostics: diagnostics }
+	return EffectFunctionBuildResult {
+		functions: functions,
+		diagnostics: diagnostics,
+	}
 }
 
-fn missingEffects(
-	required: List<String>,
-	functionValue: SemanticEffectFunction,
-) -> List<String> {
+fn missingEffects(required: List<String>, functionValue: SemanticEffectFunction) -> List<String> {
 	let mut missing: List<String> = []
 	if functionValue.wildcard {
 		return missing
@@ -210,11 +169,7 @@ fn missingEffects(
 	return missing
 }
 
-fn buildRequirements(
-	values: List<FrontendEffectRequirement>,
-	functions: List<SemanticEffectFunction>,
-	diagnosticsValue: List<SemanticEffectDiagnostic>,
-) -> RequirementBuildResult {
+fn buildRequirements(values: List<FrontendEffectRequirement>, functions: List<SemanticEffectFunction>, diagnosticsValue: List<SemanticEffectDiagnostic>) -> RequirementBuildResult {
 	let mut requirements: List<SemanticEffectRequirement> = []
 	let mut diagnostics = diagnosticsValue
 	let mut id = 0
@@ -222,25 +177,13 @@ fn buildRequirements(
 		let functionValid = value.functionId >= 0 && value.functionId < List.length(functions)
 		let mut missing: List<String> = []
 		if !functionValid {
-			diagnostics = List.append(diagnostics, effectDiagnostic(
-				"L9001",
-				"Effect requirement references an unknown function",
-				Some(value.functionId),
-				None,
-				Some("Reference a function ID from the canonical function arena."),
-			))
+			diagnostics = List.append(diagnostics, effectDiagnostic("L9001", "Effect requirement references an unknown function", Some(value.functionId), None, Some("Reference a function ID from the canonical function arena.")))
 		} else {
 			diagnostics = appendUnknownEffectDiagnostics(value.requiredEffects, value.functionId, diagnostics)
 			let functionValue = functionAt(functions, value.functionId)
 			missing = missingEffects(value.requiredEffects, functionValue)
 			for effect in missing {
-				diagnostics = List.append(diagnostics, effectDiagnostic(
-					"L2076",
-					"Effect " + effect + " is not declared by the enclosing function; add uses " + effect,
-					Some(value.functionId),
-					Some(effect),
-					Some("Add uses " + effect + " to the enclosing function or remove the effectful operation."),
-				))
+				diagnostics = List.append(diagnostics, effectDiagnostic("L2076", "Effect " + effect + " is not declared by the enclosing function; add uses " + effect, Some(value.functionId), Some(effect), Some("Add uses " + effect + " to the enclosing function or remove the effectful operation.")))
 			}
 		}
 		requirements = List.append(requirements, SemanticEffectRequirement {
@@ -252,7 +195,10 @@ fn buildRequirements(
 		})
 		id = id + 1
 	}
-	return RequirementBuildResult { requirements: requirements, diagnostics: diagnostics }
+	return RequirementBuildResult {
+		requirements: requirements,
+		diagnostics: diagnostics,
+	}
 }
 
 fn containsUnknown(values: List<String>) -> Bool {
