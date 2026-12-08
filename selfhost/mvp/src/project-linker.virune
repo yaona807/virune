@@ -288,23 +288,29 @@ fn declarationKind(kind: String) -> Bool {
 	return kind == "FunctionDeclaration" || kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" || kind == "ExternDeclaration" || kind == "TopLevelValueDeclaration"
 }
 
-fn sourceSlice(source: String, node: FrontendAstNode) -> String {
+fn hasPublicPrefix(characters: List<String>, node: FrontendAstNode) -> Bool {
 	let start = node.span.start.offset
 	let end = node.span.end.offset
-	if start < 0 || end < start || end > String.length(source) {
-		return ""
+	if start < 0 || end < start || end > List.length(characters) || end - start < 4 {
+		return false
 	}
-	return String.slice(source, start, Some(end))
+	if optionText(List.get(characters, start)) != "p"
+		|| optionText(List.get(characters, start + 1)) != "u"
+		|| optionText(List.get(characters, start + 2)) != "b" {
+		return false
+	}
+	let separator = optionText(List.get(characters, start + 3))
+	return separator == " " || separator == "\t"
 }
 
 fn collectExports(projectModule: ProjectLinkModule) -> List<ProjectLinkExport> {
 	let mut exports: List<ProjectLinkExport> = []
+	let characters = String.codePoints(projectModule.source)
 	for node in projectModule.parse.nodes {
 		if !declarationKind(node.kind) {
 			continue
 		}
-		let declaration = sourceSlice(projectModule.source, node)
-		if String.startsWith(declaration, "pub ") || String.startsWith(declaration, "pub\t") {
+		if hasPublicPrefix(characters, node) {
 			exports = List.append(exports, ProjectLinkExport {
 				modulePath: projectModule.path,
 				name: node.text,
