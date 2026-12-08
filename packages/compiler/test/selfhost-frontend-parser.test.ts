@@ -116,6 +116,31 @@ test('Stage 0 frontend parser emits a canonical flat AST deterministically', asy
 	}
 });
 
+test('frontend parser preserves simple type positions and still parses generic and optional types', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = 'pub fn f(first: Int, second: Option<Int>) -> Int? {\r\n\treturn first\r\n}';
+		const parsed = parse(loaded.module, source);
+		assert.equal(parsed.accepted, true);
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		const firstType = parsed.nodes.find(node => node.kind === 'NamedTypeReference' && node.text === 'Int');
+		const offset = source.indexOf('Int');
+		assert.deepEqual(firstType?.span, {
+			start: { offset, line: 1, column: offset + 1 },
+			end: { offset: offset + 3, line: 1, column: offset + 4 },
+		});
+		assert.ok(parsed.nodes.some(node => node.kind === 'GenericTypeReference' && node.text === 'Option'));
+		assert.ok(parsed.nodes.some(node => node.kind === 'OptionalTypeReference' && node.text === '?'));
+
+		const malformed = parse(loaded.module, 'pub fn f(value: Option<) -> Int {\n\treturn 0\n}');
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.length > 0);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {
