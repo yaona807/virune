@@ -543,14 +543,39 @@ fn consumeBalanced(
 	return addNode(state, tokens, kind, open + close, start, state.index, [], [])
 }
 
+fn decodePattern(
+	tokens: List<FrontendToken>,
+	index: Int,
+	baseId: Int,
+) -> Result<PatternTransport, List<JsonError>> {
+	let tokensEncoded = Json.encode<List<FrontendToken>>(tokens)?
+	let encoded = parsePatternJson(tokensEncoded, index, baseId)?
+	let raw = Json.parse(encoded)?
+	return Json.decode<PatternTransport>(raw)
+}
+
 fn loadPattern(
 	state: CoreState,
 	tokens: List<FrontendToken>,
 ) -> Result<PatternTransport, List<JsonError>> {
-	let tokensEncoded = Json.encode<List<FrontendToken>>(tokens)?
-	let encoded = parsePatternJson(tokensEncoded, state.index, List.length(state.nodes))?
-	let raw = Json.parse(encoded)?
-	return Json.decode<PatternTransport>(raw)
+	let baseId = List.length(state.nodes)
+	let window = parserTokenWindow(tokens, state.index)
+	let bounded = decodePattern(window, 0, baseId)
+	// The delegate does not rewind and peeks one token ahead for integer ranges.
+	// Keep two real tokens unread so that peek cannot see the artificial end.
+	let hit: PatternTransport? = match bounded {
+		Ok(value) => if value.nextIndex > 0 && value.nextIndex + 1 < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Err(_) => None
+	}
+	return match hit {
+		Some(value) => Ok(PatternTransport {
+			nextIndex: state.index + value.nextIndex,
+			nodes: value.nodes,
+			diagnostics: value.diagnostics,
+			root: value.root,
+		})
+		None => decodePattern(tokens, state.index, baseId)
+	}
 }
 
 fn mergePatternValue(stateValue: CoreState, value: PatternTransport) -> CoreParsedNode {
@@ -1636,7 +1661,7 @@ fn decodeTypeReference(
 	return Json.decode<DetailedDeclarationTransport>(raw)
 }
 
-fn typeReferenceWindow(tokens: List<FrontendToken>, start: Int) -> List<FrontendToken> {
+fn parserTokenWindow(tokens: List<FrontendToken>, start: Int) -> List<FrontendToken> {
 	let mut window: List<FrontendToken> = []
 	let mut index = start
 	let end = start + 24
@@ -1652,7 +1677,7 @@ fn loadTypeReference(
 	tokens: List<FrontendToken>,
 ) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = List.length(state.nodes)
-	let window = typeReferenceWindow(tokens, state.index)
+	let window = parserTokenWindow(tokens, state.index)
 	let bounded = decodeTypeReference(window, 0, baseId)
 	// The delegate never rewinds its cursor. A clean result which leaves
 	// one real token unread never observed the synthetic end of the window.
