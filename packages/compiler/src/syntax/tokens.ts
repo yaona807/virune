@@ -205,12 +205,18 @@ function normalizeNewLines(input: readonly IToken[]): IToken[] {
 	let parenDepth = 0;
 	let bracketDepth = 0;
 	let braceDepth = 0;
+	let nextNonNewLine = 0;
 	for (let index = 0; index < input.length; index++) {
 		const token = input[index]!;
 		const name = token.tokenType.name;
 		if (name === 'NewLine') {
 			const previous = output.at(-1);
-			const next = input.slice(index + 1).find(item => item.tokenType.name !== 'NewLine');
+			// Reuse the lookahead for consecutive newlines instead of copying the token tail.
+			if (nextNonNewLine <= index) {
+				nextNonNewLine = index + 1;
+				while (input[nextNonNewLine]?.tokenType.name === 'NewLine') nextNonNewLine++;
+			}
+			const next = input[nextNonNewLine];
 			const topLevelDeclarationBoundary = braceDepth === 0
 				&& previous?.tokenType.name === 'Greater'
 				&& (next === undefined || topLevelDeclarationStarts.has(next.tokenType.name));
