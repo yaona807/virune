@@ -14,6 +14,8 @@ import { createFrontendParseSession } from '../src/selfhost/frontend-parse-sessi
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
 import { createSelfhostProjectKernel, projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
+import { stageArtifact } from '../src/selfhost/bootstrap-stage-executor.js';
+import { materializeBootstrapStageCompiler } from '../src/selfhost/bootstrap-stage-loader.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
@@ -2364,23 +2366,64 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 		assert.deepEqual(replies[2], []);
 		assert.deepEqual(open().compile(one), compileWithProjectCompilerBoundary(module, one));
 		assert.deepEqual(requests.at(-1), []);
-		let corrupt = true;
+		let malformed: string | undefined;
 		const corrupting = createCheckedProjectSession(
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
 				assert.deepEqual((JSON.parse(request) as { loweringParses: ParsePacket[] }).loweringParses, []);
 				const reply = exports.compileProjectCheckedV2(request);
-				if (!corrupt) return reply;
+				if (malformed === undefined) return reply;
 				const encoded = reply.$values[0];
 				if (reply.$tag !== 'Ok' || typeof encoded !== 'string') throw new Error('checked V2 did not return a reply');
 				const payload = JSON.parse(encoded) as { loweringParses: ParsePacket[] };
 				const first = payload.loweringParses[0];
 				assert.ok(first);
-				first.parsedJson = '{"parsedModule": null, "diagnostics": []}';
+				first.parsedJson = malformed;
 				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
 			}, { reuseLoweringParses: true },
 		);
-		assert.throws(() => corrupting.compile(one), /parsedModule/u);
-		corrupt = false;
+		for (const shape of [
+			null,
+			{ tag: 'None', values: [] },
+			{ tag: 'Some', values: [] },
+			{ tag: 'Some', values: [{ imports: [], functions: [] }, {}] },
+			{ tag: 'Some', values: [{ imports: [] }] },
+			{ tag: 'Some', values: [{ imports: [], functions: [] }], extra: true },
+		]) {
+			malformed = JSON.stringify({ parsedModule: shape, diagnostics: [] });
+			assert.throws(() => corrupting.compile(one), /parsedModule/u);
+		}
+		malformed = undefined;
 		assert.equal(corrupting.compile(one).accepted, true);
+	});
+});
+
+test('self-emitted Stage 2 checked sessions retain successful lowering packets', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const emitted = compileWithProjectCompilerBoundary(module, input);
+		assert.equal(emitted.accepted, true);
+		const stage2 = await materializeBootstrapStageCompiler(stageArtifact('stage2', emitted), temporaryRoot);
+		try {
+			const helperPath = 'src/helper.virune';
+			const entryPath = 'src/main.virune';
+			const edit = (n: number): ProjectInput => ({
+				...input, entryPath,
+				sources: [
+					{ path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => value()\n' },
+					{ path: helperPath, text: `pub fn value() -> Int => ${n}\n` },
+				],
+			});
+			const session = stage2.openCheckedProjectSession();
+			for (const version of [41, 42]) {
+				const revision = edit(version);
+				const { stats, ...result } = session.compile(revision);
+				const { stats: _freshStats, ...fresh } = stage2.compiler.compile(revision);
+				assert.equal(result.accepted, true);
+				assert.deepEqual(result, fresh);
+				assert.equal(stats.reusedParsedModules, version === 42 ? 1 : 0);
+				assert.equal(stats.emittedModules, 2);
+			}
+		} finally {
+			await stage2.dispose();
+		}
 	});
 });
