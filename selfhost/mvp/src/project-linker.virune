@@ -136,8 +136,7 @@ fn unquote(value: String) -> String {
 	return value
 }
 
-fn resolveViruneImport(modulePath: String, specifierValue: String) -> String? {
-	let specifier = unquote(specifierValue)
+fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	let mut base = directory(modulePath)
 	let mut rest = specifier
 	if String.startsWith(rest, "./") {
@@ -260,7 +259,7 @@ fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {
 	return result
 }
 
-fn collectDependencies(projectModule: ProjectLinkModule) -> List<ProjectLinkDependency> {
+fn collectDependencies(projectModule: ProjectLinkModule, modules: List<ProjectLinkModule>) -> List<ProjectLinkDependency> {
 	let mut dependencies: List<ProjectLinkDependency> = []
 	for node in projectModule.parse.nodes {
 		if node.kind == "ImportDeclaration" {
@@ -272,7 +271,7 @@ fn collectDependencies(projectModule: ProjectLinkModule) -> List<ProjectLinkDepe
 					modulePath: projectModule.path,
 					sourceKind: sourceKind,
 					specifier: specifier,
-					resolvedPath: if sourceKind == "virune" then resolveViruneImport(projectModule.path, rawSpecifier) else None,
+					resolvedPath: if sourceKind == "virune" then resolveViruneImport(projectModule.path, specifier, modules) else None,
 					typeOnly: String.contains(node.text, " type"),
 					public: String.contains(node.text, " public"),
 				})
@@ -324,6 +323,13 @@ fn moduleExists(modules: List<ProjectLinkModule>, path: String) -> Bool {
 		}
 	}
 	return false
+}
+
+fn resolveViruneImport(modulePath: String, specifier: String, modules: List<ProjectLinkModule>) -> String? {
+	return match candidateViruneImportPath(modulePath, specifier) {
+		Some(path) => if moduleExists(modules, path) then Some(path) else None
+		None => None
+	}
 }
 
 fn dependencyTarget(value: ProjectLinkDependency) -> String {
@@ -384,17 +390,23 @@ fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkD
 		if dependency.sourceKind == "virune" {
 			let targetPath = optionText(dependency.resolvedPath)
 			if String.length(targetPath) == 0 {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2106", "Virune import specifier must be a resolvable relative path", Some(dependency.modulePath), Some(dependency.specifier)))
+				// An unresolved import may have a valid path with no project module.
+				let candidatePath = candidateViruneImportPath(dependency.modulePath, dependency.specifier)
+				let missing = match candidatePath {
+					Some(_) => true
+					None => false
+				}
+				if missing {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
+				} else {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2106", "Virune import specifier must be a resolvable relative path", Some(dependency.modulePath), Some(dependency.specifier)))
+				}
 			} else {
 				if targetPath == dependency.modulePath {
 					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2103", "Module cannot import itself", Some(dependency.modulePath), Some(dependency.specifier)))
 				} else {
-					if !moduleExists(request.modules, targetPath) {
-						diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
-					} else {
-						if reachable(dependencies, targetPath, dependency.modulePath, emptyTextList()) {
-							diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
-						}
+					if reachable(dependencies, targetPath, dependency.modulePath, emptyTextList()) {
+						diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
 					}
 				}
 			}
@@ -414,7 +426,7 @@ pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
 		} else {
 			seenModules = List.append(seenModules, projectModule.path)
 		}
-		for dependency in collectDependencies(projectModule) {
+		for dependency in collectDependencies(projectModule, request.modules) {
 			dependencies = List.append(dependencies, dependency)
 		}
 		for exported in collectExports(projectModule) {

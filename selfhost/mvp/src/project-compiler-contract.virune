@@ -1400,27 +1400,14 @@ fn semanticRequest(modules: List<ProjectLinkModulePayload>, exports: List<Projec
 	}
 }
 
-fn compilerDependencyPath(dependency: ProjectLinkDependency, rejectedSources: List<String>) -> String? {
-	if dependency.sourceKind == "virune" && !List.isEmpty(rejectedSources) {
-		let missing = match dependency.resolvedPath {
-			Some(path) => !containsPath(rejectedSources, path)
-			None => false
-		}
-		if missing {
-			return None
-		}
-	}
-	return dependency.resolvedPath
-}
-
-fn compilerDependencies(values: List<ProjectLinkDependency>, rejectedSources: List<String>) -> List<ProjectCompilerDependencyV1> {
+fn compilerDependencies(values: List<ProjectLinkDependency>) -> List<ProjectCompilerDependencyV1> {
 	let mut result: List<ProjectCompilerDependencyV1> = []
 	for value in values {
 		result = List.append(result, ProjectCompilerDependencyV1 {
 			modulePath: value.modulePath,
 			sourceKind: value.sourceKind,
 			specifier: value.specifier,
-			resolvedPath: compilerDependencyPath(value, rejectedSources),
+			resolvedPath: value.resolvedPath,
 			typeOnly: value.typeOnly,
 			public: value.public,
 		})
@@ -2448,13 +2435,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	let linkEncoded = linkProjectJson(linkRequest)?
 	let linkRaw = Json.parse(linkEncoded)?
 	let linked = Json.decode<ProjectLinkResult>(linkRaw)?
-	let mut rejectedSources: List<String> = []
-	if !linked.accepted {
-		for source in request.sources {
-			rejectedSources = List.append(rejectedSources, source.path)
-		}
-	}
-	let dependencies = compilerDependencies(linked.dependencies, rejectedSources)
+	let dependencies = compilerDependencies(linked.dependencies)
 	let exportedSymbols = compilerExports(linked.exportedSymbols)
 	if !linked.accepted {
 		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
