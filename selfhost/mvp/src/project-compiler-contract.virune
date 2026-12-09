@@ -1499,7 +1499,20 @@ fn encodeResult(request: ProjectCompilerRequestV1, accepted: Bool, diagnostics: 
 }
 
 fn rejectedResult(request: ProjectCompilerRequestV1, diagnostics: List<ProjectCompilerDiagnosticV1>, dependencies: List<ProjectCompilerDependencyV1>, exportedSymbols: List<ProjectCompilerExportedSymbolV1>, counts: ProjectParseCounts, checkedModules: Int, reusedCheckedModules: Int) -> Result<String, List<JsonError>> {
-	return encodeResult(request, false, diagnostics, emptyCompilerModules(), dependencies, exportedSymbols, counts, checkedModules, reusedCheckedModules)
+	// Keep rejected-result metadata canonical without hiding collisions from validation.
+	let mut exports: List<ProjectCompilerExportedSymbolV1> = []
+	let mut previous: ProjectCompilerExportedSymbolV1? = None
+	for symbol in exportedSymbols {
+		let duplicate = match previous {
+			Some(item) => item.modulePath == symbol.modulePath && item.name == symbol.name && item.declarationKind == symbol.declarationKind
+			None => false
+		}
+		if !duplicate {
+			exports = List.append(exports, symbol)
+		}
+		previous = Some(symbol)
+	}
+	return encodeResult(request, false, diagnostics, emptyCompilerModules(), dependencies, exports, counts, checkedModules, reusedCheckedModules)
 }
 
 pub fn projectCompilerCapabilityJson() -> Result<String, List<JsonError>> {
@@ -2256,10 +2269,11 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 		let isValue = declaration.kind == "FunctionDeclaration" || declaration.kind == "ComponentDeclaration" || declaration.kind == "TopLevelValueDeclaration"
 		if isValue {
 			let name = declaration.text
-			valueNames = List.append(valueNames, name)
-			if hasFieldName(dataValueNames, name) {
+			if hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
 				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", declaration.span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
+			} else {
+				valueNames = List.append(valueNames, name)
 			}
 		}
 	}
