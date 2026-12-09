@@ -1896,6 +1896,44 @@ test('project preview rejects enum variants colliding with predeclared values, n
 	});
 });
 
+test('project preview rejects values colliding with local data declarations before checking exports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			'record RowData { value: Int }\nfn RowData() -> Int => 0',
+			'fn RowData() -> Int => 0\nrecord RowData { value: Int }',
+			'enum RowData { Item }\nfn RowData() -> Int => 0',
+			'record RowData { value: Int }\nlet RowData: Int = 0',
+			'pub record RowData { value: Int }\npub fn RowData() -> Int => 0',
+			'pub fn RowData() -> Int => 0\npub record RowData { value: Int }',
+		];
+		for (const declarations of cases) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: path,
+				sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const diagnostics = (result: typeof preview) => result.diagnostics.map(
+				item => [item.code, item.message, item.sourcePath],
+			);
+			const expected = [['L1005', 'Name RowData is already defined', path]];
+			assert.deepEqual(diagnostics(stable), expected, declarations);
+			assert.deepEqual(diagnostics(preview), expected, declarations);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const withMissingImport = await kernel.compile({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: 'import { item } from "./missing.virune"\n' + cases[0] + '\npub fn main() -> Int => 42\n' }],
+		});
+		assert.deepEqual(withMissingImport.diagnostics.map(item => item.code), ['SHP2104']);
+	});
+});
+
 test('project preview rejects enum variant collisions with local declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';

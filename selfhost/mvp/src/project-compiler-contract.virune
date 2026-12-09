@@ -2239,23 +2239,31 @@ fn isGlobalBuiltinValueName(name: String) -> Bool {
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || hasFieldName(namedValueBindings, name)
 }
 
-fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames: List<String> = []
-	let mut functionNames: List<String> = []
+	let mut valueNames: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" {
 			dataValueNames = List.append(dataValueNames, declaration.text)
-		} else {
-			if declaration.kind == "FunctionDeclaration" {
-				functionNames = List.append(functionNames, declaration.text)
+		}
+	}
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		let isValue = declaration.kind == "FunctionDeclaration" || declaration.kind == "ComponentDeclaration" || declaration.kind == "TopLevelValueDeclaration"
+		if isValue {
+			let name = declaration.text
+			valueNames = List.append(valueNames, name)
+			if hasFieldName(dataValueNames, name) {
+				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", declaration.span)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 			}
 		}
 	}
 	let mut moduleNames: List<String> = []
-	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind != "EnumDeclaration" {
@@ -2277,7 +2285,7 @@ fn moduleDuplicateEnumVariantDiagnostics(projectModule: ProjectLinkModulePayload
 				} else {
 					names = List.append(names, name)
 				}
-				if registeredData || hasFieldName(functionNames, name) || hasFieldName(moduleNames, name) {
+				if registeredData || hasFieldName(valueNames, name) || hasFieldName(moduleNames, name) {
 					let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 				} else {
@@ -2441,9 +2449,6 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
 	let semantics: ProjectSemanticResult = checkProjectSemantics(semanticRequest(parsed.modules, linked.exportedSymbols))
-	if !semantics.accepted {
-		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
-	}
 	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
 		for value in moduleDuplicateTypeDiagnostics(projectModule) {
@@ -2455,9 +2460,13 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleRecordDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		for value in moduleDuplicateEnumVariantDiagnostics(projectModule) {
+		for value in moduleValueBindingDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
+	}
+	// Source declaration diagnostics take precedence over the derived export table.
+	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {
+		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
