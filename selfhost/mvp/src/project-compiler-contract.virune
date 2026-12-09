@@ -9,9 +9,8 @@ import { emitMvpProjectJson, nativeJsExportBinding } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { lexMvpJson } from "./lexer.virune"
 import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, typeName } from "./model.virune"
-import { MvpLocalTypeAlias, isMvpScalarType, parseMvpWithAliasesJson } from "./parser.virune"
+import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
 import { ProjectSemanticDiagnostic, ProjectSemanticModule, ProjectSemanticReference, ProjectSemanticRequest, ProjectSemanticResult, ProjectSemanticSymbol, checkProjectSemantics } from "./project-semantic.virune"
@@ -1214,7 +1213,7 @@ fn lowerParsePacket(packets: List<ProjectLoweringParsePacketV1>, source: Project
 }
 
 fn parseLoweringSource(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
-	return parseMvpWithAliasesJson(lexMvpJson(source)?, aliases)
+	return parseMvpSourceWithAliasesJson(source, aliases)
 }
 
 fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
