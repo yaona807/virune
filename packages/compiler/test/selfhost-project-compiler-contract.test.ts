@@ -1934,6 +1934,50 @@ test('project preview rejects values colliding with local data declarations befo
 	});
 });
 
+test('project preview diagnoses repeated local function names without returning duplicate export evidence', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const cases = [
+			'pub fn answer() -> Int => 1\npub fn answer() -> Int => 2',
+			'fn answer() -> Int => 1\nfn answer() -> Int => 2',
+		];
+		for (const [index, declarations] of cases.entries()) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: path,
+				sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const identity = (result: typeof preview) => result.diagnostics.map(
+				item => [item.code, item.message, item.sourcePath],
+			);
+			const diagnostics = [['L1005', 'Name answer is already defined', path]];
+			assert.deepEqual(identity(stable), diagnostics);
+			assert.deepEqual(identity(preview), diagnostics);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.emittedModules, []);
+			assert.equal(preview.diagnostics[0]?.span.start.offset, declarations.indexOf('\n') + 1);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(result.exportedSymbols.map(symbol => symbol.name), index === 0 ? ['answer', 'main'] : ['main']);
+		}
+		const missingImport = await kernel.compile({
+			...input,
+			entryPath: path,
+			sources: [{ path, text: 'import { item } from "./missing.virune"\n' + cases[0] + '\npub fn main() -> Int => 42\n' }],
+		});
+		assert.deepEqual(missingImport.diagnostics.map(item => item.code), ['SHP2104']);
+		const request = focusedProjectInput(input);
+		const valid = compileWithProjectCompilerBoundary(module, request);
+		const symbol = { modulePath: path, name: 'answer', declarationKind: 'FunctionDeclaration' };
+		assert.throws(
+			() => compileWithProjectCompilerBoundary(compilerReturning(module, { ...valid, exportedSymbols: [symbol, symbol] }), request),
+			/exportedSymbols must be unique/u,
+		);
+	});
+});
+
 test('project preview rejects enum variant collisions with local declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
