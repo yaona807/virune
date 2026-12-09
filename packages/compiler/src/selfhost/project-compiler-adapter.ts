@@ -241,9 +241,9 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, index));
-			assertCanonical(checks, packet => packet.path, '$.checks');
 			const prior = new Map(previous.map(packet => [packet.path, packet]));
+			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
+			assertCanonical(checks, packet => packet.path, '$.checks');
 			let reused = 0;
 			let invalidatedModules = 0;
 			for (const packet of checks) {
@@ -261,17 +261,17 @@ export function createCheckedProjectSession(
 				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
 				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
+			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
-				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, index))
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index))
 				: [];
 			if (loweringParses) {
 				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
 				if (nextLoweringParses.length !== (result.accepted ? sources.size : 0)) {
 					throw new SelfhostMvpError('Lowering parse coverage contradicts the compilation result');
 				}
-				const prior = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 				for (const packet of nextLoweringParses) {
-					const cached = prior.get(packet.path);
+					const cached = priorParses.get(packet.path);
 					if (cached?.text === packet.text && cached.aliasesJson === packet.aliasesJson && cached.parsedJson !== packet.parsedJson) {
 						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
 					}
@@ -285,7 +285,12 @@ export function createCheckedProjectSession(
 	};
 }
 
-function readLoweringParsePacket(value: unknown, sources: ReadonlyMap<string, string>, index: number): LoweringParsePacket {
+function readLoweringParsePacket(
+	value: unknown,
+	sources: ReadonlyMap<string, string>,
+	prior: ReadonlyMap<string, LoweringParsePacket>,
+	index: number,
+): LoweringParsePacket {
 	const at = `$.loweringParses[${index}]`;
 	const raw = object(value, at);
 	exactKeys(raw, ['path', 'text', 'aliasesJson', 'parsedJson'], at);
@@ -293,10 +298,14 @@ function readLoweringParsePacket(value: unknown, sources: ReadonlyMap<string, st
 	const source = string(raw.text, `${at}.text`);
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const aliasesJson = string(raw.aliasesJson, `${at}.aliasesJson`);
+	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
+	const cached = prior.get(path);
+	// The envelope and current source were checked above. Only identical payloads
+	// already validated in this artifact-bound session can skip decoding again.
+	if (cached?.text === source && cached.aliasesJson === aliasesJson && cached.parsedJson === parsedJson) return cached;
 	const aliases = array(JSON.parse(aliasesJson) as unknown, `${at}.aliasesJson`);
 	if (aliases.length % 2 !== 0) throw new SelfhostMvpError(`${at} must contain alias name/target pairs`);
 	for (const [index, alias] of aliases.entries()) string(alias, `${at}.aliasesJson[${index}]`);
-	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
 	const parsed = object(JSON.parse(parsedJson) as unknown, `${at}.parsedJson`);
 	exactKeys(parsed, ['parsedModule', 'diagnostics'], `${at}.parsedJson`);
 	if (array(parsed.diagnostics, `${at}.parsedJson.diagnostics`).length !== 0) {
@@ -319,7 +328,12 @@ function readLoweringParsePacket(value: unknown, sources: ReadonlyMap<string, st
 	return { path, text: source, aliasesJson, parsedJson };
 }
 
-function readCheckedPacket(value: unknown, sources: ReadonlyMap<string, string>, index: number): CheckedPacket {
+function readCheckedPacket(
+	value: unknown,
+	sources: ReadonlyMap<string, string>,
+	prior: ReadonlyMap<string, CheckedPacket>,
+	index: number,
+): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
 	exactKeys(raw, ['path', 'text', 'externalJson', 'checkedJson'], at);
@@ -327,8 +341,10 @@ function readCheckedPacket(value: unknown, sources: ReadonlyMap<string, string>,
 	const source = string(raw.text, `${at}.text`);
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
-	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
+	const cached = prior.get(path);
+	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
+	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
 	if (checked.hirModule !== null) object(checked.hirModule, `${at}.checkedJson.hirModule`);
