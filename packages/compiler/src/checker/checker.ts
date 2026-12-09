@@ -90,6 +90,8 @@ export interface SemanticModel {
 export interface TypeCheckerOptions {
 	readonly signatureOnlyNodeIds?: ReadonlySet<number>;
 	readonly typeOnlyNodeIds?: ReadonlySet<number>;
+	// Cloned type-reference ID to its already selected local declaration binding.
+	readonly signatureTypeBindings?: ReadonlyMap<number, string>;
 	readonly platform?: 'node' | 'browser' | 'neutral';
 	readonly moduleId?: string;
 	readonly containingFile?: string;
@@ -114,6 +116,7 @@ export class TypeChecker {
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
+	readonly #signatureTypeBindings: ReadonlyMap<number, string> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
 	readonly #types: TypeOperations;
@@ -130,6 +133,7 @@ export class TypeChecker {
 	public constructor(options: TypeCheckerOptions = {}) {
 		this.#signatureOnlyNodeIds = options.signatureOnlyNodeIds ?? new Set();
 		this.#typeOnlyNodeIds = options.typeOnlyNodeIds ?? new Set();
+		this.#signatureTypeBindings = options.signatureTypeBindings?.size ? options.signatureTypeBindings : undefined;
 		this.#platform = options.platform ?? 'neutral';
 		this.#moduleId = options.moduleId ?? '<module>';
 		this.#containingFile = options.containingFile ?? this.#moduleId;
@@ -2221,8 +2225,9 @@ export class TypeChecker {
 			reference.resolvedTypeId = resolved;
 			return resolved;
 		}
-		let typeId = typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name);
-		if (typeId === undefined) {
+		const binding = this.#signatureTypeBindings?.get(reference.id);
+		let typeId = binding === undefined ? typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
+		if (binding === undefined && typeId === undefined) {
 			const imported = this.globalScope.lookup(reference.name);
 			if (imported?.typeOnly === true) {
 				const importedType = this.arena.get(imported.typeId);
@@ -2230,19 +2235,21 @@ export class TypeChecker {
 			}
 		}
 		const args = reference.arguments.map(item => this.resolveTypeReference(item, typeParameters));
-		if (reference.name === 'List') typeId = args.length === 1 ? this.arena.list(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Map') typeId = args.length === 2 ? this.arena.map(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Set') typeId = args.length === 1 ? this.arena.set(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Option') typeId = args.length === 1 ? this.arena.option(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Result') typeId = args.length === 2 ? this.arena.result(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Validation') typeId = args.length === 2 ? this.arena.result(args[0]!, this.arena.list(args[1]!)) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === '$Tuple') typeId = args.length >= 2 ? this.arena.tuple(args) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Stream') typeId = args.length === 1 ? this.arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [args[0]!] }) : this.invalidArity(reference, 1, args.length);
+		const unboundName = binding === undefined ? reference.name : undefined;
+		if (unboundName === 'List') typeId = args.length === 1 ? this.arena.list(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Map') typeId = args.length === 2 ? this.arena.map(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Set') typeId = args.length === 1 ? this.arena.set(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Option') typeId = args.length === 1 ? this.arena.option(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Result') typeId = args.length === 2 ? this.arena.result(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Validation') typeId = args.length === 2 ? this.arena.result(args[0]!, this.arena.list(args[1]!)) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === '$Tuple') typeId = args.length >= 2 ? this.arena.tuple(args) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Stream') typeId = args.length === 1 ? this.arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [args[0]!] }) : this.invalidArity(reference, 1, args.length);
 		else if (typeId === undefined) { this.diagnostics.error('L2040', `Unknown type ${reference.name}`, reference.span); typeId = this.arena.error; }
 		else if (args.length > 0) {
 			const named = this.arena.get(typeId);
 			if (named.kind === 'named') {
-				const declaration = this.#recordDeclarations.get(reference.name) ?? this.#enumDeclarations.get(reference.name) ?? this.#typeAliasDeclarations.get(reference.name);
+				const name = binding ?? reference.name;
+				const declaration = this.#recordDeclarations.get(name) ?? this.#enumDeclarations.get(name) ?? this.#typeAliasDeclarations.get(name);
 				const parameters = declaration?.typeParameters ?? [];
 				if (parameters.length !== args.length) this.diagnostics.error('L2041', `${reference.name} expects ${parameters.length} type arguments, received ${args.length}`, reference.span);
 				const substitutions = new Map(parameters.map((item, index) => [item.name, args[index] ?? this.arena.error]));

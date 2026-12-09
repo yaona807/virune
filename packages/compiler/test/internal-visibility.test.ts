@@ -313,3 +313,34 @@ test('incremental reuse preserves diagnostics from import binding', async () => 
 		assert.deepEqual(reused.diagnostics, fresh.diagnostics);
 	});
 });
+
+test('internal signatures do not capture a caller type alias as a type parameter', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), 'import type { Token } from "./model.virune"\ninternal fn take<T>(token: Token, other: T) -> Int => token.value\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import type { Token as T } from "./model.virune"\nimport { take } from "./helper.virune"\n';
+		await writeFile(main, imports + 'pub fn run() -> Int => take(T { value: 42 }, "text")\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'pub fn run() -> Int => take("not a token", "text")\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L2043']);
+	});
+});
+
+test('internal signature dependencies preserve bindings inside a generic record', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), [
+			'import type { Token } from "./model.virune"',
+			'internal record Envelope<T> { token: Token, other: T }',
+			'internal fn wrap(token: Token, other: String) -> Envelope<String> => Envelope<String> { token: token, other: other }',
+			'',
+		].join('\n'), 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import type { Token as T } from "./model.virune"\nimport { wrap } from "./helper.virune"\n';
+		await writeFile(main, imports + 'pub fn run() -> Int => wrap(T { value: 42 }, "text").token.value\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'pub fn run() -> String => wrap(T { value: 42 }, "text").token\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L2043']);
+	});
+});
