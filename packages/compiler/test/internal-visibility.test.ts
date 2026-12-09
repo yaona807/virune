@@ -270,3 +270,46 @@ test('internal signatures resolve a record through a shared enum payload', async
 		assert.equal(loaded.run(), 42);
 	});
 });
+
+test('an explicit enum import shares its declaration with an internal function signature', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'pub enum Packet { Data(Int) }\ninternal fn read() -> Packet => Packet.Data(42)\n', 'utf8');
+		for (const bindings of ['Packet, read', 'read, Packet']) {
+			await writeFile(join(root, 'src/main.virune'), `import { ${bindings} } from "./producer.virune"\npub fn run() -> Int => match read() { Data(n) => n }\n`, 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		}
+	});
+});
+
+test('internal newtype signatures retain the private representation without exposing its name', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'record Hidden { value: Int }\ninternal newtype Handle = Hidden\ninternal fn pass(value: Handle) -> Handle => value\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const local of ['', 'record Hidden { value: String }\n']) {
+			await writeFile(main, 'import { pass } from "./producer.virune"\n' + local + 'pub fn run() -> Int => 42\n', 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+			assert.deepEqual(errorCodes(await builder.build(root, { write: false })), []);
+			const warm = await builder.build(root, { write: false });
+			assert.deepEqual(errorCodes(warm), []);
+			assert.equal(warm.stats.reusedCheckedModules, 2);
+		}
+		await writeFile(main, 'import { pass } from "./producer.virune"\npub fn run(value: Hidden) -> Int => 42\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2040'));
+	});
+});
+
+test('incremental reuse preserves diagnostics from import binding', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'fn unavailable() -> Int => 42\n', 'utf8');
+		await writeFile(join(root, 'src/main.virune'), 'import { unavailable } from "./producer.virune"\npub fn run() -> Int => 42\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const fresh = await builder.build(root, { write: false });
+		assert.ok(errorCodes(fresh).includes('L4004'));
+		const reused = await builder.build(root, { write: false });
+		assert.equal(reused.stats.reusedCheckedModules, 2);
+		assert.deepEqual(reused.diagnostics, fresh.diagnostics);
+	});
+});

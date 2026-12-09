@@ -65,6 +65,7 @@ interface CachedProjectModule {
 	readonly parsed: ParsedModule;
 	readonly interfaceHash: string;
 	readonly buildFingerprint: string;
+	readonly importDiagnostics: readonly Diagnostic[];
 	readonly built: BuiltModule;
 }
 
@@ -286,8 +287,9 @@ export async function buildProject(
 	);
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
+	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const interfaceHashes = new Map<string, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(root, path, moduleInterfaces));
+	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path), internalSignatures));
 	const configFingerprint = contentHash(JSON.stringify({ config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -302,6 +304,7 @@ export async function buildProject(
 		const cached = cache?.get(path);
 		if (cached?.buildFingerprint === buildFingerprint) {
 			builtByPath.set(path, cached.built);
+			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			mutableStats.reusedCheckedModules++;
 			if (cached.built.output !== undefined) {
 				mutableStats.reusedEmittedModules++;
@@ -310,11 +313,13 @@ export async function buildProject(
 			continue;
 		}
 		let built: BuiltModule;
+		const importDiagnostics = new DiagnosticBag();
 		let moduleRuntimeDependencies: readonly string[] = Object.freeze([]);
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, projectDiagnostics, cloneId, host);
+			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, internalSignatures, importDiagnostics, cloneId, host);
+			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
@@ -378,7 +383,7 @@ export async function buildProject(
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
-		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, built });
+		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
@@ -415,20 +420,20 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
 }
 
-function moduleInterfaceHash(root: string, path: string, interfaces: ReadonlyMap<string, ModuleInterface>): string {
-	const moduleInterface = interfaces.get(path);
+function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
 		.sort(([left], [right]) => left.localeCompare(right))
 		.map(([name, entry]) => {
 			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
 			if (entry.visibility !== 'internal' || entry.declaration.kind !== 'FunctionDeclaration') return signature;
-			// Changing a type behind an unchanged internal signature must invalidate its callers.
-			const types = new Map<string, unknown>();
-			const refs = resolveInternalSignatureTypes(root, path, entry, interfaces, () => undefined, (type, originPath, hidden, dependencies) => {
-				types.set(hidden, { originPath, type: canonicalAst(publicSignatureAst(type)), dependencies: [...dependencies] });
-			});
-			return { ...signature, referencedTypes: [...refs], resolvedTypes: [...types] };
+			const resolved = resolveSignature(entry);
+			return {
+				...signature,
+				references: [...resolved.references],
+				types: [...resolved.types].map(([id, type]) => [id, canonicalAst(publicSignatureAst(type.declaration)), [...type.references]]),
+				unavailable: resolved.unavailable,
+			};
 		});
 	return contentHash(JSON.stringify(entries));
 }
@@ -679,6 +684,7 @@ async function buildImportModel(
 	module: A.ModuleNode,
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	moduleInterfaces: ReadonlyMap<string, ModuleInterface>,
+	resolveSignature: InternalSignatureResolver,
 	diagnostics: DiagnosticBag,
 	initialId: number,
 	host: ProjectHost,
@@ -691,6 +697,13 @@ async function buildImportModel(
 	const emissionImports: A.ImportDeclaration[] = [];
 	const runtimeDependencyPaths: string[] = [];
 	const emittedTypeDefinitions = new Set<string>();
+	const explicitTypeNames = new Map<string, string>();
+	for (const [local, imported] of moduleInterfaces.get(importerPath)?.importedTypes ?? []) {
+		if (isTypeDeclaration(imported.declaration)) {
+			const id = typeDefinitionId(root, imported.originPath, imported.declaration.name);
+			if (!explicitTypeNames.has(id)) explicitTypeNames.set(id, local);
+		}
+	}
 
 	for (const importDeclaration of module.imports) {
 		if (importDeclaration.internal === true) continue;
@@ -739,7 +752,7 @@ async function buildImportModel(
 			for (const name of requiredTypes) {
 				const declaration = group.module.declarations.find(candidate => isTypeDeclaration(candidate) && candidate.name === name);
 				if (declaration === undefined || !isTypeDeclaration(declaration)) continue;
-				const definitionId = `${moduleIdentity(root, originPath)}#${name}`;
+				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
@@ -757,19 +770,31 @@ async function buildImportModel(
 			}
 		}
 		for (const { item, exported } of internalFunctions) {
-			const rename = resolveInternalSignatureTypes(root, importerPath, exported, moduleInterfaces, name => {
-				diagnostics.error('L4011', `Internal signature refers to an unavailable type ${name}`, item.span);
-			}, (declaration, originPath, localName, dependencies) => {
-				const definitionId = `${moduleIdentity(root, originPath)}#${declaration.name}`;
-				const emittedKey = `${definitionId}:${localName}`;
-				if (emittedTypeDefinitions.has(emittedKey)) return;
+			const resolved = resolveSignature(exported);
+			for (const name of resolved.unavailable) diagnostics.error('L4011', `Internal signature refers to an unavailable type ${name}`, item.span);
+			if (resolved.unavailable.length > 0) continue;
+
+			// Reuse the explicit spelling of the same declaration when it exists.
+			// Otherwise use the same hidden binding as other imported signatures.
+			const names = new Map<string, string>();
+			for (const [id, type] of resolved.types) {
+				names.set(id, explicitTypeNames.get(id) ?? hiddenImportName(root, type.originPath, type.declaration.name));
+			}
+			const rename = (references: ReadonlyMap<string, string>): ReadonlyMap<string, string> =>
+				new Map([...references].map(([spelling, id]) => [spelling, names.get(id)!]));
+
+			for (const [id, type] of resolved.types) {
+				if (explicitTypeNames.has(id)) continue;
+				const localName = names.get(id)!;
+				const emittedKey = `${id}:${localName}`;
+				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
-				const clone = cloneTypeSignature(declaration, localName, definitionId, dependencies, next);
+				const clone = cloneTypeSignature(type.declaration, localName, id, rename(type.references), next);
 				signatureOnly.add(clone.id);
 				typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
-			});
-			const clone = cloneValueSignature(exported.declaration, item.local, rename, next);
+			}
+			const clone = cloneValueSignature(exported.declaration, item.local, rename(resolved.references), next);
 			signatureOnly.add(clone.id);
 			if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 			importedDeclarations.push(clone);
@@ -785,40 +810,61 @@ async function buildImportModel(
 	return { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
-// Follow type references in the module where they were written. Hidden clones
-// carry nominal identity for checking but do not import names into user scope.
-function resolveInternalSignatureTypes(
-	root: string,
-	importerPath: string,
-	owner: ExportEntry,
-	interfaces: ReadonlyMap<string, ModuleInterface>,
-	unavailable: (name: string) => void,
-	addType: (declaration: TypeDeclaration, originPath: string, name: string, rename: ReadonlyMap<string, string>) => void,
-): ReadonlyMap<string, string> {
-	const seen = new Set<string>();
-	const resolveReferences = (declaration: A.Declaration, originPath: string): ReadonlyMap<string, string> => {
-		const scope = interfaces.get(originPath);
-		const rename = new Map<string, string>();
-		for (const name of referencedTypeNames(declaration)) {
-			if (builtinTypeNames.has(name)) continue;
-			const local = scope?.localTypes.get(name);
-			const imported = local === undefined ? scope?.importedTypes.get(name) : undefined;
-			const target = local ?? imported?.declaration;
-			if (target === undefined || !isTypeDeclaration(target) || declarationVisibilityRank(target) === 0
-				|| (imported !== undefined && !exportVisibleTo(root, importerPath, imported))) {
-				unavailable(name);
-				continue;
+interface ResolvedSignatureType {
+	readonly originPath: string;
+	readonly declaration: TypeDeclaration;
+	readonly references: ReadonlyMap<string, string>;
+}
+
+interface ResolvedInternalSignature {
+	readonly references: ReadonlyMap<string, string>;
+	readonly types: ReadonlyMap<string, ResolvedSignatureType>;
+	readonly unavailable: readonly string[];
+}
+
+type InternalSignatureResolver = (owner: ExportEntry) => ResolvedInternalSignature;
+
+function typeDefinitionId(root: string, path: string, name: string): string {
+	return `${moduleIdentity(root, path)}#${name}`;
+}
+
+// Resolve in the declaration's scope, not in an importer's scope. This
+// per-build fact is shared by signature construction and cache invalidation.
+function createInternalSignatureResolver(root: string, interfaces: ReadonlyMap<string, ModuleInterface>): InternalSignatureResolver {
+	const cache = new WeakMap<ExportEntry, ResolvedInternalSignature>();
+	return owner => {
+		const previous = cache.get(owner);
+		if (previous !== undefined) return previous;
+		const seen = new Set<string>();
+		const types = new Map<string, ResolvedSignatureType>();
+		const unavailable = new Set<string>();
+		const referencesOf = (declaration: A.Declaration, originPath: string): ReadonlyMap<string, string> => {
+			const scope = interfaces.get(originPath);
+			const references = new Map<string, string>();
+			for (const name of referencedTypeNames(declaration)) {
+				if (builtinTypeNames.has(name)) continue;
+				const local = scope?.localTypes.get(name);
+				const imported = local === undefined ? scope?.importedTypes.get(name) : undefined;
+				const target = local ?? imported?.declaration;
+				if (target === undefined || !isTypeDeclaration(target)) {
+					unavailable.add(name);
+					continue;
+				}
+				const path = imported?.originPath ?? originPath;
+				const id = typeDefinitionId(root, path, target.name);
+				references.set(name, id);
+				if (seen.has(id)) continue;
+				seen.add(id);
+				// A nominal type's private representation is needed for checking,
+				// but never creates a source binding outside that module.
+				types.set(id, { originPath: path, declaration: target, references: referencesOf(target, path) });
 			}
-			const targetPath = imported?.originPath ?? originPath;
-			const hidden = hiddenImportName(root, targetPath, target.name);
-			rename.set(name, hidden);
-			if (seen.has(hidden)) continue;
-			seen.add(hidden);
-			addType(target, targetPath, hidden, resolveReferences(target, targetPath));
-		}
-		return rename;
+			return references;
+		};
+		const resolved = { references: referencesOf(owner.declaration, owner.originPath), types, unavailable: [...unavailable] };
+		cache.set(owner, resolved);
+		return resolved;
 	};
-	return resolveReferences(owner.declaration, owner.originPath);
 }
 
 function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDeclaration {
