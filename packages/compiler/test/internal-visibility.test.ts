@@ -195,3 +195,191 @@ test('@jsExport remains restricted to published public functions', async () => {
 		assert.ok(errorCodes(result).includes('L2053'));
 	});
 });
+
+test('internal signatures keep the origin of types imported through different paths', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/other.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/reexport.virune'), 'pub import type { Token as Shared } from "./model.virune"\n', 'utf8');
+		await writeFile(join(root, 'src/producer.virune'), 'import { Token } from "./model.virune"\ninternal fn read() -> Token => Token { value: 42 }\n', 'utf8');
+		await writeFile(join(root, 'src/consumer.virune'), 'import type { Shared as Input } from "./reexport.virune"\ninternal fn use(token: Input) -> Int => token.value\n', 'utf8');
+
+		const entry = join(root, 'src/main.virune');
+		const imports = 'import { read } from "./producer.virune"\nimport { use } from "./consumer.virune"\n';
+		await writeFile(entry, imports + '@jsExport\npub fn run() -> Int => use(read())\n', 'utf8');
+		const accepted = await buildProject(root, { write: true });
+		assert.deepEqual(errorCodes(accepted), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+		assert.equal(loaded.run(), 42);
+
+		await writeFile(entry, imports + 'pub fn run() -> Int {\n let value: Token = read()\n return use(value)\n}\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2040'));
+
+		await writeFile(entry, imports + 'import { Token } from "./other.virune"\npub fn run() -> Int => use(Token { value: 42 })\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2043'));
+
+		await writeFile(entry, imports + 'import type { Token } from "./model.virune"\npub fn run() -> Int {\n let value: Token = read()\n return use(value)\n}\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+	});
+});
+
+test('internal signatures follow transitive generic fields and invalidate their consumers on edits', async () => {
+	await withProject(async root => {
+		const model = join(root, 'src/model.virune');
+		await writeFile(model, 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/box.virune'), 'pub record Box<T> { item: T }\n', 'utf8');
+		await writeFile(join(root, 'src/producer.virune'), [
+			'import { Token } from "./model.virune"',
+			'import { Box } from "./box.virune"',
+			'internal type Wrapped = Box<Token>',
+			'internal fn read() -> Wrapped => Box { item: Token { value: 42 } }',
+			'',
+		].join('\n'), 'utf8');
+		await writeFile(join(root, 'src/main.virune'), 'import { read } from "./producer.virune"\npub fn run() -> Int => read().item.value\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		assert.deepEqual(errorCodes(await builder.build(root, { write: false })), []);
+		assert.equal((await builder.build(root, { write: false })).stats.reusedCheckedModules, 4);
+		await writeFile(model, 'pub record Token { value: String }\n', 'utf8');
+		const changed = await builder.build(root, { write: false });
+		const fresh = await buildProject(root, { write: false });
+		assert.ok(errorCodes(changed).includes('L2043'));
+		assert.deepEqual(errorCodes(changed), errorCodes(fresh));
+		assert.ok(changed.diagnostics.some(item => item.code === 'L2043' && item.span.fileId === changed.modules.find(m => m.source.path === resolve(root, 'src/main.virune'))?.source.id));
+	});
+});
+
+test('internal signatures resolve a record through a shared enum payload', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/value.virune'), 'pub record Value { count: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/producer.virune'), [
+			'import { Value } from "./value.virune"',
+			'internal enum Packet { Data(Value), Empty }',
+			'internal fn read() -> Packet => Packet.Data(Value { count: 42 })',
+			'',
+		].join('\n'), 'utf8');
+		await writeFile(join(root, 'src/main.virune'), [
+			'import { read } from "./producer.virune"',
+			'@jsExport',
+			'pub fn run() -> Int => match read() { Data(value) => value.count, Empty => 0 }',
+			'',
+		].join('\n'), 'utf8');
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(errorCodes(result), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+		assert.equal(loaded.run(), 42);
+	});
+});
+
+test('an explicit enum import shares its declaration with an internal function signature', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'pub enum Packet { Data(Int) }\ninternal fn read() -> Packet => Packet.Data(42)\n', 'utf8');
+		for (const bindings of ['Packet, read', 'read, Packet']) {
+			await writeFile(join(root, 'src/main.virune'), `import { ${bindings} } from "./producer.virune"\npub fn run() -> Int => match read() { Data(n) => n }\n`, 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		}
+	});
+});
+
+test('internal newtype signatures retain the private representation without exposing its name', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'record Hidden { value: Int }\ninternal newtype Handle = Hidden\ninternal fn pass(value: Handle) -> Handle => value\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const local of ['', 'record Hidden { value: String }\n']) {
+			await writeFile(main, 'import { pass } from "./producer.virune"\n' + local + 'pub fn run() -> Int => 42\n', 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+			assert.deepEqual(errorCodes(await builder.build(root, { write: false })), []);
+			const warm = await builder.build(root, { write: false });
+			assert.deepEqual(errorCodes(warm), []);
+			assert.equal(warm.stats.reusedCheckedModules, 2);
+		}
+		await writeFile(main, 'import { pass } from "./producer.virune"\npub fn run(value: Hidden) -> Int => 42\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2040'));
+	});
+});
+
+test('incremental reuse preserves diagnostics from import binding', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/producer.virune'), 'fn unavailable() -> Int => 42\n', 'utf8');
+		await writeFile(join(root, 'src/main.virune'), 'import { unavailable } from "./producer.virune"\npub fn run() -> Int => 42\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const fresh = await builder.build(root, { write: false });
+		assert.ok(errorCodes(fresh).includes('L4004'));
+		const reused = await builder.build(root, { write: false });
+		assert.equal(reused.stats.reusedCheckedModules, 2);
+		assert.deepEqual(reused.diagnostics, fresh.diagnostics);
+	});
+});
+
+test('internal signatures do not capture a caller type alias as a type parameter', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), 'import type { Token } from "./model.virune"\ninternal fn take<T>(token: Token, other: T) -> Int => token.value\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import type { Token as T } from "./model.virune"\nimport { take } from "./helper.virune"\n';
+		await writeFile(main, imports + 'pub fn run() -> Int => take(T { value: 42 }, "text")\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'pub fn run() -> Int => take("not a token", "text")\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L2043']);
+	});
+});
+
+test('internal signature dependencies preserve bindings inside a generic record', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), [
+			'import type { Token } from "./model.virune"',
+			'internal record Envelope<T> { token: Token, other: T }',
+			'internal fn wrap(token: Token, other: String) -> Envelope<String> => Envelope<String> { token: token, other: other }',
+			'',
+		].join('\n'), 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import type { Token as T } from "./model.virune"\nimport { wrap } from "./helper.virune"\n';
+		await writeFile(main, imports + 'pub fn run() -> Int => wrap(T { value: 42 }, "text").token.value\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'pub fn run() -> String => wrap(T { value: 42 }, "text").token\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L2043']);
+	});
+});
+
+test('implicit enum dependencies do not bind constructors in the caller', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Packet<T> { Data(T), Empty }\npub fn make() -> Packet<Int> => Data(42)\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), [
+			'import { Packet, make } from "./model.virune"',
+			'internal record Envelope { packet: Packet<Int> }',
+			'internal fn read() -> Envelope => Envelope { packet: make() }',
+			'',
+		].join('\n'), 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import { read } from "./helper.virune"\n';
+		for (const local of ['', 'fn Data(message: String) -> String => message\n', 'enum Other { Data(String) }\n']) {
+			await writeFile(main, imports + local + '@jsExport\npub fn run() -> Int => match read().packet { Data(n) => n, Empty => 0 }\n', 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: true })), []);
+		}
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+		assert.equal(loaded.run(), 42);
+		await writeFile(main, imports + 'pub fn run() -> Int {\n\tlet value = Data(42)\n\treturn 0\n}\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L1010'));
+		await writeFile(main, imports + 'pub fn run() -> Int => match read().packet { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L3004']);
+	});
+});
+
+test('explicit enum imports retain their constructor visibility', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Packet { Data(Int) }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), 'import { Packet } from "./model.virune"\ninternal fn read() -> Packet => Packet.Data(42)\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import { read } from "./helper.virune"\n';
+		await writeFile(main, imports + 'import { Packet } from "./model.virune"\npub fn run() -> Int => match Packet.Data(42) { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'import type { Packet } from "./model.virune"\npub fn run() -> Int => match read() { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'import type { Packet } from "./model.virune"\npub fn run() -> Int => match Packet.Data(42) { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L1012']);
+	});
+});

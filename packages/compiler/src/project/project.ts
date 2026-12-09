@@ -65,6 +65,7 @@ interface CachedProjectModule {
 	readonly parsed: ParsedModule;
 	readonly interfaceHash: string;
 	readonly buildFingerprint: string;
+	readonly importDiagnostics: readonly Diagnostic[];
 	readonly built: BuiltModule;
 }
 
@@ -286,8 +287,9 @@ export async function buildProject(
 	);
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
+	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const interfaceHashes = new Map<string, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path)));
+	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path), internalSignatures));
 	const configFingerprint = contentHash(JSON.stringify({ config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -302,6 +304,7 @@ export async function buildProject(
 		const cached = cache?.get(path);
 		if (cached?.buildFingerprint === buildFingerprint) {
 			builtByPath.set(path, cached.built);
+			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			mutableStats.reusedCheckedModules++;
 			if (cached.built.output !== undefined) {
 				mutableStats.reusedEmittedModules++;
@@ -310,16 +313,18 @@ export async function buildProject(
 			continue;
 		}
 		let built: BuiltModule;
+		const importDiagnostics = new DiagnosticBag();
 		let moduleRuntimeDependencies: readonly string[] = Object.freeze([]);
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, projectDiagnostics, cloneId, host);
+			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, internalSignatures, importDiagnostics, cloneId, host);
+			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
-			const { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports } = importModel;
+			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
 			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
-			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
+			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
 			if (!semantic.diagnostics.hasErrors && component !== undefined && inSourceDirectory) {
@@ -378,7 +383,7 @@ export async function buildProject(
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
-		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, built });
+		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
@@ -415,11 +420,21 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
 }
 
-function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined): string {
+function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
 		.sort(([left], [right]) => left.localeCompare(right))
-		.map(([name, entry]) => ({ name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) }));
+		.map(([name, entry]) => {
+			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
+			if (entry.visibility !== 'internal' || entry.declaration.kind !== 'FunctionDeclaration') return signature;
+			const resolved = resolveSignature(entry);
+			return {
+				...signature,
+				references: [...resolved.references],
+				types: [...resolved.types].map(([id, type]) => [id, canonicalAst(publicSignatureAst(type.declaration)), [...type.references]]),
+				unavailable: resolved.unavailable,
+			};
+		});
 	return contentHash(JSON.stringify(entries));
 }
 
@@ -586,7 +601,13 @@ interface ExportEntry {
 	readonly visibility: ExportVisibility;
 }
 
-interface ModuleInterface { readonly exports: ReadonlyMap<string, ExportEntry>; }
+type TypeDeclaration = A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
+
+interface ModuleInterface {
+	readonly exports: ReadonlyMap<string, ExportEntry>;
+	readonly localTypes: ReadonlyMap<string, TypeDeclaration>;
+	readonly importedTypes: ReadonlyMap<string, ExportEntry>;
+}
 
 function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry): boolean {
 	return entry.visibility === 'public' || samePackageScope(root, importerPath, entry.originPath);
@@ -604,13 +625,16 @@ async function buildModuleInterfaces(
 		const module = parsedByPath.get(path)?.ast;
 		if (module === undefined) continue;
 		const exports = new Map<string, ExportEntry>();
+		const localTypes = new Map<string, TypeDeclaration>();
 		for (const declaration of module.declarations) {
+			if (isTypeDeclaration(declaration)) localTypes.set(declaration.name, declaration);
 			if (!('name' in declaration) || !('public' in declaration)) continue;
 			const visibility: ExportVisibility | undefined = declaration.public ? 'public' : declaration.internal === true ? 'internal' : undefined;
 			if (visibility === undefined) continue;
 			exports.set(declaration.name, { declaration, originPath: path, originModule: module, visibility });
 		}
 		const importedTypeVisibilities = new Map<string, ExportVisibility>();
+		const importedTypes = new Map<string, ExportEntry>();
 		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
 			const dependencyPath = await resolveImport(root, path, importDeclaration.source, host);
 			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
@@ -621,6 +645,7 @@ async function buildModuleInterfaces(
 				if (visible && exported !== undefined && isTypeDeclaration(exported.declaration)) {
 					const previous = importedTypeVisibilities.get(item.local);
 					if (previous === undefined || exported.visibility === 'internal') importedTypeVisibilities.set(item.local, exported.visibility);
+					importedTypes.set(item.local, exported);
 				}
 				if (!importDeclaration.public) continue;
 				if (!visible || exported === undefined) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
@@ -634,7 +659,7 @@ async function buildModuleInterfaces(
 			}
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
-		interfaces.set(path, { exports });
+		interfaces.set(path, { exports, localTypes, importedTypes });
 	}
 	return interfaces;
 }
@@ -642,6 +667,8 @@ async function buildModuleInterfaces(
 interface ImportModel {
 	readonly signatureOnly: ReadonlySet<number>;
 	readonly typeOnlyNodeIds: ReadonlySet<number>;
+	readonly signatureDependencyNodeIds: ReadonlySet<number>;
+	readonly signatureTypeBindings: ReadonlyMap<number, string>;
 	readonly importedDeclarations: readonly A.Declaration[];
 	readonly emissionImports: readonly A.ImportDeclaration[];
 	readonly runtimeDependencies: readonly string[];
@@ -659,6 +686,7 @@ async function buildImportModel(
 	module: A.ModuleNode,
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	moduleInterfaces: ReadonlyMap<string, ModuleInterface>,
+	resolveSignature: InternalSignatureResolver,
 	diagnostics: DiagnosticBag,
 	initialId: number,
 	host: ProjectHost,
@@ -667,10 +695,19 @@ async function buildImportModel(
 	const next = (): number => nextId--;
 	const signatureOnly = new Set<number>();
 	const typeOnlyNodeIds = new Set<number>();
+	const signatureDependencyNodeIds = new Set<number>();
+	const signatureTypeBindings = new Map<number, string>();
 	const importedDeclarations: A.Declaration[] = [];
 	const emissionImports: A.ImportDeclaration[] = [];
 	const runtimeDependencyPaths: string[] = [];
 	const emittedTypeDefinitions = new Set<string>();
+	const explicitTypeNames = new Map<string, string>();
+	for (const [local, imported] of moduleInterfaces.get(importerPath)?.importedTypes ?? []) {
+		if (isTypeDeclaration(imported.declaration)) {
+			const id = typeDefinitionId(root, imported.originPath, imported.declaration.name);
+			if (!explicitTypeNames.has(id)) explicitTypeNames.set(id, local);
+		}
+	}
 
 	for (const importDeclaration of module.imports) {
 		if (importDeclaration.internal === true) continue;
@@ -691,6 +728,7 @@ async function buildImportModel(
 			if (!importDeclaration.typeOnly && declarationHasRuntimeExport(exported.declaration)) runtimeItems.push(item);
 		}
 
+		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
 		for (const [originPath, group] of groups) {
 			const explicitAliases = new Map<string, string>();
 			const roots = new Set<string>();
@@ -698,6 +736,10 @@ async function buildImportModel(
 
 			for (const entry of group.entries) {
 				const declaration = entry.exported.declaration;
+				if (declaration.kind === 'FunctionDeclaration' && entry.exported.visibility === 'internal') {
+					internalFunctions.push(entry);
+					continue;
+				}
 				if (isTypeDeclaration(declaration)) {
 					const previous = explicitAliases.get(declaration.name);
 					if (previous !== undefined && previous !== entry.item.local) diagnostics.error('L4012', `Type ${declaration.name} cannot be imported under multiple local names`, entry.item.span);
@@ -710,26 +752,59 @@ async function buildImportModel(
 			const requiredTypes = collectTypeClosure(group.module, roots, diagnostics, importDeclaration.span);
 			const rename = new Map<string, string>();
 			for (const name of requiredTypes) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
+			const cloneReference = typeReferenceCloner(rename, next);
 
 			for (const name of requiredTypes) {
 				const declaration = group.module.declarations.find(candidate => isTypeDeclaration(candidate) && candidate.name === name);
 				if (declaration === undefined || !isTypeDeclaration(declaration)) continue;
-				const definitionId = `${moduleIdentity(root, originPath)}#${name}`;
+				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
-				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, rename, next);
+				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReference, next);
 				signatureOnly.add(clone.id);
+				if (!explicitAliases.has(name)) signatureDependencyNodeIds.add(clone.id);
 				if (!explicitAliases.has(name) || importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
 
 			for (const valueImport of valueImports) {
-				const clone = cloneValueSignature(valueImport.declaration, valueImport.localName, rename, next);
+				const clone = cloneValueSignature(valueImport.declaration, valueImport.localName, cloneReference, next);
 				signatureOnly.add(clone.id);
 				if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
+		}
+		for (const { item, exported } of internalFunctions) {
+			const resolved = resolveSignature(exported);
+			for (const name of resolved.unavailable) diagnostics.error('L4011', `Internal signature refers to an unavailable type ${name}`, item.span);
+			if (resolved.unavailable.length > 0) continue;
+
+			// Reuse the explicit spelling of the same declaration when it exists.
+			// Otherwise use the same hidden binding as other imported signatures.
+			const names = new Map<string, string>();
+			for (const [id, type] of resolved.types) {
+				names.set(id, explicitTypeNames.get(id) ?? hiddenImportName(root, type.originPath, type.declaration.name));
+			}
+			const cloneResolvedReference = (references: ReadonlyMap<string, string>): TypeReferenceCloner =>
+				typeReferenceCloner(new Map([...references].map(([spelling, id]) => [spelling, names.get(id)!])), next, signatureTypeBindings);
+
+			for (const [id, type] of resolved.types) {
+				if (explicitTypeNames.has(id)) continue;
+				const localName = names.get(id)!;
+				const emittedKey = `${id}:${localName}`;
+				if (emittedTypeDefinitions.has(emittedKey)) continue;
+				emittedTypeDefinitions.add(emittedKey);
+				const clone = cloneTypeSignature(type.declaration, localName, id, cloneResolvedReference(type.references), next);
+				signatureOnly.add(clone.id);
+				signatureDependencyNodeIds.add(clone.id);
+				typeOnlyNodeIds.add(clone.id);
+				importedDeclarations.push(clone);
+			}
+			const clone = cloneValueSignature(exported.declaration, item.local, cloneResolvedReference(resolved.references), next);
+			signatureOnly.add(clone.id);
+			if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
+			importedDeclarations.push(clone);
 		}
 		if (runtimeItems.length > 0) {
 			const componentDependency = parsedByPath.get(dependencyPath)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true;
@@ -739,10 +814,67 @@ async function buildImportModel(
 		}
 	}
 
-	return { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
+	return { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
-function isTypeDeclaration(declaration: A.Declaration): declaration is A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration {
+interface ResolvedSignatureType {
+	readonly originPath: string;
+	readonly declaration: TypeDeclaration;
+	readonly references: ReadonlyMap<string, string>;
+}
+
+interface ResolvedInternalSignature {
+	readonly references: ReadonlyMap<string, string>;
+	readonly types: ReadonlyMap<string, ResolvedSignatureType>;
+	readonly unavailable: readonly string[];
+}
+
+type InternalSignatureResolver = (owner: ExportEntry) => ResolvedInternalSignature;
+
+function typeDefinitionId(root: string, path: string, name: string): string {
+	return `${moduleIdentity(root, path)}#${name}`;
+}
+
+// Resolve in the declaration's scope, not in an importer's scope. This
+// per-build fact is shared by signature construction and cache invalidation.
+function createInternalSignatureResolver(root: string, interfaces: ReadonlyMap<string, ModuleInterface>): InternalSignatureResolver {
+	const cache = new WeakMap<ExportEntry, ResolvedInternalSignature>();
+	return owner => {
+		const previous = cache.get(owner);
+		if (previous !== undefined) return previous;
+		const seen = new Set<string>();
+		const types = new Map<string, ResolvedSignatureType>();
+		const unavailable = new Set<string>();
+		const referencesOf = (declaration: A.Declaration, originPath: string): ReadonlyMap<string, string> => {
+			const scope = interfaces.get(originPath);
+			const references = new Map<string, string>();
+			for (const name of referencedTypeNames(declaration)) {
+				if (builtinTypeNames.has(name)) continue;
+				const local = scope?.localTypes.get(name);
+				const imported = local === undefined ? scope?.importedTypes.get(name) : undefined;
+				const target = local ?? imported?.declaration;
+				if (target === undefined || !isTypeDeclaration(target)) {
+					unavailable.add(name);
+					continue;
+				}
+				const path = imported?.originPath ?? originPath;
+				const id = typeDefinitionId(root, path, target.name);
+				references.set(name, id);
+				if (seen.has(id)) continue;
+				seen.add(id);
+				// A nominal type's private representation is needed for checking,
+				// but never creates a source binding outside that module.
+				types.set(id, { originPath: path, declaration: target, references: referencesOf(target, path) });
+			}
+			return references;
+		};
+		const resolved = { references: referencesOf(owner.declaration, owner.originPath), types, unavailable: [...unavailable] };
+		cache.set(owner, resolved);
+		return resolved;
+	};
+}
+
+function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDeclaration {
 	return declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || declaration.kind === 'TypeAliasDeclaration';
 }
 
@@ -792,7 +924,7 @@ function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
 	return result;
 }
 
-function cloneValueSignature(declaration: A.Declaration, localName: string, rename: ReadonlyMap<string, string>, next: () => number): A.Declaration {
+function cloneValueSignature(declaration: A.Declaration, localName: string, cloneReference: TypeReferenceCloner, next: () => number): A.Declaration {
 	if (declaration.kind === 'TopLevelLetDeclaration') {
 		const id = next();
 		return {
@@ -801,7 +933,7 @@ function cloneValueSignature(declaration: A.Declaration, localName: string, rena
 			name: localName,
 			public: false,
 			attributes: [],
-			...(declaration.annotation === undefined ? {} : { annotation: cloneTypeReference(declaration.annotation, rename, next) }),
+			...(declaration.annotation === undefined ? {} : { annotation: cloneReference(declaration.annotation) }),
 			value: { id: next(), kind: 'LiteralExpression', span: declaration.span, literalKind: 'Bool', value: false },
 		};
 	}
@@ -812,7 +944,7 @@ function cloneValueSignature(declaration: A.Declaration, localName: string, rena
 			name: localName,
 			public: false,
 			attributes: [],
-			parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneTypeReference(parameter.type, rename, next) })),
+			parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneReference(parameter.type) })),
 			effects: declaration.effects,
 			body: { id: next(), kind: 'BlockStatement', span: declaration.span, statements: [] },
 		};
@@ -825,8 +957,8 @@ function cloneValueSignature(declaration: A.Declaration, localName: string, rena
 		name: localName,
 		public: false,
 		attributes: declaration.attributes.filter(attribute => attribute.name === 'jsExport'),
-		parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneTypeReference(parameter.type, rename, next) })),
-		...(declaration.returnType === undefined ? {} : { returnType: cloneTypeReference(declaration.returnType, rename, next) }),
+		parameters: declaration.parameters.map(parameter => ({ ...parameter, type: cloneReference(parameter.type) })),
+		...(declaration.returnType === undefined ? {} : { returnType: cloneReference(declaration.returnType) }),
 		effects: declaration.effects,
 		body: { id: next(), kind: 'LiteralExpression', span: declaration.span, literalKind: 'Bool', value: false },
 		expressionBody: true,
@@ -837,29 +969,43 @@ function cloneTypeSignature(
 	declaration: A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration,
 	localName: string,
 	definitionId: string,
-	rename: ReadonlyMap<string, string>,
+	cloneReference: TypeReferenceCloner,
 	next: () => number,
 ): A.Declaration {
 	const id = next();
 	switch (declaration.kind) {
-		case 'RecordDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, fields: declaration.fields.map(field => ({ ...field, type: cloneTypeReference(field.type, rename, next), attributes: field.attributes })) };
-		case 'EnumDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], variants: declaration.variants.map(variant => ({ ...variant, values: variant.values.map(value => cloneTypeReference(value, rename, next)) })) };
-		case 'NewtypeDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, underlying: cloneTypeReference(declaration.underlying, rename, next) };
-		case 'TypeAliasDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], target: cloneTypeReference(declaration.target, rename, next) };
+		case 'RecordDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, fields: declaration.fields.map(field => ({ ...field, type: cloneReference(field.type), attributes: field.attributes })) };
+		case 'EnumDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], variants: declaration.variants.map(variant => ({ ...variant, values: variant.values.map(cloneReference) })) };
+		case 'NewtypeDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: declaration.attributes, underlying: cloneReference(declaration.underlying) };
+		case 'TypeAliasDeclaration': return { ...declaration, id, name: localName, definitionId, public: false, attributes: [], target: cloneReference(declaration.target) };
 	}
 }
 
-function cloneTypeReference(reference: A.TypeReferenceNode, rename: ReadonlyMap<string, string>, next: () => number): A.TypeReferenceNode {
-	return {
-		id: next(), kind: 'TypeReference', span: reference.span, name: rename.get(reference.name) ?? reference.name,
-		arguments: reference.arguments.map(argument => cloneTypeReference(argument, rename, next)), optional: reference.optional,
-		...(reference.functionType === undefined ? {} : { functionType: {
-			async: reference.functionType.async,
-			parameters: reference.functionType.parameters.map(parameter => cloneTypeReference(parameter, rename, next)),
-			result: cloneTypeReference(reference.functionType.result, rename, next),
-			effects: reference.functionType.effects,
-		} }),
+type TypeReferenceCloner = (reference: A.TypeReferenceNode) => A.TypeReferenceNode;
+
+function typeReferenceCloner(
+	rename: ReadonlyMap<string, string>,
+	next: () => number,
+	bindings?: Map<number, string>,
+): TypeReferenceCloner {
+	const clone: TypeReferenceCloner = reference => {
+		const id = next();
+		const name = rename.get(reference.name);
+		// A resolved import refers to a declaration, even if its spelling in the
+		// consumer also names a type parameter in this signature.
+		if (name !== undefined && reference.functionType === undefined) bindings?.set(id, name);
+		return {
+			id, kind: 'TypeReference', span: reference.span, name: name ?? reference.name,
+			arguments: reference.arguments.map(clone), optional: reference.optional,
+			...(reference.functionType === undefined ? {} : { functionType: {
+				async: reference.functionType.async,
+				parameters: reference.functionType.parameters.map(clone),
+				result: clone(reference.functionType.result),
+				effects: reference.functionType.effects,
+			} }),
+		};
 	};
+	return clone;
 }
 
 function hiddenImportName(root: string, dependencyPath: string, name: string): string {
