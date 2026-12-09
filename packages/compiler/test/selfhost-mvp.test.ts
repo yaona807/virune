@@ -102,6 +102,39 @@ test('MVP lexer retains token order, spans and EOF across chunk boundaries', asy
 	}
 });
 
+test('typed MVP lexing and parsing matches the JSON entry points', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		type LexReply = { readonly $tag: string; readonly $values: readonly [string] };
+		type Alias = { readonly name: string; readonly target: string };
+		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
+			readonly lexMvpJson: (source: string) => LexReply;
+		};
+		const { parseMvpSourceWithAliasesJson, parseMvpWithAliasesJson } = await import(pathToFileURL(join(loaded.root, 'parser.js')).href) as {
+			readonly parseMvpSourceWithAliasesJson: (source: string, aliases: readonly Alias[]) => LexReply;
+			readonly parseMvpWithAliasesJson: (encoded: string, aliases: readonly Alias[]) => LexReply;
+		};
+		const fixtures: readonly [string, readonly Alias[], boolean][] = [
+			[arithmeticSource, [], true],
+			['// 🙂\r\ntype Value = Int\r\npub fn main() -> Value => 42\r\n', [{ name: 'Value', target: 'Int' }], true],
+			['pub fn main() -> String => "not closed\n', [], false],
+			['pub fn main() -> Int => #\n', [], false],
+			['pub fn main() -> Int =>', [], false],
+		];
+		for (const [source, aliases, valid] of fixtures) {
+			const lexed = lexMvpJson(source);
+			assert.equal(lexed.$tag, 'Ok');
+			const viaJson = parseMvpWithAliasesJson(lexed.$values[0], aliases);
+			const direct = parseMvpSourceWithAliasesJson(source, aliases);
+			assert.equal(direct.$tag, 'Ok');
+			assert.deepEqual(direct, viaJson, source);
+			assert.equal((JSON.parse(direct.$values[0]) as { diagnostics: unknown[] }).diagnostics.length === 0, valid, source);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('Legacy/Self-host rejected output has identical diagnostic code, message, and span', async () => {
 	const loaded = await loadMvpModule();
 	try {
