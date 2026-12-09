@@ -237,7 +237,13 @@ test('project preview aligns the missing parameter closer before a return arrow'
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
 			exports.compileProjectCheckedV1,
 		);
-		for (const text of ['pub fn main( -> Int {\n', '//! 日本語😀\r\npub fn main( -> Int {\r\n']) {
+		for (const text of [
+			'pub fn main( -> Int {\n',
+			'//! 日本語😀\r\npub fn main( -> Int {\r\n',
+			'//! \uD801\r\npub fn main( -> Int {\r\n',
+			'//! \uDC00\r\npub fn main( -> Int {\r\n',
+			'//! \uE000\r\npub fn main( -> Int {\r\n',
+		]) {
 			const broken = request(text);
 			const stable = await compileWithLegacyKernel(broken);
 			const offset = text.indexOf('->');
