@@ -1977,11 +1977,9 @@ fn legacyDiagnosticPosition(source: String, position: ParserPosition, inclusiveE
 		if character == "\n" {
 			extraColumn = 0
 		}
-		// Supplementary characters sort between the first pair and the BMP private-use block.
-		if character >= "𐀀" && character < "" {
-			extraOffset = extraOffset + 1
-			extraColumn = extraColumn + 1
-		}
+		let extraWidth = utf16CharacterWidth(character) - 1
+		extraOffset = extraOffset + extraWidth
+		extraColumn = extraColumn + extraWidth
 		index = index + 1
 	}
 	let adjustment = if inclusiveEnd then 1 else 0
