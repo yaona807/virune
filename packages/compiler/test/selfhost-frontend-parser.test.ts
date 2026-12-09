@@ -303,6 +303,28 @@ test('frontend parser reports multiple diagnostics and still reaches a following
 	}
 });
 
+test('frontend parser preserves lexical diagnostics and later documentation with CRLF and Unicode', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = '//! 猫🐈\r\n§\r\n/// Keep docs\r\npub fn valid() -> Int => 42';
+		const result = parse(loaded.module, source);
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.diagnostics, [{
+			code: 'L0001',
+			severity: 'error',
+			message: 'Unexpected character §',
+			span: {
+				start: { offset: 8, line: 2, column: 1 },
+				end: { offset: 9, line: 2, column: 2 },
+			},
+		}]);
+		assert.deepEqual(result.nodes[result.root]?.documentation, ['猫🐈']);
+		assert.deepEqual(result.nodes.find(item => item.kind === 'FunctionDeclaration' && item.text === 'valid')?.documentation, ['Keep docs']);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser rejects unsupported and late documentation groups deterministically', async () => {
 	const loaded = await loadFrontendParser();
 	try {
