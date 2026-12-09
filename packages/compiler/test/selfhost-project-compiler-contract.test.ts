@@ -2394,6 +2394,44 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 		}
 		malformed = undefined;
 		assert.equal(corrupting.compile(one).accepted, true);
+
+		type Reply = { checks: { path: string; checkedJson: string }[]; loweringParses: ParsePacket[] };
+		let mutate: ((reply: Reply) => void) | undefined;
+		const warm = createCheckedProjectSession(
+			createFrontendParseSession('b'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
+				const reply = exports.compileProjectCheckedV2(request);
+				if (mutate === undefined) return reply;
+				const encoded = reply.$values[0];
+				if (reply.$tag !== 'Ok' || typeof encoded !== 'string') throw new Error('checked V2 did not return a reply');
+				const payload = JSON.parse(encoded) as Reply;
+				mutate(payload);
+				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
+			}, { reuseLoweringParses: true },
+		);
+		assert.equal(warm.compile(one).accepted, true);
+		mutate = reply => {
+			const packet = reply.checks.find(item => item.path === entryPath);
+			assert.ok(packet);
+			packet.checkedJson += ' ';
+		};
+		assert.throws(() => warm.compile(two), /Checked packet changed/u);
+		mutate = reply => {
+			const packet = reply.loweringParses.find(item => item.path === entryPath);
+			assert.ok(packet);
+			packet.parsedJson += ' ';
+		};
+		assert.throws(() => warm.compile(two), /Lowering parse packet changed/u);
+		mutate = reply => {
+			const packet = reply.loweringParses.find(item => item.path === entryPath);
+			assert.ok(packet);
+			Object.assign(packet, { unexpected: true });
+		};
+		assert.throws(() => warm.compile(two), /keys must be exactly/u);
+		mutate = undefined;
+		const { stats: warmStats, ...warmResult } = warm.compile(two);
+		const { stats: _freshStats, ...freshResult } = compileWithProjectCompilerBoundary(module, two);
+		assert.equal(warmStats.reusedCheckedModules, 1);
+		assert.deepEqual(warmResult, freshResult);
 	});
 });
 
