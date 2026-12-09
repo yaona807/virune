@@ -1635,6 +1635,18 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ParsedDocumentation" && fieldName == "documentation" {
 		return typeFromName("List" + "<" + "String" + ">")
 	}
+	if base == "ExpressionArena" && fieldName == "chunks" {
+		return typeFromName("List" + "<" + "ExpressionChunk" + ">")
+	}
+	if base == "ExpressionArena" && fieldName == "tail" {
+		return typeFromName("List" + "<" + "MvpExpression" + ">")
+	}
+	if base == "ExpressionArena" && fieldName == "count" {
+		return MvpType.IntType
+	}
+	if base == "ExpressionChunk" && fieldName == "values" {
+		return typeFromName("List" + "<" + "MvpExpression" + ">")
+	}
 	if base == "ParsedExpression" && fieldName == "cursor" {
 		return typeFromName("Cursor")
 	}
@@ -1642,7 +1654,7 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 		return typeFromName("Int")
 	}
 	if base == "ParsedExpression" && fieldName == "expressions" {
-		return typeFromName("List" + "<" + "MvpExpression" + ">")
+		return typeFromName("ExpressionArena")
 	}
 	if base == "ParsedFunction" && fieldName == "cursor" {
 		return typeFromName("Cursor")
@@ -1717,7 +1729,7 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 		return typeFromName("Cursor")
 	}
 	if base == "ParsedStatement" && fieldName == "expressions" {
-		return typeFromName("List" + "<" + "MvpExpression" + ">")
+		return typeFromName("ExpressionArena")
 	}
 	if base == "ParsedStatement" && fieldName == "statementId" {
 		return typeFromName("Int")

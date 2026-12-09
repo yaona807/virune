@@ -22,17 +22,28 @@ record ParsedType {
 	value: MvpType
 }
 
+record ExpressionChunk {
+	values: List<MvpExpression>
+}
+
+// Append copies the short tail; filling it also copies the chunk index.
+record ExpressionArena {
+	chunks: List<ExpressionChunk>
+	tail: List<MvpExpression>
+	count: Int
+}
+
 record ParsedExpression {
 	cursor: Cursor
 	expressionId: Int
-	expressions: List<MvpExpression>
+	expressions: ExpressionArena
 }
 
 record ParsedStatement {
 	cursor: Cursor
 	statementId: Int
 	statements: List<MvpStatement>
-	expressions: List<MvpExpression>
+	expressions: ExpressionArena
 }
 
 record ParsedFunction {
@@ -88,8 +99,56 @@ fn tokenAt(cursor: Cursor) -> MvpToken {
 	}
 }
 
-fn expressionAt(expressions: List<MvpExpression>, expressionId: Int, valueSpan: MvpSpan) -> Result<MvpExpression, MvpDiagnostic> {
-	return match List.get(expressions, expressionId) {
+fn emptyExpressionArena() -> ExpressionArena {
+	let chunks: List<ExpressionChunk> = []
+	let tail: List<MvpExpression> = []
+	return ExpressionArena {
+		chunks: chunks,
+		tail: tail,
+		count: 0,
+	}
+}
+
+fn expressionEntry(arena: ExpressionArena, id: Int) -> MvpExpression? {
+	if id < 0 || id >= arena.count {
+		return None
+	}
+	let chunkIndex = id / 64
+	let index = id - chunkIndex * 64
+	if chunkIndex == List.length(arena.chunks) {
+		return List.get(arena.tail, index)
+	}
+	return match List.get(arena.chunks, chunkIndex) {
+		Some(chunk) => List.get(chunk.values, index)
+		None => None
+	}
+}
+
+fn joinExpressionChunks(chunks: List<ExpressionChunk>, start: Int, end: Int) -> List<MvpExpression> {
+	if start == end {
+		return []
+	}
+	if start + 1 == end {
+		return match List.get(chunks, start) {
+			Some(chunk) => chunk.values
+			None => panic("Missing MVP expression chunk")
+		}
+	}
+	let middle = start + (end - start) / 2
+	let left = joinExpressionChunks(chunks, start, middle)
+	let right = joinExpressionChunks(chunks, middle, end)
+	return List.concat(left, right)
+}
+
+fn finishExpressions(arena: ExpressionArena) -> List<MvpExpression> {
+	if List.length(arena.chunks) == 0 {
+		return arena.tail
+	}
+	return List.concat(joinExpressionChunks(arena.chunks, 0, List.length(arena.chunks)), arena.tail)
+}
+
+fn expressionAt(expressions: ExpressionArena, expressionId: Int, valueSpan: MvpSpan) -> Result<MvpExpression, MvpDiagnostic> {
+	return match expressionEntry(expressions, expressionId) {
 		Some(value) => Ok(value)
 		None => Err(errorDiagnostic("L9001", "Missing MVP expression arena entry", valueSpan))
 	}
@@ -115,15 +174,29 @@ fn statementSpan(value: MvpStatement) -> MvpSpan {
 	}
 }
 
-fn addExpression(cursor: Cursor, expressions: List<MvpExpression>, expression: MvpExpression) -> ParsedExpression {
+fn addExpression(cursor: Cursor, expressions: ExpressionArena, expression: MvpExpression) -> ParsedExpression {
+	let tail = List.append(expressions.tail, expression)
+	let emptyTail: List<MvpExpression> = []
+	let count = expressions.count + 1
+	let arena = if List.length(tail) == 64 then ExpressionArena {
+		chunks: List.append(expressions.chunks, ExpressionChunk {
+			values: tail,
+		}),
+		tail: emptyTail,
+		count: count,
+	} else ExpressionArena {
+		chunks: expressions.chunks,
+		tail: tail,
+		count: count,
+	}
 	return ParsedExpression {
 		cursor: cursor,
-		expressionId: List.length(expressions),
-		expressions: List.append(expressions, expression),
+		expressionId: expressions.count,
+		expressions: arena,
 	}
 }
 
-fn addStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: List<MvpExpression>, statement: MvpStatement) -> ParsedStatement {
+fn addStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: ExpressionArena, statement: MvpStatement) -> ParsedStatement {
 	return ParsedStatement {
 		cursor: cursor,
 		statementId: List.length(statements),
@@ -425,7 +498,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let greater = tokenAt(advance(parsedReturn.cursor))
 	if equals.text == "=" && greater.text == ">" && equals.span.end.offset == greater.span.start.offset {
 		let bodyCursor = expectFatArrow(parsedReturn.cursor)?
-		let parsedBody = parseExpression(bodyCursor, [])?
+		let parsedBody = parseExpression(bodyCursor, emptyExpressionArena())?
 		let expression = expressionAt(parsedBody.expressions, parsedBody.expressionId, tokenAt(bodyCursor).span)?
 		return Ok(ParsedFunction {
 			cursor: consumeLineEnd(parsedBody.cursor)?,
@@ -435,7 +508,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 				name: nameToken.text,
 				parameters: parameters,
 				returnType: parsedReturn.value,
-				expressions: parsedBody.expressions,
+				expressions: finishExpressions(parsedBody.expressions),
 				statementIds: [0],
 				statements: [MvpStatement.ReturnValue(parsedBody.expressionId, expression.span)],
 				span: span(startToken.span.start, expression.span.end),
@@ -446,7 +519,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	current = skipNewLines(current)
 	let mut statementIds: List<Int> = []
 	let mut statements: List<MvpStatement> = []
-	let mut expressions: List<MvpExpression> = []
+	let mut expressions = emptyExpressionArena()
 	while tokenAt(current).text != "}" && tokenAt(current).kind != MvpTokenKind.EndOfFile {
 		let parsedStatement = parseStatement(current, statements, expressions)?
 		statementIds = List.append(statementIds, parsedStatement.statementId)
@@ -464,7 +537,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 			name: nameToken.text,
 			parameters: parameters,
 			returnType: parsedReturn.value,
-			expressions: expressions,
+			expressions: finishExpressions(expressions),
 			statementIds: statementIds,
 			statements: statements,
 			span: span(startToken.span.start, closeToken.span.end),
@@ -483,11 +556,11 @@ fn consumeLineEnd(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	return Err(parseError("Expected end of statement", token))
 }
 
-fn parseExpressionBeforeBlock(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseExpressionBeforeBlock(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	return parseExpression(cursor, expressions)
 }
 
-fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: List<MvpExpression>) -> Result<ParsedStatement, MvpDiagnostic> {
+fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: ExpressionArena) -> Result<ParsedStatement, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	if start.text == "let" {
 		let afterLet = advance(cursor)
@@ -625,7 +698,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: L
 	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, and return statements", start))
 }
 
-fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let left = expressionAt(arena, leftId, operator.span)?
 	let rightValue = expressionAt(right.expressions, right.expressionId, operator.span)?
 	return Ok(addExpression(right.cursor, right.expressions, MvpExpression {
@@ -637,11 +710,11 @@ fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena:
 	}))
 }
 
-fn parseExpression(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseExpression(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	return parseOr(cursor, expressions)
 }
 
-fn parseOr(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseOr(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseAnd(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -665,7 +738,7 @@ fn parseOr(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExp
 	})
 }
 
-fn parseAnd(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseAnd(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseEquality(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -689,7 +762,7 @@ fn parseAnd(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedEx
 	})
 }
 
-fn parseEquality(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseEquality(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseComparison(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -714,7 +787,7 @@ fn parseEquality(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Par
 	})
 }
 
-fn parseComparison(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseComparison(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseAdditive(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -739,7 +812,7 @@ fn parseComparison(cursor: Cursor, expressions: List<MvpExpression>) -> Result<P
 	})
 }
 
-fn parseAdditive(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseAdditive(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseMultiplicative(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -764,7 +837,7 @@ fn parseAdditive(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Par
 	})
 }
 
-fn parseMultiplicative(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseMultiplicative(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parseUnary(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -789,7 +862,7 @@ fn parseMultiplicative(cursor: Cursor, expressions: List<MvpExpression>) -> Resu
 	})
 }
 
-fn parseAwait(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseAwait(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	let parsed = parseUnary(advance(cursor), expressions)?
 	let operand = expressionAt(parsed.expressions, parsed.expressionId, token.span)?
@@ -818,7 +891,7 @@ fn parseAwait(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Parsed
 	}))
 }
 
-fn parseUnary(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseUnary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "await" {
 		return parseAwait(cursor, expressions)
@@ -837,7 +910,7 @@ fn parseUnary(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Parsed
 	return parsePostfix(cursor, expressions)
 }
 
-fn parsePostfix(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parsePrimary(cursor, expressions)?
 	let mut current = parsed.cursor
 	let mut expressionId = parsed.expressionId
@@ -1007,7 +1080,7 @@ fn parseQualifiedName(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	})
 }
 
-fn parseListLiteral(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseListLiteral(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let open = tokenAt(cursor)
 	let mut current = skipNewLines(advance(cursor))
 	let mut arena = expressions
@@ -1053,7 +1126,7 @@ fn looksLikeRecordLiteral(cursor: Cursor) -> Bool {
 	return tokenAt(advance(first)).text == ":"
 }
 
-fn parseRecordLiteral(name: ParsedName, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseRecordLiteral(name: ParsedName, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let mut current = skipNewLines(advance(name.cursor))
 	let mut arena = expressions
 	let mut children: List<Int> = []
@@ -1097,7 +1170,7 @@ fn parseRecordLiteral(name: ParsedName, expressions: List<MvpExpression>) -> Res
 	}))
 }
 
-fn parseConditionalExpression(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseConditionalExpression(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let condition = parseExpression(skipNewLines(advance(cursor)), expressions)?
 	let afterThen = skipNewLines(expectText(skipNewLines(condition.cursor), "then")?)
@@ -1143,7 +1216,7 @@ fn parseTupleElements(cursor: Cursor, first: ParsedExpression, pattern: Bool) ->
 	}))
 }
 
-fn parsePattern(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parsePattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
 		let first = parsePattern(skipNewLines(advance(cursor)), expressions)?
@@ -1230,7 +1303,7 @@ fn parsePattern(cursor: Cursor, expressions: List<MvpExpression>) -> Result<Pars
 	}))
 }
 
-fn parseMatchExpression(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parseMatchExpression(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let target = parseExpression(skipNewLines(advance(cursor)), expressions)?
 	let mut current = skipNewLines(expectText(skipNewLines(target.cursor), "{")?)
@@ -1274,7 +1347,7 @@ fn parseMatchExpression(cursor: Cursor, expressions: List<MvpExpression>) -> Res
 	}))
 }
 
-fn parsePrimary(cursor: Cursor, expressions: List<MvpExpression>) -> Result<ParsedExpression, MvpDiagnostic> {
+fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "if" {
 		return parseConditionalExpression(cursor, expressions)
