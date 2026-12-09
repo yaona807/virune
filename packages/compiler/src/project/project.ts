@@ -287,7 +287,7 @@ export async function buildProject(
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
 	const interfaceHashes = new Map<string, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path)));
+	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(root, path, moduleInterfaces));
 	const configFingerprint = contentHash(JSON.stringify({ config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -415,11 +415,21 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
 }
 
-function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined): string {
+function moduleInterfaceHash(root: string, path: string, interfaces: ReadonlyMap<string, ModuleInterface>): string {
+	const moduleInterface = interfaces.get(path);
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
 		.sort(([left], [right]) => left.localeCompare(right))
-		.map(([name, entry]) => ({ name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) }));
+		.map(([name, entry]) => {
+			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
+			if (entry.visibility !== 'internal' || entry.declaration.kind !== 'FunctionDeclaration') return signature;
+			// Changing a type behind an unchanged internal signature must invalidate its callers.
+			const types = new Map<string, unknown>();
+			const refs = resolveInternalSignatureTypes(root, path, entry, interfaces, () => undefined, (type, originPath, hidden, dependencies) => {
+				types.set(hidden, { originPath, type: canonicalAst(publicSignatureAst(type)), dependencies: [...dependencies] });
+			});
+			return { ...signature, referencedTypes: [...refs], resolvedTypes: [...types] };
+		});
 	return contentHash(JSON.stringify(entries));
 }
 
@@ -586,7 +596,13 @@ interface ExportEntry {
 	readonly visibility: ExportVisibility;
 }
 
-interface ModuleInterface { readonly exports: ReadonlyMap<string, ExportEntry>; }
+type TypeDeclaration = A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
+
+interface ModuleInterface {
+	readonly exports: ReadonlyMap<string, ExportEntry>;
+	readonly localTypes: ReadonlyMap<string, TypeDeclaration>;
+	readonly importedTypes: ReadonlyMap<string, ExportEntry>;
+}
 
 function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry): boolean {
 	return entry.visibility === 'public' || samePackageScope(root, importerPath, entry.originPath);
@@ -604,13 +620,16 @@ async function buildModuleInterfaces(
 		const module = parsedByPath.get(path)?.ast;
 		if (module === undefined) continue;
 		const exports = new Map<string, ExportEntry>();
+		const localTypes = new Map<string, TypeDeclaration>();
 		for (const declaration of module.declarations) {
+			if (isTypeDeclaration(declaration)) localTypes.set(declaration.name, declaration);
 			if (!('name' in declaration) || !('public' in declaration)) continue;
 			const visibility: ExportVisibility | undefined = declaration.public ? 'public' : declaration.internal === true ? 'internal' : undefined;
 			if (visibility === undefined) continue;
 			exports.set(declaration.name, { declaration, originPath: path, originModule: module, visibility });
 		}
 		const importedTypeVisibilities = new Map<string, ExportVisibility>();
+		const importedTypes = new Map<string, ExportEntry>();
 		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
 			const dependencyPath = await resolveImport(root, path, importDeclaration.source, host);
 			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
@@ -621,6 +640,7 @@ async function buildModuleInterfaces(
 				if (visible && exported !== undefined && isTypeDeclaration(exported.declaration)) {
 					const previous = importedTypeVisibilities.get(item.local);
 					if (previous === undefined || exported.visibility === 'internal') importedTypeVisibilities.set(item.local, exported.visibility);
+					importedTypes.set(item.local, exported);
 				}
 				if (!importDeclaration.public) continue;
 				if (!visible || exported === undefined) { diagnostics.error('L4004', `Module ${importDeclaration.source} does not export ${item.imported}`, item.span); continue; }
@@ -634,7 +654,7 @@ async function buildModuleInterfaces(
 			}
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
-		interfaces.set(path, { exports });
+		interfaces.set(path, { exports, localTypes, importedTypes });
 	}
 	return interfaces;
 }
@@ -691,6 +711,7 @@ async function buildImportModel(
 			if (!importDeclaration.typeOnly && declarationHasRuntimeExport(exported.declaration)) runtimeItems.push(item);
 		}
 
+		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
 		for (const [originPath, group] of groups) {
 			const explicitAliases = new Map<string, string>();
 			const roots = new Set<string>();
@@ -698,6 +719,10 @@ async function buildImportModel(
 
 			for (const entry of group.entries) {
 				const declaration = entry.exported.declaration;
+				if (declaration.kind === 'FunctionDeclaration' && entry.exported.visibility === 'internal') {
+					internalFunctions.push(entry);
+					continue;
+				}
 				if (isTypeDeclaration(declaration)) {
 					const previous = explicitAliases.get(declaration.name);
 					if (previous !== undefined && previous !== entry.item.local) diagnostics.error('L4012', `Type ${declaration.name} cannot be imported under multiple local names`, entry.item.span);
@@ -731,6 +756,24 @@ async function buildImportModel(
 				importedDeclarations.push(clone);
 			}
 		}
+		for (const { item, exported } of internalFunctions) {
+			const rename = resolveInternalSignatureTypes(root, importerPath, exported, moduleInterfaces, name => {
+				diagnostics.error('L4011', `Internal signature refers to an unavailable type ${name}`, item.span);
+			}, (declaration, originPath, localName, dependencies) => {
+				const definitionId = `${moduleIdentity(root, originPath)}#${declaration.name}`;
+				const emittedKey = `${definitionId}:${localName}`;
+				if (emittedTypeDefinitions.has(emittedKey)) return;
+				emittedTypeDefinitions.add(emittedKey);
+				const clone = cloneTypeSignature(declaration, localName, definitionId, dependencies, next);
+				signatureOnly.add(clone.id);
+				typeOnlyNodeIds.add(clone.id);
+				importedDeclarations.push(clone);
+			});
+			const clone = cloneValueSignature(exported.declaration, item.local, rename, next);
+			signatureOnly.add(clone.id);
+			if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
+			importedDeclarations.push(clone);
+		}
 		if (runtimeItems.length > 0) {
 			const componentDependency = parsedByPath.get(dependencyPath)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true;
 			const source = componentDependency && importDeclaration.source.endsWith('.virune') ? `${importDeclaration.source.slice(0, -7)}.jsx` : importDeclaration.source;
@@ -742,7 +785,43 @@ async function buildImportModel(
 	return { signatureOnly, typeOnlyNodeIds, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
-function isTypeDeclaration(declaration: A.Declaration): declaration is A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration {
+// Follow type references in the module where they were written. Hidden clones
+// carry nominal identity for checking but do not import names into user scope.
+function resolveInternalSignatureTypes(
+	root: string,
+	importerPath: string,
+	owner: ExportEntry,
+	interfaces: ReadonlyMap<string, ModuleInterface>,
+	unavailable: (name: string) => void,
+	addType: (declaration: TypeDeclaration, originPath: string, name: string, rename: ReadonlyMap<string, string>) => void,
+): ReadonlyMap<string, string> {
+	const seen = new Set<string>();
+	const resolveReferences = (declaration: A.Declaration, originPath: string): ReadonlyMap<string, string> => {
+		const scope = interfaces.get(originPath);
+		const rename = new Map<string, string>();
+		for (const name of referencedTypeNames(declaration)) {
+			if (builtinTypeNames.has(name)) continue;
+			const local = scope?.localTypes.get(name);
+			const imported = local === undefined ? scope?.importedTypes.get(name) : undefined;
+			const target = local ?? imported?.declaration;
+			if (target === undefined || !isTypeDeclaration(target) || declarationVisibilityRank(target) === 0
+				|| (imported !== undefined && !exportVisibleTo(root, importerPath, imported))) {
+				unavailable(name);
+				continue;
+			}
+			const targetPath = imported?.originPath ?? originPath;
+			const hidden = hiddenImportName(root, targetPath, target.name);
+			rename.set(name, hidden);
+			if (seen.has(hidden)) continue;
+			seen.add(hidden);
+			addType(target, targetPath, hidden, resolveReferences(target, targetPath));
+		}
+		return rename;
+	};
+	return resolveReferences(owner.declaration, owner.originPath);
+}
+
+function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDeclaration {
 	return declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || declaration.kind === 'TypeAliasDeclaration';
 }
 
