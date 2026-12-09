@@ -344,3 +344,42 @@ test('internal signature dependencies preserve bindings inside a generic record'
 		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L2043']);
 	});
 });
+
+test('implicit enum dependencies do not bind constructors in the caller', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Packet<T> { Data(T), Empty }\npub fn make() -> Packet<Int> => Data(42)\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), [
+			'import { Packet, make } from "./model.virune"',
+			'internal record Envelope { packet: Packet<Int> }',
+			'internal fn read() -> Envelope => Envelope { packet: make() }',
+			'',
+		].join('\n'), 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import { read } from "./helper.virune"\n';
+		for (const local of ['', 'fn Data(message: String) -> String => message\n', 'enum Other { Data(String) }\n']) {
+			await writeFile(main, imports + local + '@jsExport\npub fn run() -> Int => match read().packet { Data(n) => n, Empty => 0 }\n', 'utf8');
+			assert.deepEqual(errorCodes(await buildProject(root, { write: true })), []);
+		}
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+		assert.equal(loaded.run(), 42);
+		await writeFile(main, imports + 'pub fn run() -> Int {\n\tlet value = Data(42)\n\treturn 0\n}\n', 'utf8');
+		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L1010'));
+		await writeFile(main, imports + 'pub fn run() -> Int => match read().packet { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L3004']);
+	});
+});
+
+test('explicit enum imports retain their constructor visibility', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Packet { Data(Int) }\n', 'utf8');
+		await writeFile(join(root, 'src/helper.virune'), 'import { Packet } from "./model.virune"\ninternal fn read() -> Packet => Packet.Data(42)\n', 'utf8');
+		const main = join(root, 'src/main.virune');
+		const imports = 'import { read } from "./helper.virune"\n';
+		await writeFile(main, imports + 'import { Packet } from "./model.virune"\npub fn run() -> Int => match Packet.Data(42) { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'import type { Packet } from "./model.virune"\npub fn run() -> Int => match read() { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
+		await writeFile(main, imports + 'import type { Packet } from "./model.virune"\npub fn run() -> Int => match Packet.Data(42) { Data(n) => n }\n', 'utf8');
+		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L1012']);
+	});
+});

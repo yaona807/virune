@@ -321,10 +321,10 @@ export async function buildProject(
 			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, internalSignatures, importDiagnostics, cloneId, host);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
-			const { signatureOnly, typeOnlyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
+			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
 			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
-			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
+			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
 			if (!semantic.diagnostics.hasErrors && component !== undefined && inSourceDirectory) {
@@ -667,6 +667,7 @@ async function buildModuleInterfaces(
 interface ImportModel {
 	readonly signatureOnly: ReadonlySet<number>;
 	readonly typeOnlyNodeIds: ReadonlySet<number>;
+	readonly signatureDependencyNodeIds: ReadonlySet<number>;
 	readonly signatureTypeBindings: ReadonlyMap<number, string>;
 	readonly importedDeclarations: readonly A.Declaration[];
 	readonly emissionImports: readonly A.ImportDeclaration[];
@@ -694,6 +695,7 @@ async function buildImportModel(
 	const next = (): number => nextId--;
 	const signatureOnly = new Set<number>();
 	const typeOnlyNodeIds = new Set<number>();
+	const signatureDependencyNodeIds = new Set<number>();
 	const signatureTypeBindings = new Map<number, string>();
 	const importedDeclarations: A.Declaration[] = [];
 	const emissionImports: A.ImportDeclaration[] = [];
@@ -761,6 +763,7 @@ async function buildImportModel(
 				emittedTypeDefinitions.add(emittedKey);
 				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReference, next);
 				signatureOnly.add(clone.id);
+				if (!explicitAliases.has(name)) signatureDependencyNodeIds.add(clone.id);
 				if (!explicitAliases.has(name) || importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
@@ -794,6 +797,7 @@ async function buildImportModel(
 				emittedTypeDefinitions.add(emittedKey);
 				const clone = cloneTypeSignature(type.declaration, localName, id, cloneResolvedReference(type.references), next);
 				signatureOnly.add(clone.id);
+				signatureDependencyNodeIds.add(clone.id);
 				typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
@@ -810,7 +814,7 @@ async function buildImportModel(
 		}
 	}
 
-	return { signatureOnly, typeOnlyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
+	return { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
 interface ResolvedSignatureType {

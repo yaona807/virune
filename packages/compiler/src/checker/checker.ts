@@ -90,6 +90,8 @@ export interface SemanticModel {
 export interface TypeCheckerOptions {
 	readonly signatureOnlyNodeIds?: ReadonlySet<number>;
 	readonly typeOnlyNodeIds?: ReadonlySet<number>;
+	// Type shape needed by a signature, but not an import of its value names.
+	readonly signatureDependencyNodeIds?: ReadonlySet<number>;
 	// Cloned type-reference ID to its already selected local declaration binding.
 	readonly signatureTypeBindings?: ReadonlyMap<number, string>;
 	readonly platform?: 'node' | 'browser' | 'neutral';
@@ -110,12 +112,13 @@ export class TypeChecker {
 	readonly #typeAliasDeclarations = new Map<string, A.TypeAliasDeclaration>();
 	readonly #newtypeDeclarations = new Map<string, A.NewtypeDeclaration>();
 	readonly #effects = new EffectRegistry();
-	readonly #variants = new Map<string, { readonly enumType: TypeId; readonly valueTypes: readonly TypeId[]; readonly symbol: SymbolInfo }>();
+	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
 	#currentFunction: FunctionContext | undefined;
 	#loopDepth = 0;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
+	readonly #signatureDependencyNodeIds: ReadonlySet<number> | undefined;
 	readonly #signatureTypeBindings: ReadonlyMap<number, string> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
@@ -133,6 +136,7 @@ export class TypeChecker {
 	public constructor(options: TypeCheckerOptions = {}) {
 		this.#signatureOnlyNodeIds = options.signatureOnlyNodeIds ?? new Set();
 		this.#typeOnlyNodeIds = options.typeOnlyNodeIds ?? new Set();
+		this.#signatureDependencyNodeIds = options.signatureDependencyNodeIds;
 		this.#signatureTypeBindings = options.signatureTypeBindings?.size ? options.signatureTypeBindings : undefined;
 		this.#platform = options.platform ?? 'neutral';
 		this.#moduleId = options.moduleId ?? '<module>';
@@ -268,7 +272,12 @@ export class TypeChecker {
 			typeDeclaration.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol);
 			if (!this.globalScope.define(symbol)) this.diagnostics.error('L1002', `Name ${typeDeclaration.name} is already defined`, typeDeclaration.span);
 			if (declaration.kind === 'RecordDeclaration') this.#recordDeclarations.set(declaration.name, declaration);
-			if (declaration.kind === 'EnumDeclaration') this.#enumDeclarations.set(declaration.name, declaration);
+			if (declaration.kind === 'EnumDeclaration') {
+				this.#enumDeclarations.set(declaration.name, declaration);
+				const definitionId = declaration.definitionId ?? `${this.#moduleId}#${declaration.name}`;
+				const existing = this.#enumDefinitions.get(definitionId);
+				if (existing === undefined || this.#signatureDependencyNodeIds?.has(existing.id)) this.#enumDefinitions.set(definitionId, declaration);
+			}
 			if (declaration.kind === 'TypeAliasDeclaration') this.#typeAliasDeclarations.set(declaration.name, declaration);
 			if (declaration.kind === 'NewtypeDeclaration') this.#newtypeDeclarations.set(declaration.name, declaration);
 		}
@@ -300,7 +309,7 @@ export class TypeChecker {
 			const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 			const variants = new Map<string, readonly TypeId[]>();
 			for (const variant of declaration.variants) {
-				if (variants.has(variant.name) || this.globalScope.lookupCurrent(variant.name) !== undefined) this.diagnostics.error('L1004', `Duplicate enum variant ${variant.name}`, variant.span);
+				if (variants.has(variant.name) || (!this.#signatureDependencyNodeIds?.has(declaration.id) && this.globalScope.lookupCurrent(variant.name) !== undefined)) this.diagnostics.error('L1004', `Duplicate enum variant ${variant.name}`, variant.span);
 				const values = variant.values.map(type => this.resolveTypeReference(type, typeParameters));
 				if (values.some(value => this.containsOpenEffect(value))) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in enum payloads', variant.span);
 				variants.set(variant.name, values);
@@ -337,6 +346,7 @@ export class TypeChecker {
 			}
 		}
 		for (const [enumName, declaration] of this.#enumDeclarations) {
+			if (this.#signatureDependencyNodeIds?.has(declaration.id)) continue;
 			const enumType = this.#namedTypes.get(enumName)!;
 			const type = this.arena.get(enumType);
 			if (type.kind !== 'named' || type.variants === undefined) continue;
@@ -346,7 +356,7 @@ export class TypeChecker {
 				const valueTypes = type.variants.get(variant.name) ?? [];
 				const typeId = valueTypes.length === 0 ? constructedEnumType : this.arena.function(valueTypes, constructedEnumType, declaration.typeParameters.map(item => item.name));
 				const symbol = this.defineValue(variant.name, 'variant', typeId, variant.span, declaration.public, declaration);
-				if (symbol !== undefined) { variant.symbolId = symbol.id; this.#variants.set(variant.name, { enumType: constructedEnumType, valueTypes, symbol }); }
+				if (symbol !== undefined) variant.symbolId = symbol.id;
 			}
 		}
 	}
@@ -2086,12 +2096,24 @@ export class TypeChecker {
 		const targetType = this.arena.get(target);
 		if (!wildcard) {
 			if (target === this.arena.bool && (!covered.has('true') || !covered.has('false'))) this.diagnostics.error('L3003', 'Bool match must cover true and false', expression.span);
-			if (targetType.kind === 'named' && targetType.declarationKind === 'enum' && targetType.variants !== undefined) for (const name of targetType.variants.keys()) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			if (targetType.kind === 'named' && targetType.declarationKind === 'enum') {
+				const variants = this.enumDefinition(targetType.definitionId)?.type.variants ?? targetType.variants;
+				for (const name of variants?.keys() ?? []) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			}
 			if (targetType.kind === 'option') for (const name of ['Some', 'None']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
 			if (targetType.kind === 'result') for (const name of ['Ok', 'Err']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
 			if ([this.arena.int, this.arena.string].includes(target)) this.diagnostics.error('L3005', 'Int and String matches require a wildcard arm', expression.span);
 		}
 		return this.commonType(resultTypes, expression.span);
+	}
+
+	// A generic instance can have been created before declaration details were
+	// finalized. Use the declared enum shape with the scrutinee's type arguments.
+	private enumDefinition(definitionId: string) {
+		const declaration = this.#enumDefinitions.get(definitionId);
+		if (declaration === undefined) return undefined;
+		const type = this.arena.get(this.#namedTypes.get(declaration.name)!);
+		return type.kind === 'named' ? { declaration, type } : undefined;
 	}
 
 	private checkPattern(pattern: A.Pattern, target: TypeId, scope: Scope): string | undefined {
@@ -2100,19 +2122,25 @@ export class TypeChecker {
 			case 'BindingPattern': { const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern }); if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span); else { pattern.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } return '*'; }
 			case 'LiteralPattern': { const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string; if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span); return String(pattern.value); }
 			case 'VariantPattern': {
-				let values: readonly TypeId[] | undefined; let enumType: TypeId | undefined;
-				if (pattern.name === 'Some') { const t = this.arena.get(target); if (t.kind === 'option') { values = [t.value]; enumType = target; } }
-				else if (pattern.name === 'None') { const t = this.arena.get(target); if (t.kind === 'option') { values = []; enumType = target; } }
-				else if (pattern.name === 'Ok') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.value]; enumType = target; } }
-				else if (pattern.name === 'Err') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.error]; enumType = target; } }
+				let values: readonly TypeId[] | undefined;
+				if (pattern.name === 'Some') { const t = this.arena.get(target); if (t.kind === 'option') { values = [t.value]; } }
+				else if (pattern.name === 'None') { const t = this.arena.get(target); if (t.kind === 'option') { values = []; } }
+				else if (pattern.name === 'Ok') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.value]; } }
+				else if (pattern.name === 'Err') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.error]; } }
 				else {
-					const variant = this.#variants.get(pattern.name);
-					if (variant !== undefined) {
-						const substitutions = new Map<string, TypeId>(); this.unify(variant.enumType, target, substitutions);
-						values = variant.valueTypes.map(value => this.substitute(value, substitutions)); enumType = this.substitute(variant.enumType, substitutions); pattern.symbolId = variant.symbol.id;
+					const instance = this.arena.get(target);
+					if (instance.kind === 'named' && instance.declarationKind === 'enum') {
+						const definition = this.enumDefinition(instance.definitionId);
+						const payload = definition?.type.variants?.get(pattern.name);
+						if (definition !== undefined && payload !== undefined && definition.declaration.typeParameters.length === instance.arguments.length) {
+							const substitutions = new Map(definition.declaration.typeParameters.map((parameter, index) => [parameter.name, instance.arguments[index]!]));
+							values = payload.map(value => this.substitute(value, substitutions));
+							const symbol = this.globalScope.lookupCurrent(pattern.name);
+							if (symbol?.kind === 'variant' && symbol.declaration === definition.declaration) pattern.symbolId = symbol.id;
+						}
 					}
 				}
-				if (values === undefined || enumType === undefined || !this.arena.equals(enumType, target)) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
+				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
 				if (values.length !== pattern.values.length) this.diagnostics.error('L2032', `Variant ${pattern.name} expects ${values.length} patterns`, pattern.span);
 				const childKeys = pattern.values.map((item, index) => this.checkPattern(item, values[index] ?? this.arena.error, scope) ?? '?'); return `${pattern.name}(${childKeys.join(',')})`;
 			}
