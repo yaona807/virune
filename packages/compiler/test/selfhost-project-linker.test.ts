@@ -190,6 +190,35 @@ test('project linker reports cycles, duplicate imports, and missing targets dete
 	}
 });
 
+test('project linker resolves only existing targets while distinguishing missing and invalid paths', async () => {
+	const loaded = await loadLinker();
+	try {
+		const path = 'src/main.virune';
+		const source = [
+			'import { helper } from "./helper.virune"',
+			'import { own } from "./main.virune"',
+			'import { outside } from "../../outside.virune"',
+			'pub fn main() -> Int => helper()',
+			'',
+		].join('\n');
+		const main = { path, source, parse: parse(loaded.parser, source) };
+		const helper = 'pub fn helper() -> Int => 42\n';
+		const noHelper = link(loaded, path, [main]);
+		assert.deepEqual(noHelper.diagnostics.map(item => item.code), ['SHP2106', 'SHP2104', 'SHP2103']);
+		assert.deepEqual(noHelper.dependencies.map(item => item.resolvedPath), [null, null, path]);
+		assert.deepEqual(noHelper.reachableModules, [path]);
+
+		const withHelper = link(loaded, path, [main, {
+			path: 'src/helper.virune', source: helper, parse: parse(loaded.parser, helper),
+		}]);
+		assert.deepEqual(withHelper.diagnostics.map(item => item.code), ['SHP2106', 'SHP2103']);
+		assert.deepEqual(withHelper.dependencies.map(item => item.resolvedPath), [null, 'src/helper.virune', path]);
+		assert.deepEqual(withHelper.reachableModules, ['src/helper.virune', path]);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('export prefixes preserve code-point offsets, separators, and invalid span handling', async () => {
 	const loaded = await loadLinker();
 	try {
