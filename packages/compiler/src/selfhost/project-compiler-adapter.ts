@@ -302,10 +302,20 @@ function readLoweringParsePacket(value: unknown, sources: ReadonlyMap<string, st
 	if (array(parsed.diagnostics, `${at}.parsedJson.diagnostics`).length !== 0) {
 		throw new SelfhostMvpError(`${at} cannot cache a rejected lowering parse`);
 	}
-	const module = object(parsed.parsedModule, `${at}.parsedJson.parsedModule`);
-	exactKeys(module, ['imports', 'functions'], `${at}.parsedJson.parsedModule`);
-	array(module.imports, `${at}.parsedJson.parsedModule.imports`);
-	array(module.functions, `${at}.parsedJson.parsedModule.functions`);
+	const modulePath = `${at}.parsedJson.parsedModule`;
+	let module = object(parsed.parsedModule, modulePath);
+	// Legacy JSON encodes Optional as value-or-null; self-emitted JSON preserves the tag.
+	if (Object.hasOwn(module, 'tag')) {
+		exactKeys(module, ['tag', 'values'], modulePath);
+		const values = array(module.values, `${modulePath}.values`);
+		if (module.tag !== 'Some' || values.length !== 1) {
+			throw new SelfhostMvpError(`${modulePath} must contain exactly one successful module`);
+		}
+		module = object(values[0], `${modulePath}.values[0]`);
+	}
+	exactKeys(module, ['imports', 'functions'], modulePath);
+	array(module.imports, `${modulePath}.imports`);
+	array(module.functions, `${modulePath}.functions`);
 	return { path, text: source, aliasesJson, parsedJson };
 }
 
