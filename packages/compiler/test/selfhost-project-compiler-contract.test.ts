@@ -2642,3 +2642,22 @@ test('checker reports independent function-body errors without emitting a reject
 		assert.equal((await executeKernelOutputWithNode(recovered, projectCompilerResultToKernelOutput(valid))).returnValue, 7);
 	});
 });
+
+test('checker recovers through nested blocks without leaking their bindings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [text, names] of [
+			['pub fn main() -> Int {\n let bad = firstMissing\n return bad\n }\n', ['firstMissing']],
+			['pub fn main() -> Int {\n if true {\n let local = firstMissing\n let inner = innerMissing\n } else {\n let local = secondMissing\n }\n return local\n }\n', ['firstMissing', 'innerMissing', 'secondMissing', 'local']],
+			['pub fn main() -> Int {\n for item in [1] {\n let first = firstMissing\n let second = secondMissing\n }\n return item\n }\n', ['firstMissing', 'secondMissing', 'item']],
+		] as const) {
+			const request = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.message), names.map(name => `Unknown name ${name}`));
+			const actual = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(actual.accepted, false);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});

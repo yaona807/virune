@@ -5338,11 +5338,15 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 	return Err(errorDiagnostic("L9001", "Unknown MVP expression kind " + node.kind, node.span))
 }
 
+fn canBindLocal(name: String, bindings: List<Binding>) -> Bool {
+	return standardConstructorName(name) == "" && (match findBinding(bindings, name) {
+		Some(_) => false
+		None => true
+	})
+}
+
 fn checkLet(name: String, mutable: Bool, annotation: MvpType?, sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	if standardConstructorName(name) != "" || (match findBinding(context.bindings, name) {
-		Some(_) => true
-		None => false
-	}) {
+	if !canBindLocal(name, context.bindings) {
 		return Err(errorDiagnostic("L1007", "Local name " + name + " shadows an existing name", statementSpan))
 	}
 	let checked = (match annotation {
@@ -5383,11 +5387,27 @@ fn checkAssignment(name: String, sourceExpressionId: Int, statementSpan: MvpSpan
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirAssign(name, binding.valueType, checked.expressionId, statementSpan)))
 }
 
-fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedBlock, MvpDiagnostic> {
+// A failed initializer leaves the declaration in the current scope, without HIR.
+fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>) -> List<Binding> {
+	return match statement {
+		LetValue(name, mutable, annotation, _, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
+			name: name,
+			valueType: match annotation {
+				Some(value) => value
+				None => MvpType.ErrorType
+			},
+			mutable: mutable,
+		}) else bindings
+		_ => bindings
+	}
+}
+
+fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedBlock, List<MvpDiagnostic>> {
 	let mut blockBindings = context.bindings
 	let mut checkedStatementIds: List<Int> = []
 	let mut statementArena = statements
 	let mut expressionArena = expressions
+	let mut diagnostics: List<MvpDiagnostic> = []
 	for sourceStatementId in sourceStatementIds {
 		let checked = checkStatement(sourceStatementId, CheckContext {
 			isAsync: context.isAsync,
@@ -5398,11 +5418,33 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 			loopDepth: context.loopDepth,
 			sourceExpressions: context.sourceExpressions,
 			sourceStatements: context.sourceStatements,
-		}, statementArena, expressionArena)?
-		checkedStatementIds = List.append(checkedStatementIds, checked.statementId)
-		blockBindings = checked.bindings
-		statementArena = checked.statements
-		expressionArena = checked.expressions
+		}, statementArena, expressionArena)
+		checkedStatementIds = match checked {
+			Ok(value) => List.append(checkedStatementIds, value.statementId)
+			Err(_) => checkedStatementIds
+		}
+		blockBindings = match checked {
+			Ok(value) => value.bindings
+			Err(_) => match List.get(context.sourceStatements, sourceStatementId) {
+				Some(statement) => recoveredStatementBindings(statement, blockBindings)
+				None => blockBindings
+			}
+		}
+		statementArena = match checked {
+			Ok(value) => value.statements
+			Err(_) => statementArena
+		}
+		expressionArena = match checked {
+			Ok(value) => value.expressions
+			Err(_) => expressionArena
+		}
+		diagnostics = match checked {
+			Ok(_) => diagnostics
+			Err(errors) => List.concat(diagnostics, errors)
+		}
+	}
+	if List.isNotEmpty(diagnostics) {
+		return Err(diagnostics)
 	}
 	return Ok(CheckedBlock {
 		statementIds: checkedStatementIds,
@@ -5411,21 +5453,35 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	})
 }
 
-fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
+fn expressionErrors(result: Result<CheckedExpression, MvpDiagnostic>) -> Result<CheckedExpression, List<MvpDiagnostic>> {
+	return match result {
+		Ok(value) => Ok(value)
+		Err(error) => Err([error])
+	}
+}
+
+fn sourceExpressionErrors(context: CheckContext, id: Int) -> Result<MvpExpression, List<MvpDiagnostic>> {
+	return match sourceExpressionAt(context, id) {
+		Ok(value) => Ok(value)
+		Err(error) => Err([error])
+	}
+}
+
+fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	if standardConstructorName(name) != "" || (match findBinding(context.bindings, name) {
 		Some(_) => true
 		None => false
 	}) {
-		return Err(errorDiagnostic("L1008", "Loop variable " + name + " shadows an existing name", statementSpan))
+		return Err([errorDiagnostic("L1008", "Loop variable " + name + " shadows an existing name", statementSpan)])
 	}
-	let checkedIterable = checkExpression(sourceIterableId, context, expressions)?
+	let checkedIterable = expressionErrors(checkExpression(sourceIterableId, context, expressions))?
 	let itemType = if checkedIterable.valueType == MvpType.StringType then Some(MvpType.StringType) else listElementType(checkedIterable.valueType)
 	if match itemType {
 		Some(_) => false
 		None => true
 	} {
-		let source = sourceExpressionAt(context, sourceIterableId)?
-		return Err(errorDiagnostic("L2004", "for requires an iterable List, Set, Map, or String value", source.span))
+		let source = sourceExpressionErrors(context, sourceIterableId)?
+		return Err([errorDiagnostic("L2004", "for requires an iterable List, Set, Map, or String value", source.span)])
 	}
 	let loopType = match itemType {
 		Some(value) => value
@@ -5449,11 +5505,11 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirFor(name, loopType, checkedIterable.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
-fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	let checkedCondition = checkExpression(sourceConditionId, context, expressions)?
+fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let checkedCondition = expressionErrors(checkExpression(sourceConditionId, context, expressions))?
 	if !typesCompatible(checkedCondition.valueType, MvpType.BoolType) {
-		let source = sourceExpressionAt(context, sourceConditionId)?
-		return Err(typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span))
+		let source = sourceExpressionErrors(context, sourceConditionId)?
+		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
 	let loopContext = CheckContext {
 		isAsync: context.isAsync,
@@ -5469,15 +5525,29 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirWhile(checkedCondition.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
-fn checkIf(sourceConditionId: Int, consequentStatementIds: List<Int>, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	let checkedCondition = checkExpression(sourceConditionId, context, expressions)?
+fn checkIf(sourceConditionId: Int, consequentStatementIds: List<Int>, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let checkedCondition = expressionErrors(checkExpression(sourceConditionId, context, expressions))?
 	if !typesCompatible(checkedCondition.valueType, MvpType.BoolType) {
-		let source = sourceExpressionAt(context, sourceConditionId)?
-		return Err(typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span))
+		let source = sourceExpressionErrors(context, sourceConditionId)?
+		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
-	let checkedConsequent = checkBlock(consequentStatementIds, context, statements, checkedCondition.expressions)?
-	let checkedAlternate = checkBlock(alternateStatementIds, context, checkedConsequent.statements, checkedConsequent.expressions)?
-	return Ok(addHirStatement(checkedAlternate.statements, checkedAlternate.expressions, context.bindings, MvpHirStatement.HirIf(checkedCondition.expressionId, checkedConsequent.statementIds, checkedAlternate.statementIds, statementSpan)))
+	let consequent = checkBlock(consequentStatementIds, context, statements, checkedCondition.expressions)
+	return match consequent {
+		Ok(value) => finishIf(checkedCondition.expressionId, value, alternateStatementIds, statementSpan, context)
+		Err(errors) => Err(List.concat(errors, blockDiagnostics(checkBlock(alternateStatementIds, context, statements, checkedCondition.expressions))))
+	}
+}
+
+fn blockDiagnostics(result: Result<CheckedBlock, List<MvpDiagnostic>>) -> List<MvpDiagnostic> {
+	return match result {
+		Ok(_) => []
+		Err(errors) => errors
+	}
+}
+
+fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let alternate = checkBlock(alternateStatementIds, context, consequent.statements, consequent.expressions)?
+	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
@@ -5499,17 +5569,31 @@ fn checkContinue(statementSpan: MvpSpan, context: CheckContext, statements: List
 	return Ok(addHirStatement(statements, expressions, context.bindings, MvpHirStatement.HirContinue(statementSpan)))
 }
 
-fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	let statement = sourceStatementAt(context, statementId)?
+fn statementDiagnostics(result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match result {
+		Ok(value) => Ok(value)
+		Err(error) => Err([error])
+	}
+}
+
+fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpStatement, List<MvpDiagnostic>> {
+	return match sourceStatementAt(context, statementId) {
+		Ok(value) => Ok(value)
+		Err(error) => Err([error])
+	}
+}
+
+fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
-		LetValue(name, mutable, annotation, expressionId, valueSpan) => checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions)
-		AssignValue(name, expressionId, valueSpan) => checkAssignment(name, expressionId, valueSpan, context, statements, expressions)
+		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
+		AssignValue(name, expressionId, valueSpan) => statementDiagnostics(checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
-		BreakValue(valueSpan) => checkBreak(valueSpan, context, statements, expressions)
-		ContinueValue(valueSpan) => checkContinue(valueSpan, context, statements, expressions)
-		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
+		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
+		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
+		ReturnValue(expressionId, valueSpan) => statementDiagnostics(checkReturn(expressionId, valueSpan, context, statements, expressions))
 	}
 }
 
@@ -5534,36 +5618,34 @@ fn parameterBindings(parameters: List<MvpParameter>) -> Result<List<Binding>, Mv
 	return Ok(bindings)
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>) -> Result<MvpHirFunction, MvpDiagnostic> {
-	let mut bindings = parameterBindings(function.parameters)?
-	let mut statementIds: List<Int> = []
-	let mut statements: List<MvpHirStatement> = []
-	let mut expressions: List<MvpHirExpression> = []
-	for sourceStatementId in function.statementIds {
-		let checked = checkStatement(sourceStatementId, CheckContext {
-			isAsync: function.isAsync,
-			localRecordFields: localRecordFields,
-			signatures: signatures,
-			bindings: bindings,
-			returnType: function.returnType,
-			loopDepth: 0,
-			sourceExpressions: function.expressions,
-			sourceStatements: function.statements,
-		}, statements, expressions)?
-		statementIds = List.append(statementIds, checked.statementId)
-		bindings = checked.bindings
-		statements = checked.statements
-		expressions = checked.expressions
+fn parameterBindingErrors(parameters: List<MvpParameter>) -> Result<List<Binding>, List<MvpDiagnostic>> {
+	return match parameterBindings(parameters) {
+		Ok(value) => Ok(value)
+		Err(error) => Err([error])
 	}
+}
+
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	let bindings = parameterBindingErrors(function.parameters)?
+	let body = checkBlock(function.statementIds, CheckContext {
+		isAsync: function.isAsync,
+		localRecordFields: localRecordFields,
+		signatures: signatures,
+		bindings: bindings,
+		returnType: function.returnType,
+		loopDepth: 0,
+		sourceExpressions: function.expressions,
+		sourceStatements: function.statements,
+	}, [], [])?
 	return Ok(MvpHirFunction {
 		isPublic: function.isPublic,
 		isAsync: function.isAsync,
 		name: function.name,
 		parameters: function.parameters,
 		returnType: function.returnType,
-		expressions: expressions,
-		statementIds: statementIds,
-		statements: statements,
+		expressions: body.expressions,
+		statementIds: body.statementIds,
+		statements: body.statements,
 		span: function.span,
 	})
 }
@@ -5620,7 +5702,7 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 		}
 		diagnostics = match checked {
 			Ok(_) => diagnostics
-			Err(error) => List.append(diagnostics, error)
+			Err(errors) => List.concat(diagnostics, errors)
 		}
 	}
 	return MvpCheckResult {
