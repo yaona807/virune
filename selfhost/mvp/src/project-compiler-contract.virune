@@ -978,10 +978,9 @@ fn privateAliasScalar(projectModule: ProjectLinkModulePayload, declarations: Lis
 	return None
 }
 
-fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> ProjectCompilerDiagnosticV1? {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut aliases: List<MvpLocalTypeAlias> = []
 	for id in declarations {
 		let alias = projectAstNodeAt(nodes, id)
 		if alias.kind != "TypeAliasDeclaration" {
@@ -993,8 +992,8 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 			None => false
 		} {
 			return match collision {
-				Some(value) => Err(value)
-				None => Ok(aliases)
+				Some(value) => Some(value)
+				None => None
 			}
 		}
 		// Stable resolves alias targets in module scope, without alias type parameters.
@@ -1012,10 +1011,23 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 				None => false
 			} {
 				return match firstError {
-					Some(error) => if generic && error.code == "L2040" then Err(sourceDiagnostic(projectModule.path, parserDiagnostic(error.code, error.message, parserSpan(legacyDiagnosticPosition(projectModule.source, error.span.start, false), legacyDiagnosticPosition(projectModule.source, error.span.end, true))))) else Err(error)
-					None => Ok(aliases)
+					Some(error) => if generic && error.code == "L2040" then Some(sourceDiagnostic(projectModule.path, parserDiagnostic(error.code, error.message, parserSpan(legacyDiagnosticPosition(projectModule.source, error.span.start, false), legacyDiagnosticPosition(projectModule.source, error.span.end, true))))) else Some(error)
+					None => None
 				}
 			}
+		}
+	}
+	return None
+}
+
+fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	let mut aliases: List<MvpLocalTypeAlias> = []
+	for id in declarations {
+		let alias = projectAstNodeAt(nodes, id)
+		if alias.kind != "TypeAliasDeclaration" {
+			continue
 		}
 		let wrapped: String? = match privateAliasTarget(projectModule, alias) {
 			Some(value) => wrappedPrimitiveAliasTarget(nodes, value)
@@ -2612,6 +2624,17 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 			}
 		}
 		return checkedReply(rejectedResult(request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+	}
+	let mut aliasDiagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for projectModule in parsed.modules {
+		let aliasError = moduleAliasDeclarationDiagnostic(projectModule)
+		aliasDiagnostics = match aliasError {
+			Some(value) => List.append(aliasDiagnostics, value)
+			None => aliasDiagnostics
+		}
+	}
+	if !List.isEmpty(aliasDiagnostics) {
+		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, cache)?
 	if !List.isEmpty(lowered.diagnostics) {
