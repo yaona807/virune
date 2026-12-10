@@ -1,102 +1,75 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
 import { buildProject } from '../src/project/project.js';
-import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
-import { materializeBootstrapCompilerCandidate } from '../src/selfhost/bootstrap-execution-probe.js';
+import { stageArtifact } from '../src/selfhost/bootstrap-stage-executor.js';
+import { materializeBootstrapStageCompiler } from '../src/selfhost/bootstrap-stage-loader.js';
+import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
+import type { KernelInputV1 } from '../src/selfhost/contract.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import type { ProjectCompilerResultV1 } from '../src/selfhost/project-compiler-adapter.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const mvpRoot = join(repositoryRoot, 'selfhost', 'mvp');
-const temporaryRoot = join(repositoryRoot, '.test-tmp');
-const snapshotOptions = {
-	stage: 'stage0' as const,
-	compilerVersion: '1.0.0',
-	runtimeAbi: '1',
-	interopAbi: '1',
-	seedSha256: 'd'.repeat(64),
-};
+const entryPath = 'src/main.virune';
+const missingImport = (name: string) => `import { missing } from "./${name}.virune"\n`;
+const validSource = 'pub fn run() -> Int => 1\n';
 
-interface CanonicalModule {
-	readonly canonicalizeProjectCompilerResultJson: (encoded: string) => {
-		readonly $tag: 'Ok' | 'Err';
-		readonly $values: readonly unknown[];
-	};
+function output(result: ProjectCompilerResultV1) {
+	const { stats: _stats, ...rest } = result;
+	return rest;
 }
 
-interface Diagnostic {
-	readonly code: string;
-	readonly severity: string;
-	readonly message: string;
-	readonly sourcePath: string | null;
-	readonly span: {
-		readonly start: { readonly offset: number; readonly line: number; readonly column: number };
-		readonly end: { readonly offset: number; readonly line: number; readonly column: number };
-	};
-	readonly notes: readonly string[];
-}
-
-const diagnostic = (code: string, offset: number, notes: readonly string[] = []): Diagnostic => ({
-	code,
-	severity: 'error',
-	message: `message ${code}`,
-	sourcePath: 'src/main.virune',
-	span: {
-		start: { offset, line: offset + 1, column: 1 },
-		end: { offset: offset + 1, line: offset + 1, column: 2 },
-	},
-	notes,
-});
-
-const firstDiagnostic = diagnostic('L1001', 1, ['first']);
-const secondDiagnostic = diagnostic('L1002', 2, ['second']);
-
-const unorderedResult = {
-	contractVersion: '1',
-	languageVersion: '1.0',
-	platform: 'node',
-	entryPath: 'src/main.virune',
-	accepted: false,
-	diagnostics: [secondDiagnostic, firstDiagnostic, firstDiagnostic],
-	emittedModules: [],
-	dependencies: [],
-	exportedSymbols: [],
-	stats: {
-		parsedModules: 1,
-		reusedParsedModules: 0,
-		checkedModules: 0,
-		reusedCheckedModules: 0,
-		emittedModules: 0,
-		reusedEmittedModules: 0,
-		invalidatedModules: 0,
-	},
-};
-
-test('generated project result boundary sorts and deduplicates diagnostics deterministically', async () => {
-	await mkdir(temporaryRoot, { recursive: true });
+test('Stage 1 and self-emitted Stage 2 sort and deduplicate project diagnostics', async () => {
 	const build = await buildProject(mvpRoot, { write: false });
-	const errors = build.diagnostics.filter(item => item.severity === 'error');
-	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
-	const artifact = snapshotProjectBuild(build, snapshotOptions);
-	const root = await materializeBootstrapCompilerCandidate(artifact, temporaryRoot);
+	assert.deepEqual(build.diagnostics.filter(item => item.severity === 'error'), []);
+	const profile = kernelInputFromProjectBuild(build);
+	const initial = await compileWithLegacyKernel(profile);
+	assert.equal(initial.accepted, true);
+	const root = join(repositoryRoot, '.test-tmp');
+	await mkdir(root, { recursive: true });
+	const temporaryRoot = await mkdtemp(join(root, 'project-diagnostic-canonicalization-'));
 	try {
-		const moduleUrl = `${pathToFileURL(join(root, 'dist/project-compiler-canonical.js')).href}?test=${Date.now()}`;
-		const module = await import(moduleUrl) as CanonicalModule;
-		const encoded = JSON.stringify(unorderedResult);
-		const first = module.canonicalizeProjectCompilerResultJson(encoded);
-		const second = module.canonicalizeProjectCompilerResultJson(encoded);
-		assert.equal(first.$tag, 'Ok');
-		assert.equal(second.$tag, 'Ok');
-		assert.equal(first.$values[0], second.$values[0]);
-		assert.equal(typeof first.$values[0], 'string');
-		const canonical = JSON.parse(first.$values[0] as string) as typeof unorderedResult;
-		assert.deepEqual(canonical.diagnostics, [firstDiagnostic, secondDiagnostic]);
-		assert.deepEqual(canonical.emittedModules, unorderedResult.emittedModules);
-		assert.deepEqual(canonical.dependencies, unorderedResult.dependencies);
-		assert.deepEqual(canonical.exportedSymbols, unorderedResult.exportedSymbols);
-		assert.deepEqual(canonical.stats, unorderedResult.stats);
+		const stage1 = await materializeBootstrapStageCompiler(stageArtifact('stage1', {
+			...initial,
+			platform: 'node',
+			diagnostics: [],
+			dependencies: initial.dependencies.map(item => ({ ...item, resolvedPath: item.resolvedPath ?? null })),
+		}), temporaryRoot);
+		try {
+			const built = stage1.compiler.compile(profile);
+			assert.equal(built.accepted, true);
+			const stage2 = await materializeBootstrapStageCompiler(stageArtifact('stage2', built), temporaryRoot);
+			try {
+				const checked = stage2.openCheckedProjectSession();
+				const prepared = stage2.openProjectFrontendSession();
+				const cases = [
+					{ sources: [{ path: entryPath, text: validSource }], paths: [] },
+					{ sources: [{ path: entryPath, text: missingImport('first') + validSource }], paths: [entryPath] },
+					{ sources: [{ path: entryPath, text: missingImport('first') + missingImport('second') + validSource }], paths: [entryPath] },
+					{ sources: [{ path: entryPath, text: missingImport('second') + validSource },
+						{ path: 'src/a.virune', text: missingImport('first') + validSource }], paths: ['src/a.virune', entryPath] },
+				];
+				for (const { sources, paths } of cases) {
+					const input: KernelInputV1 = { ...profile, entryPath, sources };
+					const expected = stage1.compiler.compile(input);
+					assert.equal(expected.accepted, paths.length === 0);
+					assert.equal(expected.emittedModules.length, paths.length === 0 ? 1 : 0);
+					assert.deepEqual(expected.diagnostics.map(item => [item.code, item.sourcePath]),
+						paths.map(path => ['SHP2104', path]));
+					for (const result of [stage2.compiler.compile(input), prepared.compile(input), checked.compile(input), checked.compile(input)]) {
+						assert.deepEqual(output(result), output(expected));
+					}
+				}
+			} finally {
+				await stage2.dispose();
+			}
+		} finally {
+			await stage1.dispose();
+		}
 	} finally {
-		await rm(root, { recursive: true, force: true });
+		await rm(temporaryRoot, { recursive: true, force: true });
 	}
 });
