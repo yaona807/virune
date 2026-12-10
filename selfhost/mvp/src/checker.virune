@@ -5609,30 +5609,36 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkModule(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>) -> Result<MvpHirModule, MvpDiagnostic> {
-	let signatures = registerSignatures(moduleValue.functions, externalSignatures)?
-	let mut functions: List<MvpHirFunction> = []
-	for function in moduleValue.functions {
-		functions = List.append(functions, checkFunction(function, signatures, localRecordFields)?)
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, exports: List<MvpExport>) -> MvpCheckResult {
+	let mut checkedFunctions: List<MvpHirFunction> = []
+	let mut diagnostics: List<MvpDiagnostic> = []
+	for function in functions {
+		let checked = checkFunction(function, signatures, localRecordFields)
+		checkedFunctions = match checked {
+			Ok(value) => List.append(checkedFunctions, value)
+			Err(_) => checkedFunctions
+		}
+		diagnostics = match checked {
+			Ok(_) => diagnostics
+			Err(error) => List.append(diagnostics, error)
+		}
 	}
-	return Ok(MvpHirModule {
-		functions: functions,
-	})
+	return MvpCheckResult {
+		hirModule: if List.isEmpty(diagnostics) then Some(MvpHirModule { functions: checkedFunctions }) else None,
+		diagnostics: diagnostics,
+		exports: exports,
+	}
 }
 
 fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
-	return match checkModule(moduleValue, externalSignatures, localRecordFields) {
-		Ok(value) => MvpCheckResult {
-		hirModule: Some(value),
-		diagnostics: [],
-		exports: exports,
-	}
-		Err(diagnostic) => MvpCheckResult {
-		hirModule: None,
-		diagnostics: [diagnostic],
-		exports: exports,
-	}
+	return match registerSignatures(moduleValue.functions, externalSignatures) {
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, exports)
+		Err(error) => MvpCheckResult {
+			hirModule: None,
+			diagnostics: [error],
+			exports: exports,
+		}
 	}
 }
 
