@@ -855,6 +855,7 @@ test('generic alias targets report unknown module-scope names before lowering', 
 		const kernel = createSelfhostProjectKernel(module);
 		for (const text of [
 			'type Loop<T> = Loop<T>\ntype IntLoop = Loop<Int>\n',
+			'type Unsupported = List<List<Int>>\ntype Loop<T> = Loop<T>\n',
 			'//! 😀\r\ntype Wrap<T> = List<Missing>\r\n',
 		]) {
 			const invalid = request(text);
@@ -863,6 +864,19 @@ test('generic alias targets report unknown module-scope names before lowering', 
 			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2040']);
 			assert.equal(preview.accepted, false);
 			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.equal(preview.stats.checkedModules, stable.stats.checkedModules);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+		const broken = { path: 'src/helper.virune', text: 'type Loop<T> = Loop<T>\npub fn answer() -> Int => 42\n' };
+		const entry = { path, text: 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer()\n' };
+		for (const sources of [[entry, broken], [broken, entry]]) {
+			const invalid = { ...input, entryPath: path, sources };
+			const stable = await compileWithLegacyKernel(invalid);
+			const preview = await kernel.compile(invalid);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.equal(preview.stats.checkedModules, 2);
+			assert.equal(preview.stats.checkedModules, stable.stats.checkedModules);
 			assert.deepEqual(preview.emittedModules, []);
 		}
 		const bound = request('type T = Int\ntype Loop<T> = Loop<T>\n');
