@@ -3657,7 +3657,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 
 fn variantPayloadType(targetType: MvpType, variantName: String, index: Int) -> MvpType {
 	if variantName == "Some" && index == 0 {
-		return match optionalElementType(targetType) {
+		return match checkerOptionalElementType(targetType) {
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
@@ -4398,13 +4398,42 @@ fn resultPayloadType(expectedType: MvpType, constructorName: String) -> MvpType?
 	}
 }
 
+// Checker semantics accept both existing representations of the same
+// built-in Option. The public model and boundary codec are unchanged.
+fn checkerOptionalElementType(value: MvpType) -> MvpType? {
+	let canonical = optionalElementType(value)
+	if match canonical {
+		Some(_) => true
+		None => false
+	} {
+		return canonical
+	}
+	let name = match value {
+		NamedType(text) => compactTypeName(text)
+		_ => ""
+	}
+	let length = String.length(name)
+	if length < 9 || !String.startsWith(name, "Option<") || String.slice(name, length - 1, None) != ">" {
+		return None
+	}
+	if match genericArgument(name, 1) {
+		Some(_) => true
+		None => false
+	} {
+		return None
+	}
+	let text = genericArgument(name, 0)?
+	let item = typeFromName(text)
+	return if item == MvpType.ErrorType then None else Some(item)
+}
+
 fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let constructorName = standardConstructorName(node.text)
 	if constructorName == "None" {
 		if node.kind != "identifier" || List.isNotEmpty(node.children) {
 			return Err(errorDiagnostic("L2012", "None is a value and does not accept arguments", node.span))
 		}
-		return match optionalElementType(expectedType) {
+		return match checkerOptionalElementType(expectedType) {
 			Some(_) => Ok(checkedStandardVariant(node, constructorName, expectedType, [], expressions))
 			None => Err(errorDiagnostic("L2043", "None requires an Optional expected type, received " + typeName(expectedType), node.span))
 		}
@@ -4413,7 +4442,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 		if node.kind != "call" || List.length(node.children) != 1 {
 			return Err(errorDiagnostic("L2012", "Some expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 		}
-		let payloadType = optionalElementType(expectedType)
+		let payloadType = checkerOptionalElementType(expectedType)
 		if match payloadType {
 			Some(_) => false
 			None => true
@@ -4472,7 +4501,7 @@ fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context:
 
 fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
 	let requiresWildcard = targetType == MvpType.IntType || targetType == MvpType.StringType
-	let isOption = match optionalElementType(targetType) {
+	let isOption = match checkerOptionalElementType(targetType) {
 		Some(_) => true
 		None => false
 	}
@@ -5079,12 +5108,12 @@ fn propagationFailure(operandType: MvpType, returnType: MvpType, valueSpan: MvpS
 fn checkTry(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
-	let optionalPayload = optionalElementType(checked.valueType)
+	let optionalPayload = checkerOptionalElementType(checked.valueType)
 	if match optionalPayload {
 		Some(_) => true
 		None => false
 	} {
-		if match optionalElementType(context.returnType) {
+		if match checkerOptionalElementType(context.returnType) {
 			Some(_) => false
 			None => true
 		} {

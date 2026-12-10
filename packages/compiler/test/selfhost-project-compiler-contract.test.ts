@@ -306,6 +306,56 @@ test('project preview preserves the JS-facing Option shape and Virune-facing val
 	});
 });
 
+test('project preview checks named Option in constructors, match, and propagation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (text: string): ProjectInput => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const kernel = createSelfhostProjectKernel(module);
+		for (const type of ['Option<Int>', 'Int?']) {
+			const project = request(`fn inputOption(present: Bool) -> ${type} {
+	if present {
+		return Some(41)
+	}
+	return None
+}
+fn increment(input: ${type}) -> ${type} {
+	let value = input?
+	return Some(value + 1)
+}
+fn unwrap(input: ${type}) -> Int {
+	return match input {
+		Some(value) => value
+		None => 100
+	}
+}
+pub fn main() -> Int => unwrap(increment(inputOption(true))) + unwrap(increment(inputOption(false)))
+`);
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, 142);
+			}
+		}
+
+		const wrongPayload = request('fn bad() -> Option<Int> => Some("wrong")\npub fn main() -> Int => 0\n');
+		const stable = await compileWithLegacyKernel(wrongPayload);
+		const rejected = await kernel.compile(wrongPayload);
+		assert.equal(stable.accepted, false);
+		assert.equal(rejected.accepted, false);
+		assert.equal(stable.diagnostics[0]?.code, 'L2043');
+		assert.equal(rejected.diagnostics[0]?.code, 'L2043');
+		assert.deepEqual(rejected.emittedModules, []);
+
+		// Recognizing the type inside Virune must not broaden the JS boundary.
+		const jsBoundary = request('@jsExport\npub fn identity(input: Option<Int>) -> Option<Int> => input\npub fn main() -> Int => 0\n');
+		const unsupported = await kernel.compile(jsBoundary);
+		assert.equal(unsupported.accepted, false);
+		assert.equal(unsupported.diagnostics[0]?.code, 'SHP3311');
+		assert.deepEqual(unsupported.emittedModules, []);
+	});
+});
+
 test('project preview keeps native imports and JS wrappers distinct in one build', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const helper = 'src/helper.virune';
