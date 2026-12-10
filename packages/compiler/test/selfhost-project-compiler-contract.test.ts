@@ -2617,3 +2617,28 @@ test('self-emitted Stage 2 checked sessions retain successful lowering packets',
 		}
 	});
 });
+
+test('checker reports independent function-body errors without emitting a rejected project', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const invalid = {
+			...input,
+			entryPath: path,
+			sources: [{ path, text: 'fn first() -> Int => missingFirst\npub fn main() -> Int => missingSecond\n' }],
+		};
+		const stable = await compileWithLegacyKernel(invalid);
+		assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message]), [
+			['L1010', 'Unknown name missingFirst'],
+			['L1010', 'Unknown name missingSecond'],
+		]);
+		const preview = await createSelfhostProjectKernel(module).compile(invalid);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		assert.deepEqual(preview.emittedModules, []);
+		const recovered = { ...invalid, sources: [{ path, text: 'fn first() -> Int => 7\npub fn main() -> Int => first()\n' }] };
+		const valid = compileWithProjectCompilerBoundary(module, recovered);
+		assert.equal(valid.accepted, true);
+		assert.deepEqual(valid.diagnostics, []);
+		assert.equal((await executeKernelOutputWithNode(recovered, projectCompilerResultToKernelOutput(valid))).returnValue, 7);
+	});
+});
