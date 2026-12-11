@@ -566,6 +566,58 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('project checks declared record fields independently of imports and declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const record = 'record Item { value: Int }\n';
+		const read = 'fn read(item: Item) -> Int => item.value\n';
+		const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' };
+		const templates = [
+			[{ path: entryPath, text: read + record + 'pub fn main() -> Int => read(Item { value: 42 })\n' }],
+			[helper, { path: entryPath, text: 'import { value } from "./helper.virune"\n'
+				+ read + record + 'pub fn main() -> Int => read(Item { value: value() })\n' }],
+		];
+		for (const sources of templates) {
+			const request = { ...input, entryPath, sources };
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.panic, null);
+			assert.equal(execution.returnValue, 42);
+		}
+
+		const main = templates[1]![1]!;
+		const invalidHelper = { ...helper, text: 'pub fn value() -> String => "bad"\n' };
+		const request = { ...input, entryPath, sources: [invalidHelper, main] };
+		const stable = await compileWithLegacyKernel(request);
+		const preview = compileWithProjectCompilerBoundary(module, request);
+		assert.equal(stable.accepted, false);
+		assert.equal(preview.accepted, false);
+		assert.deepEqual(preview.diagnostics.map(item => item.code), ['L2043']);
+		assert.deepEqual(preview.emittedModules, []);
+	});
+});
+
+test('new record field facts do not change existing constructor representation', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const entryPath = 'src/main.virune';
+		const result = compileWithProjectCompilerBoundary(module, {
+			...input,
+			entryPath,
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' },
+				{ path: entryPath, text: 'import { value } from "./helper.virune"\n'
+					+ 'pub fn make() -> Item => Item { value: value() }\n'
+					+ 'pub record Item { value: Int }\npub fn main() -> Int => 42\n' },
+			],
+		});
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const code = result.emittedModules.find(item => item.sourcePath === entryPath)?.code ?? '';
+		assert.match(code, /return \(\{value: value\(\$ctx\)\}\);/u);
+		assert.doesNotMatch(code, /\/\/ record Item/u);
+	});
+});
+
 test('type-only record declarations lower without losing frontend export metadata', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
