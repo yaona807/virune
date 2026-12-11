@@ -149,18 +149,29 @@ export function viruneHash(value: unknown, seen = new WeakMap<object, number>())
 	let hash = mix(0x1006, textHash(Object.prototype.toString.call(value)));
 	const typeId = nominalTypeId(value);
 	if (typeId !== undefined) hash = mix(hash, textHash(typeId));
+	// Mark an active object before descending, then cache its completed structural hash.
 	seen.set(value, hash);
-	if (value instanceof Uint8Array) { for (const byte of value) hash = mix(hash, byte); return hash; }
-	if (Array.isArray(value)) { for (const item of value) hash = mix(hash, viruneHash(item, seen)); return hash; }
-	if (isViruneMap(value)) {
+	if (value instanceof Uint8Array) {
+		for (const byte of value) hash = mix(hash, byte);
+	} else if (Array.isArray(value)) {
+		for (const item of value) hash = mix(hash, viruneHash(item, seen));
+	} else if (isViruneMap(value)) {
 		const pairs = [...value.entries()].map(([key, item]) => mix(viruneHash(key, seen), viruneHash(item, seen))).sort((a, b) => a - b);
-		for (const pair of pairs) hash = mix(hash, pair); return hash;
+		for (const pair of pairs) hash = mix(hash, pair);
+	} else if (isViruneSet(value)) {
+		const items = [...value.values()].map(item => viruneHash(item, seen)).sort((a, b) => a - b);
+		for (const item of items) hash = mix(hash, item);
+	} else if (value instanceof Map) {
+		const pairs = [...value].map(([key, item]) => mix(viruneHash(key, seen), viruneHash(item, seen))).sort((a, b) => a - b);
+		for (const pair of pairs) hash = mix(hash, pair);
+	} else if (value instanceof Set) {
+		const items = [...value].map(item => viruneHash(item, seen)).sort((a, b) => a - b);
+		for (const item of items) hash = mix(hash, item);
+	} else {
+		const record = value as Record<string, unknown>;
+		for (const key of Object.keys(record).sort()) { hash = mix(hash, textHash(key)); hash = mix(hash, viruneHash(record[key], seen)); }
 	}
-	if (isViruneSet(value)) { const items = [...value.values()].map(item => viruneHash(item, seen)).sort((a, b) => a - b); for (const item of items) hash = mix(hash, item); return hash; }
-	if (value instanceof Map) { const pairs = [...value].map(([key, item]) => mix(viruneHash(key, seen), viruneHash(item, seen))).sort((a, b) => a - b); for (const pair of pairs) hash = mix(hash, pair); return hash; }
-	if (value instanceof Set) { const items = [...value].map(item => viruneHash(item, seen)).sort((a, b) => a - b); for (const item of items) hash = mix(hash, item); return hash; }
-	const record = value as Record<string, unknown>;
-	for (const key of Object.keys(record).sort()) { hash = mix(hash, textHash(key)); hash = mix(hash, viruneHash(record[key], seen)); }
+	seen.set(value, hash);
 	return hash;
 }
 
