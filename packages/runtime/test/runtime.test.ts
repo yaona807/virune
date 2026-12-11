@@ -349,6 +349,31 @@ test('nominal runtime types remain distinct and hashed collections preserve inse
 	assert.deepEqual(mapGet(map, makeRecord({ id: 2 }, 'test:Key')), Some('second'));
 });
 
+test('structural hashing ignores shared references in immutable values', async () => {
+	const { ViruneMap, ViruneSet } = await import('../src/collections.js');
+	const { makeRecord, viruneHash } = await import('../src/index.js');
+	const token = () => Object.freeze(makeRecord({ value: 42 }, 'test:Token'));
+	const shared = token();
+	const dag = Object.freeze([shared, shared]);
+	const tree = Object.freeze([token(), token()]);
+	assert.equal(viruneEquals(dag, tree), true);
+	assert.equal(viruneHash(dag), viruneHash(tree));
+
+	const map = new ViruneMap([[dag, 'first']]);
+	assert.equal(map.get(tree), 'first');
+	const middle = Object.freeze([token()]);
+	const replaced = new ViruneMap([[dag, 'first'], [middle, 'middle'], [tree, 'last']]);
+	assert.equal(replaced.size, 2);
+	assert.equal(replaced.get(dag), 'last');
+	assert.equal(replaced.keys().next().value, tree);
+	assert.deepEqual([...replaced.values()], ['last', 'middle']);
+
+	const set = new ViruneSet([dag, middle, tree]);
+	assert.equal(set.size, 2);
+	assert.equal(set.has(dag), true);
+	assert.equal(set.values().next().value, tree);
+});
+
 test('Map and Set construction distinguish hash collisions without reordering duplicates', async () => {
 	const { ViruneMap, ViruneSet } = await import('../src/collections.js');
 	const { makeRecord, viruneHash } = await import('../src/index.js');
