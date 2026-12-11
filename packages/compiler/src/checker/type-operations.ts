@@ -192,6 +192,7 @@ export class TypeOperations {
 	}
 
 	public substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId {
+		if (substitutions.size === 0) return typeId;
 		const type = this.#arena.get(typeId);
 		if (type.kind === 'typeVariable') return substitutions.get(type.name) ?? typeId;
 		if (type.kind === 'list') return this.#arena.list(this.substitute(type.element, substitutions));
