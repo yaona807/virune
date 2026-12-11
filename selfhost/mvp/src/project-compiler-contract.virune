@@ -1979,7 +1979,7 @@ fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
 	let mut names: List<String> = []
 	let mut lines: List<String> = []
 	for field in fields {
-		if !hasFieldName(names, field.recordName) {
+		if field.identityLiteral != "" && !hasFieldName(names, field.recordName) {
 			lines = List.append(lines, "// record " + field.recordName)
 			lines = List.append(lines, "")
 			names = List.append(names, field.recordName)
@@ -1989,12 +1989,14 @@ fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
 }
 
 fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let noFields: List<MvpLocalRecordField> = []
+	// Declaration fields drive checking independently of the existing JS representation.
+	let mut emitIdentity = true
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	for id in declarations {
 		if projectAstNodeAt(nodes, id).kind == "ImportDeclaration" {
-			return Ok(noFields)
+			emitIdentity = false
+			break
 		}
 	}
 	let mut fields: List<MvpLocalRecordField> = []
@@ -2002,11 +2004,12 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind != "RecordDeclaration" {
-			break
+			emitIdentity = false
+			continue
 		}
 		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
 			let body = localRecordBody(nodes, declarations, declaration.text)
-			let identity = recordIdentityLiteral(projectModule.path, declaration.text)?
+			let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 			let local: List<MvpLocalRecordField> = match body {
 				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, knownRecords)
 				None => []
