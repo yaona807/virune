@@ -599,6 +599,45 @@ test('project checks declared record fields independently of imports and declara
 	});
 });
 
+test('scalar List fields are checked from the local record declaration without changing object representation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const requestFor = (name: string, items: string, body: string): ProjectInput => ({
+			...input,
+			entryPath,
+			sources: [{ path: entryPath, text: `record ${name} {\n flag: Bool\n items: List<Int>\n}\n`
+				+ `pub fn main() -> Int {\n let item = ${name} { flag: true, items: ${items} }\n ${body}\n}\n` }],
+		});
+		const read = 'if item.flag {\n return List.length(item.items)\n }\n return -1';
+		for (const [items, expected] of [['[]', 0], ['[1]', 1]] as const) {
+			const request = requestFor('Item', items, read);
+			const legacy = await compileWithLegacyKernel(request);
+			const preview = await createSelfhostProjectKernel(module).compile(request);
+			for (const result of [legacy, preview]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(request, result)).returnValue, expected);
+			}
+			const code = preview.emittedModules[0]?.code ?? '';
+			assert.match(code, /\{flag: true, items: \[/u);
+			assert.doesNotMatch(code, /\/\/ record Item/u);
+		}
+
+		const rejected = [
+			[requestFor('Item', '["x"]', 'return 0'), 'L2043'],
+			[requestFor('Item', '[1]', 'return item.missing'), 'L2014'],
+			[requestFor('ParsedFunction', '[1]', 'let unexpected = item.cursor\n return 1'), 'L2014'],
+		] as const;
+		for (const [request, code] of rejected) {
+			const legacy = await compileWithLegacyKernel(request);
+			const preview = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), [code]);
+			assert.deepEqual(preview.diagnostics.map(item => item.code), [code]);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('new record field facts do not change existing constructor representation', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const entryPath = 'src/main.virune';
