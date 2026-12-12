@@ -2720,6 +2720,48 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 	});
 });
 
+test('checked V2 reuses only the exact canonical accepted revision', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const entry = { path: entryPath, text: 'pub fn main() -> Int => 1\n' };
+		const optional = { path: 'src/optional.virune', text: 'pub fn optional() -> Int => 2\n' };
+		const request = { ...input, entryPath, sources: [entry, optional] };
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		let calls = 0;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			payload => { calls++; return exports.compileProjectCheckedV2(payload); },
+			{ reuseUnchangedResult: true, reuseLoweringParses: true },
+		);
+		assert.equal(session.compile(request).accepted, true);
+		const unchanged = session.compile({ ...request, sources: [optional, { ...entry, path: 'src/./main.virune' }] });
+		assert.equal(calls, 1);
+		assert.equal(unchanged.stats.reusedEmittedModules, 2);
+		const mutableResult = session.compile(request);
+		assert.ok(mutableResult.emittedModules[0]);
+		Object.assign(mutableResult.emittedModules[0], { code: 'changed by caller' });
+		assert.deepEqual(session.compile(request), unchanged);
+		assert.equal(calls, 1);
+
+		const deleted = session.compile({ ...request, sources: [entry] });
+		assert.equal(deleted.stats.parsedModules, 0);
+		assert.equal(deleted.stats.reusedEmittedModules, 0);
+		assert.equal(deleted.emittedModules.length, 1);
+		assert.equal(calls, 2);
+		assert.equal(session.compile(request).stats.reusedEmittedModules, 0);
+		assert.equal(calls, 3);
+
+		assert.throws(() => session.compile({ ...request, emit: { ...request.emit, sourcesContent: false } }), /requires sourcesContent/u);
+		assert.equal(session.compile(request).stats.reusedEmittedModules, 0);
+		assert.equal(calls, 4);
+		assert.deepEqual(session.compile(request), unchanged);
+		assert.equal(calls, 4);
+	});
+});
+
 test('self-emitted Stage 2 checked sessions retain successful lowering packets', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const emitted = compileWithProjectCompilerBoundary(module, input);

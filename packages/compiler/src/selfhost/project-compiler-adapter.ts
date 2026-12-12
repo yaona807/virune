@@ -141,6 +141,22 @@ function projectCompilerRequest(input: KernelInputV1) {
 	};
 }
 
+function projectRequestCacheKey({ sources, ...header }: ReturnType<typeof projectCompilerRequest>) {
+	// Keep header encoding exact without serializing all the source texts.
+	return { headerJson: JSON.stringify(header), sources };
+}
+
+function sameProjectRequestCacheKey(
+	left: ReturnType<typeof projectRequestCacheKey>,
+	right: ReturnType<typeof projectRequestCacheKey>,
+): boolean {
+	return left.headerJson === right.headerJson && left.sources.length === right.sources.length
+		&& left.sources.every((source, index) => {
+			const current = right.sources[index];
+			return source.path === current?.path && source.text === current.text;
+		});
+}
+
 function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
 	const revision = parseSession.parseRevision(input);
 	const request = projectCompilerRequest(input);
@@ -207,15 +223,19 @@ export function createCheckedProjectSession(
 ) {
 	let previous: readonly CheckedPacket[] = [];
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
-	let acceptedSnapshot: { readonly requestJson: string; readonly resultJson: string } | undefined;
+	let acceptedSnapshot: {
+		readonly key: ReturnType<typeof projectRequestCacheKey>;
+		readonly resultJson: string;
+	} | undefined;
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const snapshot = acceptedSnapshot;
 			acceptedSnapshot = undefined;
 			const input = validateProjectCompilerInput(value);
 			const frontend = prepareFrontend(input, parseSession);
-			const requestJson = options.reuseUnchangedResult === true ? JSON.stringify(frontend.request) : undefined;
-			if (snapshot !== undefined && snapshot.requestJson === requestJson && frontend.parsedModules === 0) {
+			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
+			if (snapshot !== undefined && key !== undefined && frontend.parsedModules === 0
+				&& sameProjectRequestCacheKey(snapshot.key, key)) {
 				// Re-decode the validated snapshot so callers never share mutable outputs.
 				const result = validateProjectCompilerResult(JSON.parse(snapshot.resultJson) as unknown, input);
 				acceptedSnapshot = snapshot;
@@ -279,7 +299,7 @@ export function createCheckedProjectSession(
 			}
 			previousLoweringParses = nextLoweringParses;
 			previous = checks;
-			if (requestJson !== undefined && result.accepted) acceptedSnapshot = { requestJson, resultJson };
+			if (key !== undefined && result.accepted) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
 		},
 	};
