@@ -158,7 +158,10 @@ export async function compareExperimentalProjectReview(baseDir, headDir) {
 	return {
 		prototype: 'checked-project-review-probe-v1',
 		scope: 'Source functions and checked direct identifier calls. One possible path per public function and side. A missing path is not proof of no impact.',
-		notAnalyzed: ['runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets'],
+		notAnalyzed: [
+			'runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets',
+			'nominal type member contracts',
+		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
 	};
