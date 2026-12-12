@@ -134,6 +134,8 @@ test('public imported signatures resolve chained aliases before checking the cal
 			'pub type Middle = Box<Int>',
 			'pub type Intermediate = Middle',
 			'pub type Chosen = Box<Int>',
+			'pub type Tree = List<Tree>',
+			'pub fn empty(input: Tree) -> Int => 1',
 			'pub fn echo(input: List<Chosen>) -> List<Chosen> => input',
 		].join('\n');
 		for (const typeImports of [
@@ -141,7 +143,7 @@ test('public imported signatures resolve chained aliases before checking the cal
 			'import type { Box, Chosen, Intermediate, Middle } from "./api.virune"',
 		]) {
 			const files = new Map([
-				[source, ['import { echo } from "./api.virune"', typeImports,
+				[source, ['import { echo, empty } from "./api.virune"', typeImports,
 					'pub fn main() -> Int => List.length(echo([Box { value: 7 }]))'].join('\n')],
 				[provider, direct],
 			]);
@@ -210,5 +212,25 @@ test('public re-exports invalidate callers only for reachable signature changes'
 				assert.ok(client?.output);
 			}
 		}
+	});
+});
+
+test('public import closure preserves the order of recursive nominal declarations', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const api = join(root, 'src/api.virune');
+		const host = overlayHost(new Map([
+			[api, [
+				'pub record Node<T> { children: List<Edge<T>> }',
+				'pub record Edge<T> { target: Node<T>, value: T }',
+			].join('\n')],
+			[entry, [
+				'import type { Node, Edge } from "./api.virune"',
+				'pub fn depth(input: Edge<Int>) -> Int => List.length(input.target.children)',
+			].join('\n')],
+		]));
+		const result = await buildProject(root, { write: false, host });
+		assert.deepEqual(result.diagnostics, []);
+		assert.ok(result.modules.find(module => module.source.path === entry)?.output);
 	});
 });

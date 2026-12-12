@@ -766,7 +766,7 @@ async function buildImportModel(
 			for (const name of requiredTypes.keys()) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
 			const cloneReference = typeReferenceCloner(rename, next);
 
-			for (const [name, declaration] of requiredTypes) {
+			for (const [name, declaration] of orderImportedAliases(requiredTypes)) {
 				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
@@ -893,22 +893,46 @@ function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, on
 	for (const declaration of module.declarations) {
 		if (isTypeDeclaration(declaration) && !declarations.has(declaration.name)) declarations.set(declaration.name, declaration);
 	}
-	const seen = new Set<string>();
 	const result = new Map<string, TypeDeclaration>();
 	const visit = (name: string): void => {
-		if (builtinTypeNames.has(name) || seen.has(name)) return;
+		if (builtinTypeNames.has(name) || result.has(name)) return;
 		const declaration = declarations.get(name);
 		if (declaration === undefined) {
 			onUnavailable?.(name);
 			return;
 		}
-		seen.add(name);
-		for (const dependency of referencedTypeNames(declaration)) visit(dependency);
-		// The checker finalizes imported aliases in declaration order.
 		result.set(name, declaration);
+		for (const dependency of referencedTypeNames(declaration)) visit(dependency);
 	};
 	for (const root of roots) visit(root);
 	return result;
+}
+
+function orderImportedAliases(types: ReadonlyMap<string, TypeDeclaration>): Iterable<readonly [string, TypeDeclaration]> {
+	// Alias targets need their dependencies first, but the checker finalizes
+	// nominal declarations in separate phases whose existing order must stay.
+	const seen = new Set<string>();
+	const ordered = new Set<string>();
+	const visit = (name: string): boolean => {
+		const declaration = types.get(name);
+		if (declaration?.kind !== 'TypeAliasDeclaration') return true;
+		if (seen.has(name)) return ordered.has(name);
+		seen.add(name);
+		for (const dependency of referencedTypeNames(declaration)) {
+			if (!visit(dependency)) return false;
+		}
+		ordered.add(name);
+		return true;
+	};
+	for (const name of types.keys()) visit(name);
+	if (ordered.size < 2) return types;
+	const aliases = ordered.values();
+	// Aliases in or depending on cycles keep their old slots.
+	return [...types].map(([name, declaration]) => {
+		if (!ordered.has(name)) return [name, declaration] as const;
+		const alias = aliases.next().value!;
+		return [alias, types.get(alias)!] as const;
+	});
 }
 
 function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
