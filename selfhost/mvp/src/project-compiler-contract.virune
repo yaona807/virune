@@ -1915,7 +1915,7 @@ fn localRecordHasTypeParameters(nodes: List<FrontendAstNode>, declarations: List
 	return false
 }
 
-fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>) -> String {
+fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowLists: Bool) -> String {
 	let value = projectAstNodeAt(nodes, typeId)
 	if value.kind == "NamedTypeReference" {
 		let name = value.text
@@ -1924,10 +1924,13 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 	}
 	if allowOptional && value.kind == "OptionalTypeReference" {
 		let inner = match List.get(value.children, 0) {
-			Some(id) => supportedLocalFieldType(nodes, id, false, [])
+			Some(id) => supportedLocalFieldType(nodes, id, false, [], false)
 			None => ""
 		}
 		return if inner == "" then "" else inner + "?"
+	}
+	if allowLists && value.kind == "GenericTypeReference" && value.text == "List" {
+		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
 	}
 	return ""
 }
@@ -1942,7 +1945,7 @@ fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<Json
 	return Ok(escaped)
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, knownRecords: List<String>) -> List<MvpLocalRecordField> {
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, knownRecords: List<String>, allowLists: Bool) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -1955,7 +1958,7 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			Some(id) => id
 			None => -1
 		}
-		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords)
+		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists)
 		if typeReference == "" {
 			return []
 		}
@@ -2010,13 +2013,20 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
 			let body = localRecordBody(nodes, declarations, declaration.text)
 			let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
-			let local: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, knownRecords)
+			let legacy: List<MvpLocalRecordField> = match body {
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, knownRecords, false)
 				None => []
 			}
-			fields = List.concat(fields, local)
-			if !List.isEmpty(local) {
+			if !List.isEmpty(legacy) {
+				fields = List.concat(fields, legacy)
 				knownRecords = List.append(knownRecords, declaration.text)
+			} else {
+				// The checker can use additional facts without changing the emitted record shape.
+				let extra: List<MvpLocalRecordField> = match body {
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", knownRecords, true)
+					None => []
+				}
+				fields = List.concat(fields, extra)
 			}
 		}
 	}
