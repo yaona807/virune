@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
 
 async function project(context, helperText, mainText) {
@@ -103,4 +104,24 @@ pub fn entry(value: Int) -> Int => forward(value)
 	}]);
 	assert.deepEqual(result.basePaths, [['src/main.virune#entry', 'src/main.virune#forward']]);
 	assert.deepEqual(result.headPaths, result.basePaths);
+});
+
+test('unchanged function signatures do not establish nominal member compatibility', async t => {
+	const api = fieldType => `pub record Payload { value: ${fieldType} }
+pub fn echo(input: List<Payload>) -> List<Payload> => input
+`;
+	const before = await project(t, '', api('Int'));
+	const after = await project(t, '', api('String'));
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.checkedPublicSignatureChanged, []);
+	assert.deepEqual(result.headPaths, []);
+	assert.ok(result.notAnalyzed.includes('nominal type member contracts'));
+
+	const client = 'pub fn example() -> Payload => Payload { value: 1 }\n';
+	const clientBefore = await project(t, '', api('Int') + client);
+	const clientAfter = await project(t, '', api('String') + client);
+	assert.deepEqual((await buildProject(clientBefore, { write: false })).diagnostics, []);
+	const rejected = await buildProject(clientAfter, { write: false });
+	assert.deepEqual(rejected.diagnostics.map(item => item.code), ['L2043']);
 });
