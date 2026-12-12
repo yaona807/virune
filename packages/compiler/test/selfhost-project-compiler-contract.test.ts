@@ -638,6 +638,39 @@ test('scalar List fields are checked from the local record declaration without c
 	});
 });
 
+test('forward local record references supply checker facts without adding a record tag', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const prefix = 'pub record Box { child: Vertex }\npub record Vertex { id: Int }\n';
+		const requestFor = (text: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text }],
+		});
+		const request = requestFor(prefix
+			+ 'fn read(box: Box) -> Int => box.child.id\n'
+			+ 'pub fn main() -> Int => read(Box { child: Vertex { id: 42 } })\n');
+		const preview = await createSelfhostProjectKernel(module).compile(request);
+		const legacy = await compileWithLegacyKernel(request);
+		for (const result of [preview, legacy]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(request, result)).returnValue, 42);
+		}
+		const code = preview.emittedModules[0]?.code ?? '';
+		assert.match(code, /child: /u);
+		assert.doesNotMatch(code, /(?:\/\/ record Box|#Box)/u);
+
+		for (const [text, code] of [
+			[prefix + 'pub fn main(box: Box) -> Int => box.child.missing\n', 'L2014'],
+			['pub record Box { child: Missing }\npub fn main(box: Box) -> Int => box.child.id\n', 'L2040'],
+			[prefix + 'pub fn main(box: Box) -> String => box.child.id\n', 'L2043'],
+		] as const) {
+			const rejected = compileWithProjectCompilerBoundary(module, requestFor(text));
+			assert.deepEqual(rejected.diagnostics.map(item => item.code), [code]);
+			assert.equal(rejected.accepted, false);
+			assert.deepEqual(rejected.emittedModules, []);
+		}
+	});
+});
+
 test('new record field facts do not change existing constructor representation', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const entryPath = 'src/main.virune';
