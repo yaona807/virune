@@ -2337,10 +2337,15 @@ for (const target of importedArityTargets) {
 		await withGeneratedCompiler(async (module, input) => {
 			const path = 'src/main.virune';
 			const helper = { path: 'src/helper.virune', text: target.initial };
+			const decoy = { path: 'src/decoy.virune', text: target.revised };
 			const kernel = createSelfhostProjectKernel(module);
 			const request = (declaration: string): ProjectInput => ({
 				...input, entryPath: path,
-				sources: [helper, { path, text: `import { ${target.name} as Box } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n` }],
+				sources: [
+					decoy,
+					helper,
+					{ path, text: `import { ${target.name} as Other } from "./decoy.virune"\nimport { ${target.name} as Box } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n` },
+				],
 			});
 			const wrong = ['record Outer { value: Box<Int> }', 'enum Outer { Value(List<Box<Int>>) }'];
 			const expected = [['L2041', 'Box expects 2 type arguments, received 1', path]];
@@ -2375,6 +2380,7 @@ for (const target of importedArityTargets) {
 			assert.deepEqual(afterRevision.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [
 				['L2041', 'Box expects 1 type arguments, received 2', path],
 			]);
+			assert.deepEqual(afterRevision.diagnostics, compileWithProjectCompilerBoundary(module, revised).diagnostics);
 			assert.deepEqual(afterRevision.emittedModules, []);
 
 			for (const declaration of [

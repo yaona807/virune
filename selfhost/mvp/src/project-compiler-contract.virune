@@ -1063,25 +1063,43 @@ fn localTypeAliasesForPath(modules: List<ProjectLinkModulePayload>, path: String
 	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
 }
 
-fn directImportedTypeArities(source: ParsedMvpProjectSource, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<(String, Int)> {
-	let mut arities: List<(String, Int)> = []
+record DirectImportedBinding {
+	targetPath: String,
+	importedName: String,
+	localName: String,
+}
+
+fn directImportedBindings(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>) -> List<DirectImportedBinding> {
+	let mut bindings: List<DirectImportedBinding> = []
 	for importValue in source.moduleValue.imports {
 		let path = dependencyTargetPath(dependencies, source.path, importValue.specifier)
 		for binding in importValue.bindings {
-			for exported in exports {
-				let kind = exported.declarationKind
-				if exported.modulePath != path || exported.name != binding.importedName || kind != "RecordDeclaration" && kind != "EnumDeclaration" {
-					continue
-				}
-				for target in frontendModules {
-					if target.path == path {
-						let nodes = target.parse.nodes
-						for id in projectAstNodeAt(nodes, target.parse.root).children {
-							let declaration = projectAstNodeAt(nodes, id)
-							if declaration.kind == kind && declaration.text == binding.importedName {
-								let count = List.length(declarationTypeParameterNames(nodes, declaration))
-								arities = List.append(arities, (binding.localName, count))
-							}
+			bindings = List.append(bindings, DirectImportedBinding {
+				targetPath: path,
+				importedName: binding.importedName,
+				localName: binding.localName,
+			})
+		}
+	}
+	return bindings
+}
+
+fn directImportedTypeArities(bindings: List<DirectImportedBinding>, frontendModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<(String, Int)> {
+	let mut arities: List<(String, Int)> = []
+	for binding in bindings {
+		for exported in exports {
+			let kind = exported.declarationKind
+			if exported.modulePath != binding.targetPath || exported.name != binding.importedName || kind != "RecordDeclaration" && kind != "EnumDeclaration" {
+				continue
+			}
+			for target in frontendModules {
+				if target.path == binding.targetPath {
+					let nodes = target.parse.nodes
+					for id in projectAstNodeAt(nodes, target.parse.root).children {
+						let declaration = projectAstNodeAt(nodes, id)
+						if declaration.kind == kind && declaration.text == binding.importedName {
+							let count = List.length(declarationTypeParameterNames(nodes, declaration))
+							arities = List.append(arities, (binding.localName, count))
 						}
 					}
 				}
@@ -1101,7 +1119,7 @@ fn recordLiteralDiagnosticsFromTarget(projectModule: ProjectLinkModulePayload, e
 	}
 }
 
-fn directImportedRecordLiteralDiagnostics(source: ParsedMvpProjectSource, projectModule: ProjectLinkModulePayload, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+fn directImportedRecordLiteralDiagnostics(bindings: List<DirectImportedBinding>, projectModule: ProjectLinkModulePayload, frontendModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
@@ -1116,20 +1134,17 @@ fn directImportedRecordLiteralDiagnostics(source: ParsedMvpProjectSource, projec
 		} {
 			continue
 		}
-		for importValue in source.moduleValue.imports {
-			let path = dependencyTargetPath(dependencies, source.path, importValue.specifier)
-			for binding in importValue.bindings {
-				if binding.localName != expression.text {
-					continue
-				}
-				if !isPublicRecordExport(exports, path, binding.importedName) {
-					continue
-				}
-				for target in frontendModules {
-					if target.path == path {
-						let errors = recordLiteralDiagnosticsFromTarget(projectModule, expression, target, binding.importedName)
-						diagnostics = List.concat(diagnostics, errors)
-					}
+		for binding in bindings {
+			if binding.localName != expression.text {
+				continue
+			}
+			if !isPublicRecordExport(exports, binding.targetPath, binding.importedName) {
+				continue
+			}
+			for target in frontendModules {
+				if target.path == binding.targetPath {
+					let errors = recordLiteralDiagnosticsFromTarget(projectModule, expression, target, binding.importedName)
+					diagnostics = List.concat(diagnostics, errors)
 				}
 			}
 		}
@@ -1300,11 +1315,12 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
 		}
+		let bindings = directImportedBindings(source, dependencies)
 		// The constructor can stay unchanged when the imported record's fields change.
 		if List.isNotEmpty(source.moduleValue.imports) {
 			for frontendModule in frontendModules {
 				if frontendModule.path == source.path {
-					let errors = directImportedRecordLiteralDiagnostics(source, frontendModule, frontendModules, dependencies, exports)
+					let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
 					if List.isNotEmpty(errors) {
 						return Ok(rejectedLowering(errors))
 					}
@@ -1312,7 +1328,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			}
 		}
 		// Resolve imported type arity before consulting the cached executable checks.
-		let importedArities = directImportedTypeArities(source, frontendModules, dependencies, exports)
+		let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
 		if List.isNotEmpty(importedArities) {
 			for frontendModule in frontendModules {
 				if frontendModule.path == source.path {
