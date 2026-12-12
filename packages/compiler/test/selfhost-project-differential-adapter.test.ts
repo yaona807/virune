@@ -265,6 +265,7 @@ test('project-tagged differential fixtures preserve required coverage and satisf
 		'project-smoke-return-value',
 		'project-smoke-multi-module',
 		'project-smoke-diagnostic',
+		'project-multimodule-alias-import',
 		'mvp-arithmetic-call',
 		'mvp-primitives-logic',
 		'mvp-unknown-name',
@@ -312,6 +313,29 @@ test('semantic Project differential fixtures retain canonical inputs and indepen
 			assert.deepEqual(execution.returnValue, expectedReturnValue, `${fixtureId}: runtime return value`);
 		});
 	}
+});
+
+test('aliased Project import fixture retains its Legacy dependency and runtime value', async () => {
+	const fixture = loadDifferentialCorpus().fixtures.find(item => item.id === 'project-multimodule-alias-import');
+	assert.ok(fixture);
+	assert.deepEqual(fixture.expectedDivergences, []);
+	const fixtureInput = validateKernelInput(fixture.input);
+	const output = await compileWithLegacyKernel(fixtureInput);
+	assert.equal(output.accepted, true);
+	assert.deepEqual(output.diagnostics, []);
+	assert.deepEqual(output.dependencies, [{
+		modulePath: 'src/main.virune',
+		sourceKind: 'virune',
+		specifier: './helper.virune',
+		resolvedPath: 'src/helper.virune',
+		typeOnly: false,
+		public: false,
+	}]);
+	const execution = await executeKernelOutputWithNode(fixtureInput, output);
+	assert.equal(execution.exitCode, 0);
+	assert.equal(execution.signal, null);
+	assert.equal(execution.panic, null);
+	assert.equal(execution.returnValue, 42);
 });
 
 test('semantic diagnostic Project differential fixtures retain canonical inputs and the current Legacy diagnostic baseline', async t => {
