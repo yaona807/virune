@@ -123,3 +123,92 @@ test('public signature changes invalidate dependent modules', async () => {
 		assert.ok(changed.diagnostics.some(diagnostic => diagnostic.severity === 'error'));
 	});
 });
+
+test('public imported signatures resolve chained aliases before checking the caller', async () => {
+	await withProject(async root => {
+		const source = join(root, 'src/main.virune');
+		const provider = join(root, 'src/api.virune');
+		const direct = [
+			'pub record Box<T> { value: T }',
+			'pub record Twin<T> { value: T }',
+			'pub type Middle = Box<Int>',
+			'pub type Intermediate = Middle',
+			'pub type Chosen = Box<Int>',
+			'pub fn echo(input: List<Chosen>) -> List<Chosen> => input',
+		].join('\n');
+		for (const typeImports of [
+			'import type { Box } from "./api.virune"',
+			'import type { Box, Chosen, Intermediate, Middle } from "./api.virune"',
+		]) {
+			const files = new Map([
+				[source, ['import { echo } from "./api.virune"', typeImports,
+					'pub fn main() -> Int => List.length(echo([Box { value: 7 }]))'].join('\n')],
+				[provider, direct],
+			]);
+			const host = overlayHost(files);
+			const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+			const builder = new IncrementalProjectBuilder();
+			const baseline = await builder.build(root, { write: false, host });
+			assert.deepEqual(baseline.diagnostics, []);
+			const contents = (result: typeof baseline) => result.modules.map(module => module.output?.code);
+			const chained = direct.replace('Chosen = Box<Int>', 'Chosen = Intermediate');
+			for (const api of [chained, chained, chained.replace('Middle = Box<Int>', 'Middle = Twin<Int>'), chained]) {
+				files.set(provider, api);
+				const cold = await buildProject(root, { write: false, host });
+				const warm = await builder.build(root, { write: false, host });
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(contents(warm), contents(cold));
+				if (api === chained) {
+					assert.deepEqual(warm.diagnostics, []);
+					assert.deepEqual(contents(warm), contents(baseline));
+				} else {
+					assert.deepEqual(warm.diagnostics.map(diagnostic => diagnostic.code), ['L2043']);
+					assert.equal(warm.modules.find(module => module.source.path === source)?.output, undefined);
+				}
+			}
+		}
+	});
+});
+
+test('public re-exports invalidate callers only for reachable signature changes', async () => {
+	await withProject(async root => {
+		const source = join(root, 'src/main.virune');
+		const provider = join(root, 'src/api.virune');
+		const api = [
+			'pub type Input = Int',
+			'pub type Unrelated = Int',
+			'pub fn echo(input: List<Input>) -> List<Input> => input',
+		].join('\n');
+		const files = new Map([
+			[source, 'import { echo } from "./barrel.virune"\npub fn main() -> Int => List.length(echo([7]))\n'],
+			[join(root, 'src/barrel.virune'), 'pub import { echo } from "./api.virune"\n'],
+			[provider, api],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const distinct = api.replace('Input = Int', 'Input = String');
+		for (const [edit, checked] of [
+			[api, 3],
+			[api.replace('Unrelated = Int', 'Unrelated = String'), 2],
+			[distinct, 3],
+			[distinct, 0],
+			[api, 3],
+		] as const) {
+			files.set(provider, edit);
+			const cold = await buildProject(root, { write: false, host });
+			const warm = await builder.build(root, { write: false, host });
+			assert.equal(warm.stats.checkedModules, checked);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.modules.map(module => module.output?.code), cold.modules.map(module => module.output?.code));
+			const client = warm.modules.find(module => module.source.path === source);
+			if (edit === distinct) {
+				assert.deepEqual(warm.diagnostics.map(diagnostic => diagnostic.code), ['L2043']);
+				assert.equal(client?.output, undefined);
+			} else {
+				assert.deepEqual(warm.diagnostics, []);
+				assert.ok(client?.output);
+			}
+		}
+	});
+});

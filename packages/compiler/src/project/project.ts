@@ -289,7 +289,8 @@ export async function buildProject(
 	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const interfaceHashes = new Map<string, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(moduleInterfaces.get(path), internalSignatures));
+	const reexportTypes = new WeakMap<ExportEntry, string>();
+	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
 	const configFingerprint = contentHash(JSON.stringify({ config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -420,12 +421,21 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
 }
 
-function moduleInterfaceHash(moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver): string {
+function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver, reexportTypes: WeakMap<ExportEntry, string>): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
 		.sort(([left], [right]) => left.localeCompare(right))
 		.map(([name, entry]) => {
 			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
+			if (entry.visibility === 'public' && entry.originPath !== path) {
+				let types = reexportTypes.get(entry);
+				if (types === undefined) {
+					const closure = collectTypeClosure(entry.originModule, referencedTypeNames(entry.declaration));
+					types = contentHash(JSON.stringify([...closure].map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))])));
+					reexportTypes.set(entry, types);
+				}
+				return { ...signature, types };
+			}
 			if (entry.visibility !== 'internal' || entry.declaration.kind !== 'FunctionDeclaration') return signature;
 			const resolved = resolveSignature(entry);
 			return {
@@ -749,14 +759,14 @@ async function buildImportModel(
 				for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
 			}
 
-			const requiredTypes = collectTypeClosure(group.module, roots, diagnostics, importDeclaration.span);
+			const requiredTypes = collectTypeClosure(group.module, roots, name => {
+				diagnostics.error('L4011', `Public signature refers to imported or unavailable type ${name}; re-exported signature types are not supported in Virune 1.0`, importDeclaration.span);
+			});
 			const rename = new Map<string, string>();
-			for (const name of requiredTypes) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
+			for (const name of requiredTypes.keys()) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
 			const cloneReference = typeReferenceCloner(rename, next);
 
-			for (const name of requiredTypes) {
-				const declaration = group.module.declarations.find(candidate => isTypeDeclaration(candidate) && candidate.name === name);
-				if (declaration === undefined || !isTypeDeclaration(declaration)) continue;
+			for (const [name, declaration] of requiredTypes) {
 				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
@@ -878,18 +888,24 @@ function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDecla
 	return declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || declaration.kind === 'TypeAliasDeclaration';
 }
 
-function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, diagnostics: DiagnosticBag, span: SourceSpan): ReadonlySet<string> {
-	const declarations = new Map(module.declarations.filter(isTypeDeclaration).map(declaration => [declaration.name, declaration]));
-	const result = new Set<string>();
+function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, onUnavailable?: (name: string) => void): ReadonlyMap<string, TypeDeclaration> {
+	const declarations = new Map<string, TypeDeclaration>();
+	for (const declaration of module.declarations) {
+		if (isTypeDeclaration(declaration) && !declarations.has(declaration.name)) declarations.set(declaration.name, declaration);
+	}
+	const seen = new Set<string>();
+	const result = new Map<string, TypeDeclaration>();
 	const visit = (name: string): void => {
-		if (builtinTypeNames.has(name) || result.has(name)) return;
+		if (builtinTypeNames.has(name) || seen.has(name)) return;
 		const declaration = declarations.get(name);
 		if (declaration === undefined) {
-			diagnostics.error('L4011', `Public signature refers to imported or unavailable type ${name}; re-exported signature types are not supported in Virune 1.0`, span);
+			onUnavailable?.(name);
 			return;
 		}
-		result.add(name);
+		seen.add(name);
 		for (const dependency of referencedTypeNames(declaration)) visit(dependency);
+		// The checker finalizes imported aliases in declaration order.
+		result.set(name, declaration);
 	};
 	for (const root of roots) visit(root);
 	return result;
