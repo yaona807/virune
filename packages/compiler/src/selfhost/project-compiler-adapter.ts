@@ -361,6 +361,12 @@ function validateProjectCompilerInput(value: unknown): KernelInputV1 {
 	if (input.interopManifest.modules.length !== 0) {
 		throw new SelfhostMvpError('Project compiler capability v1 does not accept JavaScript interop yet');
 	}
+	if (input.emit.sourceMap) {
+		throw new SelfhostMvpError('Project compiler capability v1 requires source maps to be disabled');
+	}
+	if (!input.emit.sourcesContent) {
+		throw new SelfhostMvpError('Project compiler capability v1 requires sourcesContent');
+	}
 	return input;
 }
 
