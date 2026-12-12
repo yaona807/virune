@@ -69,6 +69,13 @@ fn emptyTextList() -> List<String> {
 }
 
 fn insertText(values: List<String>, value: String) -> List<String> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !(value < last)
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<String> = []
 	let mut inserted = false
 	for current in values {
@@ -202,6 +209,13 @@ fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency)
 }
 
 fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !(dependencyLessThan(value, last))
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<ProjectLinkDependency> = []
 	let mut inserted = false
 	for current in values {
@@ -236,6 +250,13 @@ fn exportedSymbolLessThan(left: ProjectLinkExport, right: ProjectLinkExport) -> 
 }
 
 fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExport) -> List<ProjectLinkExport> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !(exportedSymbolLessThan(value, last))
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<ProjectLinkExport> = []
 	let mut inserted = false
 	for current in values {
