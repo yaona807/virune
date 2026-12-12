@@ -210,7 +210,7 @@ fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency)
 
 fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {
 	let appendAtEnd = match List.last(values) {
-		Some(last) => !(dependencyLessThan(value, last))
+		Some(last) => !dependencyLessThan(value, last)
 		None => true
 	}
 	if appendAtEnd {
@@ -251,7 +251,7 @@ fn exportedSymbolLessThan(left: ProjectLinkExport, right: ProjectLinkExport) -> 
 
 fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExport) -> List<ProjectLinkExport> {
 	let appendAtEnd = match List.last(values) {
-		Some(last) => !(exportedSymbolLessThan(value, last))
+		Some(last) => !exportedSymbolLessThan(value, last)
 		None => true
 	}
 	if appendAtEnd {

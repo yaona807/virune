@@ -5391,13 +5391,13 @@ fn checkAssignment(name: String, sourceExpressionId: Int, statementSpan: MvpSpan
 fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>) -> List<Binding> {
 	return match statement {
 		LetValue(name, mutable, annotation, _, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
-			name: name,
-			valueType: match annotation {
-				Some(value) => value
-				None => MvpType.ErrorType
-			},
-			mutable: mutable,
-		}) else bindings
+		name: name,
+		valueType: match annotation {
+			Some(value) => value
+			None => MvpType.ErrorType
+		},
+		mutable: mutable,
+	}) else bindings
 		_ => bindings
 	}
 }
@@ -5426,9 +5426,9 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		blockBindings = match checked {
 			Ok(value) => value.bindings
 			Err(_) => match List.get(context.sourceStatements, sourceStatementId) {
-				Some(statement) => recoveredStatementBindings(statement, blockBindings)
-				None => blockBindings
-			}
+			Some(statement) => recoveredStatementBindings(statement, blockBindings)
+			None => blockBindings
+		}
 		}
 		statementArena = match checked {
 			Ok(value) => value.statements
@@ -5706,7 +5706,9 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 		}
 	}
 	return MvpCheckResult {
-		hirModule: if List.isEmpty(diagnostics) then Some(MvpHirModule { functions: checkedFunctions }) else None,
+		hirModule: if List.isEmpty(diagnostics) then Some(MvpHirModule {
+			functions: checkedFunctions,
+		}) else None,
 		diagnostics: diagnostics,
 		exports: exports,
 	}
@@ -5717,10 +5719,10 @@ fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignatur
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
 		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, exports)
 		Err(error) => MvpCheckResult {
-			hirModule: None,
-			diagnostics: [error],
-			exports: exports,
-		}
+		hirModule: None,
+		diagnostics: [error],
+		exports: exports,
+	}
 	}
 }
 

@@ -1064,9 +1064,9 @@ fn localTypeAliasesForPath(modules: List<ProjectLinkModulePayload>, path: String
 }
 
 record DirectImportedBinding {
-	targetPath: String,
-	importedName: String,
-	localName: String,
+	targetPath: String
+	importedName: String
+	localName: String
 }
 
 fn directImportedBindings(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>) -> List<DirectImportedBinding> {
