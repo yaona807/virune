@@ -2018,6 +2018,15 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 			break
 		}
 	}
+	// All non-generic local record declarations are in scope for checking,
+	// even when the referenced record occurs later or has no supported fields.
+	let mut declaredRecords: List<String> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "RecordDeclaration" && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
+			declaredRecords = List.append(declaredRecords, declaration.text)
+		}
+	}
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut knownRecords: List<String> = []
 	for id in declarations {
@@ -2039,7 +2048,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 			} else {
 				// The checker can use additional facts without changing the emitted record shape.
 				let extra: List<MvpLocalRecordField> = match body {
-					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", knownRecords, true)
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaredRecords, true)
 					None => []
 				}
 				fields = List.concat(fields, extra)
