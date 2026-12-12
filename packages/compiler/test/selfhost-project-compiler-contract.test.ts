@@ -19,6 +19,7 @@ import { materializeBootstrapStageCompiler } from '../src/selfhost/bootstrap-sta
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import {
 	compileWithProjectCompilerBoundary,
+	createProjectFrontendSession,
 	createCheckedProjectSession,
 	hasSelfhostProjectCompilerExports,
 	readProjectCompilerCapability,
@@ -1284,6 +1285,41 @@ test('unsorted direct project request fails closed before source parsing', async
 		assert.deepEqual(result.diagnostics.map(item => item.code), ['SHP1012']);
 		assert.equal(result.diagnostics[0]?.sourcePath, null);
 		assert.equal(result.stats.parsedModules, 0);
+	});
+});
+
+test('unsupported project emit profiles fail before entering the host compiler or parser', async () => {
+	await withGeneratedCompiler((module, input) => {
+		if (!hasSelfhostProjectCompilerExports(module)) assert.fail('generated compiler is missing the Project boundary');
+		const projectInput = focusedProjectInput(input);
+		const invalidCases = [
+			[{ ...projectInput.emit, sourceMap: true }, /requires source maps to be disabled/u, ['SHP1010']],
+			[{ ...projectInput.emit, sourcesContent: false }, /requires sourcesContent/u, ['SHP1011']],
+			[{ ...projectInput.emit, sourceMap: true, sourcesContent: false }, /requires source maps to be disabled/u, ['SHP1010', 'SHP1011']],
+		] as const;
+		const unexpected = (): never => assert.fail('the invalid profile reached a compiler or parser callback');
+		const parser = { parseRevision: unexpected };
+		const frontend = createProjectFrontendSession(parser, unexpected);
+		const checked = createCheckedProjectSession(parser, unexpected);
+		const checkedV2 = createCheckedProjectSession(parser, unexpected, { reuseLoweringParses: true });
+		const guardedModule = { ...module, compileProjectMvp: unexpected };
+		for (const [emit, message, codes] of invalidCases) {
+			const invalidInput = { ...projectInput, emit };
+			assert.throws(() => compileWithProjectCompilerBoundary(guardedModule, invalidInput), message);
+			assert.throws(() => frontend.compile(invalidInput), message);
+			assert.throws(() => checked.compile(invalidInput), message);
+			assert.throws(() => checkedV2.compile(invalidInput), message);
+
+			const { interopManifest: _interopManifest, ...request } = invalidInput;
+			const raw = module.compileProjectMvp(JSON.stringify(request));
+			assert.equal(raw.$tag, 'Ok');
+			const result = JSON.parse(raw.$values[0] as string);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics.map((item: { code: string }) => item.code), codes);
+			assert.equal(result.stats.parsedModules, 0);
+			assert.equal(result.stats.reusedParsedModules, 0);
+			assert.deepEqual(result.emittedModules, []);
+		}
 	});
 });
 
