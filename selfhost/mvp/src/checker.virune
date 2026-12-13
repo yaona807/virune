@@ -4648,7 +4648,8 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		Some(_) => false
 		None => true
 	} {
-		return Err(errorDiagnostic("L2012", "Value of type " + typeName(callee.valueType) + " is not callable", node.span))
+		let calleeSource = sourceExpressionAt(context, calleeSourceId)?
+		return Err(errorDiagnostic("L2012", "Value of type " + typeName(callee.valueType) + " is not callable", calleeSource.span))
 	}
 	let text = match encoded {
 		Some(value) => value
