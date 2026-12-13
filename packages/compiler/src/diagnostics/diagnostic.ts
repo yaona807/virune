@@ -58,13 +58,14 @@ function normalizeSpan(span: SourceSpan): SourceSpan {
 	const startOffset = finiteAtLeast(span.start.offset, 0);
 	const startLine = finiteAtLeast(span.start.line, 1);
 	const startColumn = finiteAtLeast(span.start.column, 1);
+	const endLine = finiteAtLeast(span.end.line, startLine);
 	return {
 		fileId: span.fileId,
 		start: { offset: startOffset, line: startLine, column: startColumn },
 		end: {
 			offset: finiteAtLeast(span.end.offset, startOffset),
-			line: finiteAtLeast(span.end.line, startLine),
-			column: finiteAtLeast(span.end.column, startColumn),
+			line: endLine,
+			column: finiteAtLeast(span.end.column, endLine === startLine ? startColumn : 1),
 		},
 	};
 }
