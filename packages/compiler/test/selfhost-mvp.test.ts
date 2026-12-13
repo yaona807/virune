@@ -148,6 +148,15 @@ test('Legacy/Self-host rejected output has identical diagnostic code, message, a
 		assert.equal(report.passed, true);
 		assert.deepEqual(report.differences, []);
 		assert.equal(report.right.compiler.output?.diagnostics[0]?.code, 'L1010');
+
+		const wrongArity = await runDifferentialCase({
+			fixtureId: 'mvp-wrong-function-arity',
+			input: input('fn id(x: Int) -> Int {\n\treturn x\n}\n\npub fn main() -> Int {\n\treturn id()\n}\n'),
+			left: legacyMvpKernel,
+			right: createSelfhostMvpKernel(loaded.module),
+		});
+		assert.equal(wrongArity.status, 'match', JSON.stringify(wrongArity.differences, null, 2));
+		assert.equal(wrongArity.right.compiler.output?.diagnostics[0]?.code, 'L2013');
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

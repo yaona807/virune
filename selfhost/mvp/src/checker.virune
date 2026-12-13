@@ -3902,7 +3902,7 @@ fn checkField(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 
 fn checkArguments(node: MvpExpression, expected: List<MvpType>, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedArguments, MvpDiagnostic> {
 	if List.length(node.children) != List.length(expected) {
-		return Err(errorDiagnostic("L2012", "Expected " + Debug.format(List.length(expected)) + " arguments, received " + Debug.format(List.length(node.children)), node.span))
+		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(List.length(expected)) + " arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let mut expressionIds: List<Int> = []
 	let mut arena = expressions
