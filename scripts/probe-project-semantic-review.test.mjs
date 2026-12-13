@@ -125,3 +125,32 @@ pub fn echo(input: List<Payload>) -> List<Payload> => input
 	const rejected = await buildProject(clientAfter, { write: false });
 	assert.deepEqual(rejected.diagnostics.map(item => item.code), ['L2043']);
 });
+
+test('unchanged function signatures do not establish enum exhaustiveness', async t => {
+	const api = variants => `pub enum Phase { ${variants} }
+pub fn echo(input: List<Phase>) -> List<Phase> => input
+`;
+	const beforeApi = api('Ready, Closed');
+	const afterApi = api('Ready, Closed, Paused');
+	const probeEntry = `import { Phase, echo } from "./helper.virune"
+pub fn forward(input: List<Phase>) -> List<Phase> => echo(input)
+`;
+	const before = await project(t, beforeApi, probeEntry);
+	const after = await project(t, afterApi, probeEntry);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.implementationTextChanged, []);
+	assert.deepEqual(result.checkedPublicSignatureChanged, []);
+	assert.deepEqual(result.observedDirectTargetChanges, []);
+	assert.deepEqual(result.basePaths, []);
+	assert.deepEqual(result.headPaths, []);
+	assert.ok(result.notAnalyzed.includes('nominal type member contracts'));
+
+	const client = `import { Phase } from "./helper.virune"
+pub fn example(value: Phase) -> Int => match value { Ready => 1, Closed => 0 }
+`;
+	const clientBefore = await project(t, beforeApi, client);
+	const clientAfter = await project(t, afterApi, client);
+	assert.deepEqual((await buildProject(clientBefore, { write: false })).diagnostics, []);
+	assert.deepEqual((await buildProject(clientAfter, { write: false })).diagnostics.map(item => item.code), ['L3004']);
+});
