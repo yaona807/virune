@@ -234,3 +234,42 @@ test('public import closure preserves the order of recursive nominal declaration
 		assert.ok(result.modules.find(module => module.source.path === entry)?.output);
 	});
 });
+
+test('incremental checks bind package targets to each import, even when the same files stay reachable', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const pkg = join(root, 'node_modules/rows');
+		const row = 'pub record Row { value: Int }\n';
+		const files = new Map([
+			[join(pkg, 'a.virune'), row],
+			[join(pkg, 'b.virune'), row],
+			[join(root, 'src/provider.virune'), 'import type { Row } from "rows/original"\ninternal fn get() -> Row => Row { value: 42 }\n'],
+			[entry, [
+				'import { get } from "./provider.virune"',
+				'import type { Row as Left } from "rows/left"',
+				'import type { Row as Right } from "rows/right"',
+				'fn take(row: Left) -> Int => row.value',
+				'pub fn run() -> Int => take(get())',
+			].join('\n')],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const a = { virune: './a.virune' };
+		const b = { virune: './b.virune' };
+		for (const [left, right, checked] of [
+			[a, b, 4], [a, b, 0], [b, a, 1], [b, a, 0], [a, b, 1],
+			[a, undefined, 1], [undefined, a, 1],
+		] as const) {
+			files.set(join(pkg, 'package.json'), JSON.stringify({ exports: { './original': a, './left': left, './right': right } }));
+			const cold = await buildProject(root, { write: false, host });
+			const warm = await builder.build(root, { write: false, host });
+			if (left !== undefined && right !== undefined) {
+				assert.deepEqual(cold.diagnostics.map(item => item.code), left === a ? [] : ['L2043']);
+			}
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.modules.map(module => module.output?.code), cold.modules.map(module => module.output?.code));
+			assert.equal(warm.stats.checkedModules, checked);
+		}
+	});
+});
