@@ -235,7 +235,7 @@ export async function buildProject(
 	const entry = resolve(root, config.entry);
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
-	const dependenciesByPath = new Map<string, string[]>();
+	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
 	const visiting = new Set<string>();
 	const visited = new Set<string>();
@@ -263,7 +263,6 @@ export async function buildProject(
 			mutableStats.parsedModules++;
 		}
 		parsedByPath.set(normalized, parsed);
-		const dependencies: string[] = [];
 		if (parsed.ast !== undefined) {
 			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
 			validateSignatureVisibility(parsed.ast, projectDiagnostics);
@@ -271,10 +270,9 @@ export async function buildProject(
 				if (declaration.sourceKind === 'javascript') continue;
 				const dependency = await resolveImport(root, normalized, declaration.source, host);
 				if (dependency === undefined) projectDiagnostics.error('L4003', `Cannot resolve import ${declaration.source}`, declaration.span);
-				else { dependencies.push(resolve(dependency)); await visit(dependency, declaration); }
+				else { resolvedImports.set(declaration, dependency); await visit(dependency, declaration); }
 			}
 		}
-		dependenciesByPath.set(normalized, dependencies);
 		visiting.delete(normalized); visited.add(normalized); order.push(normalized);
 	};
 	if (includeConfigEntry) await visit(entry);
@@ -286,7 +284,7 @@ export async function buildProject(
 		}),
 	);
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
-	const moduleInterfaces = await buildModuleInterfaces(root, order, parsedByPath, projectDiagnostics, host);
+	const moduleInterfaces = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const interfaceHashes = new Map<string, string>();
 	const reexportTypes = new WeakMap<ExportEntry, string>();
@@ -297,11 +295,16 @@ export async function buildProject(
 	let cloneId = -1;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
-		const component = parsed.ast?.declarations.find(declaration => declaration.kind === 'ComponentDeclaration');
+		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
 		const identityRepetitions = parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast);
-		const dependencySignature = contentHash((dependenciesByPath.get(path) ?? []).map(dependency => `${dependency}:${interfaceHashes.get(dependency) ?? ''}:${parsedByPath.get(dependency)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true ? 'jsx' : 'js'}`).sort().join('|'));
+		// Package exports can swap the owners of two imports without changing the
+		// set of dependencies. Preserve declaration order and unresolved positions.
+		const dependencies = parsed.ast?.imports.map(declaration => {
+			const target = resolvedImports.get(declaration);
+			return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
+		});
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
-		const buildFingerprint = contentHash(`${sourceHashes.get(path) ?? ''}|${dependencySignature}|${configFingerprint}|${hostResolutionFingerprint}`);
+		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		const cached = cache?.get(path);
 		if (cached?.buildFingerprint === buildFingerprint) {
 			builtByPath.set(path, cached.built);
@@ -319,7 +322,7 @@ export async function buildProject(
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = await buildImportModel(root, path, parsed.ast, parsedByPath, moduleInterfaces, internalSignatures, importDiagnostics, cloneId, host);
+			const importModel = buildImportModel(root, path, parsed.ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
@@ -328,7 +331,7 @@ export async function buildProject(
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
-			if (!semantic.diagnostics.hasErrors && component !== undefined && inSourceDirectory) {
+			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
 				validateFrontendComponentEmissionBoundary(parsed.ast, semantic, semantic.diagnostics);
 			}
 			if (!semantic.diagnostics.hasErrors && identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status !== 'ready') {
@@ -366,7 +369,7 @@ export async function buildProject(
 			let output: EmitResult | undefined; let outputPath: string | undefined;
 			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
-				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, component === undefined ? '.js' : '.jsx'));
+				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...parsed.ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
 					? { moduleSpecifier: rebaseRepetitionHostModuleSpecifier(repetitionHostLocator.locator, outputPath, root, config), exportName: repetitionHostLocator.locator.exportName }
@@ -614,6 +617,7 @@ interface ExportEntry {
 type TypeDeclaration = A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
 
 interface ModuleInterface {
+	readonly hasComponent: boolean;
 	readonly exports: ReadonlyMap<string, ExportEntry>;
 	readonly localTypes: ReadonlyMap<string, TypeDeclaration>;
 	readonly importedTypes: ReadonlyMap<string, ExportEntry>;
@@ -623,13 +627,13 @@ function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry)
 	return entry.visibility === 'public' || samePackageScope(root, importerPath, entry.originPath);
 }
 
-async function buildModuleInterfaces(
+function buildModuleInterfaces(
 	root: string,
 	order: readonly string[],
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
+	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
 	diagnostics: DiagnosticBag,
-	host: ProjectHost,
-): Promise<ReadonlyMap<string, ModuleInterface>> {
+): ReadonlyMap<string, ModuleInterface> {
 	const interfaces = new Map<string, ModuleInterface>();
 	for (const path of order) {
 		const module = parsedByPath.get(path)?.ast;
@@ -646,7 +650,7 @@ async function buildModuleInterfaces(
 		const importedTypeVisibilities = new Map<string, ExportVisibility>();
 		const importedTypes = new Map<string, ExportEntry>();
 		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
-			const dependencyPath = await resolveImport(root, path, importDeclaration.source, host);
+			const dependencyPath = resolvedImports.get(importDeclaration);
 			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
 			if (dependencyInterface === undefined) continue;
 			for (const item of importDeclaration.items) {
@@ -669,7 +673,8 @@ async function buildModuleInterfaces(
 			}
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
-		interfaces.set(path, { exports, localTypes, importedTypes });
+		const hasComponent = module.declarations.some(declaration => declaration.kind === 'ComponentDeclaration');
+		interfaces.set(path, { exports, localTypes, importedTypes, hasComponent });
 	}
 	return interfaces;
 }
@@ -690,17 +695,16 @@ const builtinTypeNames = new Set([
 	'JsError', 'JsonError', 'Duration', 'TaskTimeoutError', 'SupervisorRestartLimitError', 'HttpResponse', 'HttpBody', 'FileHandle', 'Bytes', 'MutableBytes', 'ByteOrder', 'BytesError', 'IntegerRangeError', 'Byte', 'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64',
 ]);
 
-async function buildImportModel(
+function buildImportModel(
 	root: string,
 	importerPath: string,
 	module: A.ModuleNode,
-	parsedByPath: ReadonlyMap<string, ParsedModule>,
+	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
 	moduleInterfaces: ReadonlyMap<string, ModuleInterface>,
 	resolveSignature: InternalSignatureResolver,
 	diagnostics: DiagnosticBag,
 	initialId: number,
-	host: ProjectHost,
-): Promise<ImportModel> {
+): ImportModel {
 	let nextId = initialId;
 	const next = (): number => nextId--;
 	const signatureOnly = new Set<number>();
@@ -722,7 +726,7 @@ async function buildImportModel(
 	for (const importDeclaration of module.imports) {
 		if (importDeclaration.internal === true) continue;
 		if (importDeclaration.sourceKind === 'javascript') { emissionImports.push(importDeclaration); continue; }
-		const dependencyPath = await resolveImport(root, importerPath, importDeclaration.source, host);
+		const dependencyPath = resolvedImports.get(importDeclaration);
 		const dependencyInterface = dependencyPath === undefined ? undefined : moduleInterfaces.get(dependencyPath);
 		if (dependencyPath === undefined || dependencyInterface === undefined) continue;
 		const runtimeItems: A.ImportItem[] = [];
@@ -817,8 +821,7 @@ async function buildImportModel(
 			importedDeclarations.push(clone);
 		}
 		if (runtimeItems.length > 0) {
-			const componentDependency = parsedByPath.get(dependencyPath)?.ast?.declarations.some(declaration => declaration.kind === 'ComponentDeclaration') === true;
-			const source = componentDependency && importDeclaration.source.endsWith('.virune') ? `${importDeclaration.source.slice(0, -7)}.jsx` : importDeclaration.source;
+			const source = dependencyInterface.hasComponent && importDeclaration.source.endsWith('.virune') ? `${importDeclaration.source.slice(0, -7)}.jsx` : importDeclaration.source;
 			emissionImports.push({ ...importDeclaration, source, items: runtimeItems });
 			if (importDeclaration.source.endsWith('.virune') && !runtimeDependencyPaths.includes(dependencyPath)) runtimeDependencyPaths.push(dependencyPath);
 		}
