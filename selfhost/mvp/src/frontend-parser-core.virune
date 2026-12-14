@@ -1856,9 +1856,15 @@ fn parseUsesClauseNode(stateValue: CoreState, tokens: List<FrontendToken>) -> Co
 fn parseFunction(stateValue: CoreState, tokens: List<FrontendToken>, documentation: List<String>) -> CoreParsedNode {
 	let start = stateValue.index
 	let keywordIndex = declarationKeywordIndex(stateValue, tokens)
-	let publicValue = modifierPresent(stateValue, tokens, keywordIndex, "pub")
-	let asyncValue = modifierPresent(stateValue, tokens, keywordIndex, "async")
+	let first = tokenAt(tokens, start).text
+	let visibility = if first == "pub" then "public" else if first == "internal" then "internal" else ""
+	let afterVisibility = if visibility == "" then start else start + 1
+	let asyncValue = tokenAt(tokens, afterVisibility).text == "async"
+	let afterModifiers = if asyncValue then afterVisibility + 1 else afterVisibility
 	let mut state = withIndex(stateValue, keywordIndex + 1)
+	if afterModifiers != keywordIndex {
+		state = addDiagnosticAt(state, tokens, "L0002", "Unexpected token " + first, start)
+	}
 	let name = currentText(state, tokens)
 	if currentKind(state, tokens) == FrontendTokenKind.Identifier {
 		state = advance(state)
@@ -1866,8 +1872,8 @@ fn parseFunction(stateValue: CoreState, tokens: List<FrontendToken>, documentati
 		state = addDiagnosticAt(state, tokens, "L0002", "Expected a function name", state.index)
 	}
 	let mut children: List<Int> = []
-	if publicValue || asyncValue {
-		let modifierText = if publicValue && asyncValue then "public async" else if publicValue then "public" else "async"
+	if afterModifiers == keywordIndex && start < keywordIndex {
+		let modifierText = if !asyncValue then visibility else if visibility == "" then "async" else visibility + " async"
 		let modifiers = addNode(state, tokens, "FunctionModifiers", modifierText, start, keywordIndex, [], [])
 		state = modifiers.state
 		children = List.append(children, modifiers.id)

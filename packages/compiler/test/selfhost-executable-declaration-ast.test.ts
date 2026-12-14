@@ -95,6 +95,36 @@ test('parser emits detailed function, test, and top-level value declarations', a
 		const values = first.nodes.filter(item => item.kind === 'TopLevelValueDeclaration');
 		assert.equal(values.length, 2);
 		assert.ok(values.every(item => item.children.length === 2));
+
+		for (const [prefix, expected] of [
+			['', ''], ['pub ', 'public'], ['async ', 'async'], ['pub async ', 'public async'],
+			['internal ', 'internal'], ['internal async ', 'internal async'],
+		] as const) {
+			const source = prefix + 'fn read() -> Int => 1\n';
+			const result = parse(loaded.module, source);
+			assert.equal(result.accepted, true, prefix);
+			const read = result.nodes.find(node => node.kind === 'FunctionDeclaration' && node.text === 'read');
+			assert.ok(read);
+			const modifiers = read.children.map(id => result.nodes[id]).filter(node => node?.kind === 'FunctionModifiers');
+			assert.deepEqual(modifiers.map(node => node?.text), expected ? [expected] : [], prefix);
+			if (expected) {
+				const modifier = modifiers[0];
+				assert.ok(modifier);
+				assert.equal(modifier.id, read.children[0]);
+				assert.equal(modifier.span.start.offset, 0);
+				assert.equal(modifier.span.end.offset, prefix.length - 1);
+			}
+		}
+
+		const attributed = parse(loaded.module, '@jsExport\ninternal async fn read() -> Int => 1\npub fn after() -> Int => 2\n');
+		assert.equal(attributed.accepted, true);
+		const [read, after] = attributed.nodes.filter(node => node.kind === 'FunctionDeclaration');
+		assert.ok(read && after);
+		const [attribute, modifier] = read.children.map(id => attributed.nodes[id]);
+		assert.equal(attribute?.kind, 'Attribute');
+		assert.ok(modifier && modifier.kind === 'FunctionModifiers');
+		assert.deepEqual([modifier.text, modifier.span.start.offset, modifier.span.end.offset], ['internal async', 10, 24]);
+		assert.equal(after.text, 'after');
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -123,6 +153,26 @@ test('parser recovers after malformed executable declaration headers', async () 
 		assert.ok(result.nodes.some(item => item.kind === 'TestDeclaration'));
 		assert.ok(result.nodes.some(item => item.kind === 'TopLevelValueDeclaration'));
 		assert.ok(result.nodes.some(item => item.kind === 'FunctionDeclaration' && item.text === 'after'));
+
+		for (const prefix of [
+			'async internal', 'internal pub', 'pub internal', 'internal internal', 'async pub',
+			'async async', 'pub pub', 'internal async async', 'pub async internal', 'unsafe',
+		]) {
+			const text = prefix + ' fn bad() -> Int => 0\npub fn after() -> Int => 1\n';
+			const parsed = parse(loaded.module, text);
+			assert.equal(parsed.accepted, false, prefix);
+			const end = text.indexOf(' ');
+			assert.deepEqual(parsed.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]), [['L0002', 0, end]]);
+			const functions = parsed.nodes.filter(node => node.kind === 'FunctionDeclaration');
+			assert.deepEqual(functions.map(node => node.text), ['bad', 'after']);
+			const [bad, after] = functions;
+			assert.ok(bad && after);
+			assert.ok(!bad.children.some(id => parsed.nodes[id]?.kind === 'FunctionModifiers'));
+			const modifier = after.children.map(id => parsed.nodes[id]).find(node => node?.kind === 'FunctionModifiers');
+			assert.ok(modifier);
+			assert.equal(modifier.text, 'public');
+			assert.equal(modifier.span.start.offset, text.indexOf('pub fn after'));
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
