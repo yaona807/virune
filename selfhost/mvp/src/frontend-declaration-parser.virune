@@ -409,8 +409,15 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 		nodes: [],
 		diagnostics: [],
 	}
+	let initial = state
 	while isText(state, tokens, "internal") || isText(state, tokens, "pub") || isText(state, tokens, "async") || isText(state, tokens, "unsafe") {
 		state = advance(state)
+	}
+	// Only one visibility modifier is legal. Keep the keyword cursor for recovery.
+	let first = tokenAt(tokens, start).text
+	let afterVisibility = if first == "pub" || first == "internal" then start + 1 else start
+	if state.index != afterVisibility {
+		state = withIndex(addDiagnostic(initial, tokens, "Unexpected token " + first), state.index)
 	}
 	if !atEnd(state, tokens) {
 		state = advance(state)
