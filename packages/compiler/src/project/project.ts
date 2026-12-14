@@ -769,13 +769,21 @@ function buildImportModel(
 			const rename = new Map<string, string>();
 			for (const name of requiredTypes.keys()) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
 			const cloneReference = typeReferenceCloner(rename, next);
+			const cloneReferencesFor = (declaration: A.Declaration): TypeReferenceCloner => {
+				// The group shares a rename map, not a type-parameter scope.
+				// Match the checker: alias targets resolve in module scope.
+				if (declaration.kind !== 'FunctionDeclaration' && declaration.kind !== 'RecordDeclaration' && declaration.kind !== 'EnumDeclaration') return cloneReference;
+				if (declaration.typeParameters.length === 0) return cloneReference;
+				const parameters = new Set(declaration.typeParameters.map(item => item.name));
+				return typeReferenceCloner(rename, next, signatureTypeBindings, parameters);
+			};
 
 			for (const [name, declaration] of orderImportedAliases(requiredTypes)) {
 				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
-				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReference, next);
+				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReferencesFor(declaration), next);
 				signatureOnly.add(clone.id);
 				if (!explicitAliases.has(name)) signatureDependencyNodeIds.add(clone.id);
 				if (!explicitAliases.has(name) || importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
@@ -783,7 +791,7 @@ function buildImportModel(
 			}
 
 			for (const valueImport of valueImports) {
-				const clone = cloneValueSignature(valueImport.declaration, valueImport.localName, cloneReference, next);
+				const clone = cloneValueSignature(valueImport.declaration, valueImport.localName, cloneReferencesFor(valueImport.declaration), next);
 				signatureOnly.add(clone.id);
 				if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
@@ -1030,10 +1038,11 @@ function typeReferenceCloner(
 	rename: ReadonlyMap<string, string>,
 	next: () => number,
 	bindings?: Map<number, string>,
+	parameters?: ReadonlySet<string>,
 ): TypeReferenceCloner {
 	const clone: TypeReferenceCloner = reference => {
 		const id = next();
-		const name = rename.get(reference.name);
+		const name = parameters?.has(reference.name) ? undefined : rename.get(reference.name);
 		// A resolved import refers to a declaration, even if its spelling in the
 		// consumer also names a type parameter in this signature.
 		if (name !== undefined && reference.functionType === undefined) bindings?.set(id, name);

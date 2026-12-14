@@ -273,3 +273,56 @@ test('incremental checks bind package targets to each import, even when the same
 		}
 	});
 });
+
+test('public imports distinguish generic parameters from a nominal import alias', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const files = new Map([[join(root, 'src/api.virune'), [
+			'pub record Row { code: Int }',
+			'pub fn take<T>(row: Row, other: T) -> Int => row.code',
+			'pub fn identity<Row>(item: Row) -> Row => item',
+		].join('\n')]]);
+		const host = overlayHost(files);
+		for (const [call, codes] of [
+			['take(T { code: 42 }, "other")', []],
+			['take("not a row", "other")', ['L2043']],
+			['identity(42)', []],
+		] as const) {
+			files.set(entry, 'import { Row as T, take, identity } from "./api.virune"\npub fn run() -> Int => ' + call + '\n');
+			const result = await buildProject(root, { write: false, host });
+			assert.deepEqual(result.diagnostics.map(item => item.code), codes, call);
+			assert.equal(result.modules.find(module => module.source.path === entry)?.output !== undefined, codes.length === 0);
+		}
+	});
+});
+
+test('public re-exports preserve both field bindings of a generic record under an import alias', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const files = new Map([
+			[join(root, 'src/api.virune'), [
+				'pub record Row { code: Int }',
+				'pub record Box<T> { row: Row, other: T }',
+				'pub fn make() -> Box<String> => Box<String> { row: Row { code: 42 }, other: "other" }',
+			].join('\n')],
+			[join(root, 'src/barrel.virune'), 'pub import { Row as Item, make } from "./api.virune"\n'],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const [body, codes] of [
+			['Int => make().row.code', []],
+			['String => make().row', ['L2043']],
+			['String => make().other', []],
+		] as const) {
+			files.set(entry, 'import { Item as T, make } from "./barrel.virune"\npub fn run() -> ' + body + '\n');
+			const cold = await buildProject(root, { write: false, host });
+			assert.deepEqual(cold.diagnostics.map(item => item.code), codes, body);
+			for (let repeat = 0; repeat < 2; repeat++) {
+				const warm = await builder.build(root, { write: false, host });
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(warm.modules.map(module => module.output), cold.modules.map(module => module.output));
+			}
+		}
+	});
+});
