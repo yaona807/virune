@@ -178,6 +178,22 @@ test('malformed project source returns path-aware frontend diagnostics before pr
 	});
 });
 
+test('invalid type modifiers are reported before alias lowering and linking', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = 'pub internal type Count = Int\nasync record Box { value: Count }\npub fn main() -> Int => 42\n';
+		const result = compileWithProjectCompilerBoundary(module, { ...input, entryPath, sources: [{ path: entryPath, text }] });
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.diagnostics.map(d => [d.sourcePath, d.code, d.message, d.span.start.offset]), [
+			[entryPath, 'L0002', 'Unexpected token pub', 0],
+			[entryPath, 'L0002', 'Unexpected token async', text.indexOf('async')],
+		]);
+		assert.deepEqual(result.exportedSymbols, []);
+		assert.deepEqual(result.emittedModules, []);
+		assert.equal(result.stats.checkedModules, 0);
+	});
+});
+
 test('project preview aligns missing block closers at physical EOF', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
