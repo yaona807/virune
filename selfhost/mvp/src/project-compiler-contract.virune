@@ -1315,28 +1315,41 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
 		}
-		let bindings = directImportedBindings(source, dependencies)
-		// The constructor can stay unchanged when the imported record's fields change.
 		if List.isNotEmpty(source.moduleValue.imports) {
+			let bindings = directImportedBindings(source, dependencies)
 			for frontendModule in frontendModules {
-				if frontendModule.path == source.path {
-					let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
-					if List.isNotEmpty(errors) {
-						return Ok(rejectedLowering(errors))
-					}
+				if frontendModule.path != source.path {
+					continue
 				}
-			}
-		}
-		// Resolve imported type arity before consulting the cached executable checks.
-		let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
-		if List.isNotEmpty(importedArities) {
-			for frontendModule in frontendModules {
-				if frontendModule.path == source.path {
-					let arityErrors = List.concat(moduleRecordFieldTypeDiagnostics(frontendModule, importedArities), moduleEnumPayloadArityDiagnostics(frontendModule, importedArities))
-					if List.isNotEmpty(arityErrors) {
+				// The constructor can stay unchanged when the imported record's fields change.
+				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
+				if List.isNotEmpty(errors) {
+					return Ok(rejectedLowering(errors))
+				}
+				// Imports defer local record validation until binding names are known.
+				// Do not guess the local arity for a name also bound by an import.
+				let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
+				let mut importedNames: List<String> = []
+				for binding in bindings {
+					importedNames = List.append(importedNames, binding.localName)
+				}
+				let locals = recordAritiesNotShadowedBy(moduleLocalRecordArities(frontendModule, true), importedNames)
+				let arities = List.concat(importedArities, locals)
+				if List.isEmpty(arities) {
+					continue
+				}
+				let arityErrors = moduleAnnotationDiagnostics(frontendModule, arities)
+				if List.isEmpty(arityErrors) {
+					continue
+				}
+				// Preserve import failure precedence without hiding independent body errors
+				// for a local-only failure. Only mixed failing scopes need disambiguation.
+				if List.isNotEmpty(importedArities) {
+					if List.isEmpty(locals) || List.isNotEmpty(moduleAnnotationDiagnostics(frontendModule, importedArities)) {
 						return Ok(rejectedLowering(arityErrors))
 					}
 				}
+				diagnostics = List.concat(diagnostics, arityErrors)
 			}
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
@@ -2322,13 +2335,13 @@ fn moduleLocalTypeNames(nodes: List<FrontendAstNode>, declarations: List<Int>) -
 	return Some(names)
 }
 
-fn moduleLocalRecordArities(projectModule: ProjectLinkModulePayload) -> List<(String, Int)> {
+fn moduleLocalRecordArities(projectModule: ProjectLinkModulePayload, importsResolved: Bool) -> List<(String, Int)> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut arities: List<(String, Int)> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind == "ImportDeclaration" {
+		if !importsResolved && declaration.kind == "ImportDeclaration" {
 			return []
 		}
 		if declaration.kind == "RecordDeclaration" {
@@ -2369,6 +2382,10 @@ fn recordAritiesNotShadowedBy(arities: List<(String, Int)>, parameters: List<Str
 		}
 	}
 	return visible
+}
+
+fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+	return List.concat(moduleRecordFieldTypeDiagnostics(projectModule, arities), moduleEnumPayloadArityDiagnostics(projectModule, arities))
 }
 
 fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
@@ -2650,9 +2667,8 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
 		for projectModule in parsed.modules {
-			let arities = moduleLocalRecordArities(projectModule)
-			frontendDiagnostics = List.concat(frontendDiagnostics, moduleRecordFieldTypeDiagnostics(projectModule, arities))
-			frontendDiagnostics = List.concat(frontendDiagnostics, moduleEnumPayloadArityDiagnostics(projectModule, arities))
+			let arities = moduleLocalRecordArities(projectModule, false)
+			frontendDiagnostics = List.concat(frontendDiagnostics, moduleAnnotationDiagnostics(projectModule, arities))
 		}
 	}
 	if !List.isEmpty(frontendDiagnostics) {
