@@ -2449,6 +2449,59 @@ for (const target of importedArityTargets) {
 	});
 }
 
+test('project preview retains explicit local record arities when imports defer annotation checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub record Pair<T> { item: T }\npub fn answer() -> Int => 42\n' };
+		const request = (bindings: string, declaration: string): ProjectInput => ({
+			...input, entryPath,
+			sources: [helper, {
+				path: entryPath,
+				text: `import { ${bindings} } from "./helper.virune"\n${declaration}\n`
+					+ 'record Pair<A, B> { left: A, right: B }\nrecord Point {}\npub fn main() -> Int => 42\n',
+			}],
+		});
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		const other = 'Pair as Other';
+		const valid = 'record Holder { f: Pair<Int, Bool>, g: Other<Int> }';
+		for (const [bindings, declaration, codes] of [
+			[other, valid, []],
+			[other, 'enum Holder { Value(List<Pair<Int>>) }', ['L2041']],
+			[other, 'record Holder { f: Pair<Int>, g: Other<Int, Bool> }', ['L2041', 'L2041']],
+			[other, 'enum Holder { Value(Other<Pair<Int>, Bool>) }', ['L2041', 'L2041']],
+			['answer', 'record Holder { f: Pair<Int>, g: Point<Int> }', ['L2041', 'L2041']],
+			['', 'record Holder { f: Pair<Int> }', ['L2041']],
+			[other, 'record Holder { f: Pair<Int> }\nfn bad() -> Int => unknown', ['L2041', 'L1010']],
+			[other, 'record Holder<Pair, Other> { a: Pair<Int>, b: Other<Int, Bool> }', []],
+			[other, 'record Holder { a: Pair, b: Other }', []],
+			[other, valid, []],
+		] as const) {
+			const project = request(bindings, declaration);
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, codes.length === 0, declaration);
+			assert.equal(cold.accepted, stable.accepted, declaration);
+			assert.deepEqual(cold.diagnostics.map(d => d.code), codes);
+			assert.deepEqual(cold.diagnostics.map(d => [d.message, d.sourcePath, d.span.start.offset]),
+				stable.diagnostics.map(d => [d.message, d.sourcePath, d.span.start.offset]));
+			if (!cold.accepted) assert.deepEqual(cold.emittedModules, []);
+			for (let i = 0; i < 2; i++) {
+				const warm = session.compile(project);
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(warm.emittedModules, cold.emittedModules);
+				assert.equal(warm.accepted, cold.accepted);
+			}
+		}
+	});
+});
+
 test('project preview checks directly imported record literals before reusing checked modules', async () => {
 	await withGeneratedCompiler(async (module, buildInput) => {
 		const entryPath = 'src/main.virune';
