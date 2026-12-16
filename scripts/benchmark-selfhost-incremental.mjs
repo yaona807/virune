@@ -121,17 +121,20 @@ function digest(value) {
 	return createHash('sha256').update(JSON.stringify(value), 'utf8').digest('hex');
 }
 
-function validateCounts(stats, sourceCount, label, { checkParseCoverage = false } = {}) {
-	for (const name of ['parsedModules', 'reusedParsedModules', 'checkedModules', 'reusedCheckedModules', 'emittedModules', 'reusedEmittedModules', 'invalidatedModules']) {
+function validateSourceCounts(stats, sourceCount, label, mode) {
+	const bounded = ['parsedModules', 'reusedParsedModules', 'checkedModules', 'reusedCheckedModules', 'emittedModules', 'reusedEmittedModules'];
+	if (mode !== 'legacy') bounded.push('invalidatedModules');
+	for (const name of bounded) {
 		assert(Number.isSafeInteger(stats?.[name]) && stats[name] >= 0 && stats[name] <= sourceCount, `${label}: invalid ${name}`);
 	}
-	if (checkParseCoverage) {
+	if (mode !== 'legacy') {
 		assert.equal(stats.parsedModules + stats.reusedParsedModules, sourceCount, `${label}: incomplete parse counts`);
 	}
 }
 
 export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions() }) {
 	const result = [];
+	let previousPaths = new Set();
 	for (const { name, input, accepted } of revisions) {
 		const startedAt = performance.now();
 		const measured = await incremental(input);
@@ -140,8 +143,17 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		const baseline = await fresh(input);
 		assert.equal(measured.product.accepted, accepted, `${mode}/${name}: unexpected product acceptance: ${JSON.stringify(measured.product.diagnostics)}`);
 		assert.deepEqual(measured.product, baseline.product, `${mode}/${name}: incremental product differs from fresh`);
-		validateCounts(measured.stats, input.sources.length, `${mode}/${name}`, { checkParseCoverage: mode !== 'legacy' });
 		const { stats } = measured;
+		validateSourceCounts(stats, input.sources.length, `${mode}/${name}`, mode);
+		if (mode === 'legacy') {
+			// Legacy prunes previously reached paths, even if they are still supplied.
+			// Only a configuration error returns before pruning the cache.
+			const { modules, diagnostics } = baseline.product;
+			const skipped = modules.length === 0 && diagnostics.length === 1 && diagnostics[0].code === 'L5002';
+			const reached = skipped ? previousPaths : new Set(modules.map(item => item.sourcePath));
+			assert.equal(stats.invalidatedModules, previousPaths.difference(reached).size, `${mode}/${name}: invalid invalidatedModules`);
+			previousPaths = reached;
+		}
 		const restarted = mode !== 'legacy' && (name === 'switch-entry' || name === 'restore-entry');
 		if (name === 'cold' || restarted) {
 			assert.equal(stats.reusedParsedModules, 0, `${mode}/${name}: false parse reuse claim`);
