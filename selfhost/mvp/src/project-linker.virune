@@ -143,6 +143,25 @@ fn unquote(value: String) -> String {
 	return value
 }
 
+fn normalizeInteriorDotSegments(path: String) -> String {
+	if !String.contains(path, "/./") {
+		return path
+	}
+	let length = String.length(path)
+	let mut normalized = ""
+	let mut index = 0
+	while index < length {
+		if index + 2 < length && String.slice(path, index, Some(index + 3)) == "/./" {
+			// Keep the succeeding slash so adjacent dot segments can also be collapsed.
+			index = index + 2
+		} else {
+			normalized = normalized + charAt(path, index)
+			index = index + 1
+		}
+	}
+	return normalized
+}
+
 fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	let mut base = directory(modulePath)
 	let mut rest = specifier
@@ -163,7 +182,7 @@ fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	if String.length(rest) == 0 {
 		return None
 	}
-	return Some(joinPath(base, rest))
+	return Some(joinPath(base, normalizeInteriorDotSegments(rest)))
 }
 
 fn optionText(value: String?) -> String {

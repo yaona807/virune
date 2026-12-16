@@ -8,6 +8,8 @@ import { materializeBootstrapStageCompiler } from '../src/selfhost/bootstrap-sta
 import type { KernelInputV1, KernelSourceV1 } from '../src/selfhost/contract.js';
 import { createFrontendParseSession } from '../src/selfhost/frontend-parse-session.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 
 const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int { return 1 }\n' };
 const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int { return 2 }\n' };
@@ -268,6 +270,45 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		assert.equal(checkedSession.compile(input([signatureEntry, changedSignature])).accepted, true);
 		assert.throws(() => projectSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
 		assert.throws(() => checkedSession.compile({ ...input([signatureEntry, changedSignature]), cache: {} }), /unknown property/u);
+
+		const nestedHelper = { path: 'src/lib/helper.virune', text: 'pub fn value() -> Int => 2\n' };
+		const regularSpecifier = './lib/helper.virune';
+		const dotSpecifier = './lib/./helper.virune';
+		const regularEntry = { ...entry, text: 'import { value as get } from "' + regularSpecifier + '"\n\npub fn main() -> Int => get()\n' };
+		const dotEntry = { ...regularEntry, text: regularEntry.text.replace(regularSpecifier, dotSpecifier) };
+		const editedNested = { ...nestedHelper, text: 'pub fn value() -> Int => 7\n' };
+		const pathSession = materialized.openCheckedProjectSession();
+		for (const [sources, specifier, value, checkedReuse] of [
+			[[regularEntry, nestedHelper], regularSpecifier, 2, 0],
+			[[dotEntry, nestedHelper], dotSpecifier, 2, 1],
+			[[nestedHelper, dotEntry], dotSpecifier, 2, 2],
+			[[dotEntry, editedNested], dotSpecifier, 7, 1],
+			[[dotEntry], dotSpecifier, null, 0],
+			[[dotEntry, nestedHelper], dotSpecifier, 2, 0],
+		] as const) {
+			const request = input(sources);
+			const fresh = await materialized.compiler.compile(request);
+			const warm = pathSession.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedCheckedModules, checkedReuse);
+			assert.deepEqual(warm.dependencies.map(dependency => [dependency.specifier, dependency.resolvedPath]), [
+				[specifier, value === null ? null : nestedHelper.path],
+			]);
+			if (value === null) {
+				assert.equal(warm.accepted, false);
+				assert.deepEqual(warm.diagnostics.map(diagnostic => diagnostic.code), ['SHP2104']);
+				assert.deepEqual(warm.emittedModules, []);
+			} else {
+				assert.equal(warm.accepted, true, JSON.stringify(warm.diagnostics));
+				const legacy = await compileWithLegacyKernel(request);
+				assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+				const outputs = await Promise.all([
+					executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm)),
+					executeKernelOutputWithNode(request, legacy),
+				]);
+				assert.deepEqual(outputs.map(output => [output.exitCode, output.returnValue]), [[0, value], [0, value]]);
+			}
+		}
 
 		await materialized.dispose();
 		assert.throws(() => session.parseRevision(input()), /compiler has been disposed/u);
