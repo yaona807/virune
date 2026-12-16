@@ -82,6 +82,35 @@ test('data type checker emits a deterministic canonical semantic table', async (
 		assert.equal(lookupType?.arguments.length, 2);
 		assert.equal(first.types[lookupType!.arguments[1]!]?.name, 'UserId');
 		validateReferences(first);
+
+		// A valid ID can still point at the wrong declaration. Resolve each nested
+		// reference through its own field, independent of declaration order.
+		const records = [
+			'record Item { i: Int }',
+			'pub record Box<Item> { rows: List<Item> }',
+			'pub record Shelf<Item> { rows: List<Item> }',
+			'record Local { rows: List<Item> }',
+		];
+		for (const order of [records, [...records].reverse()]) {
+			const result = check(loaded.module, [...order, ''].join('\n'));
+			assert.deepEqual(result.diagnostics, []);
+			assert.equal(result.accepted, true);
+			for (const [owner, kind, target] of [
+				['Box', 'type-parameter', 'Box'],
+				['Shelf', 'type-parameter', 'Shelf'],
+				['Local', 'named', 'Item'],
+			] as const) {
+				const record = declaration(result, owner);
+				const field = result.members[record.memberIds[0]!]!;
+				assert.equal(field.declarationId, record.id);
+				const list = result.types[field.typeIds[0]!]!;
+				assert.equal(list.name, 'List');
+				const item = result.types[list.arguments[0]!]!;
+				assert.equal(item.name, 'Item');
+				assert.equal(item.kind, kind);
+				assert.equal(item.declarationId, declaration(result, target).id, owner);
+			}
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
