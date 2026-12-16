@@ -52,6 +52,31 @@ test('Legacy spans match by source, not by build-local file ID', () => {
 	assert.throws(() => product(3, 9), /unmapped Legacy file ID/u);
 });
 
+test('Legacy invalidations count pruned reachable paths, not supplied sources', async () => {
+	const full = ['main', 'adapter', 'helper'];
+	const entry = ['main'];
+	function step(name, reached, invalidatedModules, { supplied = reached, error } = {}) {
+		const accepted = !error;
+		const modules = reached.map(sourcePath => ({ sourcePath }));
+		const product = { accepted, modules, diagnostics: error ? [{ code: error }] : [] };
+		const stats = { ...counts, parsedModules: reached.length, checkedModules: reached.length, emittedModules: reached.length, invalidatedModules };
+		return { name, accepted, input: { sources: supplied, product, stats } };
+	}
+	const run = (...revisions) => measureRevisions({
+		mode: 'legacy', revisions,
+		incremental: async ({ product, stats }) => ({ product, stats }),
+		fresh: async ({ product }) => ({ product }),
+	});
+	const cold = step('cold', full, 0);
+	const shrink = step('shrink', entry, 2);
+	await run(cold, shrink);
+	await run(cold, step('disconnect', entry, 2, { supplied: full }), step('drop-unused', entry, 0));
+	await run(cold, step('bad-config', [], 0, { error: 'L5002' }), shrink);
+	await run(cold, step('missing-entry', [], 3, { error: 'L5001' }), step('restore', entry, 0));
+	await assert.rejects(run(cold, step('shrink', entry, 1)), /invalid invalidatedModules/u);
+	await assert.rejects(run(cold, step('same', full, 1)), /invalid invalidatedModules/u);
+});
+
 test('a parse-only run cannot report checker reuse', async () => {
 	const product = { accepted: true };
 	await assert.rejects(measureRevisions({
