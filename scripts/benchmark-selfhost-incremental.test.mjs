@@ -12,8 +12,25 @@ test('rejects a measured product that differs from its independent fresh build',
 	await assert.rejects(measureRevisions({
 		mode: 'legacy', revisions: [base],
 		incremental: async () => ({ product: { accepted: true, outputs: ['stale'] }, stats: counts }),
-		fresh: async () => ({ product: { accepted: true, outputs: ['fresh'] } }),
+		fresh: async () => ({ product: { accepted: true, outputs: ['fresh'] }, stats: counts }),
 	}), /incremental product differs from fresh/u);
+});
+
+test('a matching product cannot hide reuse or missing statistics in the fresh build', async () => {
+	const product = { accepted: true, modules: base.input.sources.map(source => ({ sourcePath: source.path })), diagnostics: [] };
+	for (const mode of ['legacy', 'selfhost-checked', 'selfhost-parse-only']) {
+		const run = stats => measureRevisions({
+			mode, revisions: [base],
+			incremental: async () => ({ product, stats: counts }),
+			fresh: async () => ({ product, stats }),
+		});
+		await run(counts);
+		await assert.rejects(run(undefined), /fresh: invalid parsedModules/u);
+		await assert.rejects(run({ ...counts, parsedModules: 1, reusedParsedModules: 1 }), /fresh: unexpected reusedParsedModules/u);
+		await assert.rejects(run({ ...counts, checkedModules: 1, reusedCheckedModules: 1 }), /fresh: unexpected reusedCheckedModules/u);
+		await assert.rejects(run({ ...counts, emittedModules: 1, reusedEmittedModules: 1 }), /fresh: unexpected reusedEmittedModules/u);
+		await assert.rejects(run({ ...counts, invalidatedModules: 1 }), /fresh: unexpected invalidatedModules/u);
+	}
 });
 
 test('legacy parity rejects a stale output path or source map even if the code matches', async () => {
@@ -31,7 +48,7 @@ test('legacy parity rejects a stale output path or source map even if the code m
 		await assert.rejects(measureRevisions({
 			mode: 'legacy', revisions: [base],
 			incremental: async () => ({ product: stale, stats: counts }),
-			fresh: async () => ({ product: fresh }),
+			fresh: async () => ({ product: fresh, stats: counts }),
 		}), /incremental product differs from fresh/u);
 	}
 });
@@ -65,7 +82,7 @@ test('Legacy invalidations count pruned reachable paths, not supplied sources', 
 	const run = (...revisions) => measureRevisions({
 		mode: 'legacy', revisions,
 		incremental: async ({ product, stats }) => ({ product, stats }),
-		fresh: async ({ product }) => ({ product }),
+		fresh: async ({ product, stats }) => ({ product, stats: { ...stats, invalidatedModules: 0 } }),
 	});
 	const cold = step('cold', full, 0);
 	const shrink = step('shrink', entry, 2);
@@ -85,7 +102,7 @@ test('a parse-only run cannot report checker reuse', async () => {
 			product,
 			stats: { ...counts, parsedModules: 0, reusedParsedModules: 2, reusedCheckedModules: 1 },
 		}),
-		fresh: async () => ({ product }),
+		fresh: async () => ({ product, stats: counts }),
 	}), /parse-only mode reported checker reuse/u);
 });
 
@@ -208,6 +225,6 @@ test('entry configuration changes cannot claim reuse across the restart', async 
 			product,
 			stats: { ...counts, parsedModules: 2, reusedParsedModules: 1 },
 		}),
-		fresh: async () => ({ product }),
+		fresh: async () => ({ product, stats: { ...counts, parsedModules: 3, checkedModules: 3, emittedModules: 3 } }),
 	}), /switch-entry: false parse reuse claim/u);
 });
