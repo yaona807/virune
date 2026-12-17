@@ -195,7 +195,9 @@ export async function runFixedSeedBootstrap({
 	seedVerifier = verifySelfhostSeed,
 	seedCompilerLoader = extractVerifiedSeedCompiler,
 	onProgress = async () => {},
+	onMatchedStage3,
 }) {
+	dependencies ??= await loadDependencies();
 	const manifestAbsolute = resolve(repositoryRoot, seedManifestPath);
 	const manifestBytes = await readFile(manifestAbsolute);
 	const manifest = JSON.parse(manifestBytes.toString('utf8'));
@@ -219,6 +221,7 @@ export async function runFixedSeedBootstrap({
 		await onProgress({ phase: 'stage1-start' });
 		const stage1Build = await seedCompiler.module.buildProject(projectPath, false);
 		const input = dependencies.kernelInputFromProjectBuild(stage1Build);
+		const inputSha256 = onMatchedStage3 ? sha256(JSON.stringify(input)) : null;
 		const stage1Modules = legacyBuildModules(stage1Build);
 		const stage1 = dependencies.normalizeBootstrapArtifact(createComparisonInput({
 			root: stage1Build.root,
@@ -265,17 +268,19 @@ export async function runFixedSeedBootstrap({
 			transitionDifferenceCount: transitionDiff.changes.length,
 		});
 
+		let stage2Artifact;
+		let stage3Result;
 		let stage3 = null;
 		let fixedPointDiff = null;
 		let stage3Error = null;
 		try {
 			await onProgress({ phase: 'stage3-start', stage2Sha256: stage2.sha256 });
-			const stage2Artifact = dependencies.stageArtifact('stage2', stage2Result);
+			stage2Artifact = dependencies.stageArtifact('stage2', stage2Result);
 			stage2Candidate = await dependencies.materializeBootstrapStageCompiler(
 				stage2Artifact,
 				join(temporaryRoot, 'stage2-fixed-point'),
 			);
-			const stage3Result = stage2Candidate.compiler.compile(input);
+			stage3Result = stage2Candidate.compiler.compile(input);
 			const stage3Modules = selfhostResultModules(stage3Result, 'Stage 3');
 			stage3 = dependencies.normalizeBootstrapArtifact(createComparisonInput({
 				root: stage1Build.root,
@@ -296,7 +301,7 @@ export async function runFixedSeedBootstrap({
 			await onProgress({ phase: 'stage3-blocked', error: stage3Error });
 		}
 
-		return createEvidence({
+		const evidence = createEvidence({
 			seed: {
 				artifactSha256: verified.sha256,
 				manifestSha256: sha256(manifestBytes),
@@ -309,6 +314,38 @@ export async function runFixedSeedBootstrap({
 			capability,
 			stage3Error,
 		});
+		if (onMatchedStage3 && evidence.status === 'match') {
+			// Experimental only. The stage2 container label is not provenance: use the
+			// actual result of this run's Stage 2 compiler, never a supplied artifact.
+			if (sha256(JSON.stringify(input)) !== inputSha256) throw new Error('Fixed Seed build input changed');
+			const runtime = dependencies.stageArtifact('stage2', stage3Result);
+			if (!runtime.serializedPayload || runtime.serializedPayload !== stage2Artifact.serializedPayload) {
+				throw new Error('Stage 2/Stage 3 runtime payloads differ despite a normalized match');
+			}
+			const identity = Object.freeze({
+				seedArtifactSha256: evidence.seed.artifactSha256,
+				seedManifestSha256: evidence.seed.manifestSha256,
+				inputSha256,
+				normalizedSha256: stage3.sha256,
+				payloadSha256: runtime.sha256,
+			});
+			const loaded = await dependencies.materializeBootstrapStageCompiler(runtime, join(temporaryRoot, 'stage3-probe'));
+			// Checked sessions already enforce disposal. Do not leak the raw one-shot compiler.
+			let active = true;
+			try {
+				await onMatchedStage3({
+					openCheckedProjectSession: loaded.openCheckedProjectSession,
+					compileFresh: input => {
+						if (!active) throw new Error('Stage 3 probe has been disposed');
+						return loaded.compiler.compile(input);
+					},
+				}, identity);
+			} finally {
+				active = false;
+				await loaded.dispose();
+			}
+		}
+		return evidence;
 	} finally {
 		if (stage2Candidate !== null) await stage2Candidate.dispose();
 		if (candidateDirectory !== null) await rm(candidateDirectory, { recursive: true, force: true });
