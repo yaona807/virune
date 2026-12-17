@@ -83,6 +83,34 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 			assert.equal(JSON.parse(revision.modules[0]!.parseJson).accepted, changed === edited);
 		}
 
+		// The V1 projection is not a revision key. These edits are distinct to
+		// Legacy diagnostics even when they happen to produce identical V1 bytes.
+		const visibilitySession = materialized.openFrontendParseSession();
+		const privateType = '// 😀\nrecord          Found { id: Int }\n';
+		const signature = 'pub fn main(value: Found ) -> Int => 42\n';
+		const sameProjection = [
+			{ text: privateType + signature, exposed: 'private', endOffset: 63, endColumn: 25 },
+			{ text: '// 😀\ninternal record Found { id: Int }\n' + signature, exposed: 'internal', endOffset: 63, endColumn: 25 },
+			{ text: privateType + signature.replace(' )', ',)'), exposed: 'private', endOffset: 64, endColumn: 26 },
+		];
+		let previousProjection: string | undefined;
+		for (const [index, fixture] of sameProjection.entries()) {
+			const request = input([{ ...entry, text: fixture.text }, helper]);
+			const revision = visibilitySession.parseRevision(request);
+			assert.deepEqual([revision.parsedModules, revision.reusedParsedModules], index === 0 ? [2, 0] : [1, 1]);
+			const parseJson = revision.modules.find(module => module.path === entry.path)?.parseJson;
+			assert.ok(parseJson);
+			assert.equal(JSON.parse(parseJson).accepted, true);
+			if (previousProjection !== undefined) assert.equal(parseJson, previousProjection);
+			previousProjection = parseJson;
+			const legacy = await compileWithLegacyKernel(request);
+			const leaks = legacy.diagnostics.filter(item => item.code === 'L4010');
+			assert.deepEqual(leaks.map(item => [item.message, item.span]), [[
+				`Public declaration main exposes ${fixture.exposed} type Found`,
+				{ start: { offset: 52, line: 3, column: 13 }, end: { offset: fixture.endOffset, line: 3, column: fixture.endColumn } },
+			]]);
+		}
+
 		const removed = session.parseRevision(input([entry]));
 		assert.equal(removed.reusedParsedModules, 1);
 		assert.deepEqual(removed.modules.map(module => module.path), [entry.path]);
