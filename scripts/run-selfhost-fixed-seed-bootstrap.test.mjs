@@ -155,6 +155,80 @@ test('runner uses the verified artifact and proves the Stage 2/Stage 3 fixed poi
 	}
 });
 
+test('the optional runtime probe binds the actual Stage 3 result and the full build input', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage3-probe-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	await writeSeedManifest(root);
+	const hash = value => createHash('sha256').update(value).digest('hex');
+	const buildInput = structuredClone(input);
+	const stage2 = { ...stageResult(), dependencies: ['helper'] };
+	const stage3 = structuredClone(stage2);
+	const freshResult = stageResult('export function freshProbe() {}\n');
+	const disposed = [];
+	const run = (onMatchedStage3, options) => runFixedSeedBootstrap({
+		repositoryRoot: root, projectPath: root, temporaryRoot: root,
+		seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: 'seed.tgz' }),
+		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {} }),
+		dependencies: {
+			...dependencies(options),
+			materializeBootstrapCompilerCandidate: async () => join(root, 'candidate'),
+			kernelInputFromProjectBuild: () => buildInput,
+			compileWithProjectCompilerBoundary: () => stage2,
+			stageArtifact: (stage, result) => {
+				const serializedPayload = JSON.stringify(result);
+				return { stage, result, serializedPayload, sha256: hash(serializedPayload) };
+			},
+			materializeBootstrapStageCompiler: async artifact => ({
+				openCheckedProjectSession: () => artifact,
+				compiler: { compile: () => artifact.result === stage3 ? freshResult : stage3 },
+				dispose: () => disposed.push(artifact.result),
+			}),
+		},
+		onMatchedStage3,
+	});
+	const control = await run();
+	assert.equal(disposed.length, 1);
+	const observed = [];
+	let detached;
+	const probe = ({ openCheckedProjectSession, compileFresh }, identity) => {
+		const artifact = openCheckedProjectSession();
+		assert.equal(artifact.stage, 'stage2');
+		assert.equal(artifact.result, stage3);
+		assert.equal(compileFresh(buildInput), freshResult);
+		detached = compileFresh;
+		assert.equal(identity.seedArtifactSha256, SEED);
+		assert.equal(identity.seedManifestSha256, control.seed.manifestSha256);
+		assert.equal(identity.inputSha256, hash(JSON.stringify(buildInput)));
+		assert.equal(identity.normalizedSha256, control.stage3.sha256);
+		assert.equal(identity.payloadSha256, hash(JSON.stringify(stage3)));
+		observed.push(identity);
+	};
+	assert.deepEqual(await run(probe), control);
+	assert.throws(() => detached(buildInput), /disposed/u);
+	assert.equal(disposed[1], stage3);
+	assert.equal(disposed[2], stage2);
+	buildInput.emit.sourceMap = true;
+	await run(probe);
+	assert.notEqual(observed[0].inputSha256, observed[1].inputSha256);
+	assert.equal((await run(probe, { fixedPointEqual: false })).status, 'mismatch');
+	const beforeRejection = disposed.length;
+	await assert.rejects(run(async ({ compileFresh }) => {
+		detached = compileFresh;
+		await Promise.resolve();
+		assert.equal(disposed.length, beforeRejection);
+		assert.equal(compileFresh(buildInput), freshResult);
+		throw new Error('probe failed');
+	}), /probe failed/u);
+	assert.deepEqual(disposed.slice(beforeRejection), [stage3, stage2]);
+	assert.throws(() => detached(buildInput), /disposed/u);
+
+	// Dropping a dependency is invisible to the normalized module comparison.
+	stage3.dependencies = [];
+	assert.equal((await run()).status, 'match');
+	await assert.rejects(run(probe), /runtime payloads differ/u);
+	assert.equal(observed.length, 2);
+});
+
 test('Seed transition mismatch is preserved without invalidating a converged fixed point', () => {
 	const stage1 = { sha256: A, artifact: { modules: [{}] } };
 	const stage2 = { sha256: B, artifact: { modules: [{}] } };
