@@ -239,6 +239,7 @@ export function createCheckedProjectSession(
 	let previous: readonly CheckedPacket[] = [];
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
 	let previousBodies: readonly BodyPacket[] = [];
+	let previousPublicAliases = false;
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
@@ -293,23 +294,6 @@ export function createCheckedProjectSession(
 			validateFrontendCounts(frontend, result);
 			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
 			assertCanonical(checks, packet => packet.path, '$.checks');
-			let reused = 0;
-			let invalidatedModules = 0;
-			for (const packet of checks) {
-				const cached = prior.get(packet.path);
-				if (cached === undefined) continue;
-				if (cached.text !== packet.text || cached.externalJson !== packet.externalJson) {
-					invalidatedModules++;
-					continue;
-				}
-				if (cached.checkedJson !== packet.checkedJson) throw new SelfhostMvpError('Checked packet changed for identical checker inputs');
-				reused++;
-			}
-			const { checkedModules, reusedCheckedModules } = result.stats;
-			if (reused !== reusedCheckedModules
-				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
-				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
-			}
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
 				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index))
@@ -325,6 +309,54 @@ export function createCheckedProjectSession(
 						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
 					}
 				}
+			}
+			// V1's existing checked packet has no lowering-input evidence. For the
+			// newly supported public alias case, it is deliberately cold.
+			const publicAliases = result.exportedSymbols.some(item => item.declarationKind === 'TypeAliasDeclaration');
+			const freshV1AliasChecks = !loweringParses && publicAliases;
+			// A rejection can report checked work, but the existing reply deliberately
+			// returns no lowering receipts. Only bound those hits by the exact old and
+			// new check packets; never retain a check whose alias proof is unavailable.
+			const rejectedAliasChecks = loweringParses && (publicAliases || previousPublicAliases) && !result.accepted;
+			let priorCoverage = 0;
+			let compatibleRejectedChecks = 0;
+			const currentParses = new Map(nextLoweringParses.map(packet => [packet.path, packet]));
+			const reusedChecks = new Set<string>();
+			let reused = 0;
+			let invalidatedModules = 0;
+			for (const packet of checks) {
+				const cached = prior.get(packet.path);
+				if (cached === undefined) continue;
+				if (rejectedAliasChecks) {
+					priorCoverage++;
+					if (cached.text === packet.text && cached.externalJson === packet.externalJson && cached.checkedJson === packet.checkedJson) {
+						compatibleRejectedChecks++;
+					}
+					continue;
+				}
+				const oldParse = priorParses.get(packet.path);
+				const currentParse = currentParses.get(packet.path);
+				const sameLowering = !loweringParses || !result.accepted || (!publicAliases && oldParse === undefined) || (oldParse !== undefined && currentParse !== undefined
+					&& oldParse.text === currentParse.text && oldParse.aliasesJson === currentParse.aliasesJson);
+				if (freshV1AliasChecks || !sameLowering || cached.text !== packet.text || cached.externalJson !== packet.externalJson) {
+					invalidatedModules++;
+					continue;
+				}
+				if (cached.checkedJson !== packet.checkedJson) throw new SelfhostMvpError('Checked packet changed for identical checker inputs');
+				reused++;
+				reusedChecks.add(packet.path);
+			}
+			const { checkedModules, reusedCheckedModules } = result.stats;
+			if (rejectedAliasChecks) {
+				if (reusedCheckedModules > compatibleRejectedChecks) {
+					throw new SelfhostMvpError('Rejected project claimed more hits than its compatible check packets');
+				}
+				reused = reusedCheckedModules;
+				invalidatedModules = priorCoverage - reused;
+			}
+			if (reused !== reusedCheckedModules
+				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
+				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
 			if (bodiesEnabled) {
 				const bodies = array(reply.bodies, '$.bodies').map(readBodyPacket);
@@ -347,7 +379,7 @@ export function createCheckedProjectSession(
 					}
 					const old = prior.get(body.path);
 					const cached = offered.get(body.path);
-					const expectedReuse = old !== undefined && current.text === old.text
+					const expectedReuse = reusedChecks.has(body.path) && old !== undefined && current.text === old.text
 						&& current.externalJson === old.externalJson && current.checkedJson === old.checkedJson
 						&& cached !== undefined
 						&& body.jsExportsJson === cached.jsExportsJson && body.nativeExportsJson === cached.nativeExportsJson;
@@ -364,8 +396,9 @@ export function createCheckedProjectSession(
 				previousBodies = nextBodies;
 			}
 			previousLoweringParses = nextLoweringParses;
-			previous = checks;
-			if (key !== undefined && result.accepted) acceptedSnapshot = { key, resultJson };
+			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
+			previousPublicAliases = result.accepted && publicAliases;
+			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
 		},
 	};
