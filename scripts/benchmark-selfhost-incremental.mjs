@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
+const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
 const workloads = Object.freeze({
 	linked: 'linked-module-edits-v1',
 	chain: 'transitive-module-edits-v1',
@@ -102,6 +103,8 @@ function configurationRevisions() {
 	];
 }
 
+export const benchmarkWorkloads = Object.freeze(Object.keys(workloads));
+
 export function benchmarkRevisions(workload = 'linked') {
 	assert(Object.hasOwn(workloads, workload), 'unknown benchmark workload');
 	if (workload === 'chain') return chainRevisions();
@@ -132,7 +135,7 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
-export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions() }) {
+export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions(), artifactEvidence = false }) {
 	const result = [];
 	let previousPaths = new Set();
 	for (const { name, input, accepted } of revisions) {
@@ -172,9 +175,31 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			revision: name, sourceSha256: digest(input), productSha256: digest(measured.product),
 			accepted: measured.product.accepted, diagnosticCount: measured.product.diagnostics?.length ?? 0,
 			stats, milliseconds,
+			...(artifactEvidence ? {
+				freshProductSha256: digest(baseline.product),
+				...measureEmittedArtifact(measured.product, mode, input.emit.sourceMap),
+			} : {}),
 		});
 	}
 	return result;
+}
+
+function measureEmittedArtifact(product, mode, includeSourceMap) {
+	const modules = (product.emittedModules ?? product.modules).filter(({ code }) => typeof code === 'string');
+	return {
+		artifactSizeBytes: modules.reduce((bytes, { code, sourceMap }) =>
+			bytes + Buffer.byteLength(code, 'utf8') + (includeSourceMap ? Buffer.byteLength(sourceMap ?? '', 'utf8') : 0), 0),
+		emittedSourcePaths: modules.map(({ sourcePath }) =>
+			mode === 'legacy' ? relative(virtualProject, sourcePath).replaceAll('\\', '/') : sourcePath).sort(),
+	};
+}
+
+async function loadLegacyProject() {
+	const [{ buildProject }, { IncrementalProjectBuilder }] = await Promise.all([
+		import('../packages/compiler/dist/src/project/project.js'),
+		import('../packages/compiler/dist/src/project/incremental.js'),
+	]);
+	return { buildProject, IncrementalProjectBuilder };
 }
 
 async function loadCompiler() {
@@ -269,6 +294,42 @@ function compareMeasurements(records) {
 	});
 }
 
+// Shared sessions for the experimental and promotion-candidate runners.
+export async function measureBenchmarkWorkload({
+	mode, revisions, open, compileFresh, artifactEvidence = false, compiler,
+}) {
+	if (mode === 'legacy') {
+		const c = compiler ?? await loadLegacyProject();
+		const legacy = new c.IncrementalProjectBuilder();
+		const options = input => ({ write: false, host: legacyHost(virtualProject, input) });
+		return measureRevisions({
+			mode, revisions, artifactEvidence,
+			incremental: async input => {
+				const result = await legacy.build(virtualProject, options(input));
+				return { product: legacyProduct(result), stats: result.stats };
+			},
+			fresh: async input => {
+				const result = await c.buildProject(virtualProject, options(input));
+				return { product: legacyProduct(result), stats: result.stats };
+			},
+		});
+	}
+	let session = open();
+	let entryPath = revisions[0].input.entryPath;
+	return measureRevisions({
+		mode, revisions, artifactEvidence,
+		incremental: async input => {
+			// The verified session binds entryPath for its lifetime.
+			if (entryPath !== input.entryPath) {
+				session = open();
+				entryPath = input.entryPath;
+			}
+			return selfhostProduct(await session.compile(input));
+		},
+		fresh: async input => selfhostProduct(await compileFresh(input)),
+	});
+}
+
 export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, workload = 'linked' } = {}) {
 	assert(Number.isSafeInteger(samples) && samples >= 1 && samples <= 10, 'samples must be 1–10');
 	const revisions = benchmarkRevisions(workload);
@@ -280,9 +341,6 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 	const artifact = c.stageArtifact('stage1', {
 		...compiler, diagnostics: [], dependencies: compiler.dependencies.map(item => ({ ...item, resolvedPath: item.resolvedPath ?? null })),
 	});
-	// Stable virtual source paths keep Legacy product evidence independent of
-	// the random scratch directory used to load the verified artifact.
-	const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
 	const scratch = join(root, '.test-tmp');
 	await mkdir(scratch, { recursive: true });
 	const temp = await mkdtemp(join(scratch, 'incremental-comparison-'));
@@ -294,31 +352,9 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 			if (typeof open !== 'function') throw new Error('Checked session unavailable; use --parse-only for the explicitly labeled baseline');
 			const records = [];
 			for (let sample = 0; sample < samples; sample++) {
-				const legacy = new c.IncrementalProjectBuilder();
-				let selfhost = open();
-				let entryPath = revisions[0].input.entryPath;
-				const runLegacy = async () => measureRevisions({
-					mode: 'legacy', revisions,
-					incremental: async input => {
-						const result = await legacy.build(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
-						return { product: legacyProduct(result), stats: result.stats };
-					},
-					fresh: async input => {
-						const result = await c.buildProject(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
-						return { product: legacyProduct(result), stats: result.stats };
-					},
-				});
-				const runSelfhost = async () => measureRevisions({
-					mode, revisions,
-					incremental: async input => {
-						// The verified session binds entryPath for its lifetime.
-						if (entryPath !== input.entryPath) {
-							selfhost = open();
-							entryPath = input.entryPath;
-						}
-						return selfhostProduct(await selfhost.compile(input));
-					},
-					fresh: async input => selfhostProduct(await loaded.compiler.compile(input)),
+				const runLegacy = () => measureBenchmarkWorkload({ mode: 'legacy', revisions, compiler: c });
+				const runSelfhost = () => measureBenchmarkWorkload({
+					mode, revisions, open, compileFresh: input => loaded.compiler.compile(input),
 				});
 				let legacyRows;
 				let selfhostRows;

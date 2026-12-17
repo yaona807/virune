@@ -1,0 +1,133 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { benchmarkRevisions, benchmarkWorkloads } from './benchmark-selfhost-incremental.mjs';
+import { compareCandidateScopes, validateCandidatePerformanceReport } from './run-selfhost-promotion-incremental-candidate.mjs';
+
+const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const expected = {
+	stage3: {
+		seedArtifactSha256: '1'.repeat(64), seedManifestSha256: '2'.repeat(64), inputSha256: '3'.repeat(64),
+		normalizedSha256: '4'.repeat(64), payloadSha256: '5'.repeat(64),
+	},
+	benchmarkSha256: '6'.repeat(64), nodeVersion: process.version,
+	platform: 'linux-x64', samples: 1,
+};
+function fixture() {
+	return {
+		schemaVersion: 1, claim: 'required-selfhost-incremental-performance-candidate', productionEligible: false,
+		stage3: { ...expected.stage3 }, benchmarkSha256: expected.benchmarkSha256,
+		nodeVersion: expected.nodeVersion, platform: expected.platform,
+		rssScope: 'isolated-worker-including-compiler-load-and-fresh-parity-excluding-fixed-seed',
+		sizeScope: 'workload-js-and-requested-source-map-utf8-bytes', samplesPerImplementation: 1,
+		workloads: benchmarkWorkloads.map(workload => {
+			const revisions = benchmarkRevisions(workload).map(({ name, input, accepted }) => {
+				const sourceSha256 = digest(input);
+				const productSha256 = digest({ sourceSha256, accepted });
+				const reusable = name.startsWith('unchanged') || name === 'implementation-edit' ? 1 : 0;
+				return {
+					revision: name, sourceSha256, productSha256, freshProductSha256: productSha256,
+					accepted, diagnosticCount: accepted ? 0 : 1, milliseconds: 1, artifactSizeBytes: accepted ? 100 : 0,
+					emittedSourcePaths: accepted ? input.sources.map(({ path }) => path).sort() : [],
+					stats: {
+						parsedModules: input.sources.length - reusable, reusedParsedModules: reusable,
+						checkedModules: name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
+						emittedModules: accepted ? input.sources.length : 0, reusedEmittedModules: 0,
+						invalidatedModules: name.endsWith('signature-break') ? 2 : 0,
+					},
+				};
+			});
+			const worker = { peakRssKb: 8000, revisions };
+			const legacy = structuredClone(worker);
+			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
+		}),
+	};
+}
+function selfhostRows(report) { return report.workloads[0].samples[0].selfhost.revisions; }
+
+test('new candidate preserves all checked workloads and cannot claim promotion acceptance', () => {
+	const report = fixture();
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	assert.throws(() => validateCandidatePerformanceReport({ ...report, productionEligible: true }, expected), /never promotion evidence/u);
+	assert.throws(() => validateCandidatePerformanceReport({ ...report, status: 'passed' }, expected), /unknown or missing/u);
+	assert.throws(() => validateCandidatePerformanceReport({ ...report, schemaVersion: 2 }, expected), /unknown incremental candidate schema/u);
+});
+
+test('rejects missing, stale, normalized-only and wrong-artifact identities', () => {
+	const report = fixture();
+	assert.throws(() => validateCandidatePerformanceReport(report, {}), /expected matched Stage 3/u);
+	assert.throws(() => validateCandidatePerformanceReport({ ...report, benchmarkSha256: '0'.repeat(64) }, expected), /stale benchmark/u);
+	report.stage3.payloadSha256 = 'a'.repeat(64);
+	// Identical normalized artifact hashes do not license loading different runtime bytes.
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /stale or wrong Stage 3/u);
+	delete report.stage3.payloadSha256;
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unknown or missing/u);
+});
+
+test('rejects absent measurements, duplicate coverage, stale sources, and fresh mismatch', () => {
+	const report = fixture();
+	report.workloads[0].samples[0].legacy.peakRssKb = 0;
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missing measured peak RSS/u);
+	report.workloads[0].samples[0].legacy.peakRssKb = 8000;
+	selfhostRows(report)[2].sourceSha256 = 'a'.repeat(64);
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /stale or wrong source/u);
+	const actual = fixture();
+	selfhostRows(actual)[2].freshProductSha256 = 'a'.repeat(64);
+	assert.throws(() => validateCandidatePerformanceReport(actual, expected), /fresh product mismatch/u);
+	const wrongOutput = fixture();
+	selfhostRows(wrongOutput)[2].emittedSourcePaths = ['src/other.virune'];
+	assert.throws(() => validateCandidatePerformanceReport(wrongOutput, expected), /invalid emitted source coverage/u);
+	const duplicate = fixture();
+	duplicate.workloads[1] = duplicate.workloads[0];
+	assert.throws(() => validateCandidatePerformanceReport(duplicate, expected), /wrong or out-of-order workload/u);
+	const changed = fixture();
+	selfhostRows(changed)[3].stats.invalidatedModules = 1;
+	assert.throws(() => validateCandidatePerformanceReport(changed, expected), /did not invalidate/u);
+});
+
+test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
+	const report = fixture();
+	const sample = report.workloads[0].samples[0];
+	const [cold, , , rejected] = sample.legacy.revisions;
+	cold.emittedSourcePaths = cold.emittedSourcePaths.slice(0, 1);
+	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
+	rejected.artifactSizeBytes = 73;
+	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
+	assert.deepEqual(sample.comparison[0], { revision: 'cold', comparable: false, reason: 'different-emitted-scope' });
+	assert.deepEqual(sample.comparison[3], { revision: 'signature-break', comparable: false, reason: 'different-emitted-scope' });
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	sample.comparison[3].comparable = true;
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect comparison scope/u);
+});
+
+test('worker rejects substituted or malformed runtime before importing it', async () => {
+	const temp = await mkdtemp(join(tmpdir(), 'virune-candidate-artifact-'));
+	try {
+		const path = join(temp, 'stage3.json');
+		const fake = { sha256: 'a'.repeat(64), serializedPayload: '{"forged":true}' };
+		await writeFile(path, JSON.stringify(fake));
+		const script = fileURLToPath(new URL('./run-selfhost-promotion-incremental-candidate.mjs', import.meta.url));
+		const run = (sha256, payloadSha256) => spawnSync(process.execPath, [script, '--worker'], {
+			encoding: 'utf8', input: JSON.stringify({
+				implementation: 'selfhost', workload: 'linked', snapshot: { path, sha256, payloadSha256 },
+			}),
+		});
+		for (const [args, message] of [
+			[['0'.repeat(64), fake.sha256], /matched artifact file changed/u],
+			[[digest(fake), 'b'.repeat(64)], /wrong matched artifact payload/u],
+			[[digest(fake), fake.sha256], /serialized payload does not match/u],
+		]) {
+			const result = run(...args);
+			assert.equal(result.status, 1);
+			assert.match(result.stderr, message);
+			assert.equal(result.stdout, '');
+		}
+	} finally {
+		await rm(temp, { recursive: true, force: true });
+	}
+});

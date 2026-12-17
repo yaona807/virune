@@ -339,7 +339,7 @@ export async function runFixedSeedBootstrap({
 						if (!active) throw new Error('Stage 3 probe has been disposed');
 						return loaded.compiler.compile(input);
 					},
-				}, identity);
+				}, identity, runtime);
 			} finally {
 				active = false;
 				await loaded.dispose();
