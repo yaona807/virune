@@ -49,7 +49,27 @@ test('legacy parity rejects a stale output path or source map even if the code m
 			mode: 'legacy', revisions: [base],
 			incremental: async () => ({ product: stale, stats: counts }),
 			fresh: async () => ({ product: fresh, stats: counts }),
+			artifactEvidence: true,
 		}), /incremental product differs from fresh/u);
+	}
+});
+
+test('workload bytes count only requested map output, not Legacy precomputed map data', async () => {
+	const code = '/* あ */ export {};';
+	const map = '{"sources":["例.virune"]}';
+	const product = {
+		accepted: true, diagnostics: [],
+		modules: [{ sourcePath: 'src/main.virune', code, sourceMap: map }],
+	};
+	for (const sourceMap of [false, true]) {
+		const [row] = await measureRevisions({
+			mode: 'legacy', artifactEvidence: true,
+			revisions: [{ ...base, input: { ...base.input, emit: { ...base.input.emit, sourceMap } } }],
+			incremental: async () => ({ product, stats: counts }),
+			fresh: async () => ({ product, stats: counts }),
+		});
+		assert.equal(row.artifactSizeBytes, Buffer.byteLength(code) + (sourceMap ? Buffer.byteLength(map) : 0));
+		assert.equal(row.productSha256, row.freshProductSha256);
 	}
 });
 
