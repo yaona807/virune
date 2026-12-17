@@ -42,7 +42,7 @@ type LinkResult = {
 	}[];
 	readonly reachableModules: readonly string[];
 	readonly unreachableModules: readonly string[];
-	readonly diagnostics: readonly { readonly code: string }[];
+	readonly diagnostics: readonly { readonly code: string; readonly modulePath: string | null; readonly specifier: string | null }[];
 };
 
 test('project linker extracts imports and public declarations from parser AST', async () => {
@@ -184,6 +184,40 @@ test('project linker reports cycles, duplicate imports, and missing targets dete
 			'SHP2105',
 			'SHP2105',
 			'SHP2104',
+		]);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('project linker distinguishes a shared descendant from an edge that closes a cycle', async () => {
+	const loaded = await loadLinker();
+	try {
+		const linkedModule = (name: string, imports: readonly string[]) => {
+			const source = [
+				...imports.map(item => `import { ${item} } from "./${item}.virune"`),
+				`pub fn ${name}() -> Int => 0`,
+				'',
+			].join('\n');
+			return { path: `src/${name}.virune`, source, parse: parse(loaded.parser, source) };
+		};
+		const entry = linkedModule('main', ['a', 'b']);
+		const a = linkedModule('a', ['shared']);
+		const b = linkedModule('b', ['shared']);
+		const diamond = link(loaded, entry.path, [entry, a, b, linkedModule('shared', [])]);
+		assert.equal(diamond.accepted, true);
+		assert.deepEqual(diamond.diagnostics, []);
+		assert.deepEqual(diamond.reachableModules, ['src/a.virune', 'src/b.virune', 'src/main.virune', 'src/shared.virune']);
+
+		const modules = [entry, a, b, linkedModule('shared', ['missing', 'a'])];
+		const cycle = link(loaded, entry.path, modules);
+		assert.equal(cycle.accepted, false);
+		assert.deepEqual(cycle, link(loaded, entry.path, [...modules].reverse()));
+		assert.deepEqual(cycle.reachableModules, diamond.reachableModules);
+		assert.deepEqual(cycle.diagnostics.map(({ code, modulePath, specifier }) => [code, modulePath, specifier]), [
+			['SHP2105', 'src/a.virune', './shared.virune'],
+			['SHP2105', 'src/shared.virune', './a.virune'],
+			['SHP2104', 'src/shared.virune', './missing.virune'],
 		]);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
