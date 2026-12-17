@@ -1344,6 +1344,60 @@ test('public function signatures cannot expose a directly imported nominal type 
 	});
 });
 
+test('public function signatures cannot indirectly expose imported types through local record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		const edge = (type: string) => `pub record Local { value: ${type} }\npub fn right(value: Local) -> Int => 42`;
+		const nested = (type: string) => `pub record Local { child: Leaf }\npub record Leaf { value: ${type} }\npub fn right(value: Local) -> Int => 42`;
+		for (const [declaration, expectedImport] of [
+			[edge('Int'), null],
+			[edge('Tag'), 'Tag'],
+			[edge('Int'), null],
+			[nested('Tag?'), 'Tag'],
+			[nested('Int?'), null],
+			['pub record Local { next: Local? }\npub fn right(value: Local) -> Int => 42', null],
+			['pub record Local { next: Next? }\npub record Next { root: Local?, value: Tag }\npub fn right(value: Local) -> Int => 42', 'Tag'],
+			['pub record Box<Tag> { item: Tag }\npub fn right(value: Box<Int>) -> Int => 42', null],
+			['pub record Box<T> { item: T, leaked: List<Tag> }\npub fn right(value: Box<Int>) -> Int => 42', 'Tag'],
+			['pub record Box<T> { item: T }\npub fn right(value: Box<Tag>) -> Int => 42', 'Tag'],
+			['pub record Local { item: Tag }\npub fn right() -> Int => 42', null],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/lib.virune', text: 'pub record Mark { number: Int }\n' },
+				{ path: entryPath, text: 'import { right as ask } from "./provider.virune"\npub fn main() -> Int => 42\n' },
+				{ path: 'src/provider.virune', text: `import { Mark as Tag } from "./lib.virune"\n${declaration}\n` },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			const valid = expectedImport === null;
+			assert.equal(stable.accepted, valid, `${declaration}: ${JSON.stringify(stable.diagnostics)}`);
+			assert.equal(cold.accepted, valid, `${declaration}: ${JSON.stringify(cold.diagnostics)}`);
+			if (!valid) {
+				const unavailable = stable.diagnostics.find(d => d.code === 'L4011');
+				assert.ok(unavailable);
+				assert.ok(unavailable.message.includes(`type ${expectedImport};`));
+				assert.equal(cold.diagnostics[0]?.code, unavailable.code);
+				assert.equal(cold.diagnostics[0]?.message, unavailable.message);
+				assert.equal(cold.diagnostics[0]?.sourcePath, entryPath);
+				assert.deepEqual(cold.diagnostics[0]?.span, unavailable.span);
+				assert.deepEqual(cold.emittedModules, []);
+			}
+			const warm = session.compile(project);
+			assert.equal(warm.accepted, cold.accepted);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.emittedModules, cold.emittedModules);
+		}
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
