@@ -92,6 +92,22 @@ fn zeroSpan() -> MvpSpan {
 }
 
 fn diagnosticTypeName(value: MvpType) -> String {
+	let name = typeName(value)
+	// Module-local check identities are not user-facing type names.
+	if String.startsWith(name, "$ProjectRecord$") {
+		let mut offset = String.length("$ProjectRecord$")
+		let mut start = -1
+		for character in String.codePoints(String.slice(name, offset, None)) {
+			if character == "$" {
+				start = offset + 1
+				break
+			}
+			offset = offset + 1
+		}
+		if start >= 0 {
+			return String.slice(name, start, Some(String.length(name) - 1))
+		}
+	}
 	if match value {
 		TupleType(_) => false
 		_ => true
@@ -3756,7 +3772,7 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		_ => MvpType.ErrorType
 	}
 	if fieldType == MvpType.ErrorType && target.valueType != MvpType.ErrorType {
-		return Err(errorDiagnostic("L2014", "Type " + typeName(target.valueType) + " has no field " + fieldName, node.span))
+		return Err(errorDiagnostic("L2014", "Type " + diagnosticTypeName(target.valueType) + " has no field " + fieldName, node.span))
 	}
 	let hasLocalIdentity = match target.valueType {
 		NamedType(name) => localRecordIdentity(name, context.localRecordFields) != ""

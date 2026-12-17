@@ -1318,6 +1318,115 @@ test('public scalar aliases validate import identities and module namespaces bef
 	});
 });
 
+test('aliased public record bindings check provider fields and nominal identities without stale reuse', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const a = 'src/a.virune';
+		const b = 'src/b.virune';
+		const provider = (field: 'Int' | 'String', value: string) =>
+			`pub record Packet { value: ${field} }\npub fn create() -> Packet => Packet { value: ${value} }\n`;
+		const source = [
+			'import { Packet as Left, create } from "./a.virune"',
+			'import { Packet as Right } from "./b.virune"',
+			'fn read(packet: Left) -> Int => packet.value',
+			'pub fn main() -> Int => read(create())',
+			'',
+		].join('\n');
+		const request = (first = provider('Int', '42'), second = 'pub record Packet { value: Int }\n', text = source): ProjectInput => ({
+			...input,
+			entryPath,
+			emit: { ...input.emit, sourceMap: false },
+			sources: [
+				{ path: a, text: first },
+				{ path: b, text: second },
+				{ path: 'src/independent.virune', text: 'pub fn unrelated() -> Int => 0\n' },
+				{ path: entryPath, text },
+			],
+		});
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const openParse = () => createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined);
+		const sessions = [
+			createCheckedProjectSession(openParse(), exports.compileProjectCheckedV1),
+			createCheckedProjectSession(openParse(), exports.compileProjectCheckedV2, { reuseLoweringParses: true }),
+			createCheckedProjectSession(openParse(), exports.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true }),
+		];
+		const boundSource = 'import { Packet as Left, read } from "./a.virune"\npub fn main() -> Int => read(Left { value: 42 })\n';
+		const readProvider = 'pub record Packet { value: Int }\npub fn read(value: Packet) -> Int => value.value\n';
+		const validNamespace = request(readProvider, undefined, boundSource);
+		const nestedBindings = request(readProvider, undefined, boundSource.replace('=> read(Left { value: 42 })', '{\n let mut total = 0\n for item in [42] {\n  let nested = match Some(item) { Some(n) => n, None => 0 }\n  total = nested\n }\n return read(Left { value: total })\n}'));
+		const fieldName = request(
+			readProvider.replace('value: Int', 'Left: Int').replace('value.value', 'value.Left') + 'fn Left() -> Int => 1\n',
+			undefined,
+			boundSource.replace('value: 42', 'Left: 42'),
+		);
+		const shadowFn = request(readProvider, undefined, boundSource.replace('pub fn main', 'fn Left() -> Int => 1\npub fn main'));
+		const shadowParam = request(readProvider, undefined, boundSource.replace('pub fn main', 'fn use(Left: Int) -> Int => Left\npub fn main').replace('value: 42', 'value: use(42)'));
+		const shadowLet = request(readProvider, undefined, boundSource.replace('=> read(Left { value: 42 })', '{\n let Left = 42\n return read(Left { value: Left })\n}'));
+		const shadowFor = request(readProvider, undefined, boundSource.replace('=> read(Left { value: 42 })', '{\n for Left in [1] {\n  let nested = 1\n }\n return read(Left { value: 42 })\n}'));
+		const patternProvider = readProvider + 'pub fn create() -> Packet => Packet { value: 42 }\n';
+		const patternSource = 'import { Packet as item, read, create } from "./a.virune"\nfn relay(packet: item) -> Int => read(packet)\npub fn main() -> Int => relay(create())\n';
+		const lowercaseControl = request(patternProvider, undefined, patternSource);
+		const shadowPattern = request(patternProvider, undefined, patternSource.replace('=> relay(create())', '=> match Some(42) { Some(item) => item, None => 0 }'));
+		const shadowLambda = request(readProvider, undefined, boundSource.replace('=> read(Left { value: 42 })', '{\n let local = fn(Left: Int) => Left\n return read(Left { value: 42 })\n}'));
+		const shadowImported = request(readProvider, undefined, boundSource.replace('Left, read', 'Left, read as Left').replace('=> read(', '=> Left('));
+		const initial = request();
+		const changed = request(provider('String', '"changed"'));
+		const distinct = request(undefined, undefined, source.replace('read(create())', 'read(Right { value: 42 })'));
+		const twiceInOneImport = request(undefined, undefined, source.replace('Packet as Left, create', 'Packet as Left, Packet as Other, create'));
+		const privateRecord = request(provider('Int', '42').replace('pub record', 'record'));
+		for (const [fixture, accepted, code] of [
+			[initial, true, ''],
+			[changed, false, 'L2043'],
+			[initial, true, ''],
+			[distinct, false, 'L2043'],
+			[twiceInOneImport, false, 'L4012'],
+			[privateRecord, false, 'L4004'],
+			[initial, true, ''],
+			[nestedBindings, true, ''],
+			[fieldName, true, ''],
+			[validNamespace, true, ''],
+			[shadowFn, false, 'L1005'],
+			[validNamespace, true, ''],
+			[shadowParam, false, 'L1006'],
+			[validNamespace, true, ''],
+			[shadowLet, false, 'L1007'],
+			[shadowFor, false, 'L1008'],
+			[lowercaseControl, true, ''],
+			[shadowPattern, false, 'L1011'],
+			[shadowLambda, false, 'L1012'],
+			[shadowImported, false, 'L1005'],
+			[request(provider('Int', '43')), true, ''],
+		] as const) {
+			const stable = await compileWithLegacyKernel(fixture);
+			const cold = compileWithProjectCompilerBoundary(module, fixture);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(cold.accepted, accepted, JSON.stringify(cold.diagnostics));
+			if (accepted) {
+				const stableRun = await executeKernelOutputWithNode(fixture, stable);
+				const nativeRun = await executeKernelOutputWithNode(fixture, projectCompilerResultToKernelOutput(cold));
+				assert.equal(nativeRun.returnValue, stableRun.returnValue);
+				assert.equal(nativeRun.panic, null);
+			} else {
+				assert.ok(stable.diagnostics.some(d => d.code === code), JSON.stringify(stable.diagnostics));
+				assert.ok(cold.diagnostics.some(d => d.code === code), JSON.stringify(cold.diagnostics));
+				assert.deepEqual(cold.emittedModules, []);
+			}
+			for (const session of sessions) {
+				const warm = session.compile(fixture);
+				assert.equal(warm.accepted, cold.accepted);
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(warm.emittedModules, cold.emittedModules);
+				if (fixture === changed) assert.equal(warm.stats.reusedCheckedModules, 2);
+			}
+		}
+	});
+});
+
 test('private aliases of optional primitives retain their type in fresh and checked project builds', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
