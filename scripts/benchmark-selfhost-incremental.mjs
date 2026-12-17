@@ -143,6 +143,11 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		const baseline = await fresh(input);
 		assert.equal(measured.product.accepted, accepted, `${mode}/${name}: unexpected product acceptance: ${JSON.stringify(measured.product.diagnostics)}`);
 		assert.deepEqual(measured.product, baseline.product, `${mode}/${name}: incremental product differs from fresh`);
+		const freshLabel = `${mode}/${name} fresh`;
+		validateSourceCounts(baseline.stats, input.sources.length, freshLabel, mode);
+		for (const key of ['reusedParsedModules', 'reusedCheckedModules', 'reusedEmittedModules', 'invalidatedModules']) {
+			assert.equal(baseline.stats[key], 0, `${freshLabel}: unexpected ${key}`);
+		}
 		const { stats } = measured;
 		validateSourceCounts(stats, input.sources.length, `${mode}/${name}`, mode);
 		if (mode === 'legacy') {
@@ -300,7 +305,7 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 					},
 					fresh: async input => {
 						const result = await c.buildProject(virtualProject, { write: false, host: legacyHost(virtualProject, input) });
-						return { product: legacyProduct(result) };
+						return { product: legacyProduct(result), stats: result.stats };
 					},
 				});
 				const runSelfhost = async () => measureRevisions({
