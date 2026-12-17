@@ -593,6 +593,67 @@ fn importedDataNames(provider: ParsedMvpProjectSource, dependencies: List<Projec
 	return names
 }
 
+fn signatureTypeUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typeParameters: List<String>) -> List<String> {
+	let mut names: List<String> = []
+	if (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference") && !hasFieldName(typeParameters, node.text) {
+		names = List.append(names, node.text)
+	}
+	for childId in node.children {
+		names = List.concat(names, signatureTypeUses(nodes, projectAstNodeAt(nodes, childId), typeParameters))
+	}
+	return names
+}
+
+fn signatureRecordClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
+	let parameters = declarationTypeParameterNames(nodes, function)
+	let mut pending: List<String> = []
+	for childId in function.children {
+		let child = projectAstNodeAt(nodes, childId)
+		if child.kind == "Parameters" || child.kind == "ReturnType" {
+			pending = List.concat(pending, signatureTypeUses(nodes, child, parameters))
+		}
+	}
+	// Each record declaration is visited at most once. Its own type parameters
+	// hide module bindings, even when reached through a generic instantiation.
+	let mut visited: List<Int> = []
+	let mut index = 0
+	while index < List.length(pending) {
+		let name = match List.get(pending, index) {
+			Some(value) => value
+			None => ""
+		}
+		index = index + 1
+		if hasFieldName(imported, name) {
+			return name
+		}
+		for id in declarations {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "RecordDeclaration" || declaration.text != name {
+				continue
+			}
+			let mut seen = false
+			for prior in visited {
+				if id == prior {
+					seen = true
+					break
+				}
+			}
+			if !seen {
+				visited = List.append(visited, id)
+				let shadowed = declarationTypeParameterNames(nodes, declaration)
+				for childId in declaration.children {
+					let child = projectAstNodeAt(nodes, childId)
+					if child.kind == "RecordBody" {
+						pending = List.concat(pending, signatureTypeUses(nodes, child, shadowed))
+					}
+				}
+			}
+			break
+		}
+	}
+	return ""
+}
+
 fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> String {
 	if List.isEmpty(imported) {
 		return ""
@@ -602,21 +663,11 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 			continue
 		}
 		let nodes = target.parse.nodes
-		for id in projectAstNodeAt(nodes, target.parse.root).children {
+		let declarations = projectAstNodeAt(nodes, target.parse.root).children
+		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind != "FunctionDeclaration" || declaration.text != name {
-				continue
-			}
-			let parameters = declarationTypeParameterNames(nodes, declaration)
-			let mut visible: List<String> = []
-			for item in imported {
-				if !hasFieldName(parameters, item) {
-					visible = List.append(visible, item)
-				}
-			}
-			return match signatureTypeReference(nodes, declaration, visible) {
-				Some(value) => value.text
-				None => ""
+			if declaration.kind == "FunctionDeclaration" && declaration.text == name {
+				return signatureRecordClosure(nodes, declarations, declaration, imported)
 			}
 		}
 	}
