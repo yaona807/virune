@@ -1398,6 +1398,61 @@ test('public function signatures cannot indirectly expose imported types through
 	});
 });
 
+test('public function signature type closure traverses enum payloads and record fields together', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		const entryPath = 'src/main.virune';
+		const request = (declaration: string, parameter: string) => ({ ...input, entryPath, sources: [
+			{ path: 'src/lib.virune', text: 'pub record Mark { number: Int }\n' },
+			{ path: entryPath, text: 'import { right as ask } from "./provider.virune"\npub fn main() -> Int => 42\n' },
+			{ path: 'src/provider.virune', text: `import { Mark as Tag } from "./lib.virune"\n${declaration}\npub fn right(value: ${parameter}) -> Int => 42\n` },
+		] });
+		for (const [declaration, parameter, unavailableType] of [
+			['pub enum Choice { Pick(Int) }', 'Choice', null],
+			['pub enum Choice { Pick(Tag) }', 'Choice', 'Tag'],
+			['pub enum Choice { Pick(Int) }', 'Choice', null],
+			['pub enum Choice { Pick(Leaf) }\npub record Leaf { item: Tag }', 'Choice', 'Tag'],
+			['pub record Outer { item: Choice }\npub enum Choice { Pick(Tag) }', 'Outer', 'Tag'],
+			['pub record Outer { item: Choice }\npub enum Choice { Pick(Int) }', 'Outer', null],
+			['pub enum Choice<Tag> { Pick(Tag) }', 'Choice<Int>', null],
+			['pub enum Choice<T> { Prefer(T), Pick(List<Tag>) }', 'Choice<Int>', 'Tag'],
+			['pub enum Choice<T> { Pick(T) }', 'Choice<Tag>', 'Tag'],
+			['pub enum Choice { Recur(Choice), End(Int) }', 'Choice', null],
+			['pub enum Choice { Recur(Choice), End(Tag) }', 'Choice', 'Tag'],
+			['pub enum Unused { UnusedTag(Tag) }', 'Int', null],
+			['pub enum Choice { Child(Branch) }\npub record Branch { parent: Choice?, mark: Tag }', 'Choice', 'Tag'],
+		] as const) {
+			const project = request(declaration, parameter);
+			const expected = unavailableType === null;
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, expected, `${declaration}: ${JSON.stringify(stable.diagnostics)}`);
+			assert.equal(cold.accepted, expected, `${declaration}: ${JSON.stringify(cold.diagnostics)}`);
+			if (!expected) {
+				const unavailable = stable.diagnostics.find(d => d.code === 'L4011');
+				assert.ok(unavailable);
+				assert.ok(unavailable.message.includes(`type ${unavailableType};`));
+				assert.equal(cold.diagnostics[0]?.code, unavailable.code);
+				assert.equal(cold.diagnostics[0]?.message, unavailable.message);
+				assert.equal(cold.diagnostics[0]?.sourcePath, entryPath);
+				assert.deepEqual(cold.diagnostics[0]?.span, unavailable.span);
+				assert.deepEqual(cold.emittedModules, []);
+			}
+			const warm = session.compile(project);
+			assert.equal(warm.accepted, cold.accepted);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.emittedModules, cold.emittedModules);
+		}
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

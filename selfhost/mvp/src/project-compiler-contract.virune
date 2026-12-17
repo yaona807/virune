@@ -604,7 +604,7 @@ fn signatureTypeUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typePa
 	return names
 }
 
-fn signatureRecordClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
+fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
 	let parameters = declarationTypeParameterNames(nodes, function)
 	let mut pending: List<String> = []
 	for childId in function.children {
@@ -613,7 +613,7 @@ fn signatureRecordClosure(nodes: List<FrontendAstNode>, declarations: List<Int>,
 			pending = List.concat(pending, signatureTypeUses(nodes, child, parameters))
 		}
 	}
-	// Each record declaration is visited at most once. Its own type parameters
+	// Each nominal declaration is visited at most once. Its own type parameters
 	// hide module bindings, even when reached through a generic instantiation.
 	let mut visited: List<Int> = []
 	let mut index = 0
@@ -628,7 +628,7 @@ fn signatureRecordClosure(nodes: List<FrontendAstNode>, declarations: List<Int>,
 		}
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind != "RecordDeclaration" || declaration.text != name {
+			if (declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration") || declaration.text != name {
 				continue
 			}
 			let mut seen = false
@@ -643,7 +643,7 @@ fn signatureRecordClosure(nodes: List<FrontendAstNode>, declarations: List<Int>,
 				let shadowed = declarationTypeParameterNames(nodes, declaration)
 				for childId in declaration.children {
 					let child = projectAstNodeAt(nodes, childId)
-					if child.kind == "RecordBody" {
+					if child.kind == "RecordBody" || child.kind == "EnumBody" {
 						pending = List.concat(pending, signatureTypeUses(nodes, child, shadowed))
 					}
 				}
@@ -667,7 +667,7 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind == "FunctionDeclaration" && declaration.text == name {
-				return signatureRecordClosure(nodes, declarations, declaration, imported)
+				return signatureNominalClosure(nodes, declarations, declaration, imported)
 			}
 		}
 	}
