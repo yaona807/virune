@@ -1017,21 +1017,25 @@ fn signatureTypeReference(nodes: List<FrontendAstNode>, declaration: FrontendAst
 	return None
 }
 
-fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, declarations: List<Int>, aliases: List<MvpLocalTypeAlias>) -> FrontendAstNode? {
+fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, declarations: List<Int>, aliases: List<MvpLocalTypeAlias>, exports: List<ProjectLinkExport>) -> FrontendAstNode? {
 	let nodes = projectModule.parse.nodes
 	if List.isEmpty(aliases) {
 		return None
 	}
 	let mut names: List<String> = []
+	let mut privateNames: List<String> = []
 	for alias in aliases {
 		names = List.append(names, alias.name)
+		if !hasPublicAlias(exports, projectModule.path, alias.name) {
+			privateNames = List.append(privateNames, alias.name)
+		}
 	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "FunctionDeclaration" {
 			let start = declaration.span.start.offset
 			if String.slice(projectModule.source, start, Some(start + 3)) == "pub" {
-				let found = signatureTypeReference(nodes, declaration, names)
+				let found = signatureTypeReference(nodes, declaration, privateNames)
 				if match found {
 					Some(_) => true
 					None => false
@@ -1173,7 +1177,7 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 	return None
 }
 
-fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut aliases: List<MvpLocalTypeAlias> = []
@@ -1186,7 +1190,7 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 			Some(value) => wrappedPrimitiveAliasTarget(nodes, value)
 			None => None
 		}
-		let target = match wrapped {
+		let target = if hasPublicAlias(exports, projectModule.path, alias.text) then publicScalarAliasTarget(nodes, alias) else match wrapped {
 			Some(value) => value
 			None => match privateAliasScalar(projectModule, declarations, alias) {
 			Some(value) => value
@@ -1201,16 +1205,16 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload) -> Result<Lis
 			target: target,
 		})
 	}
-	return match unsupportedLocalAliasReference(projectModule, declarations, aliases) {
+	return match unsupportedLocalAliasReference(projectModule, declarations, aliases, exports) {
 		Some(value) => Err(sourceDiagnostic(projectModule.path, parserDiagnostic("SHP3310", "Self-host lowering only supports alias references inside functions or private function signatures", value.span)))
 		None => Ok(aliases)
 	}
 }
 
-fn localTypeAliasesForPath(modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+fn localTypeAliasesForPath(modules: List<ProjectLinkModulePayload>, path: String, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
 	for projectModule in modules {
 		if projectModule.path == path {
-			return moduleLocalTypeAliases(projectModule)
+			return moduleLocalTypeAliases(projectModule, exports)
 		}
 	}
 	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
@@ -1374,11 +1378,191 @@ fn requestedNativeJsExports(targetPath: String, jsExports: List<String>, sources
 	return names
 }
 
-fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
+
+record ImportedScalarAlias {
+	importer: String
+	name: String
+	target: String
+	owner: String
+	declarationId: Int
+	bindingId: Int
+}
+
+fn hasPublicAlias(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
+	for exported in exports {
+		if exported.declarationKind == "TypeAliasDeclaration" && exported.modulePath == path && exported.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn hasPublicAliases(exports: List<ProjectLinkExport>) -> Bool {
+	for exported in exports {
+		if exported.declarationKind == "TypeAliasDeclaration" {
+			return true
+		}
+	}
+	return false
+}
+
+fn publicScalarAliasTarget(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> String {
+	if List.length(declaration.children) != 1 {
+		return ""
+	}
+	let id = match List.get(declaration.children, 0) { Some(value) => value, None => -1 }
+	let target = projectAstNodeAt(nodes, id)
+	return if target.kind == "NamedTypeReference" && isMvpScalarType(target.text) then target.text else ""
+}
+
+fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAstNode, dependency: ProjectLinkDependency) -> Bool {
+	for id in importNode.children {
+		let child = projectAstNodeAt(nodes, id)
+		if child.kind == "ImportSource" && (child.text == "\"" + dependency.specifier + "\"" || child.text == dependency.specifier) {
+			return true
+		}
+	}
+	return false
+}
+
+fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
+	for moduleValue in modules {
+		if moduleValue.path != owner {
+			continue
+		}
+		let nodes = moduleValue.parse.nodes
+		let declaration = aliasDeclarationByName(nodes, projectAstNodeAt(nodes, moduleValue.parse.root).children, name)
+		return match declaration {
+			Some(value) => Some(ImportedScalarAlias {
+				importer: importer,
+				name: localName,
+				target: publicScalarAliasTarget(nodes, value),
+				owner: owner,
+				declarationId: value.id,
+				bindingId: bindingId,
+			})
+			None => None
+		}
+	}
+	return None
+}
+
+fn differentAliasForSameDeclaration(bindings: List<ImportedScalarAlias>, candidate: ImportedScalarAlias) -> Bool {
+	for binding in bindings {
+		if binding.owner == candidate.owner && binding.declarationId == candidate.declarationId && binding.name != candidate.name {
+			return true
+		}
+	}
+	return false
+}
+
+fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
+	let mut values: List<ImportedScalarAlias> = []
+	for projectModule in modules {
+		let nodes = projectModule.parse.nodes
+		let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+		for declarationId in declarations {
+			let declaration = projectAstNodeAt(nodes, declarationId)
+			if declaration.kind != "ImportDeclaration" {
+				continue
+			}
+			// The Stable signature binder assigns one local name per
+			// declaration identity within this import, not per module.
+			let mut declarationBindings: List<ImportedScalarAlias> = []
+			for dependency in dependencies {
+				if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
+					continue
+				}
+				let owner = optionText(dependency.resolvedPath)
+				for bindingId in declaration.children {
+					let binding = projectAstNodeAt(nodes, bindingId)
+					if binding.kind != "ImportItem" {
+						continue
+					}
+					for exported in exports {
+						if exported.declarationKind != "TypeAliasDeclaration" || exported.modulePath != owner {
+							continue
+						}
+						let prefix = exported.name + " as "
+						let local = if binding.text == exported.name then exported.name else if String.startsWith(binding.text, prefix) then String.slice(binding.text, String.length(prefix), None) else ""
+						if local == "" {
+							continue
+						}
+						let alias = directPublicScalarAlias(modules, owner, exported.name, projectModule.path, local, binding.id)
+						let nextBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = match alias {
+							Some(value) => if differentAliasForSameDeclaration(declarationBindings, value) then Err(sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", "Type " + exported.name + " cannot be imported under multiple local names", binding.span))) else Ok(List.append(declarationBindings, value))
+							None => Ok(declarationBindings)
+						}
+						declarationBindings = nextBindings?
+					}
+				}
+				// Repeated imports can give the linker multiple rows for the
+				// same resolved path; one AST import still binds each item once.
+				break
+			}
+			values = List.concat(values, declarationBindings)
+		}
+	}
+	return Ok(values)
+}
+
+fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModulePayload>, bindings: List<ImportedScalarAlias>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
+	let mut values: List<ImportedScalarAlias> = []
+	if List.isEmpty(bindings) {
+		return Ok(values)
+	}
+	for projectModule in modules {
+		if projectModule.path != sourcePath {
+			continue
+		}
+		let nodes = projectModule.parse.nodes
+		let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+		for binding in bindings {
+			if binding.importer != sourcePath {
+				continue
+			}
+			let mut used = false
+			for useId in declarations {
+				let use = projectAstNodeAt(nodes, useId)
+				if use.kind == "ImportDeclaration" || use.kind != "TypeAliasDeclaration" && hasFieldName(declarationTypeParameterNames(nodes, use), binding.name) {
+					continue
+				}
+				// Until declared data dependencies are lowered, don't substitute
+				// aliases into record/enum fields or into another alias body.
+				let found = firstTypeReference(nodes, use, [binding.name])
+				let referenced = match found { Some(_) => true, None => false }
+				if referenced && use.kind != "FunctionDeclaration" {
+					let span = match found { Some(value) => value.span, None => use.span }
+					return Err(sourceDiagnostic(sourcePath, parserDiagnostic("SHP3310", "Self-host lowering only supports imported aliases inside functions or function signatures", span)))
+				}
+				if referenced {
+					used = true
+				}
+			}
+			if used {
+				if binding.target == "" {
+					let span = projectAstNodeAt(nodes, binding.bindingId).span
+					return Err(sourceDiagnostic(sourcePath, parserDiagnostic("SHP3310", "Self-host lowering only supports imported scalar aliases", span)))
+				}
+				values = List.append(values, binding)
+			}
+		}
+	}
+	return Ok(values)
+}
+
+fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedScalarAlias>) -> Result<String, List<JsonError>> {
 	let mut values: List<String> = []
 	for alias in aliases {
 		values = List.append(values, alias.name)
 		values = List.append(values, alias.target)
+	}
+	for binding in imported {
+		// The key's target identifies the resolved declaration and type;
+		// the parser itself receives only the canonical MVP type.
+		let owner = Json.encode<List<String>>([binding.owner, Debug.format(binding.declarationId), binding.target])?
+		values = List.append(values, binding.name)
+		values = List.append(values, owner)
 	}
 	return Json.encode<List<String>>(values)
 }
@@ -1405,12 +1589,18 @@ fn cachedBodyCode(bodies: List<ProjectBodyPacketV1>, path: String, jsExportsJson
 	return None
 }
 
-fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
+fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
+	let mut loweringHits: List<String> = []
+	let mut priorLoweringPaths: List<String> = []
+	for packet in cache.loweringParses {
+		priorLoweringPaths = List.append(priorLoweringPaths, packet.path)
+	}
+	let publicAliases = hasPublicAliases(exports)
 	for source in sources {
-		let aliasResult = localTypeAliasesForPath(frontendModules, source.path)
+		let aliasResult = localTypeAliasesForPath(frontendModules, source.path, exports)
 		if match aliasResult {
 			Ok(_) => false
 			Err(_) => true
@@ -1429,11 +1619,31 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			Ok(values) => values
 			Err(_) => noAliases
 		}
-		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliases)? else ""
+		let imported = usedImportedScalarAliases(source.path, frontendModules, aliasImports)
+		let importAliasErrors: List<ProjectCompilerDiagnosticV1> = match imported {
+			Ok(_) => []
+			Err(value) => [value]
+		}
+		if List.isNotEmpty(importAliasErrors) {
+			diagnostics = List.concat(diagnostics, importAliasErrors)
+			continue
+		}
+		let importedAliases: List<ImportedScalarAlias> = match imported {
+			Ok(values) => values
+			Err(_) => []
+		}
+		let mut checkedAliases = aliases
+		for binding in importedAliases {
+			checkedAliases = List.append(checkedAliases, MvpLocalTypeAlias { name: binding.name, target: binding.target })
+		}
+		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliases, importedAliases)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
+		if match priorParse { Some(_) => true, None => false } {
+			loweringHits = List.append(loweringHits, source.path)
+		}
 		let parsedEncoded = match priorParse {
 			Some(value) => value
-			None => parseLoweringSource(source.text, aliases)?
+			None => parseLoweringSource(source.text, checkedAliases)?
 		}
 		let raw = Json.parse(parsedEncoded)?
 		let parsed = Json.decode<MvpParseTransport>(raw)?
@@ -1521,7 +1731,13 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			Err(_) => noSignatures
 		}
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
-		let cached = hasCheckedPacket(cache.checks, source, externalJson)
+		// Compare supplied lowering evidence even when a public alias was
+		// removed. Preserve older check reuse without that evidence only
+		// when the current project has no public aliases.
+		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
+		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
+		let noCached: String? = None
+		let cached = if loweringProven then hasCheckedPacket(cache.checks, source, externalJson) else noCached
 		let reused = match cached {
 			Some(_) => true
 			None => false
@@ -2663,14 +2879,19 @@ fn isGlobalBuiltinValueName(name: String) -> Bool {
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || hasFieldName(namedValueBindings, name)
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames: List<String> = []
 	let mut valueNames: List<String> = []
+	for binding in aliasImports {
+		if binding.importer == projectModule.path {
+			dataValueNames = List.append(dataValueNames, binding.name)
+		}
+	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" {
+		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" || declaration.kind == "TypeAliasDeclaration" && hasPublicAlias(exports, projectModule.path, declaration.text) {
 			dataValueNames = List.append(dataValueNames, declaration.text)
 		}
 	}
@@ -2771,26 +2992,46 @@ fn duplicateTypeDiagnosticSpan(projectModule: ProjectLinkModulePayload, declarat
 	return declaration.span
 }
 
-fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn appendTypeBindingDiagnostic(diagnostics: List<ProjectCompilerDiagnosticV1>, path: String, name: String, span: ParserSpan, duplicateSpan: ParserSpan, duplicate: Bool) -> List<ProjectCompilerDiagnosticV1> {
+	if duplicate {
+		let value = parserDiagnostic("L1001", "Duplicate type name " + name, duplicateSpan)
+		return List.append(diagnostics, sourceDiagnostic(path, value))
+	}
+	// These names are values in the Stable global scope, not named types.
+	if isGlobalBuiltinValueName(name) {
+		let value = parserDiagnostic("L1002", "Name " + name + " is already defined", span)
+		return List.append(diagnostics, sourceDiagnostic(path, value))
+	}
+	return diagnostics
+}
+
+fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut names: List<String> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	// Explicitly imported types enter the module namespace before local
+	// declarations, whether or not their type is used by lowering.
+	for binding in aliasImports {
+		if binding.importer != projectModule.path {
+			continue
+		}
+		let duplicate = predeclaredProjectTypeName(binding.name) || hasFieldName(names, binding.name)
+		let span = projectAstNodeAt(nodes, binding.bindingId).span
+		diagnostics = appendTypeBindingDiagnostic(diagnostics, projectModule.path, binding.name, span, span, duplicate)
+		if !duplicate {
+			names = List.append(names, binding.name)
+		}
+	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if dataTypeDeclaration(declaration.kind) {
 			let name = declaration.text
-			if predeclaredProjectTypeName(name) || hasFieldName(names, name) {
-				let span = duplicateTypeDiagnosticSpan(projectModule, declaration)
-				let value = parserDiagnostic("L1001", "Duplicate type name " + name, span)
-				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
-			} else {
+			let duplicate = predeclaredProjectTypeName(name) || hasFieldName(names, name)
+			let span = if duplicate then duplicateTypeDiagnosticSpan(projectModule, declaration) else declaration.span
+			diagnostics = appendTypeBindingDiagnostic(diagnostics, projectModule.path, name, declaration.span, span, duplicate)
+			if !duplicate {
 				names = List.append(names, name)
-				// These names are values in the Stable global scope, not registered named types.
-				if builtinGenericTypeArity(name) >= 0 || isBuiltinValueName(name) {
-					let value = parserDiagnostic("L1002", "Name " + name + " is already defined", declaration.span)
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
-				}
 			}
 		}
 	}
@@ -2873,10 +3114,23 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !linked.accepted {
 		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
+	let publicAliasImports: List<ImportedScalarAlias> = []
+	let aliasBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = if hasPublicAliases(linked.exportedSymbols) then resolvedPublicAliasImports(parsed.modules, linked.dependencies, linked.exportedSymbols) else Ok(publicAliasImports)
+	let aliasBindingDiagnostics: List<ProjectCompilerDiagnosticV1> = match aliasBindings {
+		Ok(_) => []
+		Err(value) => [value]
+	}
+	if List.isNotEmpty(aliasBindingDiagnostics) {
+		return checkedReply(rejectedResult(request, aliasBindingDiagnostics, dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
+	}
+	let aliasImports = match aliasBindings {
+		Ok(values) => values
+		Err(_) => publicAliasImports
+	}
 	let semantics: ProjectSemanticResult = checkProjectSemantics(semanticRequest(parsed.modules, linked.exportedSymbols))
 	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
-		for value in moduleDuplicateTypeDiagnostics(projectModule) {
+		for value in moduleDuplicateTypeDiagnostics(projectModule, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		for value in moduleAttributeDiagnostics(projectModule) {
@@ -2885,7 +3139,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleRecordDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		for value in moduleValueBindingDiagnostics(projectModule) {
+		for value in moduleValueBindingDiagnostics(projectModule, aliasImports, linked.exportedSymbols) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 	}
@@ -2919,7 +3173,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(aliasDiagnostics) {
 		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
-	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, cache)?
+	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, aliasImports, cache)?
 	if !List.isEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(request, lowered.diagnostics, dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}

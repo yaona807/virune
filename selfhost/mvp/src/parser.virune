@@ -1523,6 +1523,10 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 			cursor = skipNewLines(parsedImport.cursor)
 			continue
 		}
+		if tokenAt(cursor).text == "pub" && tokenAt(advance(cursor)).text == "type" && List.isNotEmpty(aliases) {
+			cursor = consumeLocalAlias(advance(cursor))?
+			continue
+		}
 		if tokenAt(cursor).text == "type" && List.isNotEmpty(aliases) {
 			cursor = consumeLocalAlias(cursor)?
 			continue
