@@ -550,7 +550,64 @@ fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: 
 	return false
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> Result<List<ProjectExternalSignature>, MvpDiagnostic> {
+// A public function may expose a type declared in its own module, but not
+// one imported from a third module. Resolve the provider's bindings, not
+// the consumer's spellings, before reusing or emitting its signature.
+fn importedDataNames(provider: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<String> {
+	let mut names: List<String> = []
+	for binding in directImportedBindings(provider, dependencies) {
+		for exported in exports {
+			if exported.modulePath == binding.targetPath && exported.name == binding.importedName && dataTypeDeclaration(exported.declarationKind) {
+				names = List.append(names, binding.localName)
+			}
+		}
+	}
+	return names
+}
+
+fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> String {
+	if List.isEmpty(imported) {
+		return ""
+	}
+	for target in modules {
+		if target.path != path {
+			continue
+		}
+		let nodes = target.parse.nodes
+		for id in projectAstNodeAt(nodes, target.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "FunctionDeclaration" || declaration.text != name {
+				continue
+			}
+			let parameters = declarationTypeParameterNames(nodes, declaration)
+			let mut visible: List<String> = []
+			for item in imported {
+				if !hasFieldName(parameters, item) {
+					visible = List.append(visible, item)
+				}
+			}
+			return match signatureTypeReference(nodes, declaration, visible) {
+				Some(value) => value.text
+				None => ""
+			}
+		}
+	}
+	return ""
+}
+
+fn unavailableSignatureType(source: ParsedMvpProjectSource, importValue: MvpImport, name: String) -> ProjectCompilerDiagnosticV1 {
+	// Stable anchors this diagnostic on the declaration's first import item.
+	let item = match List.get(importValue.bindings, 0) {
+		Some(binding) => binding.span
+		None => importValue.span
+	}
+	let start = legacyDiagnosticPosition(source.text, parserPosition(item.start.offset, item.start.line, item.start.column), false)
+	let end = legacyDiagnosticPosition(source.text, parserPosition(item.end.offset, item.end.line, item.end.column), true)
+	let message = "Public signature refers to imported or unavailable type " + name + "; re-exported signature types are not supported in Virune 1.0"
+	return sourceDiagnostic(source.path, parserDiagnostic("L4011", message, parserSpan(start, end)))
+}
+
+fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	for importValue in projectModule.moduleValue.imports {
 		let targetPath = dependencyTargetPath(dependencies, projectModule.path, importValue.specifier)
@@ -571,6 +628,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 				},
 			}
 			}
+			let imported = importedDataNames(target, dependencies, exports)
 			for binding in importValue.bindings {
 				let functionValue = findPublicFunction(target.moduleValue.functions, binding.importedName)
 				if match functionValue {
@@ -594,7 +652,11 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					let parameters = projectParameterTypes(function.parameters)
 					// Legacy cannot resolve the internal tuple constructor in imported public signatures.
 					if usesTupleSignature(parameters, function.returnType) {
-						return Err(errorDiagnostic("L4011", "Public signature refers to imported or unavailable type $Tuple; re-exported signature types are not supported in Virune 1.0", importValue.span))
+						return Err(unavailableSignatureType(projectModule, importValue, "$Tuple"))
+					}
+					let exposed = exposedImportedType(frontendModules, targetPath, function.name, imported)
+					if exposed != "" {
+						return Err(unavailableSignatureType(projectModule, importValue, exposed))
 					}
 					signatures = List.append(signatures, ProjectExternalSignature {
 						name: binding.localName,
@@ -605,7 +667,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					})
 				} else {
 					if !hasDirectProjectExport(exports, targetPath, binding.importedName) {
-						return Err(errorDiagnostic("L4004", "Module " + importValue.specifier + " does not export " + binding.importedName, binding.span))
+						return Err(mvpDiagnostic(projectModule.path, errorDiagnostic("L4004", "Module " + importValue.specifier + " does not export " + binding.importedName, binding.span)))
 					}
 				}
 			}
@@ -843,16 +905,12 @@ fn localAliasCollision(path: String, nodes: List<FrontendAstNode>, declarations:
 	return None
 }
 
-fn localAliasReference(nodes: List<FrontendAstNode>, node: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> FrontendAstNode? {
-	if node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference" {
-		for alias in aliases {
-			if alias.name == node.text {
-				return Some(node)
-			}
-		}
+fn firstTypeReference(nodes: List<FrontendAstNode>, node: FrontendAstNode, names: List<String>) -> FrontendAstNode? {
+	if (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference") && hasFieldName(names, node.text) {
+		return Some(node)
 	}
 	for childId in node.children {
-		let found = localAliasReference(nodes, projectAstNodeAt(nodes, childId), aliases)
+		let found = firstTypeReference(nodes, projectAstNodeAt(nodes, childId), names)
 		if match found {
 			Some(_) => true
 			None => false
@@ -863,32 +921,47 @@ fn localAliasReference(nodes: List<FrontendAstNode>, node: FrontendAstNode, alia
 	return None
 }
 
+fn signatureTypeReference(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, names: List<String>) -> FrontendAstNode? {
+	for childId in declaration.children {
+		let child = projectAstNodeAt(nodes, childId)
+		if child.kind == "Parameters" || child.kind == "ReturnType" {
+			let found = firstTypeReference(nodes, child, names)
+			if match found {
+				Some(_) => true
+				None => false
+			} {
+				return found
+			}
+		}
+	}
+	return None
+}
+
 fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, declarations: List<Int>, aliases: List<MvpLocalTypeAlias>) -> FrontendAstNode? {
 	let nodes = projectModule.parse.nodes
 	if List.isEmpty(aliases) {
 		return None
+	}
+	let mut names: List<String> = []
+	for alias in aliases {
+		names = List.append(names, alias.name)
 	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "FunctionDeclaration" {
 			let start = declaration.span.start.offset
 			if String.slice(projectModule.source, start, Some(start + 3)) == "pub" {
-				for childId in declaration.children {
-					let child = projectAstNodeAt(nodes, childId)
-					if child.kind == "Parameters" || child.kind == "ReturnType" {
-						let found = localAliasReference(nodes, child, aliases)
-						if match found {
-							Some(_) => true
-							None => false
-						} {
-							return found
-						}
-					}
+				let found = signatureTypeReference(nodes, declaration, names)
+				if match found {
+					Some(_) => true
+					None => false
+				} {
+					return found
 				}
 			}
 		} else {
 			if declaration.kind != "TypeAliasDeclaration" {
-				let found = localAliasReference(nodes, declaration, aliases)
+				let found = firstTypeReference(nodes, declaration, names)
 				if match found {
 					Some(_) => true
 					None => false
@@ -1306,11 +1379,11 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	for source in parsedSources {
-		let imported = importedSignatures(source, parsedSources, dependencies, exports)
+		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
-			Err(value) => [mvpDiagnostic(source.path, value)]
+			Err(value) => [value]
 		}
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(importErrors))
