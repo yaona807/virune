@@ -1296,6 +1296,54 @@ test('private aliases cannot shadow the project value namespace', async () => {
 	});
 });
 
+test('public function signatures cannot expose a directly imported nominal type through another module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		// Swap the binding origin without moving the type reference or changing the consumer.
+		const annotated = (local: string) => `pub record ${local} { number: Int }\npub fn right(value: Found) -> Int => 42`;
+		for (const [binding, declaration, valid] of [
+			['Mark as Spare', annotated('Found'), true],
+			['Mark as Found', annotated('Spare'), false],
+			['Mark as Spare', annotated('Found'), true],
+			['Mark', 'pub fn right(value: Mark) -> Int => 42', false],
+			['Flag as Found', 'pub fn right(value: List<Found>) -> Int => 42', false],
+			['Mark as Found', 'pub fn right() -> Found => Found { number: 42 }', false],
+			['Mark as Found', 'pub fn right() -> Int {\n let f: Found = Found { number: 4 }\n return 42\n}', true],
+			['Mark as Found', 'pub fn spare(value: Found) -> Int => 7\npub fn right() -> Int => 42', true],
+			['Mark as Spare', annotated('Found'), true],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/lib.virune', text: 'pub record Mark { number: Int }\npub enum Flag { Down, Up }\n' },
+				{ path: entryPath, text: 'import { right as ask } from "./provider.virune"\npub fn main() -> Int => 42\n' },
+				{ path: 'src/provider.virune', text: `import { ${binding} } from "./lib.virune"\n${declaration}\n` },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, valid, declaration);
+			assert.equal(cold.accepted, valid, declaration);
+			if (!valid) {
+				assert.equal(cold.diagnostics[0]?.code, 'L4011');
+				assert.equal(cold.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+				assert.equal(cold.diagnostics[0]?.sourcePath, entryPath);
+				assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
+				assert.deepEqual(cold.emittedModules, []);
+			}
+			const warm = session.compile(project);
+			assert.equal(warm.accepted, cold.accepted);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.emittedModules, cold.emittedModules);
+		}
+	});
+});
+
 test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
