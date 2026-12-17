@@ -1242,7 +1242,7 @@ test('public scalar aliases validate import identities and module namespaces bef
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		const provider = 'src/lib/provider.virune';
-		const providerSource = { path: provider, text: 'pub type Count = Int\n' };
+		const providerSource = { path: provider, text: 'pub type Count = Int\npub fn value() -> Int => 42\npub fn add(n: Int, m: Int) -> Int => n + m\n' };
 		const request = (text: string): ProjectInput => ({
 			...input, entryPath, sources: [providerSource, { path: entryPath, text }],
 		});
@@ -1263,6 +1263,32 @@ test('public scalar aliases validate import identities and module namespaces bef
 		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics));
 		for (const session of [v1, v2]) {
 			assert.deepEqual(session.compile(valid).emittedModules, accepted.emittedModules);
+		}
+		const distinct = request('import { Count, value as answer }' + rest + 'pub fn main() -> Int => answer()\n');
+		assert.equal((await compileWithLegacyKernel(distinct)).accepted, true);
+		const distinctCold = compileWithProjectCompilerBoundary(module, distinct);
+		assert.equal(distinctCold.accepted, true, JSON.stringify(distinctCold.diagnostics));
+		for (const text of [
+			'import { Count, value as Count }' + rest + 'pub fn main() -> Int => Count()\n',
+			'import { value as Count, Count }' + rest + entry,
+			'import { Count as value, value }' + rest + entry,
+			'import { Count as Num }' + rest + 'import { add as Num } from "./lib/./provider.virune"\n' + entry,
+		]) {
+			const source = request(text);
+			const stable = await compileWithLegacyKernel(source);
+			const collision = stable.diagnostics.find(d => d.code === 'L1005');
+			assert.ok(collision, JSON.stringify(stable.diagnostics));
+			const cold = compileWithProjectCompilerBoundary(module, source);
+			assert.equal(cold.accepted, false, text);
+			assert.deepEqual(cold.diagnostics, [{ ...collision, notes: [] }]);
+			assert.deepEqual(cold.emittedModules, []);
+			for (const session of [v1, v2]) {
+				assert.deepEqual(session.compile(distinct).emittedModules, distinctCold.emittedModules);
+				const warm = session.compile(source);
+				assert.equal(warm.accepted, false);
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(warm.emittedModules, []);
+			}
 		}
 		for (const [text, codes] of [
 			['import { Count as Left, Count as Right }' + rest + entry, ['L4012']],

@@ -1456,9 +1456,43 @@ fn differentAliasForSameDeclaration(bindings: List<ImportedScalarAlias>, candida
 	return false
 }
 
+// Stable reports the first syntax child of the original function, not
+// the alias or the import item. An empty parameter list has no such child.
+fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
+	for provider in modules {
+		if provider.path != binding.targetPath {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "FunctionDeclaration" || declaration.text != binding.importedName {
+				continue
+			}
+			for childId in declaration.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if child.kind == "FunctionModifiers" || child.kind == "Attribute" || child.kind == "Parameters" && List.isEmpty(child.children) {
+					continue
+				}
+				let mut span = child.span
+				if child.kind == "Parameters" {
+					let first = match List.get(child.children, 0) { Some(index) => index, None => childId }
+					let last = match List.get(child.children, List.length(child.children) - 1) { Some(index) => index, None => childId }
+					span = parserSpan(projectAstNodeAt(nodes, first).span.start, projectAstNodeAt(nodes, last).span.end)
+				}
+				return parserSpan(legacyDiagnosticPosition(provider.source, span.start, false), legacyDiagnosticPosition(provider.source, span.end, true))
+			}
+			return declaration.span
+		}
+	}
+	return fallbackSpan()
+}
+
 fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
 	let mut values: List<ImportedScalarAlias> = []
 	for projectModule in modules {
+		let mut aliases: List<ImportedScalarAlias> = []
+		let mut functions: List<DirectImportedBinding> = []
 		let nodes = projectModule.parse.nodes
 		let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 		for declarationId in declarations {
@@ -1480,12 +1514,22 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 						continue
 					}
 					for exported in exports {
-						if exported.declarationKind != "TypeAliasDeclaration" || exported.modulePath != owner {
+						if exported.modulePath != owner || exported.declarationKind != "TypeAliasDeclaration" && exported.declarationKind != "FunctionDeclaration" {
 							continue
 						}
 						let prefix = exported.name + " as "
 						let local = if binding.text == exported.name then exported.name else if String.startsWith(binding.text, prefix) then String.slice(binding.text, String.length(prefix), None) else ""
 						if local == "" {
+							continue
+						}
+						if exported.declarationKind == "FunctionDeclaration" {
+							if !String.contains(declaration.text, " type") {
+								functions = List.append(functions, DirectImportedBinding {
+									targetPath: owner,
+									importedName: exported.name,
+									localName: local,
+								})
+							}
 							continue
 						}
 						let alias = directPublicScalarAlias(modules, owner, exported.name, projectModule.path, local, binding.id)
@@ -1500,8 +1544,19 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 				// same resolved path; one AST import still binds each item once.
 				break
 			}
-			values = List.concat(values, declarationBindings)
+			aliases = List.concat(aliases, declarationBindings)
 		}
+		// A resolved alias reserves its local value name before imported
+		// functions are bound, independent of item or declaration order.
+		for binding in functions {
+			for alias in aliases {
+				if alias.target != "" && alias.name == binding.localName {
+					let span = importedFunctionDiagnosticSpan(modules, binding)
+					return Err(sourceDiagnostic(binding.targetPath, parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)))
+				}
+			}
+		}
+		values = List.concat(values, aliases)
 	}
 	return Ok(values)
 }
