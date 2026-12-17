@@ -1,5 +1,5 @@
 //! Encode the existing checked reply envelopes at the host boundary.
-import { ProjectCheckedReplyV1, ProjectCheckedReplyV2, compileProjectCheckedFrontend, compileProjectCheckedFrontendV2, compileProjectFrontendJson, compileProjectMvpJson } from "./project-compiler-contract.virune"
+import { ProjectCheckedReplyV1, ProjectCheckedReplyV2, ProjectCheckedReplyV3, compileProjectCheckedFrontend, compileProjectCheckedFrontendV2, compileProjectCheckedFrontendV3, compileProjectFrontendJson, compileProjectMvpJson } from "./project-compiler-contract.virune"
 
 pub fn compileProjectMvpCanonicalJson(request: String) -> Result<String, List<JsonError>> {
 	return compileProjectMvpJson(request)
@@ -15,4 +15,8 @@ pub fn compileProjectCheckedCanonicalJson(request: String) -> Result<String, Lis
 
 pub fn compileProjectCheckedCanonicalJsonV2(request: String) -> Result<String, List<JsonError>> {
 	return Json.encode<ProjectCheckedReplyV2>(compileProjectCheckedFrontendV2(request)?)
+}
+
+pub fn compileProjectCheckedCanonicalJsonV3(request: String) -> Result<String, List<JsonError>> {
+	return Json.encode<ProjectCheckedReplyV3>(compileProjectCheckedFrontendV3(request)?)
 }

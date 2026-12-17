@@ -2938,3 +2938,141 @@ test('checker recovers through nested blocks without leaking their bindings', as
 		}
 	});
 });
+
+test('checked body receipts reuse only exact emitter inputs and clear on failure', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const helper = 'src/helper.virune';
+		const entryPath = 'src/main.virune';
+		const provider = 'pub fn base() -> Int => 42\n@jsExport\npub fn exposed() -> Int => 7\n';
+		const request = (text: string, source = provider): ProjectInput => ({
+			...input, entryPath, sources: [{ path: helper, text: source }, { path: entryPath, text }],
+		});
+		const call = (name: string, add = '') => `import { ${name} } from "./helper.virune"\npub fn main() -> Int => ${name}()${add}\n`;
+		type Body = { path: string; codeBody: string; reused: boolean; nativeExportsJson: string; jsExportsJson: string };
+		let bodies: Body[] = [];
+		let offered: Body[] = [];
+		let mutate: ((packets: Body[]) => Body[]) | undefined;
+		let corruptOutput: 'truncate' | 'duplicate' | 'unknown-preamble' | undefined;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			encoded => {
+				const wire = JSON.parse(encoded) as { schema: string; bodies: Body[] };
+				assert.equal(wire.schema, 'virune.selfhost.project-checked.v3');
+				offered = wire.bodies;
+				const raw = exports.compileProjectCheckedV3(encoded);
+				const body = raw.$values[0];
+				assert.equal(raw.$tag, 'Ok');
+				assert.equal(typeof body, 'string');
+				const reply = JSON.parse(body as string) as { bodies: Body[]; resultJson: string };
+				bodies = reply.bodies;
+				if (corruptOutput !== undefined) {
+					type Emitted = { sourcePath: string; outputPath: string; code: string };
+					const product = JSON.parse(reply.resultJson) as { emittedModules: Emitted[]; stats: { emittedModules: number } };
+					if (corruptOutput === 'truncate') product.emittedModules.pop();
+					else if (corruptOutput === 'duplicate') product.emittedModules.push({ ...product.emittedModules[0]!, outputPath: '.selfhost-output/src/zother.js' });
+					else {
+						const emitted = product.emittedModules[0]!;
+						const prefixEnd = emitted.code.indexOf('\n') + 1;
+						emitted.code = emitted.code.slice(0, prefixEnd) + '/* new preamble shape */\n' + emitted.code.slice(prefixEnd);
+					}
+					product.stats.emittedModules = product.emittedModules.length;
+					return { ...raw, $values: [JSON.stringify({ ...reply, resultJson: JSON.stringify(product) })] };
+				}
+				return mutate === undefined ? raw : { ...raw, $values: [JSON.stringify({ ...reply, bodies: mutate(bodies) })] };
+			},
+			{ reuseModuleBodies: true },
+		);
+		const product = ({ stats: _stats, ...rest }: ReturnType<typeof session.compile>) => rest;
+		const build = async (project: ProjectInput, expected: number) => {
+			const result = session.compile(project);
+			assert.deepEqual(product(result), product(compileWithProjectCompilerBoundary(module, project)));
+			assert.equal(result.stats.reusedEmittedModules, 0, 'final assembly still runs');
+			const execution = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(result));
+			assert.equal(execution.panic, null);
+			assert.equal(execution.returnValue, expected);
+		};
+		const baseline = request(call('base'));
+		const edit = request(call('base', ' + 1'));
+		const importEdit = request(call('exposed', ' + 1'));
+		// Corrupt only the receipt, while keeping the first emitted module correct.
+		for (const replace of [
+			(_body: string) => '',
+			(body: string) => body.replace('return 42;', 'return 13;'),
+			(body: string) => body.slice(body.indexOf('function $impl_exposed(')),
+		]) {
+			mutate = packets => packets.map(packet => {
+				if (packet.path !== helper) return packet;
+				const codeBody = replace(packet.codeBody);
+				assert.notEqual(codeBody, packet.codeBody);
+				return { ...packet, codeBody };
+			});
+			assert.throws(() => session.compile(baseline), /does not match the full emitted body/u);
+		}
+		mutate = undefined;
+		await build(baseline, 42);
+		assert.equal(offered.length, 0);
+		assert.deepEqual(bodies.map(packet => packet.reused), [false, false]);
+		const first = bodies[0]!;
+		await build(edit, 43);
+		assert.deepEqual(offered.map(packet => packet.path), [helper], 'new source is never offered its old body');
+		assert.deepEqual(bodies.map(packet => packet.reused), [true, false]);
+		assert.equal(bodies[0]?.codeBody, first.codeBody);
+
+		await build(importEdit, 8);
+		assert.deepEqual(bodies.map(packet => packet.reused), [false, false]);
+		assert.equal(bodies[0]?.jsExportsJson, first.jsExportsJson);
+		assert.equal(bodies[0]?.nativeExportsJson, '["exposed"]');
+		assert.match(bodies[0]!.codeBody, /as \$virune_native_exposed\b/u);
+
+		// A truncated or altered receipt must not become state for the next revision.
+		mutate = packets => packets.slice(1);
+		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /cover exactly the accepted output/u);
+		mutate = undefined;
+		await build(importEdit, 8);
+		assert.equal(offered.length, 0);
+		assert.deepEqual(bodies.map(packet => packet.reused), [false, false]);
+		mutate = packets => packets.map((packet, index) => index === 0 ? { ...packet, codeBody: packet.codeBody + 'stale' } : packet);
+		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /contradicts the validated session state/u);
+		mutate = undefined;
+
+		await build(importEdit, 8);
+		corruptOutput = 'truncate';
+		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /lacks its current checker packet or emitted module/u);
+		corruptOutput = 'duplicate';
+		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /Duplicate emitted source/u);
+		corruptOutput = undefined;
+		await build(importEdit, 8);
+		const malformed = request('pub fn main( -> Int {\n');
+		const rejected = session.compile(malformed);
+		assert.equal(rejected.accepted, false);
+		assert.deepEqual(product(rejected), product(compileWithProjectCompilerBoundary(module, malformed)));
+		assert.deepEqual(rejected.emittedModules, []);
+		assert.equal(bodies.length, 0);
+		await build(importEdit, 8);
+		assert.equal(offered.length, 0);
+
+		const editedProvider = request(call('exposed', ' + 1'), provider.replace('=> 7', '=> 9'));
+		await build(editedProvider, 10);
+		assert.deepEqual(offered.map(packet => packet.path), [entryPath]);
+		assert.deepEqual(bodies.map(packet => packet.reused), [false, true]);
+		assert.throws(() => session.compile({ ...editedProvider, entryPath: helper }), /project profile changed/u);
+		await build(editedProvider, 10);
+		assert.equal(offered.length, 0, 'profile failure clears prior bodies');
+
+		const typeOnly = 'pub record Header { value: Int }\n';
+		await build(request('pub fn main() -> Int => 1\n', typeOnly), 1);
+		assert.equal(bodies[0]?.codeBody, '');
+		await build(request('pub fn main() -> Int => 2\n', typeOnly), 2);
+		assert.equal(offered.length, 0, 'a valid empty body need not enter the cache');
+
+		corruptOutput = 'unknown-preamble';
+		assert.equal(session.compile(baseline).accepted, true, 'unknown prefix does not reject ordinary output');
+		corruptOutput = undefined;
+		await build(edit, 43);
+		assert.equal(offered.length, 0, 'an unknown output shape does not mint a body receipt');
+	});
+});

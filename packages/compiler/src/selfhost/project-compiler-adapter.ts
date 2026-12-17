@@ -1,3 +1,4 @@
+import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
 	normalizeKernelPath,
@@ -215,14 +216,29 @@ interface LoweringParsePacket {
 	readonly parsedJson: string;
 }
 
+interface BodyPacket {
+	readonly path: string;
+	readonly jsExportsJson: string;
+	readonly nativeExportsJson: string;
+	readonly codeBody: string;
+	readonly reused: boolean;
+}
+
 /** The checked transport stays private to the Host session and its verified compiler module. */
 export function createCheckedProjectSession(
 	parseSession: FrontendParseSession,
 	compileChecked: (request: string) => ViruneResultValue<string>,
-	options: { readonly reuseUnchangedResult?: boolean; readonly reuseLoweringParses?: boolean } = {},
+	options: {
+		readonly reuseUnchangedResult?: boolean;
+		readonly reuseLoweringParses?: boolean;
+		readonly reuseModuleBodies?: boolean;
+	} = {},
 ) {
+	const bodiesEnabled = options.reuseModuleBodies === true;
+	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
 	let previous: readonly CheckedPacket[] = [];
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
+	let previousBodies: readonly BodyPacket[] = [];
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
@@ -230,7 +246,10 @@ export function createCheckedProjectSession(
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const snapshot = acceptedSnapshot;
+			const priorBodies = previousBodies;
 			acceptedSnapshot = undefined;
+			// A rejected or contradictory revision cannot leave body receipts live.
+			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
 			const frontend = prepareFrontend(input, parseSession);
 			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
@@ -239,6 +258,7 @@ export function createCheckedProjectSession(
 				// Re-decode the validated snapshot so callers never share mutable outputs.
 				const result = validateProjectCompilerResult(JSON.parse(snapshot.resultJson) as unknown, input);
 				acceptedSnapshot = snapshot;
+				previousBodies = priorBodies;
 				return { ...result, stats: {
 					parsedModules: 0,
 					reusedParsedModules: frontend.packets.length,
@@ -250,18 +270,27 @@ export function createCheckedProjectSession(
 				} };
 			}
 			const sources = new Map(input.sources.map(source => [source.path, source.text]));
-			const loweringParses = options.reuseLoweringParses === true;
-			const request = loweringParses
-				? { schema: 'virune.selfhost.project-checked.v2', frontend, checks: previous,
-					loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) }
-				: { schema: 'virune.selfhost.project-checked.v1', frontend, checks: previous };
+			const prior = new Map(previous.map(packet => [packet.path, packet]));
+			const offeredBodies = priorBodies.filter(packet => {
+				const previousCheck = prior.get(packet.path);
+				return previousCheck !== undefined && sources.get(packet.path) === previousCheck.text;
+			});
+			const request = {
+				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
+					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
+				frontend,
+				checks: previous,
+				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
+				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
+			};
 			const encoded = unwrapResult(compileChecked(JSON.stringify(request)), 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
-			exactKeys(reply, loweringParses ? ['resultJson', 'checks', 'loweringParses'] : ['resultJson', 'checks'], '$');
+			exactKeys(reply, [
+				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
+			], '$');
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const prior = new Map(previous.map(packet => [packet.path, packet]));
 			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			let reused = 0;
@@ -297,12 +326,88 @@ export function createCheckedProjectSession(
 					}
 				}
 			}
+			if (bodiesEnabled) {
+				const bodies = array(reply.bodies, '$.bodies').map(readBodyPacket);
+				assertCanonical(bodies, packet => packet.path, '$.bodies');
+				if (bodies.length !== (result.accepted ? sources.size : 0)) {
+					throw new SelfhostMvpError('Module body receipts must cover exactly the accepted output');
+				}
+				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
+				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
+				if (emittedSources.size !== result.emittedModules.length) {
+					throw new SelfhostMvpError('Duplicate emitted source in module body receipt response');
+				}
+				const nextBodies: BodyPacket[] = [];
+				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
+				for (const body of bodies) {
+					const current = currentChecks.get(body.path);
+					const emittedCode = emittedSources.get(body.path);
+					if (current === undefined || emittedCode === undefined) {
+						throw new SelfhostMvpError('Module body receipt lacks its current checker packet or emitted module');
+					}
+					const old = prior.get(body.path);
+					const cached = offered.get(body.path);
+					const expectedReuse = old !== undefined && current.text === old.text
+						&& current.externalJson === old.externalJson && current.checkedJson === old.checkedJson
+						&& cached !== undefined
+						&& body.jsExportsJson === cached.jsExportsJson && body.nativeExportsJson === cached.nativeExportsJson;
+					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
+						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
+					}
+					const emittedBody = checkedEmittedBody(emittedCode);
+					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
+						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
+					}
+					// Unknown shapes and valid empty bodies confer no reuse.
+					if (emittedBody) nextBodies.push(body);
+				}
+				previousBodies = nextBodies;
+			}
 			previousLoweringParses = nextLoweringParses;
 			previous = checks;
 			if (key !== undefined && result.accepted) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
 		},
 	};
+}
+
+function checkedEmittedBody(code: string): string | undefined {
+	// emitFunction is the first body line, including for exported/async functions.
+	// Its task-context parameter distinguishes it from the preamble FFI helper.
+	// splitLines/appendLines preserve the LF-terminated body exactly.
+	const first = /(?:^|\n)(?=(?:export )?(?:async )?function [^\n(]+\([^\n]*\$ctx = rootTaskContext\(\)\) \{\n)/u.exec(code);
+	const start = first === null ? code.length : first.index + first[0].length;
+	const preamble = code.slice(0, start);
+	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
+	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// that boundary. A new output shape keeps ordinary output, but cannot mint
+	// a receipt on the strength of a later function with a matching header.
+	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
+		if (line === '' || line.startsWith('// record ')
+			|| (line.startsWith('import { ') && line.endsWith(';'))
+			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
+			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
+			|| line === 'let $virunePanicConstructor;'
+			|| line.startsWith('function $viruneExternalizeInteropError($error) { ')) continue;
+		return;
+	}
+	return code.slice(start);
+}
+
+function readBodyPacket(value: unknown, index: number): BodyPacket {
+	const at = `$.bodies[${index}]`;
+	const raw = object(value, at);
+	exactKeys(raw, ['path', 'jsExportsJson', 'nativeExportsJson', 'codeBody', 'reused'], at);
+	const path = text(raw.path, `${at}.path`);
+	const jsExportsJson = string(raw.jsExportsJson, `${at}.jsExportsJson`);
+	const nativeExportsJson = string(raw.nativeExportsJson, `${at}.nativeExportsJson`);
+	for (const [field, encoded] of [['jsExportsJson', jsExportsJson], ['nativeExportsJson', nativeExportsJson]] as const) {
+		const fieldPath = `${at}.${field}`;
+		for (const [i, item] of array(JSON.parse(encoded) as unknown, fieldPath).entries()) {
+			text(item, `${fieldPath}[${i}]`);
+		}
+	}
+	return { path, jsExportsJson, nativeExportsJson, codeBody: string(raw.codeBody, `${at}.codeBody`), reused: boolean(raw.reused, `${at}.reused`) };
 }
 
 function readLoweringParsePacket(

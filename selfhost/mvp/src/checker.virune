@@ -2292,22 +2292,31 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ProjectInteropModuleValidation" && fieldName == "moduleValue" {
 		return typeFromName("ProjectInteropModule")
 	}
-	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2") && fieldName == "schema" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedFrontendBuildV3") && fieldName == "schema" {
 		return typeFromName("String")
 	}
-	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2") && fieldName == "frontend" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedFrontendBuildV3") && fieldName == "frontend" {
 		return typeFromName("ProjectFrontendBuildV1")
 	}
-	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedReplyV1" || base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "checks" {
+	if (base == "ProjectCheckedFrontendBuildV1" || base == "ProjectCheckedReplyV1" || base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectCheckedReplyV3" || base == "ProjectCheckedFrontendBuildV3" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "checks" {
 		return typeFromName("List" + "<" + "ProjectCheckPacketV1" + ">")
 	}
-	if (base == "ProjectCheckedReplyV1" || base == "ProjectCheckedReplyV2") && fieldName == "resultJson" {
+	if (base == "ProjectCheckedReplyV1" || base == "ProjectCheckedReplyV2" || base == "ProjectCheckedReplyV3") && fieldName == "resultJson" {
 		return typeFromName("String")
 	}
-	if (base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "loweringParses" {
+	if (base == "ProjectCheckedFrontendBuildV2" || base == "ProjectCheckedReplyV2" || base == "ProjectCheckedReplyV3" || base == "ProjectCheckedFrontendBuildV3" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "loweringParses" {
 		return typeFromName("List" + "<" + "ProjectLoweringParsePacketV1" + ">")
 	}
-	if base == "ProjectSessionCache" && (fieldName == "checkEnabled" || fieldName == "parseEnabled") {
+	if base == "ProjectSessionCache" && (fieldName == "checkEnabled" || fieldName == "parseEnabled" || fieldName == "bodyEnabled") {
+		return typeFromName("Bool")
+	}
+	if (base == "ProjectCheckedFrontendBuildV3" || base == "ProjectCheckedReplyV3" || base == "ProjectSessionCache" || base == "ProjectLoweringSummary") && fieldName == "bodies" {
+		return typeFromName("List" + "<" + "ProjectBodyPacketV1" + ">")
+	}
+	if base == "ProjectBodyPacketV1" && (fieldName == "path" || fieldName == "jsExportsJson" || fieldName == "nativeExportsJson" || fieldName == "codeBody") {
+		return typeFromName("String")
+	}
+	if base == "ProjectBodyPacketV1" && fieldName == "reused" {
 		return typeFromName("Bool")
 	}
 	if base == "ProjectLoweringParsePacketV1" && (fieldName == "path" || fieldName == "text" || fieldName == "aliasesJson" || fieldName == "parsedJson") {
