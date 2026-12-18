@@ -3969,3 +3969,67 @@ test('internal record returns carry declaration identity and record facts throug
 		}
 	});
 });
+
+test('function-only public imports keep the provider record identity without binding its name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('public-hidden-record-return', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = 'pub record Item derives Eq { value: Int }\npub fn make(value: Int) -> Item => Item { value: value }\n';
+		const take = 'import { make } from "./model.virune"\n';
+		const main = (body: string, header = take) => header + 'pub fn main() -> Int {\n' + body + '\n}\n';
+		const read = main('let inferred = make(42)\nreturn inferred.value');
+		const compare = (left: string, right: string) => `if ${left} == ${right} {\nreturn 42\n}\nreturn 0`;
+		const changed = model.replace('{ value: Int }', '{ next: Int }').replace('{ value: value }', '{ next: value }');
+		for (const [consumer, declaration, other, expected] of [
+			[main('return 42', ''), model, false, 42],
+			[read, model, false, 42],
+			[main(compare('make(42)', 'make(42)')), model, false, 42],
+			[main(compare('make(42)', 'other(42)'), take + 'import { make as other } from "./other.virune"\n'), model, true, 'L2043'],
+			[main('let local = Item { value: 42 }\n' + compare('local', 'make(42)'), take + 'record Item derives Eq { value: Int }\n'), model, false, 'L2043'],
+			[main('let unavailable: Item = make(42)\nreturn 42'), model, false, 'L2040'],
+			[main('let unavailable = Item { value: 0 }\nreturn make(42).value'), model, false, 'L2024'],
+			[read, changed, false, 'L2014'],
+			[read, model, false, 42],
+			[read, model.replaceAll('Item', 'Renamed'), false, 42],
+			[main('return 42', ''), model, false, 42],
+		] as const) {
+			const request: ProjectInput = {
+				...input, entryPath,
+				sources: [
+					{ path: entryPath, text: consumer },
+					{ path: 'src/model.virune', text: declaration },
+					...(other ? [{ path: 'src/other.virune', text: model }] : []),
+				],
+			};
+			const cold = compileWithProjectCompilerBoundary(compiler, request);
+			const warm = session.compile(request);
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.emittedModules, cold.emittedModules);
+			assert.equal(cold.accepted, stable.accepted);
+			if (typeof expected === 'number') {
+				assert.ok(cold.accepted && stable.accepted);
+				for (const result of [projectCompilerResultToKernelOutput(cold), stable]) {
+					const execution = await executeKernelOutputWithNode(request, result);
+					assert.equal(execution.panic, null);
+					assert.equal(execution.returnValue, expected);
+				}
+			} else {
+				assert.ok(!cold.accepted && !stable.accepted);
+				const previewError = cold.diagnostics.find(item => item.code === expected);
+				const stableError = stable.diagnostics.find(item => item.code === expected);
+				assert.ok(previewError && stableError, JSON.stringify(cold.diagnostics));
+				assert.equal(previewError.sourcePath, stableError.sourcePath);
+				assert.deepEqual(cold.emittedModules, []);
+			}
+		}
+	});
+});
