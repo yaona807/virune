@@ -500,8 +500,12 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar signatures"
-		if isAsync || !isMvpScalarType(typeName(parsedReturn.value)) {
+		let message = "Self-host lowering only supports synchronous internal functions with scalar parameters and scalar or resolved record returns"
+		let scopedReturn = match parsedReturn.value {
+			NamedType(name) => String.startsWith(name, "$ProjectRecord$")
+			_ => false
+		}
+		if isAsync || !isMvpScalarType(typeName(parsedReturn.value)) && !scopedReturn {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
 		for parameter in parameters {
