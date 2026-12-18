@@ -469,9 +469,10 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let startCursor = skipNewLines(cursor)
 	let startToken = tokenAt(startCursor)
 	let isPublic = startToken.text == "pub"
-	let afterPublic = if isPublic then advance(startCursor) else startCursor
-	let isAsync = tokenAt(afterPublic).text == "async"
-	let afterAsync = if isAsync then advance(afterPublic) else afterPublic
+	let isInternal = startToken.text == "internal"
+	let afterVisibility = if isPublic || isInternal then advance(startCursor) else startCursor
+	let isAsync = tokenAt(afterVisibility).text == "async"
+	let afterAsync = if isAsync then advance(afterVisibility) else afterVisibility
 	let afterFn = expectText(afterAsync, "fn")?
 	let nameToken = tokenAt(afterFn)
 	if nameToken.kind != MvpTokenKind.Identifier {
@@ -497,6 +498,18 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	current = expectText(current, ")")?
 	current = expectText(current, "->")?
 	let parsedReturn = parseType(current)?
+	// Do not apply the public signature approximation to internal nominal types.
+	if isInternal {
+		let message = "Self-host lowering only supports synchronous internal functions with scalar signatures"
+		if isAsync || !isMvpScalarType(typeName(parsedReturn.value)) {
+			return Err(errorDiagnostic("SHP3312", message, startToken.span))
+		}
+		for parameter in parameters {
+			if !isMvpScalarType(typeName(parameter.valueType)) {
+				return Err(errorDiagnostic("SHP3312", message, parameter.span))
+			}
+		}
+	}
 	let equals = tokenAt(parsedReturn.cursor)
 	let greater = tokenAt(advance(parsedReturn.cursor))
 	if equals.text == "=" && greater.text == ">" && equals.span.end.offset == greater.span.start.offset {

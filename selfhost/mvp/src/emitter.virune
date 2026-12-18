@@ -109,7 +109,7 @@ fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, ex
 	return ordered
 }
 
-fn safeName(name: String) -> String {
+pub fn safeName(name: String) -> String {
 	let reservedNames = ["await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
 	for reservedName in reservedNames {
 		if name == reservedName {
@@ -618,7 +618,9 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 			jsExports: jsExports,
 		}
 		code = code + emitFunction(function, context)
-		if containsExport(jsExports, function.name) && containsExport(nativeExports, function.name) {
+		// Only the project linker requests native bindings; an internal
+		// function keeps its nonpublic HIR and has no JavaScript wrapper.
+		if containsExport(nativeExports, function.name) && (containsExport(jsExports, function.name) || !function.isPublic) {
 			code = code + "export { " + emittedFunctionName(context, function.name) + " as " + nativeJsExportBinding(function.name) + " };\n"
 		}
 		nextNumber = nextNumber + List.length(matchIds)

@@ -3775,3 +3775,115 @@ test('scoped scalar record providers validate derives before checking their cons
 		}
 	});
 });
+
+test('self-host links scalar internal functions only within their declaring package', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const candidate = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const openChecked = () => createCheckedProjectSession(
+			createFrontendParseSession('internal-function-linkage', candidate.parseFrontendContract, () => {}),
+			candidate.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const app = 'src/main.virune';
+		const helper = 'src/helper.virune';
+		const internal = 'internal fn answer(value: Int) -> Int => value + 1\npub fn keep() -> Int => 42\n';
+		const invoke = (specifier: string) => 'import { answer as class } from "' + specifier + '"\npub fn main() -> Int => class(41)\n';
+		const project = (consumer: string, provider = internal, requester = app, owner = helper): ProjectInput => ({
+			...input, entryPath: requester,
+			sources: [{ path: requester, text: consumer }, { path: owner, text: provider }],
+		});
+		const valid = project(invoke('./helper.virune'));
+		const product = ({ stats, ...rest }: ReturnType<typeof compileWithProjectCompilerBoundary>) => rest;
+		const sessions = new Map<string, ReturnType<typeof openChecked>>();
+		const verify = async (projectInput: ProjectInput, expected: number | string) => {
+			const checked = sessions.get(projectInput.entryPath) ?? openChecked();
+			sessions.set(projectInput.entryPath, checked);
+			const cold = compileWithProjectCompilerBoundary(module, projectInput);
+			assert.deepEqual(product(checked.compile(projectInput)), product(cold));
+			assert.deepEqual(product(checked.compile(projectInput)), product(cold));
+			const stable = await compileWithLegacyKernel(projectInput);
+			if (typeof expected === 'string') {
+				assert.equal(cold.accepted, false, JSON.stringify(cold.diagnostics));
+				assert.equal(stable.accepted, false, JSON.stringify(stable.diagnostics));
+				const diagnostic = cold.diagnostics.find(value => value.code === expected);
+				const stableDiagnostic = stable.diagnostics.find(value => value.code === expected);
+				assert.ok(diagnostic && stableDiagnostic, JSON.stringify({ cold: cold.diagnostics, stable: stable.diagnostics, expected }));
+				assert.equal(diagnostic.sourcePath, stableDiagnostic.sourcePath);
+				assert.equal(diagnostic.message, stableDiagnostic.message);
+				if (expected === 'L4010') assert.deepEqual(diagnostic.span, stableDiagnostic.span);
+				assert.deepEqual(cold.emittedModules, []);
+			} else {
+				assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
+				assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+				assert.deepEqual(cold.exportedSymbols, stable.exportedSymbols);
+				assert.equal((await executeKernelOutputWithNode(projectInput, projectCompilerResultToKernelOutput(cold))).returnValue, expected);
+				assert.equal((await executeKernelOutputWithNode(projectInput, stable)).returnValue, expected);
+			}
+			return cold;
+		};
+
+		const before = await verify(valid, 42);
+		assert.deepEqual(before.exportedSymbols.map(value => value.name).sort(), ['keep', 'main']);
+		const codeFor = (result: typeof before, path: string) => result.emittedModules.find(value => value.sourcePath === path)?.code ?? '';
+		assert.match(codeFor(before, app), /import \{ \$virune_native_answer as \$v_class \}/u);
+		assert.match(codeFor(before, helper), /export \{ answer as \$virune_native_answer \}/u);
+		const noLink = await verify(project('import { keep } from "./helper.virune"\npub fn main() -> Int => keep()\n'), 42);
+		assert.doesNotMatch(codeFor(noLink, helper), /\$virune_native_answer/u);
+		const edited = await verify(project(invoke('./helper.virune'), internal.replace('+ 1', '+ 2')), 43);
+		assert.equal(codeFor(edited, app), codeFor(before, app));
+		await verify(project(invoke('./helper.virune'), internal.replace('internal fn', 'fn')), 'L4004');
+		await verify(project('pub import { answer as exposed } from "./helper.virune"\npub fn main() -> Int => 42\n'), 'L4018');
+		await verify(project('pub import type { answer as exposed } from "./helper.virune"\npub fn main() -> Int => 42\n'), 'L4018');
+		await verify(project(invoke('./helper.virune'), '@jsExport\n' + internal), 'L2053');
+		await verify(valid, 42);
+
+		const parent = 'node_modules/@scope/app';
+		const nested = parent + '/node_modules/@scope/library';
+		await verify(project(invoke('../node_modules/library/src/helper.virune'), internal, app, 'node_modules/library/src/helper.virune'), 'L4004');
+		await verify(project(invoke('../node_modules/@scope/library/src/helper.virune'), internal, parent + '/src/main.virune', nested + '/src/helper.virune'), 'L4004');
+		await verify(project(invoke('./helper.virune'), internal, nested + '/src/main.virune', nested + '/src/helper.virune'), 42);
+
+		const typeModule = 'src/types.virune';
+		const scalarSource = 'pub type Count = Int\n';
+		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {
+			const base = project(consumer, provider);
+			return { ...base, sources: [...base.sources, { path: typeModule, text: types }] };
+		};
+		const provider = 'import { Count } from "./types.virune"\ninternal fn answer(value: Count) -> Int => value\n';
+		const direct = 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer(42)\n';
+		const first = await verify(aliasProject(direct, provider), 42);
+		assert.deepEqual(first.exportedSymbols.map(value => value.name).sort(), ['Count', 'main']);
+
+		const renamedProvider = 'import { Count as Scalar } from "./types.virune"\ninternal fn answer(value: Scalar) -> Scalar => value\n';
+		const renamed = invoke('./helper.virune').replace('class(41)', 'if class(42) == class(42) then 42 else 0');
+		const both = aliasProject(renamed, renamedProvider);
+		await verify(both, 42);
+		const stringSource = scalarSource.replace('Int', 'String');
+		await verify(aliasProject(renamed, renamedProvider, stringSource), 'L2043');
+		await verify(aliasProject(renamed.replaceAll('class(42)', 'class("ok")'), renamedProvider, stringSource), 42);
+		await verify(both, 42);
+
+		const alsoPublic = renamedProvider + 'pub fn publicAnswer(value: Scalar) -> Scalar => value\n';
+		await verify(aliasProject(renamed.replace('answer as class', 'answer as class, publicAnswer'), alsoPublic), 'L4011');
+		const hiddenAlias = aliasProject(direct, provider, scalarSource.replace('pub type', 'type'));
+		const hidden = compileWithProjectCompilerBoundary(module, hiddenAlias);
+		assert.deepEqual(hidden.diagnostics.map(value => value.code), ['SHP3312']);
+		assert.deepEqual(hidden.emittedModules, []);
+		assert.ok((await compileWithLegacyKernel(hiddenAlias)).diagnostics.some(value => value.code === 'L4004'));
+
+		const privateLocal = 'type Count = Int\ninternal fn answer(value: Count) -> Int => value\n';
+		const publicLocal = privateLocal.replace('type Count', 'pub type Count');
+		await verify(project(direct, publicLocal), 42);
+		await verify(project(direct, privateLocal), 'L4010');
+		await verify(project(direct, publicLocal), 42);
+		const returnOnly = privateLocal.replace('(value: Count) -> Int', '(value: Int) -> Count');
+		await verify(project(direct, returnOnly), 'L4010');
+		const repeated = await verify(project(direct, privateLocal.replace('-> Int', '-> Count')), 'L4010');
+		assert.equal(repeated.diagnostics.filter(value => value.code === 'L4010').length, 1);
+		await verify(project(direct, privateLocal.replace('type Count = Int', 'type Count = Underlying\ntype Underlying = Int')), 'L4010');
+		await verify(project(direct, 'type Count = Int\nfn identity(value: Count) -> Count => value\ninternal fn answer(value: Int) -> Int => identity(value)\n'), 42);
+	});
+});
