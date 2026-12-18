@@ -3813,6 +3813,7 @@ test('self-host links scalar internal functions only within their declaring pack
 				assert.ok(diagnostic && stableDiagnostic, JSON.stringify({ cold: cold.diagnostics, stable: stable.diagnostics, expected }));
 				assert.equal(diagnostic.sourcePath, stableDiagnostic.sourcePath);
 				assert.equal(diagnostic.message, stableDiagnostic.message);
+				if (expected === 'L4010') assert.deepEqual(diagnostic.span, stableDiagnostic.span);
 				assert.deepEqual(cold.emittedModules, []);
 			} else {
 				assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
@@ -3872,5 +3873,17 @@ test('self-host links scalar internal functions only within their declaring pack
 		assert.deepEqual(hidden.diagnostics.map(value => value.code), ['SHP3312']);
 		assert.deepEqual(hidden.emittedModules, []);
 		assert.ok((await compileWithLegacyKernel(hiddenAlias)).diagnostics.some(value => value.code === 'L4004'));
+
+		const privateLocal = 'type Count = Int\ninternal fn answer(value: Count) -> Int => value\n';
+		const publicLocal = privateLocal.replace('type Count', 'pub type Count');
+		await verify(project(direct, publicLocal), 42);
+		await verify(project(direct, privateLocal), 'L4010');
+		await verify(project(direct, publicLocal), 42);
+		const returnOnly = privateLocal.replace('(value: Count) -> Int', '(value: Int) -> Count');
+		await verify(project(direct, returnOnly), 'L4010');
+		const repeated = await verify(project(direct, privateLocal.replace('-> Int', '-> Count')), 'L4010');
+		assert.equal(repeated.diagnostics.filter(value => value.code === 'L4010').length, 1);
+		await verify(project(direct, privateLocal.replace('type Count = Int', 'type Count = Underlying\ntype Underlying = Int')), 'L4010');
+		await verify(project(direct, 'type Count = Int\nfn identity(value: Count) -> Count => value\ninternal fn answer(value: Int) -> Int => identity(value)\n'), 42);
 	});
 });
