@@ -1707,6 +1707,7 @@ fn scopedRecordFields(modules: List<ProjectLinkModulePayload>, owner: String, na
 			fieldName: field.fieldName,
 			typeReference: field.typeReference,
 			identityLiteral: field.identityLiteral,
+			declaresEq: field.declaresEq,
 		})
 	}
 	return Ok(selected)
@@ -1727,6 +1728,8 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 	let mut imports: List<ProjectRecordImport> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
+		let mut candidates: List<ProjectRecordImport> = []
+		let mut aliasedKeys: List<String> = []
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind != "ImportDeclaration" {
@@ -1734,7 +1737,7 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 			}
 			for itemId in declaration.children {
 				let item = projectAstNodeAt(nodes, itemId)
-				if item.kind != "ImportItem" || !String.contains(item.text, " as ") {
+				if item.kind != "ImportItem" {
 					continue
 				}
 				for dependency in dependencies {
@@ -1747,26 +1750,41 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 							continue
 						}
 						let prefix = definition.name + " as "
-						if !String.startsWith(item.text, prefix) {
+						let keepsName = item.text == definition.name
+						if !keepsName && !String.startsWith(item.text, prefix) {
 							continue
 						}
-						let local = String.slice(item.text, String.length(prefix), None)
+						let local = if keepsName then definition.name else String.slice(item.text, String.length(prefix), None)
 						let key = recordBindingKey(modules, owner, definition.name)
-						let fields = scopedRecordFields(modules, owner, definition.name, key)?
-						if key != "" && local != definition.name && List.isNotEmpty(fields) {
-							imports = List.append(imports, ProjectRecordImport {
-								importer: projectModule.path,
-								importId: declaration.id,
-								localName: local,
-								bindingId: itemId,
-								owner: owner,
-								name: definition.name,
-								key: key,
-							})
+						if key == "" {
+							continue
 						}
+						if local != definition.name && !hasFieldName(aliasedKeys, key) {
+							let fields = scopedRecordFields(modules, owner, definition.name, key)?
+							if List.isEmpty(fields) {
+								continue
+							}
+							aliasedKeys = List.append(aliasedKeys, key)
+						}
+						candidates = List.append(candidates, ProjectRecordImport {
+							importer: projectModule.path,
+							importId: declaration.id,
+							localName: local,
+							bindingId: itemId,
+							owner: owner,
+							name: definition.name,
+							key: key,
+						})
 					}
 					break
 				}
+			}
+		}
+		// When signatures use a provider key for one spelling, every explicit
+		// spelling of that declaration in this module must use that same key.
+		for binding in candidates {
+			if hasFieldName(aliasedKeys, binding.key) {
+				imports = List.append(imports, binding)
 			}
 		}
 	}
@@ -1804,7 +1822,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 		witnesses = List.append(witnesses, Json.encode<List<String>>([alias.name, alias.target])?)
 	}
 	for field in fields {
-		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.identityLiteral])?)
+		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.identityLiteral, if field.declaresEq then "Eq" else ""])?)
 	}
 	// A versioned receipt key only; the checker still receives the unchanged signature list.
 	return Json.encode<List<String>>(witnesses)
@@ -2645,7 +2663,29 @@ fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<Json
 	return Ok(escaped)
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, knownRecords: List<String>, allowLists: Bool) -> List<MvpLocalRecordField> {
+fn recordDeriveClause(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> FrontendAstNode? {
+	for childId in declaration.children {
+		let child = projectAstNodeAt(nodes, childId)
+		if child.kind == "Derives" {
+			return Some(child)
+		}
+	}
+	return None
+}
+
+fn recordDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -> List<String> {
+	let mut traits: List<String> = []
+	let children: List<Int> = match clause { Some(value) => value.children, None => [] }
+	for traitId in children {
+		let trait = projectAstNodeAt(nodes, traitId)
+		if trait.kind == "DeriveTrait" {
+			traits = List.append(traits, trait.text)
+		}
+	}
+	return traits
+}
+
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, declaresEq: Bool, knownRecords: List<String>, allowLists: Bool) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -2667,6 +2707,7 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			fieldName: field.text,
 			typeReference: typeReference,
 			identityLiteral: identityLiteral,
+			declaresEq: declaresEq,
 		})
 		names = List.append(names, field.text)
 	}
@@ -2721,9 +2762,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 		}
 		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
 			let body = localRecordBody(nodes, declarations, declaration.text)
+			let declaresEq = hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration)), "Eq")
 			let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 			let legacy: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, knownRecords, false)
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false)
 				None => []
 			}
 			if !List.isEmpty(legacy) {
@@ -2732,7 +2774,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload) -> Result
 			} else {
 				// The checker can use additional facts without changing the emitted record shape.
 				let extra: List<MvpLocalRecordField> = match body {
-					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaredRecords, true)
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaresEq, declaredRecords, true)
 					None => []
 				}
 				fields = List.concat(fields, extra)
@@ -2910,11 +2952,92 @@ fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, b
 	return diagnostics
 }
 
+fn scalarDeriveHasFloat(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> Bool? {
+	let mut bodyId = -1
+	for childId in declaration.children {
+		let child = projectAstNodeAt(nodes, childId)
+		if child.kind == "TypeParameters" && !List.isEmpty(child.children) {
+			return None
+		}
+		if child.kind == "RecordBody" {
+			bodyId = childId
+		}
+	}
+	if bodyId < 0 {
+		return None
+	}
+	let body = projectAstNodeAt(nodes, bodyId)
+	let fields = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, [], false)
+	if List.length(fields) != List.length(body.children) {
+		return None
+	}
+	let mut hasFloat = false
+	for field in fields {
+		if !isMvpScalarType(field.typeReference) {
+			return None
+		}
+		hasFloat = hasFloat || field.typeReference == "Float"
+	}
+	return Some(hasFloat)
+}
+
+fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declaration: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let clause = recordDeriveClause(nodes, declaration)
+	let traits = recordDerivedTraits(nodes, clause)
+	if List.isEmpty(traits) {
+		return []
+	}
+	// Validate exactly the non-generic scalar field model used by the scoped
+	// record importer. Other field models do not enter that lowering path.
+	let supported = scalarDeriveHasFloat(nodes, declaration)
+	if match supported { Some(_) => false, None => true } {
+		return []
+	}
+	let hasFloat = match supported { Some(value) => value, None => false }
+	let range = match clause { Some(value) => value.span, None => declaration.span }
+	let span = parserSpan(legacyDiagnosticPosition(projectModule.source, range.start, false), legacyDiagnosticPosition(projectModule.source, range.end, true))
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut seen: List<String> = []
+	for trait in traits {
+		if hasFieldName(seen, trait) {
+			let error = parserDiagnostic("L2060", "Duplicate derive " + trait + " on " + declaration.text, span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+		}
+		seen = List.append(seen, trait)
+		if trait != "Eq" && trait != "Hash" && trait != "Debug" && trait != "Json" {
+			let error = parserDiagnostic("L2003", "Unknown derive " + trait + " on " + declaration.text, span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+		}
+	}
+	let eq = hasFieldName(seen, "Eq")
+	let hash = hasFieldName(seen, "Hash")
+	// Of the supported scalars, Float is the only one without derived
+	// equality or hashing. All of them support Json; Debug has no field rule.
+	if eq && hasFloat {
+		let error = parserDiagnostic("L2061", declaration.text + " cannot derive Eq because Float does not support derived equality", span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+	}
+	if hash && !eq {
+		let error = parserDiagnostic("L2092", declaration.text + " must derive Eq before Hash", span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+	}
+	if hash && hasFloat {
+		let error = parserDiagnostic("L2093", declaration.text + " cannot derive Hash because Float is not hashable", span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+	}
+	return diagnostics
+}
+
 fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	for node in nodes {
+		if node.kind == "RecordDeclaration" {
+			diagnostics = List.concat(diagnostics, recordDeriveDiagnostics(projectModule, node))
+			continue
+		}
 		if node.kind == "RecordBody" {
 			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule.path, nodes, node))
 		} else {
@@ -3316,14 +3439,6 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, alias
 		}
 		let span = projectAstNodeAt(nodes, binding.bindingId).span
 		let mut multipleNames = false
-		let importNode = projectAstNodeAt(nodes, binding.importId)
-		for memberId in importNode.children {
-			let member = projectAstNodeAt(nodes, memberId)
-			if member.kind == "ImportItem" && member.text == binding.name {
-				multipleNames = true
-				break
-			}
-		}
 		for prior in priorRecords {
 			if prior.importId == binding.importId && prior.key == binding.key && prior.localName != binding.localName {
 				multipleNames = true

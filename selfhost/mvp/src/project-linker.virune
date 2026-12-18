@@ -203,14 +203,6 @@ fn importSourceText(node: FrontendAstNode, nodes: List<FrontendAstNode>) -> Stri
 	return ""
 }
 
-fn boolText(value: Bool) -> String {
-	return if value then "1" else "0"
-}
-
-fn dependencyKey(value: ProjectLinkDependency) -> String {
-	return value.modulePath + "|" + value.sourceKind + "|" + value.specifier + "|" + optionText(value.resolvedPath) + "|" + boolText(value.typeOnly) + "|" + boolText(value.public)
-}
-
 fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency) -> Bool {
 	if left.modulePath != right.modulePath {
 		return left.modulePath < right.modulePath
@@ -250,10 +242,21 @@ fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDepen
 	return result
 }
 
-fn sortDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
-	let mut result: List<ProjectLinkDependency> = []
+fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
+	let mut ordered: List<ProjectLinkDependency> = []
 	for value in values {
-		result = insertDependency(result, value)
+		ordered = insertDependency(ordered, value)
+	}
+	// The graph records edges. Import declarations and bindings are checked
+	// separately in the original source AST.
+	let mut result: List<ProjectLinkDependency> = []
+	let mut previous: ProjectLinkDependency? = None
+	for value in ordered {
+		let duplicate = match previous { Some(edge) => edge == value, None => false }
+		if !duplicate {
+			result = List.append(result, value)
+		}
+		previous = Some(value)
 	}
 	return result
 }
@@ -426,17 +429,10 @@ fn collectReachable(dependencies: List<ProjectLinkDependency>, current: String, 
 
 fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkDependency>) -> List<ProjectLinkDiagnostic> {
 	let mut diagnostics: List<ProjectLinkDiagnostic> = []
-	let mut seenDependencies: List<String> = []
 	if !moduleExists(request.modules, request.entryPath) {
 		diagnostics = List.append(diagnostics, linkDiagnostic("SHP2101", "Project entry module does not exist", Some(request.entryPath), None))
 	}
 	for dependency in dependencies {
-		let key = dependencyKey(dependency)
-		if containsText(seenDependencies, key) {
-			diagnostics = List.append(diagnostics, linkDiagnostic("SHP2102", "Duplicate module import " + dependency.specifier, Some(dependency.modulePath), Some(dependency.specifier)))
-		} else {
-			seenDependencies = List.append(seenDependencies, key)
-		}
 		if dependency.sourceKind == "virune" {
 			let targetPath = optionText(dependency.resolvedPath)
 			if String.length(targetPath) == 0 {
@@ -483,7 +479,7 @@ pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
 			exportedSymbols = List.append(exportedSymbols, exported)
 		}
 	}
-	let sortedDependencies = sortDependencies(dependencies)
+	let sortedDependencies = canonicalDependencies(dependencies)
 	for diagnostic in graphDiagnostics(request, sortedDependencies) {
 		diagnostics = List.append(diagnostics, diagnostic)
 	}

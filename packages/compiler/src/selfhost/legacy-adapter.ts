@@ -94,24 +94,26 @@ function createKernelProjectHost(input: KernelInputV1): ProjectHost {
 }
 
 function collectDependencies(modules: readonly BuiltModule[]): readonly KernelDependencyV1[] {
-	const dependencies: KernelDependencyV1[] = [];
+	// This is a set of edges; Stable still checks every original clause.
+	const dependencies = new Map<string, KernelDependencyV1>();
 	for (const module of modules) {
 		const modulePath = toKernelPath(module.source.path);
 		for (const declaration of module.ast?.imports ?? []) {
 			const resolvedPath = declaration.sourceKind === 'virune'
 				? resolveRelativeKernelImport(modulePath, declaration.source)
 				: undefined;
-			dependencies.push({
+			const edge = {
 				modulePath,
 				sourceKind: declaration.sourceKind,
 				specifier: declaration.source,
 				...(resolvedPath === undefined ? {} : { resolvedPath }),
 				typeOnly: declaration.typeOnly,
 				public: declaration.public,
-			});
+			};
+			dependencies.set(JSON.stringify(edge), edge);
 		}
 	}
-	return dependencies.sort((left, right) => compareTuple(
+	return [...dependencies.values()].sort((left, right) => compareTuple(
 		[left.modulePath, left.sourceKind, left.specifier, left.typeOnly ? '1' : '0', left.public ? '1' : '0'],
 		[right.modulePath, right.sourceKind, right.specifier, right.typeOnly ? '1' : '0', right.public ? '1' : '0'],
 	));

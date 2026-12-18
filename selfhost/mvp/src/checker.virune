@@ -33,6 +33,7 @@ pub record MvpLocalRecordField {
 	fieldName: String
 	typeReference: String
 	identityLiteral: String
+	declaresEq: Bool
 }
 
 record CheckContext {
@@ -540,6 +541,9 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	}
 	if base == "MvpLocalRecordField" && (fieldName == "recordName" || fieldName == "fieldName" || fieldName == "typeReference" || fieldName == "identityLiteral") {
 		return MvpType.StringType
+	}
+	if base == "MvpLocalRecordField" && fieldName == "declaresEq" {
+		return MvpType.BoolType
 	}
 	if base == "CheckContext" && fieldName == "isAsync" {
 		return MvpType.BoolType
@@ -4773,7 +4777,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			let source = sourceExpressionAt(context, rightSourceId)?
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
-		if containsFutureType(left.valueType) {
+		if lacksEquality(left.valueType, context.localRecordFields) {
 			return Err(errorDiagnostic("L2049", "Type " + diagnosticTypeName(left.valueType) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
@@ -4860,30 +4864,39 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 	return elements
 }
 
-fn containsFutureType(value: MvpType) -> Bool {
-	if match value {
-		FutureType(_) => true
-		_ => false
-	} {
+fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
+	if !String.startsWith(name, "$ProjectRecord$") {
+		return false
+	}
+	let mut witnessed = false
+	for field in fields {
+		if field.recordName == name {
+			witnessed = true
+			if !field.declaresEq {
+				return true
+			}
+		}
+	}
+	return !witnessed
+}
+
+fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
+	if match value { FutureType(_) => true, _ => false } {
 		return true
 	}
-	let wrappedShape = match value {
+	let shape = match value {
+		NamedType(name) => name
 		NamedOptionalType(name) => name
 		NamedListType(name) => name
 		NamedListOptionalType(name) => name
+		TupleType(name) => name
 		_ => ""
 	}
-	if String.startsWith(wrappedShape, "$Tuple<") {
-		return containsFutureType(MvpType.TupleType(wrappedShape))
+	if !String.startsWith(shape, "$Tuple<") {
+		return scopedRecordLacksEquality(shape, fields)
 	}
-	if match value {
-		TupleType(_) => false
-		_ => true
-	} {
-		return false
-	}
-	for element in tupleElementTypes(value) {
-		if containsFutureType(element) {
+	for element in tupleElementTypes(MvpType.TupleType(shape)) {
+		if lacksEquality(element, fields) {
 			return true
 		}
 	}
