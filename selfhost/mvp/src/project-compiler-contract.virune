@@ -908,9 +908,13 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					if usesTupleSignature(parameters, function.returnType) {
 						return Err(unavailableSignatureType(projectModule, importValue, "$Tuple"))
 					}
-					let exposed = exposedImportedType(frontendModules, targetPath, function.name, imported)
-					if exposed != "" {
-						return Err(unavailableSignatureType(projectModule, importValue, exposed))
+					// Same-package internal functions have already passed scalar
+					// signature lowering, including any resolved imported aliases.
+					if function.isPublic || !packageAccess {
+						let exposed = exposedImportedType(frontendModules, targetPath, function.name, imported)
+						if exposed != "" {
+							return Err(unavailableSignatureType(projectModule, importValue, exposed))
+						}
 					}
 					let mut resolvedParameters = parameters
 					if List.isNotEmpty(records) {

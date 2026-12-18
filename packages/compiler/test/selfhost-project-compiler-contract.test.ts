@@ -3844,5 +3844,33 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('../node_modules/library/src/helper.virune'), internal, app, 'node_modules/library/src/helper.virune'), 'L4004');
 		await verify(project(invoke('../node_modules/@scope/library/src/helper.virune'), internal, parent + '/src/main.virune', nested + '/src/helper.virune'), 'L4004');
 		await verify(project(invoke('./helper.virune'), internal, nested + '/src/main.virune', nested + '/src/helper.virune'), 42);
+
+		const typeModule = 'src/types.virune';
+		const scalarSource = 'pub type Count = Int\n';
+		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {
+			const base = project(consumer, provider);
+			return { ...base, sources: [...base.sources, { path: typeModule, text: types }] };
+		};
+		const provider = 'import { Count } from "./types.virune"\ninternal fn answer(value: Count) -> Int => value\n';
+		const direct = 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer(42)\n';
+		const first = await verify(aliasProject(direct, provider), 42);
+		assert.deepEqual(first.exportedSymbols.map(value => value.name).sort(), ['Count', 'main']);
+
+		const renamedProvider = 'import { Count as Scalar } from "./types.virune"\ninternal fn answer(value: Scalar) -> Scalar => value\n';
+		const renamed = invoke('./helper.virune').replace('class(41)', 'if class(42) == class(42) then 42 else 0');
+		const both = aliasProject(renamed, renamedProvider);
+		await verify(both, 42);
+		const stringSource = scalarSource.replace('Int', 'String');
+		await verify(aliasProject(renamed, renamedProvider, stringSource), 'L2043');
+		await verify(aliasProject(renamed.replaceAll('class(42)', 'class("ok")'), renamedProvider, stringSource), 42);
+		await verify(both, 42);
+
+		const alsoPublic = renamedProvider + 'pub fn publicAnswer(value: Scalar) -> Scalar => value\n';
+		await verify(aliasProject(renamed.replace('answer as class', 'answer as class, publicAnswer'), alsoPublic), 'L4011');
+		const hiddenAlias = aliasProject(direct, provider, scalarSource.replace('pub type', 'type'));
+		const hidden = compileWithProjectCompilerBoundary(module, hiddenAlias);
+		assert.deepEqual(hidden.diagnostics.map(value => value.code), ['SHP3312']);
+		assert.deepEqual(hidden.emittedModules, []);
+		assert.ok((await compileWithLegacyKernel(hiddenAlias)).diagnostics.some(value => value.code === 'L4004'));
 	});
 });
