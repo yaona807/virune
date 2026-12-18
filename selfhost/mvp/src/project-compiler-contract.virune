@@ -9,7 +9,7 @@ import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.v
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, typeName } from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -1995,6 +1995,17 @@ record ProjectRecordImport {
 	key: String
 }
 
+fn isIntrinsicRecordField(reference: String) -> Bool {
+	if isMvpScalarType(reference) {
+		return true
+	}
+	return match typeFromName(reference) {
+		ListType(_) => true
+		OptionalType(_) => true
+		_ => false
+	}
+}
+
 fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	let fields = localRecordFieldsForPath(modules, owner)?
 	let mut selected: List<MvpLocalRecordField> = []
@@ -2005,8 +2016,11 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 		// Do not infer runtime representation. A nested named field must
 		// already have a resolved owner key in the same closed scope.
 		let reference = field.typeReference
-		let rebound = if isMvpScalarType(reference) then reference else typeName(bindImportedRecordType(MvpType.NamedType(reference), scope, importer, owner))
-		if field.identityLiteral == "" || !isMvpScalarType(rebound) && rebound == reference {
+		let rebound = if isIntrinsicRecordField(reference) then reference else typeName(bindImportedRecordType(MvpType.NamedType(reference), scope, importer, owner))
+		// Only an already selected provider can prove an untagged
+		// checked shape. Selecting an alias still starts from the old
+		// owner-tagged layout, and codegen retains the original layout.
+		if field.identityLiteral == "" && importer == "" || !isIntrinsicRecordField(rebound) && rebound == reference {
 			let empty: List<MvpLocalRecordField> = []
 			return Ok(empty)
 		}
@@ -2073,7 +2087,7 @@ fn selectScopedRecord(values: List<ProjectRecordImport>, candidate: ProjectRecor
 	return List.append(values, candidate)
 }
 
-fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> Result<List<String>, List<JsonError>> {
+fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, allowUntagged: Bool) -> Result<List<String>, List<JsonError>> {
 	let facts = localRecordFieldsForPath(modules, owner)?
 	let mut names: List<String> = [name]
 	let mut index = 0
@@ -2089,11 +2103,11 @@ fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<Pro
 				continue
 			}
 			found = true
-			if field.identityLiteral == "" {
+			if field.identityLiteral == "" && !allowUntagged {
 				return Ok(emptyTextList())
 			}
 			let referenced = field.typeReference
-			if !isMvpScalarType(referenced) && !hasFieldName(names, referenced) {
+			if !isIntrinsicRecordField(referenced) && !hasFieldName(names, referenced) {
 				names = List.append(names, referenced)
 			}
 		}
@@ -2141,7 +2155,7 @@ fn selectPackageReturnRecords(modules: List<ProjectLinkModulePayload>, exports: 
 			if declaration.importer != link.owner || declaration.localName != returnName || projectPackageScope(declaration.owner) != projectPackageScope(link.owner) {
 				continue
 			}
-			let closure = ownedRecordClosure(modules, exports, declaration.owner, declaration.name)?
+			let closure = ownedRecordClosure(modules, exports, declaration.owner, declaration.name, false)?
 			for name in closure {
 				let key = recordBindingKey(modules, declaration.owner, name)
 				imports = selectRecordDependency(imports, candidates, link.owner, declaration.owner, name, key)
@@ -2155,7 +2169,7 @@ fn selectPackageReturnRecords(modules: List<ProjectLinkModulePayload>, exports: 
 fn selectPublicReturnRecords(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, candidates: List<ProjectRecordImport>, returns: List<ProjectRecordImport>, existing: List<ProjectRecordImport>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut records = existing
 	for value in returns {
-		let closure = ownedRecordClosure(modules, exports, value.owner, value.name)?
+		let closure = ownedRecordClosure(modules, exports, value.owner, value.name, true)?
 		let mut explicit = false
 		for binding in candidates {
 			if binding.importer == value.importer && binding.owner == value.owner && hasFieldName(closure, binding.name) {
@@ -3453,14 +3467,14 @@ fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAst
 		knownRecords = scopedRecords
 	}
 	let body = projectAstNodeAt(nodes, bodyId)
-	let fields = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, knownRecords, false)
+	let fields = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, knownRecords, hasFieldName(scopedRecords, declaration.text))
 	if List.length(fields) != List.length(body.children) {
 		return None
 	}
 	let mut components: List<String> = []
 	for field in fields {
 		let reference = field.typeReference
-		if !isMvpScalarType(reference) && !hasFieldName(knownRecords, reference) {
+		if !isIntrinsicRecordField(reference) && !hasFieldName(knownRecords, reference) {
 			return None
 		}
 		components = List.append(components, reference)
@@ -3470,9 +3484,21 @@ fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAst
 
 fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<String>, trait: String) -> String {
 	for fieldType in components {
-		if isMvpScalarType(fieldType) {
-			if fieldType == "Float" && trait != "Json" {
-				return fieldType
+		if isIntrinsicRecordField(fieldType) {
+			let referenceType = typeFromName(fieldType)
+			let containsFloat = match referenceType {
+				FloatType => true
+				ListType(FloatElement) => true
+				OptionalType(FloatOptionalElement) => true
+				OptionalType(FloatListOptionalElement) => true
+				_ => false
+			}
+			if containsFloat && trait != "Json" {
+				// The checker reference uses T?; Stable displays Option<T> in derives diagnostics.
+				return match optionalElementType(referenceType) {
+					Some(element) => "Option<" + typeName(element) + ">"
+					None => fieldType
+				}
 			}
 			continue
 		}

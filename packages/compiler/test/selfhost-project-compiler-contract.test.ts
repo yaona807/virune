@@ -4033,3 +4033,83 @@ test('function-only public imports keep the provider record identity without bin
 		}
 	});
 });
+
+test('function-only mixed record dependencies preserve checking identity without adding runtime tags', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('mixed-record-dependency', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = 'pub record Header derives Eq { accepted: Bool, labels: List<String>, hint: Int? }\npub fn read() -> Header => Header { accepted: true, labels: ["Eq"], hint: Some(42) }\n';
+		const importHeader = 'import { read } from "./model.virune"\n';
+		const entry = (body: string, extra = '') => importHeader + extra + 'pub fn main() -> Int {\n' + body + '\n}\n';
+		const main = entry('let header = read()\nif header.accepted && List.length(header.labels) == 1 {\nreturn match header.hint { Some(value) => value, None => 0 }\n}\nreturn 0');
+		const ownerChanged = model.replaceAll('labels', 'terms');
+		const floatList = model.replace('List<String>', 'List<Float>').replace('["Eq"]', '[1.0]');
+		const floatOption = model.replace('Int?', 'Float?').replace('Some(42)', 'Some(1.0)');
+		const addHash = (value: string) => value.replace('derives Eq', 'derives Eq, Hash');
+		const importOnly = entry('return 42');
+		const compare = entry('if read() == other() {\nreturn 42\n}\nreturn 0', 'import { read as other } from "./other.virune"\n');
+		for (const [consumer, declaration, other, expected] of [
+			[main, model, false, 42],
+			[main, ownerChanged, false, 'L2014'],
+			[main, model, false, 42],
+			[importOnly, addHash(floatList), false, 'List<Float>'],
+			[importOnly, addHash(floatOption), false, 'Option<Float>'],
+			[importOnly, floatOption.replace('derives Eq', 'derives Json'), false, 42],
+			[compare, model, true, 'L2043'],
+			[entry('let unavailable: Header = read()\nreturn 42'), model, false, 'L2040'],
+			[main, model, false, 42],
+		] as const) {
+			const request: ProjectInput = {
+				...input,
+				entryPath,
+				sources: [
+					{ path: entryPath, text: consumer },
+					{ path: 'src/model.virune', text: declaration },
+					...(other ? [{ path: 'src/other.virune', text: model }] : []),
+				],
+			};
+			const fresh = compileWithProjectCompilerBoundary(compiler, request);
+			const cached = session.compile(request);
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(fresh.accepted, stable.accepted);
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+			if (typeof expected === 'number') {
+				assert.ok(fresh.accepted && stable.accepted);
+				const provider = fresh.emittedModules.find(item => item.sourcePath === 'src/model.virune');
+				assert.ok(provider);
+				assert.doesNotMatch(provider.code, /return makeRecord\(/u);
+				for (const output of [projectCompilerResultToKernelOutput(fresh), stable]) {
+					const run = await executeKernelOutputWithNode(request, output);
+					assert.equal(run.panic, null);
+					assert.equal(run.returnValue, expected);
+				}
+			} else {
+				assert.ok(!fresh.accepted && !stable.accepted);
+				assert.deepEqual(fresh.emittedModules, []);
+				if (expected === 'List<Float>' || expected === 'Option<Float>') {
+					assert.deepEqual(
+						fresh.diagnostics.map(item => [item.code, item.message]),
+						[
+							['L2061', `Header cannot derive Eq because ${expected} does not support derived equality`],
+							['L2093', `Header cannot derive Hash because ${expected} is not hashable`],
+						],
+					);
+					const normalizeNotes = <T extends { code: string; notes?: readonly string[] }>({ notes = [], ...diagnostic }: T) => ({ ...diagnostic, notes });
+					assert.deepEqual(fresh.diagnostics.map(normalizeNotes), stable.diagnostics.map(normalizeNotes));
+				} else {
+					assert.ok(fresh.diagnostics.some(item => item.code === expected));
+					assert.ok(stable.diagnostics.some(item => item.code === expected));
+				}
+			}
+		}
+	});
+});
