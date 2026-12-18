@@ -5,7 +5,7 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
-import { emitMvpProjectJson, nativeJsExportBinding } from "./emitter.virune"
+import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
@@ -548,9 +548,159 @@ fn projectParameterTypes(parameters: List<MvpParameter>) -> List<MvpType> {
 	return values
 }
 
-fn findPublicFunction(functions: List<MvpFunction>, name: String) -> MvpFunction? {
+record PackageFunctionDefinition {
+	owner: String
+	name: String
+}
+
+record PackageFunctionLink {
+	importer: String
+	owner: String
+	name: String
+	localName: String
+}
+
+// Canonical kernel paths carry the same root/concrete npm scope as Stable.
+fn packageSegmentEnd(path: String, start: Int) -> Int {
+	let mut index = start
+	while index < String.length(path) && String.slice(path, index, Some(index + 1)) != "/" {
+		index = index + 1
+	}
+	return index
+}
+
+fn projectPackageScope(path: String) -> String {
+	let relative = "/" + path
+	let marker = "/node_modules/"
+	let width = String.length(marker)
+	let length = String.length(relative)
+	if length >= width - 1 && String.slice(relative, length - width + 1, None) == "/node_modules" {
+		return ""
+	}
+	let mut packageStart = -1
+	let mut index = 0
+	while index + width <= length {
+		if String.slice(relative, index, Some(index + width)) == marker {
+			packageStart = index + width
+		}
+		index = index + 1
+	}
+	if packageStart < 0 {
+		return "project"
+	}
+	let firstEnd = packageSegmentEnd(relative, packageStart)
+	if firstEnd == packageStart {
+		return ""
+	}
+	let scoped = String.slice(relative, packageStart, Some(packageStart + 1)) == "@"
+	let end = if scoped then packageSegmentEnd(relative, firstEnd + 1) else firstEnd
+	if scoped && end == firstEnd + 1 {
+		return ""
+	}
+	return "package:" + String.slice(relative, 1, Some(end))
+}
+
+fn internalProjectFunctions(modules: List<ProjectLinkModulePayload>) -> List<PackageFunctionDefinition> {
+	let mut functions: List<PackageFunctionDefinition> = []
+	for projectModule in modules {
+		let nodes = projectModule.parse.nodes
+		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "FunctionDeclaration" {
+				continue
+			}
+			for childId in declaration.children {
+				let clause = projectAstNodeAt(nodes, childId)
+				if clause.kind == "FunctionModifiers" && (clause.text == "internal" || clause.text == "internal async") {
+					functions = List.append(functions, PackageFunctionDefinition {
+						owner: projectModule.path,
+						name: declaration.text,
+					})
+				}
+			}
+		}
+	}
+	return functions
+}
+
+fn importedInternalFunction(functions: List<PackageFunctionDefinition>, owner: String, binding: String) -> String {
 	for function in functions {
-		if function.isPublic && function.name == name {
+		if function.owner == owner && (binding == function.name || String.startsWith(binding, function.name + " as ")) {
+			return function.name
+		}
+	}
+	return ""
+}
+
+fn packageFunctionLinks(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
+	let functions = internalProjectFunctions(modules)
+	let mut bindings: List<PackageFunctionLink> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	if List.isEmpty(functions) {
+		return Ok(bindings)
+	}
+	for projectModule in modules {
+		let nodes = projectModule.parse.nodes
+		let importerScope = projectPackageScope(projectModule.path)
+		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "ImportDeclaration" || !String.startsWith(declaration.text, "virune") {
+				continue
+			}
+			for dependency in dependencies {
+				if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
+					continue
+				}
+				let owner = optionText(dependency.resolvedPath)
+				for bindingId in declaration.children {
+					let binding = projectAstNodeAt(nodes, bindingId)
+					if binding.kind != "ImportItem" {
+						continue
+					}
+					let imported = importedInternalFunction(functions, owner, binding.text)
+					if imported == "" {
+						continue
+					}
+					let visible = importerScope != "" && importerScope == projectPackageScope(owner)
+					let reexport = String.contains(declaration.text, " public")
+					if !visible || reexport {
+						let start = legacyDiagnosticPosition(projectModule.source, binding.span.start, false)
+						let end = legacyDiagnosticPosition(projectModule.source, binding.span.end, true)
+						let message = if visible then "Public import cannot re-export internal declaration " + imported else "Module " + dependency.specifier + " does not export " + imported
+						let code = if visible then "L4018" else "L4004"
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, parserSpan(start, end))))
+					} else {
+						if !String.contains(declaration.text, " type") {
+							let localName = if binding.text == imported then imported else String.slice(binding.text, String.length(imported) + 4, None)
+							bindings = List.append(bindings, PackageFunctionLink {
+								importer: projectModule.path,
+								owner: owner,
+								name: imported,
+								localName: localName,
+							})
+						}
+					}
+				}
+				// Other import modes may have a second edge to the same provider.
+				break
+			}
+		}
+	}
+	return if List.isEmpty(diagnostics) then Ok(bindings) else Err(diagnostics)
+}
+
+fn hasPackageFunctionLink(links: List<PackageFunctionLink>, importer: String, owner: String, name: String, localName: String) -> Bool {
+	for link in links {
+		if link.importer == importer && link.owner == owner && link.name == name && link.localName == localName {
+			return true
+		}
+	}
+	return false
+}
+
+fn findImportableFunction(functions: List<MvpFunction>, name: String, packageAccess: Bool) -> MvpFunction? {
+	for function in functions {
+		if function.name == name && (function.isPublic || packageAccess) {
 			return Some(function)
 		}
 	}
@@ -710,7 +860,7 @@ fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, impo
 	return value
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
+fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	for importValue in projectModule.moduleValue.imports {
 		let targetPath = dependencyTargetPath(dependencies, projectModule.path, importValue.specifier)
@@ -733,7 +883,8 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 			let imported = importedDataNames(target, dependencies, exports)
 			for binding in importValue.bindings {
-				let functionValue = findPublicFunction(target.moduleValue.functions, binding.importedName)
+				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
+				let functionValue = findImportableFunction(target.moduleValue.functions, binding.importedName, packageAccess)
 				if match functionValue {
 					Some(_) => true
 					None => false
@@ -850,7 +1001,7 @@ fn importBindingText(importedName: String, localName: String) -> String {
 	return importedName + " as " + localName
 }
 
-fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<String, List<JsonError>> {
+fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, packageLinks: List<PackageFunctionLink>) -> Result<String, List<JsonError>> {
 	let targetPath = dependencyTargetPath(dependencies, modulePath, importValue.specifier)
 	let targetValue = findParsedMvpSource(modules, targetPath)
 	if match targetValue {
@@ -875,7 +1026,8 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 	let mut bindings = ""
 	let mut first = true
 	for binding in importValue.bindings {
-		let functionValue = findPublicFunction(target.moduleValue.functions, binding.importedName)
+		let packageAccess = hasPackageFunctionLink(packageLinks, modulePath, targetPath, binding.importedName, binding.localName)
+		let functionValue = findImportableFunction(target.moduleValue.functions, binding.importedName, packageAccess)
 		if match functionValue {
 			Some(_) => true
 			None => false
@@ -883,8 +1035,9 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 			if !first {
 				bindings = bindings + ", "
 			}
-			let emittedName = if hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else binding.importedName
-			bindings = bindings + importBindingText(emittedName, binding.localName)
+			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else binding.importedName
+			let localName = if packageAccess then safeName(binding.localName) else binding.localName
+			bindings = bindings + importBindingText(emittedName, localName)
 			first = false
 		}
 	}
@@ -895,7 +1048,7 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 	return Ok("import { " + bindings + " } from " + encodedSpecifier + ";")
 }
 
-fn modulePreamble(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, jsExports: List<String>) -> Result<List<String>, List<JsonError>> {
+fn modulePreamble(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, jsExports: List<String>, packageLinks: List<PackageFunctionLink>) -> Result<List<String>, List<JsonError>> {
 	let mut lines: List<String> = [runtimeImportLine()]
 	if List.isNotEmpty(jsExports) {
 		lines = List.append(lines, "const $viruneEncodeSafeFfiValue = encodeFfiValue;")
@@ -904,7 +1057,7 @@ fn modulePreamble(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvp
 		lines = List.append(lines, "function $viruneExternalizeInteropError($error) { if ($virunePanicConstructor === undefined) { try { panic('$virune.callback-boundary-probe'); } catch ($probe) { $virunePanicConstructor = $probe.constructor; } } if (isPropagation($error) || $error instanceof $virunePanicConstructor) return new Error('Virune callback failed'); return $error; }")
 	}
 	for importValue in projectModule.moduleValue.imports {
-		let line = functionImportLine(projectModule.path, importValue, modules, frontendModules, dependencies)?
+		let line = functionImportLine(projectModule.path, importValue, modules, frontendModules, dependencies, packageLinks)?
 		if String.length(line) > 0 {
 			lines = List.append(lines, line)
 		}
@@ -1390,8 +1543,13 @@ fn projectJsExports(modules: List<ProjectLinkModulePayload>, source: ParsedMvpPr
 	}
 }
 
-fn requestedNativeJsExports(targetPath: String, jsExports: List<String>, sources: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>) -> List<String> {
+fn requestedNativeJsExports(targetPath: String, jsExports: List<String>, sources: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>, packageLinks: List<PackageFunctionLink>) -> List<String> {
 	let mut names: List<String> = []
+	for link in packageLinks {
+		if link.owner == targetPath && !hasFieldName(names, link.name) {
+			names = List.append(names, link.name)
+		}
+	}
 	if List.isEmpty(jsExports) {
 		return names
 	}
@@ -1828,7 +1986,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	return Json.encode<List<String>>(witnesses)
 }
 
-fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
+fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
@@ -1920,7 +2078,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
 	for source in parsedSources {
-		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope)
+		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
@@ -2005,7 +2163,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			})
 		}
 		let jsExports = projectJsExports(frontendModules, source)
-		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies)
+		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
 		let jsExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(jsExports.names)? else ""
 		let nativeExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(nativeExports)? else ""
 		// The existing successful checker cache hit is the proof of identical
@@ -2047,7 +2205,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			modules = List.append(modules, ProjectEmitterModule {
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
-				preamble: modulePreamble(source, parsedSources, frontendModules, dependencies, jsExports.names)?,
+				preamble: modulePreamble(source, parsedSources, frontendModules, dependencies, jsExports.names, packageLinks)?,
 				statements: projectBodyStatements(compilation.codeBody, localFields),
 				sourceMap: "",
 			})
@@ -3563,7 +3721,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Err(_) => publicAliasImports
 	}
 	let semantics: ProjectSemanticResult = checkProjectSemantics(semanticRequest(parsed.modules, linked.exportedSymbols))
-	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let packageLinks = packageFunctionLinks(parsed.modules, linked.dependencies)
+	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = match packageLinks {
+		Ok(_) => []
+		Err(values) => values
+	}
 	for projectModule in parsed.modules {
 		for value in moduleDuplicateTypeDiagnostics(projectModule, aliasImports, recordScope) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
@@ -3610,7 +3772,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(aliasDiagnostics) {
 		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
-	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, aliasImports, recordScope, cache)?
+	let localLinks: List<PackageFunctionLink> = match packageLinks {
+		Ok(values) => values
+		Err(_) => []
+	}
+	let lowered = lowerProjectSources(request.sources, parsed.modules, linked.dependencies, linked.exportedSymbols, aliasImports, recordScope, localLinks, cache)?
 	if !List.isEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(request, lowered.diagnostics, dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
