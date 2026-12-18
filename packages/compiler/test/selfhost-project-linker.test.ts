@@ -150,7 +150,7 @@ test('project linker canonicalizes metadata and reachability independently of mo
 	}
 });
 
-test('project linker reports cycles, duplicate imports, and missing targets deterministically', async () => {
+test('project linker reports cycles and missing targets once per dependency edge', async () => {
 	const loaded = await loadLinker();
 	try {
 		const a = [
@@ -177,10 +177,11 @@ test('project linker reports cycles, duplicate imports, and missing targets dete
 		const second = link(loaded, 'src/a.virune', [...modules].reverse());
 		assert.equal(first.accepted, false);
 		assert.equal(second.accepted, false);
-		assert.deepEqual(first.diagnostics, second.diagnostics);
+		assert.deepEqual(first, second);
+		assert.deepEqual(first.dependencies.map(edge => [edge.modulePath, edge.specifier]), [
+			['src/a.virune', './b.virune'], ['src/b.virune', './a.virune'], ['src/b.virune', './missing.virune'],
+		]);
 		assert.deepEqual(first.diagnostics.map(item => item.code), [
-			'SHP2105',
-			'SHP2102',
 			'SHP2105',
 			'SHP2105',
 			'SHP2104',

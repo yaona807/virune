@@ -294,6 +294,32 @@ fn skipDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> DetailSt
 	return state
 }
 
+fn parseRecordDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
+	let start = stateValue.index
+	let mut state = advance(stateValue)
+	let mut traits: List<Int> = []
+	let mut expectsTrait = true
+	while !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine && !isText(state, tokens, "{") {
+		let token = tokenAt(tokens, state.index)
+		let index = state.index
+		if expectsTrait && token.kind == FrontendTokenKind.Identifier {
+			let trait = addNode(advance(state), tokens, "DeriveTrait", token.text, index, index + 1, [], [])
+			state = trait.state
+			traits = List.append(traits, trait.id)
+		} else {
+			if expectsTrait || token.text != "," {
+				state = addDiagnostic(state, tokens, if expectsTrait then "Expected a derived trait" else "Expected a comma between derived traits")
+			}
+			state = advance(state)
+		}
+		expectsTrait = !expectsTrait
+	}
+	if expectsTrait {
+		state = addDiagnostic(state, tokens, "Expected a derived trait")
+	}
+	return addNode(state, tokens, "Derives", "", start, state.index, traits, [])
+}
+
 fn parseRecordBody(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
 	let start = stateValue.index
 	let mut state = consumeExpected(stateValue, tokens, "{", "to begin a record declaration")
@@ -435,7 +461,11 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 		children = List.append(children, parameters.id)
 	}
 	if kind == "RecordDeclaration" {
-		state = skipDerives(state, tokens)
+		if isText(state, tokens, "derives") {
+			let traitList = parseRecordDerives(state, tokens)
+			state = traitList.state
+			children = List.append(children, traitList.id)
+		}
 		let body = parseRecordBody(state, tokens)
 		state = skipNewLines(body.state, tokens)
 		children = List.append(children, body.id)
