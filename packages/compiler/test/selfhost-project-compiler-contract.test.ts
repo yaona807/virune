@@ -3887,3 +3887,85 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(direct, 'type Count = Int\nfn identity(value: Count) -> Count => value\ninternal fn answer(value: Int) -> Int => identity(value)\n'), 42);
 	});
 });
+
+test('internal record returns carry declaration identity and record facts through checked revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('internal-nominal-closure', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const model = [
+			'pub record Position { offset: Int }',
+			'pub record Span { start: Position }',
+			'pub record Token { span: Span }',
+			'pub fn makeSpan(value: Int) -> Span => Span { start: Position { offset: value } }',
+			'',
+		].join('\n');
+		const lexer = 'import { Token, makeSpan } from "./model.virune"\ninternal fn read(value: Int) -> Token => Token { span: makeSpan(value) }\n';
+		const caller = (extra: string, body: string) => 'import { read } from "./lexer.virune"\n' + extra + 'pub fn main() -> Int {\n' + body + '\n}\n';
+		const main = caller('', 'return read(42).span.start.offset');
+		const fixture = (consumer: string, producer = lexer, declarations = model, includeOther = false): ProjectInput => ({
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/lexer.virune', text: producer },
+				{ path: 'src/main.virune', text: consumer },
+				{ path: 'src/model.virune', text: declarations },
+				...(includeOther ? [{ path: 'src/other.virune', text: model }] : []),
+			],
+		});
+		const shapeEdit = model.replace('offset: Int', 'offset: Bool').replace('offset: value', 'offset: value == 0');
+		const eqModel = model.replace(/pub record (Position|Span|Token) /gu, 'pub record $1 derives Eq ');
+		const derivedModel = eqModel.replaceAll('derives Eq ', 'derives Eq, Hash, Json ');
+		const aliasLexer = lexer.replace('{ Token, makeSpan }', '{ Token as ResultToken, makeSpan }')
+			.replace('-> Token => Token {', '-> ResultToken => ResultToken {');
+		const equality = caller('', 'if read(42) == read(42) && read(42) != read(43) {\nreturn 42\n}\nreturn 0');
+		for (const [project, expected] of [
+			[fixture(main), 42],
+			[fixture(caller('import { Token as Expected } from "./model.virune"\n', 'let token: Expected = read(42)\nreturn token.span.start.offset')), 42],
+			[fixture(caller('import { Token } from "./other.virune"\n', 'let token: Token = read(42)\nreturn token.span.start.offset'), lexer, model, true), 'L2043'],
+			[fixture(main, lexer, shapeEdit), 'L2043'],
+			[fixture(main), 42],
+			[fixture(main, lexer.replace('internal fn', 'pub fn')), 'L4011'],
+			[fixture(main, lexer.replace('internal fn', 'fn')), 'L4004'],
+			[fixture(main, aliasLexer, eqModel), 42],
+			[fixture(main, aliasLexer, eqModel.replace('Position derives Eq', 'Position')), 'L2061'],
+			[fixture(main, aliasLexer, eqModel), 42],
+			[fixture(main, aliasLexer, eqModel.replace('Token derives Eq', 'Token derives Eq, Mystery')), 'L2003'],
+			[fixture(main, aliasLexer, eqModel.replace('Token derives Eq', 'Token derives Eq, Eq')), 'L2060'],
+			[fixture(main, aliasLexer, eqModel.replace('Token derives Eq', 'Token derives Eq, Hash')), 'L2093'],
+			[fixture(main, aliasLexer, eqModel.replace('Token derives Eq', 'Token derives Eq, Json')), 'L2062'],
+			[fixture(equality, aliasLexer, derivedModel), 42],
+		] as const) {
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			const stable = await compileWithLegacyKernel(project);
+			const warm = session.compile(project);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.emittedModules, cold.emittedModules);
+			assert.equal(cold.accepted, stable.accepted);
+			if (typeof expected === 'number') {
+				assert.ok(cold.accepted);
+				const preview = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold));
+				assert.equal(preview.panic, null);
+				assert.equal(preview.returnValue, expected);
+				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
+			} else {
+				assert.ok(!cold.accepted);
+				const diagnostic = cold.diagnostics.find(diagnostic => diagnostic.code === expected);
+				const legacy = stable.diagnostics.find(diagnostic => diagnostic.code === expected);
+				assert.ok(diagnostic && legacy);
+				if (project.sources[0]?.text === aliasLexer) {
+					assert.equal(diagnostic.sourcePath, 'src/model.virune');
+					assert.equal(diagnostic.message, legacy.message);
+					assert.equal(diagnostic.span.start.offset, legacy.span.start.offset);
+				}
+				assert.deepEqual(cold.emittedModules, []);
+			}
+		}
+	});
+});
