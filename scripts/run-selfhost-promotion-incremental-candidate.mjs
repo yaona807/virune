@@ -93,7 +93,8 @@ export function validateCandidatePerformanceReport(report, expected) {
 					const product = [row.productSha256, row.diagnosticCount, row.artifactSizeBytes, row.emittedSourcePaths];
 					if (index === 0) baselineProducts.set(key, product);
 					else assert.deepEqual(product, baselineProducts.get(key), 'revision product changed between samples');
-					validateCacheProgress(row, previous, implementation, revision.input.sources.length);
+					const entryChanged = i > 0 && revision.input.entryPath !== revisions[i - 1].input.entryPath;
+					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					previous = row;
 				}
 			}
@@ -117,12 +118,14 @@ export function compareCandidateScopes(legacy, selfhost) {
 	});
 }
 
-function validateCacheProgress(row, previous, implementation, sources) {
+function validateCacheProgress(row, previous, implementation, sources, entryChanged) {
 	const stats = row.stats;
 	if (implementation === 'selfhost') assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
 	if (row.revision === 'cold') {
 		assert(stats.reusedParsedModules === 0 && stats.reusedCheckedModules === 0
 			&& stats.reusedEmittedModules === 0 && stats.invalidatedModules === 0, 'false cold reuse');
+	} else if (implementation === 'selfhost' && entryChanged) {
+		assert(stats.reusedParsedModules === 0 && stats.reusedCheckedModules === 0, 'false reuse across Self-host entry restart');
 	} else if (row.revision.startsWith('unchanged')) {
 		assert.equal(row.sourceSha256, previous.sourceSha256, 'unchanged revision modified source');
 		assert.equal(row.productSha256, previous.productSha256, 'unchanged revision modified product');
