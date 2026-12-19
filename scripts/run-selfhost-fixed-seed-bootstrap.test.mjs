@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -319,6 +319,7 @@ test('CLI parsing is bounded and rejects duplicate options', () => {
 	assert.throws(() => parseArguments(['--wat']), /Unknown argument/u);
 	assert.equal(parseArguments(['--stage3-witness=.cache/witness.json']).stage3Witness, '.cache/witness.json');
 	assert.throws(() => parseArguments(['--stage3-witness=a', '--stage3-witness=b']), /Duplicate option/u);
+	assert.throws(() => parseArguments(['--stage3-witness=a', '--diagnostic-stage3-witness=b']), /Cannot combine/u);
 });
 
 test('main writes blocked fixed-point evidence and progress before failing', async () => {
@@ -356,10 +357,14 @@ test('optional CLI witness binds the exact matched Stage 3 runtime without chang
 	const hash = value => createHash('sha256').update(value).digest('hex');
 	const stage2 = { ...stageResult(), dependencies: ['helper'] };
 	let stage3 = structuredClone(stage2);
+	let failRequiredCleanup = false;
 	const run = (...args) => main(['--output=.cache/report.json', ...args], {
 		repositoryRoot: root,
+		now: () => Date.UTC(2026, 11, 19),
 		seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: 'seed.tgz' }),
-		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {} }),
+		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {
+			if (failRequiredCleanup) throw new Error('Seed cleanup failed');
+		} }),
 		dependencies: {
 			...dependencies(),
 			materializeBootstrapCompilerCandidate: async () => join(root, 'candidate'),
@@ -377,6 +382,8 @@ test('optional CLI witness binds the exact matched Stage 3 runtime without chang
 	const bootstrapPath = join(root, '.cache/report.json');
 	const witnessPath = join(root, '.cache/witness.json');
 	const controlBytes = await readFile(bootstrapPath, 'utf8');
+	const progressPath = join(root, '.cache/report.progress.json');
+	const controlProgress = await readFile(progressPath, 'utf8');
 	await assert.rejects(() => readFile(witnessPath), { code: 'ENOENT' });
 	assert.deepEqual(await run('--stage3-witness=.cache/witness.json'), control);
 	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
@@ -393,7 +400,13 @@ test('optional CLI witness binds the exact matched Stage 3 runtime without chang
 			payloadSha256: hash(JSON.stringify(stage3)),
 		},
 	});
-	const progressPath = join(root, '.cache/report.progress.json');
+	const diagnosticPath = join(root, '.cache/diagnostic-witness.json');
+	assert.deepEqual(await run('--diagnostic-stage3-witness=.cache/diagnostic-witness.json'), control);
+	assert.equal(await readFile(diagnosticPath, 'utf8'), witnessBytes);
+	assert.equal((await stat(diagnosticPath + '.ready')).isDirectory(), true);
+	await assert.rejects(() => stat(witnessPath + '.ready'), { code: 'ENOENT' });
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	assert.equal(await readFile(progressPath, 'utf8'), controlProgress);
 	// Use distinct but valid JSON bytes so any rewriting is detectable.
 	const previousBootstrap = controlBytes + '\n';
 	const previousProgress = (await readFile(progressPath, 'utf8')) + '\n';
@@ -412,6 +425,19 @@ test('optional CLI witness binds the exact matched Stage 3 runtime without chang
 	await assert.rejects(run('--stage3-witness=.cache/rejected.json'), /fixed point/u);
 	assert.match(JSON.parse(await readFile(bootstrapPath, 'utf8')).error, /runtime payloads differ/u);
 	await assert.rejects(() => readFile(join(root, '.cache/rejected.json')), { code: 'ENOENT' });
+	const warning = t.mock.method(console, 'error', () => {});
+	assert.deepEqual(await run('--diagnostic-stage3-witness=.cache/rejected.json'), control);
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	assert.equal(await readFile(progressPath, 'utf8'), controlProgress);
+	await assert.rejects(() => readFile(join(root, '.cache/rejected.json')), { code: 'ENOENT' });
+	await assert.rejects(() => stat(join(root, '.cache/rejected.json.ready')), { code: 'ENOENT' });
+	assert.match(warning.mock.calls[0].arguments[0], /witness unavailable: .*runtime payloads differ/u);
+
+	stage3 = structuredClone(stage2);
+	failRequiredCleanup = true;
+	await assert.rejects(run('--diagnostic-stage3-witness=.cache/cleanup-failed.json'), /fixed point/u);
+	assert.match(JSON.parse(await readFile(bootstrapPath, 'utf8')).error, /Seed cleanup failed/u);
+	await assert.rejects(() => readFile(join(root, '.cache/cleanup-failed.json')), { code: 'ENOENT' });
 });
 
 test('blocked Stage 2 evidence keeps actionable diagnostics without dumping the full list', async () => {
