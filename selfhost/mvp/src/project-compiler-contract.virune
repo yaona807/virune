@@ -790,7 +790,7 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 		}
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if (declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration") || declaration.text != name {
+			if declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration" || declaration.text != name {
 				continue
 			}
 			let mut seen = false
@@ -1608,7 +1608,10 @@ fn hiddenRecordUseDiagnostics(projectModule: ProjectLinkModulePayload, node: Fro
 	}
 	let mut index = if node.kind == "GenericTypeReference" then 1 else 0
 	while index < List.length(node.children) {
-		let child = match List.get(node.children, index) { Some(id) => projectAstNodeAt(nodes, id), None => node }
+		let child = match List.get(node.children, index) {
+			Some(id) => projectAstNodeAt(nodes, id)
+			None => node
+		}
 		diagnostics = List.concat(diagnostics, hiddenRecordUseDiagnostics(projectModule, child, hidden))
 		index = index + 1
 	}
@@ -1712,7 +1715,6 @@ fn requestedNativeJsExports(targetPath: String, jsExports: List<String>, sources
 	return names
 }
 
-
 record ImportedScalarAlias {
 	importer: String
 	name: String
@@ -1744,7 +1746,10 @@ fn publicScalarAliasTarget(nodes: List<FrontendAstNode>, declaration: FrontendAs
 	if List.length(declaration.children) != 1 {
 		return ""
 	}
-	let id = match List.get(declaration.children, 0) { Some(value) => value, None => -1 }
+	let id = match List.get(declaration.children, 0) {
+		Some(value) => value
+		None => -1
+	}
 	let target = projectAstNodeAt(nodes, id)
 	return if target.kind == "NamedTypeReference" && isMvpScalarType(target.text) then target.text else ""
 }
@@ -1768,13 +1773,13 @@ fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, owner: Strin
 		let declaration = aliasDeclarationByName(nodes, projectAstNodeAt(nodes, moduleValue.parse.root).children, name)
 		return match declaration {
 			Some(value) => Some(ImportedScalarAlias {
-				importer: importer,
-				name: localName,
-				target: publicScalarAliasTarget(nodes, value),
-				owner: owner,
-				declarationId: value.id,
-				bindingId: bindingId,
-			})
+			importer: importer,
+			name: localName,
+			target: publicScalarAliasTarget(nodes, value),
+			owner: owner,
+			declarationId: value.id,
+			bindingId: bindingId,
+		})
 			None => None
 		}
 	}
@@ -1800,8 +1805,14 @@ fn functionDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, declarat
 		}
 		let mut span = child.span
 		if child.kind == "Parameters" {
-			let first = match List.get(child.children, 0) { Some(index) => index, None => childId }
-			let last = match List.get(child.children, List.length(child.children) - 1) { Some(index) => index, None => childId }
+			let first = match List.get(child.children, 0) {
+				Some(index) => index
+				None => childId
+			}
+			let last = match List.get(child.children, List.length(child.children) - 1) {
+				Some(index) => index
+				None => childId
+			}
 			span = parserSpan(projectAstNodeAt(nodes, first).span.start, projectAstNodeAt(nodes, last).span.end)
 		}
 		return parserSpan(legacyDiagnosticPosition(source, span.start, false), legacyDiagnosticPosition(source, span.end, true))
@@ -1926,9 +1937,15 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 				// Until declared data dependencies are lowered, don't substitute
 				// aliases into record/enum fields or into another alias body.
 				let found = firstTypeReference(nodes, use, [binding.name])
-				let referenced = match found { Some(_) => true, None => false }
+				let referenced = match found {
+					Some(_) => true
+					None => false
+				}
 				if referenced && use.kind != "FunctionDeclaration" {
-					let span = match found { Some(value) => value.span, None => use.span }
+					let span = match found {
+						Some(value) => value.span
+						None => use.span
+					}
 					return Err(sourceDiagnostic(sourcePath, parserDiagnostic("SHP3310", "Self-host lowering only supports imported aliases inside functions or function signatures", span)))
 				}
 				if referenced {
@@ -2283,7 +2300,10 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 	let mut aliases: List<MvpLocalTypeAlias> = []
 	for binding in scope {
 		if binding.importer == path && binding.localName != "" {
-			aliases = List.append(aliases, MvpLocalTypeAlias { name: binding.localName, target: binding.key })
+			aliases = List.append(aliases, MvpLocalTypeAlias {
+				name: binding.localName,
+				target: binding.key,
+			})
 		}
 	}
 	return aliases
@@ -2363,11 +2383,17 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		let aliasesWithRecords = List.concat(aliases, recordAliases)
 		let mut checkedAliases = aliasesWithRecords
 		for binding in importedAliases {
-			checkedAliases = List.append(checkedAliases, MvpLocalTypeAlias { name: binding.name, target: binding.target })
+			checkedAliases = List.append(checkedAliases, MvpLocalTypeAlias {
+				name: binding.name,
+				target: binding.target,
+			})
 		}
 		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliasesWithRecords, importedAliases)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
-		if match priorParse { Some(_) => true, None => false } {
+		if match priorParse {
+			Some(_) => true
+			None => false
+		} {
 			loweringHits = List.append(loweringHits, source.path)
 		}
 		let parsedEncoded = match priorParse {
@@ -2510,12 +2536,12 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		}
 		let compilation = match bodyHit {
 			Some(codeBody) => MvpCompilation {
-				accepted: true,
-				diagnostics: [],
-				codeBody: codeBody,
+			accepted: true,
+			diagnostics: [],
+			codeBody: codeBody,
 				// The project publishes the Linker's exports, not this list.
 				exports: [],
-			}
+		}
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
@@ -3169,7 +3195,10 @@ fn recordDeriveClause(nodes: List<FrontendAstNode>, declaration: FrontendAstNode
 
 fn recordDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -> List<String> {
 	let mut traits: List<String> = []
-	let children: List<Int> = match clause { Some(value) => value.children, None => [] }
+	let children: List<Int> = match clause {
+		Some(value) => value.children
+		None => []
+	}
 	for traitId in children {
 		let trait = projectAstNodeAt(nodes, traitId)
 		if trait.kind == "DeriveTrait" {
@@ -3527,11 +3556,20 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 		return []
 	}
 	let supported = recordDeriveComponents(nodes, declaration, scopedRecords)
-	if match supported { Some(_) => false, None => true } {
+	if match supported {
+		Some(_) => false
+		None => true
+	} {
 		return []
 	}
-	let components: List<String> = match supported { Some(value) => value, None => [] }
-	let range = match clause { Some(value) => value.span, None => declaration.span }
+	let components: List<String> = match supported {
+		Some(value) => value
+		None => []
+	}
+	let range = match clause {
+		Some(value) => value.span
+		None => declaration.span
+	}
 	let span = parserSpan(legacyDiagnosticPosition(projectModule.source, range.start, false), legacyDiagnosticPosition(projectModule.source, range.end, true))
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut seen: List<String> = []
@@ -3809,10 +3847,16 @@ fn recordImportBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserv
 				name = String.slice(name, String.length("optional "), None)
 			}
 			// Stable locates a parameter diagnostic on the annotation.
-			sourceSpan = match List.get(node.children, 0) { Some(child) => projectAstNodeAt(nodes, child).span, None => node.span }
+			sourceSpan = match List.get(node.children, 0) {
+				Some(child) => projectAstNodeAt(nodes, child).span
+				None => node.span
+			}
 		}
 		if node.kind == "LetStatement" || node.kind == "ForStatement" {
-			let first = match List.get(node.children, 0) { Some(child) => projectAstNodeAt(nodes, child).text, None => "" }
+			let first = match List.get(node.children, 0) {
+				Some(child) => projectAstNodeAt(nodes, child).text
+				None => ""
+			}
 			name = if String.startsWith(first, "mut ") then String.slice(first, String.length("mut "), None) else first
 			code = if node.kind == "LetStatement" then "L1007" else "L1008"
 			label = if node.kind == "LetStatement" then "Local name " else "Loop variable "

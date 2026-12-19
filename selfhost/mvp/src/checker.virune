@@ -4881,7 +4881,10 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 }
 
 fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
-	if match value { FutureType(_) => true, _ => false } {
+	if match value {
+		FutureType(_) => true
+		_ => false
+	} {
 		return true
 	}
 	let shape = match value {
