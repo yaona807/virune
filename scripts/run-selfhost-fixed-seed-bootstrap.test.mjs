@@ -317,6 +317,8 @@ test('CLI parsing is bounded and rejects duplicate options', () => {
 	});
 	assert.throws(() => parseArguments(['--json', '--json']), /Duplicate option/u);
 	assert.throws(() => parseArguments(['--wat']), /Unknown argument/u);
+	assert.equal(parseArguments(['--stage3-witness=.cache/witness.json']).stage3Witness, '.cache/witness.json');
+	assert.throws(() => parseArguments(['--stage3-witness=a', '--stage3-witness=b']), /Duplicate option/u);
 });
 
 test('main writes blocked fixed-point evidence and progress before failing', async () => {
@@ -345,6 +347,71 @@ test('main writes blocked fixed-point evidence and progress before failing', asy
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+test('optional CLI witness binds the exact matched Stage 3 runtime without changing bootstrap evidence', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage3-witness-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	await writeSeedManifest(root);
+	const hash = value => createHash('sha256').update(value).digest('hex');
+	const stage2 = { ...stageResult(), dependencies: ['helper'] };
+	let stage3 = structuredClone(stage2);
+	const run = (...args) => main(['--output=.cache/report.json', ...args], {
+		repositoryRoot: root,
+		seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: 'seed.tgz' }),
+		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {} }),
+		dependencies: {
+			...dependencies(),
+			materializeBootstrapCompilerCandidate: async () => join(root, 'candidate'),
+			compileWithProjectCompilerBoundary: () => stage2,
+			stageArtifact: (_stage, result) => {
+				const serializedPayload = JSON.stringify(result);
+				return { serializedPayload, sha256: hash(serializedPayload) };
+			},
+			materializeBootstrapStageCompiler: async () => ({
+				compiler: { compile: () => stage3 }, dispose() {},
+			}),
+		},
+	});
+	const control = await run();
+	const bootstrapPath = join(root, '.cache/report.json');
+	const witnessPath = join(root, '.cache/witness.json');
+	const controlBytes = await readFile(bootstrapPath, 'utf8');
+	await assert.rejects(() => readFile(witnessPath), { code: 'ENOENT' });
+	assert.deepEqual(await run('--stage3-witness=.cache/witness.json'), control);
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	const witnessBytes = await readFile(witnessPath, 'utf8');
+	assert.deepEqual(JSON.parse(witnessBytes), {
+		schemaVersion: 1,
+		claim: 'fixed-seed-matched-stage3-runtime-identity',
+		productionEligible: false,
+		stage3: {
+			seedArtifactSha256: SEED,
+			seedManifestSha256: control.seed.manifestSha256,
+			inputSha256: hash(JSON.stringify(input)),
+			normalizedSha256: control.stage3.sha256,
+			payloadSha256: hash(JSON.stringify(stage3)),
+		},
+	});
+	const progressPath = join(root, '.cache/report.progress.json');
+	// Use distinct but valid JSON bytes so any rewriting is detectable.
+	const previousBootstrap = controlBytes + '\n';
+	const previousProgress = (await readFile(progressPath, 'utf8')) + '\n';
+	await writeFile(bootstrapPath, previousBootstrap, 'utf8');
+	await writeFile(progressPath, previousProgress, 'utf8');
+	await assert.rejects(run('--stage3-witness=.cache/witness.json'), {
+		code: 'EEXIST', message: /Stage 3 witness already exists/u,
+	});
+	assert.equal(await readFile(bootstrapPath, 'utf8'), previousBootstrap);
+	assert.equal(await readFile(progressPath, 'utf8'), previousProgress);
+	assert.equal(await readFile(witnessPath, 'utf8'), witnessBytes);
+	for (const path of ['.cache/report.json', '.cache/report.progress.json']) {
+		await assert.rejects(run('--stage3-witness=' + path), /must not overwrite bootstrap or progress evidence/u);
+	}
+	stage3 = { ...stage3, dependencies: [] };
+	await assert.rejects(run('--stage3-witness=.cache/rejected.json'), /fixed point/u);
+	assert.match(JSON.parse(await readFile(bootstrapPath, 'utf8')).error, /runtime payloads differ/u);
+	await assert.rejects(() => readFile(join(root, '.cache/rejected.json')), { code: 'ENOENT' });
 });
 
 test('blocked Stage 2 evidence keeps actionable diagnostics without dumping the full list', async () => {

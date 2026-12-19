@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, link, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifySelfhostSeed } from './verify-selfhost-seed.mjs';
@@ -18,6 +18,7 @@ export function parseArguments(argumentsList) {
 	let output = DEFAULT_FIXED_SEED_OUTPUT;
 	let project = 'selfhost/mvp';
 	let temporaryRoot = DEFAULT_FIXED_SEED_TEMPORARY_ROOT;
+	let stage3Witness;
 	const seen = new Set();
 	for (const argument of argumentsList) {
 		if (argument === '--help' || argument === '--json') {
@@ -28,7 +29,7 @@ export function parseArguments(argumentsList) {
 			else json = true;
 			continue;
 		}
-		const option = ['artifact', 'output', 'project', 'temporary-root'].find(name => argument.startsWith(`--${name}=`));
+		const option = ['artifact', 'output', 'project', 'temporary-root', 'stage3-witness'].find(name => argument.startsWith(`--${name}=`));
 		if (option === undefined) throw new Error(`Unknown argument: ${argument}`);
 		if (seen.has(option)) throw new Error(`Duplicate option: --${option}`);
 		seen.add(option);
@@ -36,10 +37,11 @@ export function parseArguments(argumentsList) {
 		if (option === 'artifact') artifact = value;
 		else if (option === 'output') output = value;
 		else if (option === 'project') project = value;
+		else if (option === 'stage3-witness') stage3Witness = value;
 		else temporaryRoot = value;
 	}
 	if (help && seen.size > 1) throw new Error('--help cannot be combined with other options');
-	return { help, json, artifact, output, project, temporaryRoot };
+	return { help, json, artifact, output, project, temporaryRoot, ...(stage3Witness === undefined ? {} : { stage3Witness }) };
 }
 
 export function createComparisonInput({ root, modules, input, extractExports }) {
@@ -387,11 +389,13 @@ export async function extractVerifiedSeedCompiler({ artifactPath, temporaryRoot 
 
 export function helpText() {
 	return [
-		'Usage: node scripts/run-selfhost-fixed-seed-bootstrap.mjs [--json] [--artifact=<path>] [--project=<path>] [--output=<.cache/file.json>] [--temporary-root=<.cache/path>]',
+		'Usage: node scripts/run-selfhost-fixed-seed-bootstrap.mjs [--json] [--artifact=<path>] [--project=<path>] [--output=<.cache/file.json>] [--temporary-root=<.cache/path>] [--stage3-witness=<.cache/file.json>]',
 		'',
 		'Verifies the pinned release Seed artifact, loads it as Stage 0, generates Stage 1 and Stage 2,',
 		'then loads Stage 2 and requires the current self-host compiler to reach a Stage 2/Stage 3 fixed point.',
 		'Stage 1/Stage 2 differences remain recorded as Seed-transition evidence and are not silently discarded.',
+		'--stage3-witness creates a separate runtime-identity report after the exact runtime check. It cannot authorize promotion.',
+		'Use a fresh .cache directory per witness invocation and consume the report only after exit 0.',
 	].join('\n');
 }
 
@@ -408,12 +412,21 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 		absolutePath: output.absolutePath.replace(/\.json$/u, '.progress.json'),
 		repositoryRelative: output.repositoryRelative.replace(/\.json$/u, '.progress.json'),
 	};
+	const witness = options.stage3Witness === undefined ? undefined
+		: resolveCachePath(repositoryRoot, options.stage3Witness, '--stage3-witness', '.json');
+	if (witness !== undefined) {
+		if ([output.absolutePath, progressOutput.absolutePath].includes(witness.absolutePath)) {
+			throw new Error('--stage3-witness must not overwrite bootstrap or progress evidence');
+		}
+		await assertStage3WitnessAbsent(witness);
+	}
 	const temporaryRoot = resolveCachePath(repositoryRoot, options.temporaryRoot, '--temporary-root').absolutePath;
 	const artifactPath = options.artifact === null ? null : resolveRepositoryOrAbsolutePath(repositoryRoot, options.artifact);
 	const dependencies = injected.dependencies ?? await loadDependencies();
 	const reportProgress = createProgressReporter(progressOutput.absolutePath);
 	await reportProgress({ phase: 'bootstrap-start' });
 	let evidence;
+	let matchedStage3;
 	try {
 		evidence = await runFixedSeedBootstrap({
 			repositoryRoot,
@@ -422,6 +435,9 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 			temporaryRoot,
 			dependencies,
 			onProgress: reportProgress,
+			...(witness === undefined ? {} : {
+				onMatchedStage3: (_session, identity) => { matchedStage3 = identity; },
+			}),
 			...(injected.seedVerifier === undefined ? {} : { seedVerifier: injected.seedVerifier }),
 			...(injected.seedCompilerLoader === undefined ? {} : { seedCompilerLoader: injected.seedCompilerLoader }),
 		});
@@ -458,7 +474,40 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 		console.log(`Progress evidence: ${progressOutput.repositoryRelative}`);
 	}
 	if (evidence.status !== 'match') throw new Error(`Fixed Seed bootstrap did not reach the Stage 2/Stage 3 fixed point. Evidence: ${output.repositoryRelative}`);
+	if (witness !== undefined) {
+		if (matchedStage3 === undefined) throw new Error('Missing exact matched Stage 3 identity');
+		await writeStage3Witness(witness.absolutePath, matchedStage3);
+	}
 	return evidence;
+}
+
+async function assertStage3WitnessAbsent(witness) {
+	try {
+		await lstat(witness.absolutePath);
+	} catch (error) {
+		if (error?.code === 'ENOENT') return;
+		throw error;
+	}
+	throw Object.assign(new Error('Stage 3 witness already exists: ' + witness.repositoryRelative), { code: 'EEXIST' });
+}
+
+async function writeStage3Witness(path, stage3) {
+	const report = {
+		schemaVersion: 1,
+		claim: 'fixed-seed-matched-stage3-runtime-identity',
+		productionEligible: false,
+		stage3,
+	};
+	const directory = dirname(path);
+	await mkdir(directory, { recursive: true });
+	const temporary = await mkdtemp(join(directory, '.stage3-witness-'));
+	try {
+		const pending = join(temporary, 'witness.json');
+		await writeFile(pending, JSON.stringify(report), { flag: 'wx' });
+		await link(pending, path);
+	} finally {
+		await rm(temporary, { recursive: true, force: true });
+	}
 }
 
 export function createProgressReporter(absolutePath, now = () => Date.now()) {
