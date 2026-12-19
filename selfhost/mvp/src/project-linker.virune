@@ -252,7 +252,10 @@ fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLin
 	let mut result: List<ProjectLinkDependency> = []
 	let mut previous: ProjectLinkDependency? = None
 	for value in ordered {
-		let duplicate = match previous { Some(edge) => edge == value, None => false }
+		let duplicate = match previous {
+			Some(edge) => edge == value
+			None => false
+		}
 		if !duplicate {
 			result = List.append(result, value)
 		}
