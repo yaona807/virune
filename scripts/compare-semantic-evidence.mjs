@@ -3,13 +3,18 @@ import { constants, closeSync, fstatSync, openSync, readFileSync, readSync } fro
 import { buildDemoIdentity, snapshotDemoSource } from './demo-semantic-evidence.mjs';
 
 const SOURCE_BYTES_LIMIT = 64 * 1024;
-const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file>';
+const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file> [--coverage-summary]';
 
 function parseArguments(args) {
 	const paths = {};
-	for (let index = 0; index < args.length; index += 2) {
-		const option = args[index];
-		const path = args[index + 1];
+	let includeCoverageSummary = false;
+	for (let index = 0; index < args.length;) {
+		const option = args[index++];
+		if (option === '--coverage-summary' && !includeCoverageSummary) {
+			includeCoverageSummary = true;
+			continue;
+		}
+		const path = args[index++];
 		if ((option !== '--base' && option !== '--head') || Object.hasOwn(paths, option)
 			|| path === undefined || path.length === 0 || path.startsWith('--')) {
 			throw new Error(USAGE);
@@ -17,7 +22,7 @@ function parseArguments(args) {
 		paths[option] = path;
 	}
 	if (paths['--base'] === undefined || paths['--head'] === undefined) throw new Error(USAGE);
-	return { basePath: paths['--base'], headPath: paths['--head'] };
+	return { basePath: paths['--base'], headPath: paths['--head'], includeCoverageSummary };
 }
 
 function readSource(path) {
@@ -57,7 +62,23 @@ function difference(left, right) {
 	return left.filter(value => !right.includes(value));
 }
 
-function compare(before, after) {
+// Keep this in the reporter: conservative root coverage and individual
+// modeled dimensions answer different questions and are not new facts.
+function summarizeSnapshotCoverage(snapshot) {
+	const dimensionNames = Object.keys(snapshot.roots[0]?.dimensions ?? {});
+	return {
+		rootScope: snapshot.rootScope.status,
+		enumeratedRoots: snapshot.coverage.enumeratedRoots,
+		fullyModeledRoots: snapshot.coverage.modeled,
+		dimensions: Object.fromEntries(dimensionNames.map(dimension => {
+			const counts = { modeled: 0, partial: 0, opaque: 0, unknown: 0 };
+			for (const root of snapshot.roots) counts[root.dimensions[dimension].coverage]++;
+			return [dimension, counts];
+		})),
+	};
+}
+
+function compare(before, after, includeCoverageSummary) {
 	const [base] = before.roots;
 	const [head] = after.roots;
 	const baseSignature = base.publicAbi[0].signature;
@@ -78,11 +99,17 @@ function compare(before, after) {
 			observedRemoved: head.dimensions.directEffects.coverage === 'modeled' ? difference(base.directEffects, head.directEffects) : null,
 		},
 		coverage: dimensions,
+		...(includeCoverageSummary ? {
+			coverageSummary: {
+				base: summarizeSnapshotCoverage(before),
+				head: summarizeSnapshotCoverage(after),
+			},
+		} : {}),
 	};
 }
 
 function run(args) {
-	const { basePath, headPath } = parseArguments(args);
+	const { basePath, headPath, includeCoverageSummary } = parseArguments(args);
 	const identity = buildDemoIdentity();
 	const base = buildSnapshot(basePath, 'Base', identity);
 	const head = buildSnapshot(headPath, 'Head', identity);
@@ -92,7 +119,7 @@ function run(args) {
 		reporterSha256: createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),
 		scope: 'Local single-file analysis only. Source and external imports are not executed. Dependency identity is the lockfile, not installed-byte attestation. No equivalence or runtime behavior claim.',
 		unknownDelta: 'null means absence could not be checked with modeled coverage; an empty list only means no delta observed in the reported scope.',
-		comparison: compare(base, head),
+		comparison: compare(base, head, includeCoverageSummary),
 		base,
 		head,
 	};

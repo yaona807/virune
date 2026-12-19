@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const cli = 'scripts/compare-semantic-evidence.mjs';
 const corpus = JSON.parse(readFileSync(new URL('./fixtures/semantic-evidence/starter-v1.json', import.meta.url), 'utf8'));
@@ -22,12 +23,16 @@ function withFiles(callback) {
 	}
 }
 
-function invoke(...args) {
-	return spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 15_000 });
+function invokeAt(entry, ...args) {
+	return spawnSync(process.execPath, [entry, ...args], { encoding: 'utf8', timeout: 15_000 });
 }
 
-function compare(base, head) {
-	const process = invoke('--base', base, '--head', head);
+function invoke(...args) {
+	return invokeAt(cli, ...args);
+}
+
+function compare(base, head, ...flags) {
+	const process = invoke('--base', base, '--head', head, ...flags);
 	assert.equal(process.status, 0, process.stderr);
 	assert.equal(process.stderr, '');
 	return { json: JSON.parse(process.stdout), bytes: process.stdout };
@@ -62,6 +67,63 @@ test('versioned report is deterministic and does not capture the input filesyste
 		dimension: 'interop', base: 'modeled', head: 'opaque',
 	});
 	assert.equal(json.head.roots[0].interop[0].tier, 'unknown');
+	assert.deepEqual(Object.keys(json), [
+		'schemaVersion', 'experimental', 'reporterSha256', 'scope', 'unknownDelta', 'comparison', 'base', 'head',
+	]);
+	assert.deepEqual(Object.keys(json.comparison), [
+		'sourceChanged', 'checkedSignature', 'checkedCallRequirements', 'coverage',
+	]);
+});
+
+test('an explicit coverage summary adds counts without upgrading partial or unknown facts', () => {
+	withFiles(({ put }) => {
+		const base = put('local.virune', corpus.sources.local);
+		const head = put('external-call.virune', corpus.sources['external-call']);
+		const defaultReport = compare(base, head).json;
+		const { json, bytes } = compare(base, head, '--coverage-summary');
+		const { coverageSummary, ...comparison } = json.comparison;
+		assert.deepEqual({ ...json, comparison }, defaultReport);
+		assert.equal(bytes, compare(base, head, '--coverage-summary').bytes);
+		for (const side of [coverageSummary.base, coverageSummary.head]) {
+			assert.equal(side.rootScope, 'partial');
+			assert.equal(side.enumeratedRoots, 1);
+			assert.equal(side.fullyModeledRoots, 0);
+			assert.deepEqual(side.dimensions.publicAbi, { modeled: 1, partial: 0, opaque: 0, unknown: 0 });
+			assert.deepEqual(side.dimensions.reachableFailures, { modeled: 0, partial: 0, opaque: 0, unknown: 1 });
+		}
+		assert.deepEqual(coverageSummary.head.dimensions.interop, { modeled: 0, partial: 0, opaque: 1, unknown: 0 });
+		const noDelta = compare(base, base, '--coverage-summary').json.comparison;
+		assert.equal(noDelta.sourceChanged, false);
+		assert.deepEqual(noDelta.checkedCallRequirements.observedAdded, []);
+		assert.equal(noDelta.coverageSummary.base.rootScope, 'partial');
+		assert.equal(noDelta.coverageSummary.base.dimensions.reachableFailures.unknown, 1);
+	});
+});
+
+test('entry aliases produce the same reports and errors as the direct script', () => {
+	withFiles(({ directory, put }) => {
+		const alias = join(directory, 'compare alias.mjs');
+		symlinkSync(fileURLToPath(new URL('./compare-semantic-evidence.mjs', import.meta.url)), alias);
+		const base = put('base.virune', corpus.sources.local);
+		const head = put('head.virune', corpus.sources['external-call']);
+		const args = ['--base', base, '--head', head];
+		for (const flags of [[], ['--coverage-summary']]) {
+			const direct = invoke(...flags, ...args);
+			const viaAlias = invokeAt(alias, ...flags, ...args);
+			assert.equal(direct.status, 0, direct.stderr);
+			assert.equal(viaAlias.status, 0, viaAlias.stderr);
+			assert.equal(viaAlias.stderr, '');
+			assert.equal(viaAlias.stdout, direct.stdout);
+			assert.equal(Object.hasOwn(JSON.parse(viaAlias.stdout).comparison, 'coverageSummary'), flags.length !== 0);
+		}
+		const direct = invoke();
+		const viaAlias = invokeAt(alias);
+		assert.equal(direct.status, 1);
+		assert.equal(viaAlias.status, 1);
+		assert.equal(viaAlias.stdout, '');
+		assert.match(viaAlias.stderr, /^Usage:/u);
+		assert.equal(viaAlias.stderr, direct.stderr);
+	});
 });
 
 test('a modeled removal is reported, but incomplete coverage never supports a negative observation', () => {
@@ -125,15 +187,18 @@ test('compiler errors and unsupported input do not produce JSON evidence', () =>
 		const cases = [
 			[put('invalid.virune', corpus.sources['missing-permission']), /Head: Cannot compare invalid Virune: .*L2076/u],
 			[put('outside-scope.virune', 'pub fn differentlyNamed() -> String => "ok"\n'), /Head: The demo is scoped to/u],
+			[put('no-roots.virune', ''), /Head: The demo is scoped to/u],
 			[put('over-limit.virune', Buffer.alloc(64 * 1024 + 1)), /Head: Source exceeds/u],
 			[put('non-utf8.virune', Buffer.from([0xff, 0xfe])), /Head:.*UTF-8/u],
 			[directory, /Head: Expected a regular source file/u],
 		];
 		for (const [head, error] of cases) {
-			const run = invoke('--base', base, '--head', head);
-			assert.equal(run.status, 1);
-			assert.equal(run.stdout, '');
-			assert.match(run.stderr, error);
+			for (const flags of [[], ['--coverage-summary']]) {
+				const run = invoke('--base', base, '--head', head, ...flags);
+				assert.equal(run.status, 1);
+				assert.equal(run.stdout, '');
+				assert.match(run.stderr, error);
+			}
 		}
 	});
 });
@@ -150,7 +215,15 @@ test('external code in a source file is not loaded or executed', () => {
 });
 
 test('missing and duplicate argument flags fail with usage on stderr and no JSON', () => {
-	for (const args of [[], ['--base', 'missing.virune'], ['--base', 'a', '--base', 'b'], ['--head', '--invalid']]) {
+	for (const args of [
+		[],
+		['--base', 'missing.virune'],
+		['--base', 'a', '--base', 'b'],
+		['--head', '--invalid'],
+		['--coverage-summary'],
+		['--base', 'a', '--head', 'b', '--coverage-summary', '--coverage-summary'],
+		['--base', 'a', '--head', 'b', '--coverage-summary', 'unexpected-value'],
+	]) {
 		const run = invoke(...args);
 		assert.equal(run.status, 1);
 		assert.equal(run.stdout, '');
