@@ -90,6 +90,27 @@ test('rejects absent measurements, duplicate coverage, stale sources, and fresh 
 	assert.throws(() => validateCandidatePerformanceReport(changed, expected), /did not invalidate/u);
 });
 
+test('Self-host entry restarts cannot claim parser or checker reuse', () => {
+	const statsFor = (report, implementation, name) => report.workloads
+		.find(({ workload }) => workload === 'configuration')
+		.samples[0][implementation].revisions.find(({ revision }) => revision === name).stats;
+	for (const name of ['switch-entry', 'restore-entry']) {
+		for (const counter of ['reusedParsedModules', 'reusedCheckedModules']) {
+			const report = fixture();
+			const stats = statsFor(report, 'selfhost', name);
+			stats[counter] = 1;
+			if (counter === 'reusedParsedModules') stats.parsedModules -= 1;
+			assert.throws(() => validateCandidatePerformanceReport(report, expected), /false reuse across Self-host entry restart/u);
+		}
+	}
+	const report = fixture();
+	const legacyStats = statsFor(report, 'legacy', 'switch-entry');
+	legacyStats.parsedModules -= 1;
+	legacyStats.reusedParsedModules = 1;
+	legacyStats.reusedCheckedModules = 1;
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+});
+
 test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
 	const report = fixture();
 	const sample = report.workloads[0].samples[0];
