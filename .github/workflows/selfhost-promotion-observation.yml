@@ -33,7 +33,22 @@ jobs:
           mkdir -p .cache/selfhost-promotion-observation/fixed
           node scripts/verify-selfhost-seed.mjs --json > .cache/selfhost-promotion-observation/fixed/seed-verify.json
       - name: Execute fixed Seed bootstrap
-        run: node scripts/run-selfhost-fixed-seed-bootstrap.mjs --output=.cache/selfhost-promotion-observation/fixed/fixed-seed-bootstrap.json
+        id: fixed-bootstrap
+        run: |
+          fixed=.cache/selfhost-promotion-observation/fixed
+          args=(--output="$fixed/fixed-seed-bootstrap.json")
+          if witness_dir="$(mktemp -d .cache/selfhost-promotion-observation/witness.XXXXXX)"; then
+            args+=(--diagnostic-stage3-witness="$witness_dir/stage3-witness.json")
+          else
+            echo "Stage 3 witness unavailable: could not create diagnostic directory" >&2
+          fi
+          node scripts/run-selfhost-fixed-seed-bootstrap.mjs "${args[@]}"
+          if [[ -n "$witness_dir" && -f "$witness_dir/stage3-witness.json" && -d "$witness_dir/stage3-witness.json.ready" ]]; then
+            witness="$fixed/stage3-witness.json"
+            if ! ln -T -- "$witness_dir/stage3-witness.json" "$witness" || ! printf 'witness=%s\n' "$witness" >> "$GITHUB_OUTPUT"; then
+              echo "Stage 3 witness unavailable: could not include this run's witness" >&2
+            fi
+          fi
       - name: Execute Legacy rollback smoke
         run: node scripts/run-selfhost-rollback-smoke.mjs --output=.cache/selfhost-promotion-observation/fixed/legacy-rollback.json
       - name: Upload fixed evidence
@@ -41,7 +56,12 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-promotion-fixed-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .cache/selfhost-promotion-observation/fixed/*.json
+          path: |
+            .cache/selfhost-promotion-observation/fixed/seed-verify.json
+            .cache/selfhost-promotion-observation/fixed/fixed-seed-bootstrap.json
+            .cache/selfhost-promotion-observation/fixed/fixed-seed-bootstrap.progress.json
+            .cache/selfhost-promotion-observation/fixed/legacy-rollback.json
+            ${{ steps.fixed-bootstrap.outputs.witness }}
           if-no-files-found: error
           retention-days: 30
 
