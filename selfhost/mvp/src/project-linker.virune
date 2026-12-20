@@ -162,6 +162,40 @@ fn normalizeInteriorDotSegments(path: String) -> String {
 	return normalized
 }
 
+fn resolveAdditionalDotSegments(base: String, rest: String) -> String? {
+	let mut normalized = base
+	let mut segment = ""
+	for character in String.codePoints(rest) {
+		if character != "/" {
+			segment = segment + character
+			continue
+		}
+		if segment == ".." {
+			if normalized == "" {
+				return None
+			}
+			normalized = parentDirectory(normalized)
+		} else if segment != "." {
+			normalized = joinPath(normalized, segment)
+		}
+		segment = ""
+	}
+	return Some(joinPath(normalized, segment))
+}
+
+fn canResolveAdditionalDotSegments(rest: String, specifier: String) -> Bool {
+	if !String.startsWith(rest, "./") && !String.contains(rest, "/../") {
+		return false
+	}
+	let suffix = String.length(rest) - 7
+	// These spellings are ordinary file imports. Do not normalize additional
+	// syntax for paths that the JavaScript import could interpret differently.
+	return suffix > 0 && String.slice(rest, suffix, None) == ".virune" &&
+		String.slice(rest, suffix - 1, Some(suffix)) != "/" &&
+		!String.contains(specifier, "//") && !String.contains(specifier, "\\") &&
+		!String.contains(specifier, "%") && !String.contains(specifier, "?") && !String.contains(specifier, "#")
+}
+
 fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	let mut base = directory(modulePath)
 	let mut rest = specifier
@@ -181,6 +215,15 @@ fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	}
 	if String.length(rest) == 0 {
 		return None
+	}
+	if canResolveAdditionalDotSegments(rest, specifier) {
+		let resolved = resolveAdditionalDotSegments(base, rest)
+		if match resolved {
+			Some(_) => true
+			None => false
+		} {
+			return resolved
+		}
 	}
 	return Some(joinPath(base, normalizeInteriorDotSegments(rest)))
 }
