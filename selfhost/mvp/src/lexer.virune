@@ -1,6 +1,6 @@
 //! JSON lexer entry point for the self-host compiler MVP.
-import { lexMvpCoreJson } from "./parser.virune"
+import { MvpLexTransport, lexMvp } from "./model.virune"
 
 pub fn lexMvpJson(source: String) -> Result<String, List<JsonError>> {
-	return lexMvpCoreJson(source)
+	return Json.encode<MvpLexTransport>(lexMvp(source))
 }
