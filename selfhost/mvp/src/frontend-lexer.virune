@@ -1,8 +1,8 @@
 //! Stable JSON entry points for the Virune 1.0 frontend lexer.
-import { lexFrontendCoreJson } from "./frontend-parser-core.virune"
+import { FrontendLexResult, scanFrontend } from "./frontend-model.virune"
 
 pub fn lexFrontendJson(source: String) -> Result<String, List<JsonError>> {
-	return lexFrontendCoreJson(source)
+	return Json.encode<FrontendLexResult>(scanFrontend(source))
 }
 
 @jsExport
