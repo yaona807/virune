@@ -2774,6 +2774,81 @@ test('project boundary retains distinct type and value imports of one module', a
 	});
 });
 
+test('project resolves relative dot segments without changing import evidence or inferring a target', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const entry = 'pub fn main() -> Int => helper()\n';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('canonical-relative-lookup', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const cases = [
+			['./helper.virune', 'src/helper.virune', 42],
+			['././helper.virune', 'src/helper.virune', 42],
+			['./sub/../helper.virune', 'src/helper.virune', 42],
+			['./sub/./other.virune', 'src/sub/other.virune', 12],
+			['./helper', null, null],
+			['./sub', null, null],
+			['././absent.virune', null, null],
+			['./helper.virune', 'src/helper.virune', 42],
+		] as const;
+		for (const [specifier, resolvedPath, expected] of cases) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: path,
+				sources: [
+					{ path, text: 'import { helper } from ' + JSON.stringify(specifier) + '\n' + entry },
+					{ path: 'src/helper.virune', text: 'pub fn helper() -> Int => 42\n' },
+					{ path: 'src/sub/other.virune', text: 'pub fn helper() -> Int => 12\n' },
+					{ path: 'src/sub/index.virune', text: 'pub fn helper() -> Int => 99\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(compiler, request);
+			const warm = session.compile(request);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics, specifier);
+			assert.deepEqual(warm.dependencies, fresh.dependencies, specifier);
+			assert.deepEqual(warm.emittedModules, fresh.emittedModules, specifier);
+			assert.equal(stable.accepted, expected !== null);
+			assert.equal(fresh.accepted, stable.accepted, specifier);
+			assert.deepEqual(fresh.dependencies.map(dependency => [dependency.specifier, dependency.resolvedPath]), [[specifier, resolvedPath]]);
+			if (expected === null) {
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), ['SHP2104']);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else {
+				assert.deepEqual(fresh.dependencies, stable.dependencies);
+				assert.equal((await executeKernelOutputWithNode(request, stable)).returnValue, expected, specifier);
+				assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh))).returnValue, expected, specifier);
+			}
+		}
+		// Preserve the existing unsupported spellings and linker diagnostics.
+		for (const specifier of ['./sub//other.virune', './sub/']) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: path,
+				sources: [
+					{ path, text: 'import { helper } from ' + JSON.stringify(specifier) + '\n' + entry },
+					{ path: 'src/sub/other.virune', text: 'pub fn helper() -> Int => 12\n' },
+					{ path: 'src/sub/index.virune', text: 'pub fn helper() -> Int => 99\n' },
+				],
+			};
+			const fresh = compileWithProjectCompilerBoundary(compiler, request);
+			const warm = session.compile(request);
+			assert.equal(fresh.accepted, false);
+			assert.deepEqual(fresh.diagnostics.map(item => item.code), ['SHP2104']);
+			assert.deepEqual(fresh.dependencies.map(item => [item.specifier, item.resolvedPath]), [[specifier, null]]);
+			assert.deepEqual(fresh.emittedModules, []);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.dependencies, fresh.dependencies);
+		}
+	});
+});
+
 test('project boundary still rejects duplicate, unsorted, or conflicting dependency evidence', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const project = focusedProjectInput(input);
