@@ -4089,9 +4089,10 @@ test('inserting an unrelated earlier path preserves nominal checker identities',
 		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
 		assert.equal(stable.diagnostics[0]?.code, 'L2043', JSON.stringify(stable.diagnostics));
 		assert.equal(fresh.diagnostics[0]?.code, 'L2043', JSON.stringify(fresh.diagnostics));
-		// Legacy exposes private import hashes, while the preview displays source names.
-		assert.match(stable.diagnostics[0]!.message, /^\$import_[a-f0-9]+_Node cannot be used as \$import_[a-f0-9]+_Node$/u);
-		assert.equal(fresh.diagnostics[0]?.message, 'Node cannot be used as Node');
+		// Compare source spellings even on Legacy builds that expose private import IDs.
+		const declared = stable.diagnostics[0]!.message.replace(/\$import_[a-f0-9]+_Node\b/gu, 'Node');
+		assert.equal(declared, 'Node cannot be used as Node');
+		assert.equal(fresh.diagnostics[0]?.message, declared);
 		assert.deepEqual(fresh.emittedModules, []);
 	});
 });
