@@ -3921,6 +3921,25 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('../node_modules/@scope/library/src/helper.virune'), internal, parent + '/src/main.virune', nested + '/src/helper.virune'), 'L4004');
 		await verify(project(invoke('./helper.virune'), internal, nested + '/src/main.virune', nested + '/src/helper.virune'), 42);
 
+		const resultProvider = 'internal fn answer(value: Int) -> Result<Int, List<String>> => Ok(value)\n';
+		const resultCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(42) { Ok(x) => x, Err(_) => 0 }\n';
+		await verify(project(resultCaller, resultProvider), 42);
+		await verify(project(resultCaller, resultProvider.replace('Ok(value)', 'Err(["error"])')), 0);
+		await verify(project(resultCaller, resultProvider.replace('value: Int', 'value: String').replace('Ok(value)', 'Ok(1)')), 'L2043');
+		await verify(project(resultCaller, resultProvider), 42);
+		const resultInput = 'internal fn answer(value: Result<Int, String>) -> Int => match value { Ok(x) => x, Err(_) => 0 }\n';
+		const wrapped = 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer(Ok(42))\n';
+		await verify(project(wrapped, resultInput), 42);
+		await verify(project(wrapped.replace('Ok(42)', 'Err("failed")'), resultInput), 0);
+		await verify(project(wrapped.replace('./helper.virune', '../node_modules/library/src/helper.virune'),
+			resultInput, app, 'node_modules/library/src/helper.virune'), 'L4004');
+
+		const unresolved = project(wrapped, 'pub record Token { value: Int }\n' + resultInput.replace('Result<Int, String>', 'Result<Token, String>').replace('=> x,', '=> x.value,'));
+		const unsupported = compileWithProjectCompilerBoundary(module, unresolved);
+		assert.deepEqual(unsupported.diagnostics.map(value => value.code), ['SHP3312']);
+		assert.deepEqual(unsupported.emittedModules, []);
+		await verify(project(wrapped, resultInput), 42);
+
 		const typeModule = 'src/types.virune';
 		const scalarSource = 'pub type Count = Int\n';
 		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {

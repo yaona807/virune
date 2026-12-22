@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, boundaryDescriptor, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -460,6 +460,19 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 	})
 }
 
+// Limit Result to shapes whose leaves are fully resolved by the model.
+// A nominal payload cannot cross a module boundary by spelling alone.
+fn supportedInternalValue(value: MvpType) -> Bool {
+	let name = typeName(value)
+	if !String.startsWith(name, "Result<") {
+		return isMvpScalarType(name)
+	}
+	return match boundaryDescriptor(value) {
+		Some(_) => true
+		None => false
+	}
+}
+
 fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let startCursor = skipNewLines(cursor)
 	let startToken = tokenAt(startCursor)
@@ -495,16 +508,16 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar parameters and scalar or resolved record returns"
+		let message = "Self-host lowering only supports synchronous internal functions with scalar or closed Result values and resolved record returns"
 		let scopedReturn = match parsedReturn.value {
 			NamedType(name) => String.startsWith(name, "$ProjectRecord$")
 			_ => false
 		}
-		if isAsync || !isMvpScalarType(typeName(parsedReturn.value)) && !scopedReturn {
+		if isAsync || !supportedInternalValue(parsedReturn.value) && !scopedReturn {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
 		for parameter in parameters {
-			if !isMvpScalarType(typeName(parameter.valueType)) {
+			if !supportedInternalValue(parameter.valueType) {
 				return Err(errorDiagnostic("SHP3312", message, parameter.span))
 			}
 		}
