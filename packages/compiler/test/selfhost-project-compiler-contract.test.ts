@@ -1318,6 +1318,36 @@ test('public scalar aliases validate import identities and module namespaces bef
 	});
 });
 
+test('adjacent aliases and a return to an earlier provider use their own record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'import { Packet as Left, Header as First } from "./a.virune"',
+			'import { Packet as Right } from "./b.virune"',
+			'import { Footer as Last } from "./a.virune"',
+			'fn read(left: Left, first: First, right: Right, last: Last) -> Int {',
+			'if right.enabled {',
+			'return left.value + first.start + last.end',
+			'}',
+			'return 0',
+			'}',
+			'pub fn main() -> Int => read(Left { value: 30 }, First { start: 5 }, Right { enabled: true }, Last { end: 7 })',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [
+			{ path: 'src/a.virune', text: 'pub record Packet { value: Int }\npub record Header { start: Int }\npub record Footer { end: Int }\n' },
+			{ path: 'src/b.virune', text: 'pub record Packet { enabled: Bool }\n' },
+			{ path: entryPath, text },
+		] };
+		const stable = await compileWithLegacyKernel(project);
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		for (const result of [stable, preview]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 42);
+		}
+	});
+});
+
 test('aliased public record bindings check provider fields and nominal identities without stale reuse', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
