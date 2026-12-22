@@ -135,6 +135,14 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+function validateSelfhostWork(stats, sourceCount, accepted, label) {
+	const checked = stats.checkedModules + stats.reusedCheckedModules;
+	const emitted = stats.emittedModules + stats.reusedEmittedModules;
+	// Rejected builds can stop before checking all sources but never produce output.
+	assert(accepted ? checked === sourceCount : checked <= sourceCount, `${label}: inconsistent checker coverage`);
+	assert.equal(emitted, accepted ? sourceCount : 0, `${label}: inconsistent emission coverage`);
+}
+
 export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions(), artifactEvidence = false }) {
 	const result = [];
 	let previousPaths = new Set();
@@ -179,6 +187,10 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
 		}
 		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
+		if (mode !== 'legacy') {
+			validateSelfhostWork(baseline.stats, input.sources.length, accepted, freshLabel);
+			validateSelfhostWork(stats, input.sources.length, accepted, `${mode}/${name}`);
+		}
 		result.push({
 			revision: name, sourceSha256: digest(input), productSha256: digest(measured.product),
 			accepted: measured.product.accepted, diagnosticCount: measured.product.diagnostics?.length ?? 0,
