@@ -2024,7 +2024,7 @@ fn isIntrinsicRecordField(reference: String) -> Bool {
 }
 
 fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let fields = localRecordFieldsForPath(modules, owner, false)?
+	let fields = localRecordFieldsForPath(modules, owner, false, false)?
 	let mut selected: List<MvpLocalRecordField> = []
 	for field in fields {
 		if field.recordName != name {
@@ -2105,7 +2105,7 @@ fn selectScopedRecord(values: List<ProjectRecordImport>, candidate: ProjectRecor
 }
 
 fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, allowUntagged: Bool) -> Result<List<String>, List<JsonError>> {
-	let facts = localRecordFieldsForPath(modules, owner, false)?
+	let facts = localRecordFieldsForPath(modules, owner, false, false)?
 	let mut names: List<String> = [name]
 	let mut index = 0
 	while index < List.length(names) {
@@ -2511,7 +2511,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		} else {
 			checkedModules = checkedModules + 1
 		}
-		let localFields = localRecordFieldsForPath(frontendModules, source.path, true)?
+		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true)?
 		let checkedJson = match cached {
 			Some(value) => value
 			None => checkMvpProjectRecordsJson(source.parsedEncoded, externalJson, List.concat(importedFields, localFields))?
@@ -3257,7 +3257,7 @@ fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
 	return lines
 }
 
-fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool, uniqueNames: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	// Declaration fields drive checking independently of the existing JS representation.
 	let mut emitIdentity = true
 	let nodes = projectModule.parse.nodes
@@ -3285,8 +3285,11 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			emitIdentity = false
 			continue
 		}
-		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
-			let body = localRecordBody(nodes, declarations, declaration.text)
+		// Lowering follows duplicate-type validation. Import scope discovery
+		// runs earlier and must still reject ambiguous declarations.
+		let candidates = if uniqueNames then [id] else declarations
+		if !localRecordHasTypeParameters(nodes, candidates, declaration.text) {
+			let body = localRecordBody(nodes, candidates, declaration.text)
 			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
 			let declaresEq = hasFieldName(traits, "Eq")
 			let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
@@ -3310,10 +3313,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	return Ok(fields)
 }
 
-fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String, allowExplicitOption: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String, allowExplicitOption: Bool, uniqueNames: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	for projectModule in modules {
 		if projectModule.path == path {
-			return localRecordFieldsForModule(projectModule, allowExplicitOption)
+			return localRecordFieldsForModule(projectModule, allowExplicitOption, uniqueNames)
 		}
 	}
 	let noFields: List<MvpLocalRecordField> = []
