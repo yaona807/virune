@@ -138,7 +138,7 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions(), artifactEvidence = false }) {
 	const result = [];
 	let previousPaths = new Set();
-	for (const { name, input, accepted } of revisions) {
+	for (const [index, { name, input, accepted }] of revisions.entries()) {
 		const startedAt = performance.now();
 		const measured = await incremental(input);
 		const milliseconds = performance.now() - startedAt;
@@ -162,10 +162,18 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			assert.equal(stats.invalidatedModules, previousPaths.difference(reached).size, `${mode}/${name}: invalid invalidatedModules`);
 			previousPaths = reached;
 		}
-		const restarted = mode !== 'legacy' && (name === 'switch-entry' || name === 'restore-entry');
+		// A partial measurement may begin at an explicitly named restart.
+		const previous = revisions[index - 1];
+		const restarted = mode !== 'legacy' && (previous
+			? input.entryPath !== previous.input.entryPath
+			: name === 'switch-entry' || name === 'restore-entry');
 		if (name === 'cold' || restarted) {
 			assert.equal(stats.reusedParsedModules, 0, `${mode}/${name}: false parse reuse claim`);
 			assert.equal(stats.reusedCheckedModules, 0, `${mode}/${name}: false checker reuse claim`);
+			if (mode !== 'legacy') {
+				assert.equal(stats.reusedEmittedModules, 0, `${mode}/${name}: false emission reuse claim`);
+				assert.equal(stats.invalidatedModules, 0, `${mode}/${name}: false invalidation claim`);
+			}
 		} else if (name === 'unchanged' || name === 'unchanged-alternate' || name === 'implementation-edit') {
 			assert(stats.reusedParsedModules > 0, `${mode}/${name}: no parser work was reused`);
 			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
