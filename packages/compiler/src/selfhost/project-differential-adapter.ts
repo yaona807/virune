@@ -11,6 +11,7 @@ import type { DifferentialKernelV1 } from './differential-harness.js';
 import type { SelfhostMvpModule } from './mvp-adapter.js';
 import {
 	compileWithProjectCompilerBoundary,
+	projectDiagnosticKernelSpan,
 	type ProjectCompilerResultV1,
 } from './project-compiler-adapter.js';
 
@@ -76,18 +77,11 @@ function validateProjectDifferentialInput(value: unknown): KernelInputV1 {
 function toKernelDiagnostic(
 	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
 ): KernelDiagnosticV1 {
-	const { span } = diagnostic;
-	// Legacy CST spans include the last token offset but keep the column
-	// exclusive. Preserve the raw project's half-open ranges until this boundary.
-	const tokenRange = diagnostic.code === 'L2013'
-		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
-	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
-		? span.end.offset - 1 : span.end.offset;
 	return {
 		code: diagnostic.code,
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: { start: span.start, end: { ...span.end, offset: endOffset } },
+		span: projectDiagnosticKernelSpan(diagnostic),
 	};
 }
