@@ -2022,6 +2022,23 @@ test('project result paths cannot escape the request source set', async () => {
 	});
 });
 
+test('fresh project compilation cannot claim cache activity even with balanced counts', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const request = focusedProjectInput(input);
+		const fresh = compileWithProjectCompilerBoundary(module, request);
+		assert.equal(fresh.accepted, true);
+		for (const change of [
+			{ parsedModules: 1, reusedParsedModules: 1 },
+			{ checkedModules: 1, reusedCheckedModules: 1 },
+			{ reusedEmittedModules: 1 },
+			{ invalidatedModules: 1 },
+		]) {
+			const spoofed = compilerReturning(module, { ...fresh, stats: { ...fresh.stats, ...change } });
+			assert.throws(() => compileWithProjectCompilerBoundary(spoofed, request), /fresh project compilation/u);
+		}
+	});
+});
+
 test('accepted project results must report coherent module coverage', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

@@ -137,7 +137,28 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
+		const firstChecks = materialized.openCheckedProjectSession();
+		const firstFresh = await materialized.compiler.compile(input());
+		assert.equal(firstFresh.accepted, true);
+		assert.deepEqual(firstChecks.compile(input()), firstFresh);
+		const firstWarm = firstChecks.compile(input());
+		assert.equal(firstWarm.stats.reusedCheckedModules, 2);
+		assert.equal(firstWarm.stats.reusedEmittedModules, 2);
+
+		// The same inputs must start cold under the replacement compiler, even
+		// with a live accepted snapshot and body receipts in the first session.
+		const replacement = other.openCheckedProjectSession();
+		const replacementFresh = await other.compiler.compile(input());
+		assert.deepEqual(replacement.compile(input()), replacementFresh);
+		const replacementEdit = input([entry, edited]);
+		const changedFresh = await other.compiler.compile(replacementEdit);
+		const changedWarm = replacement.compile(replacementEdit);
+		assert.deepEqual({ ...changedWarm, stats: changedFresh.stats }, changedFresh);
+		assert.equal(changedWarm.stats.reusedCheckedModules, 1);
+		assert.equal(changedWarm.stats.reusedEmittedModules, 0);
 		await other.dispose();
+		assert.throws(() => replacement.compile(replacementEdit), /compiler has been disposed/u);
+		assert.deepEqual(firstChecks.compile(input()), firstWarm);
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();
