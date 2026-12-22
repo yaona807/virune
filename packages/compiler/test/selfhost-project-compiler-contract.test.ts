@@ -3356,6 +3356,25 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
 			}, { reuseLoweringParses: true },
 		);
+		for (const hirModule of [
+			null, {}, { functions: null }, { functions: [], extra: true },
+			{ tag: 'None', values: [] },
+			{ tag: 'Some', values: [] },
+			{ tag: 'Some', values: [{ functions: [] }, {}] },
+			{ tag: 'Some', values: [{ functions: [] }], extra: true },
+		]) {
+			mutate = reply => {
+				const packet = reply.checks[0]!;
+				packet.checkedJson = JSON.stringify({ hirModule, diagnostics: [], exports: [] });
+			};
+			assert.throws(() => warm.compile(one), /hirModule/u);
+		}
+		mutate = reply => {
+			const packet = reply.checks[0]!;
+			packet.checkedJson = JSON.stringify({ hirModule: null, diagnostics: [{}], exports: [] });
+		};
+		assert.throws(() => warm.compile(one), /accepted project/u);
+		mutate = undefined;
 		assert.equal(warm.compile(one).accepted, true);
 		mutate = reply => {
 			const packet = reply.checks.find(item => item.path === entryPath);
