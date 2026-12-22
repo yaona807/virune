@@ -161,6 +161,16 @@ export function decodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): 
 	return decodeDescriptor(value, descriptor, '$');
 }
 
+// JSON member names are data. Assignment to __proto__ on an ordinary
+// object invokes an inherited setter instead of creating a member.
+function setJsonMember(output: Record<string, unknown>, key: string, value: unknown): void {
+	if (key === '__proto__') {
+		Object.defineProperty(output, key, { value, enumerable: true, writable: true, configurable: true });
+	} else {
+		output[key] = value;
+	}
+}
+
 function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: string): Result<unknown, readonly JsonError[]> {
 	switch (descriptor.kind) {
 		case 'unknown': return Ok(value);
@@ -192,7 +202,7 @@ function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 		case 'map': {
 			if (!isMapIterable(value) || descriptor.key.kind !== 'string') return Err([{ path, expected: 'Map<String, T>', actual: actualType(value), message: `Only Map<String, T> can be encoded as JSON at ${path}` }]);
 			const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
-			for (const [key, item] of value) { if (typeof key !== 'string') { errors.push({ path, expected: 'String key', actual: typeof key, message: `Map key must be String at ${path}` }); continue; } const encoded = encodeDescriptor(item, descriptor.value, `${path}.${key}`); if (encoded.$tag === 'Ok') output[key] = encoded.$values[0]; else errors.push(...encoded.$values[0]); }
+			for (const [key, item] of value) { if (typeof key !== 'string') { errors.push({ path, expected: 'String key', actual: typeof key, message: `Map key must be String at ${path}` }); continue; } const encoded = encodeDescriptor(item, descriptor.value, `${path}.${key}`); if (encoded.$tag === 'Ok') setJsonMember(output, key, encoded.$values[0]); else errors.push(...encoded.$values[0]); }
 			return errors.length > 0 ? Err(errors) : Ok(output);
 		}
 		case 'record': {
@@ -203,7 +213,7 @@ function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
 				const encoded = encodeDescriptor((value as Record<string, unknown>)[name], type, `${path}.${jsonName}`);
-				if (encoded.$tag === 'Ok') output[jsonName] = encoded.$values[0]; else errors.push(...encoded.$values[0]);
+				if (encoded.$tag === 'Ok') setJsonMember(output, jsonName, encoded.$values[0]); else errors.push(...encoded.$values[0]);
 			}
 			return errors.length > 0 ? Err(errors) : Ok(output);
 		}

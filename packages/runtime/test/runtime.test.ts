@@ -479,3 +479,19 @@ test('FFI encoder defines __proto__ as a normal own property', () => {
 	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
 	assert.equal(encoded.__proto__, 'safe');
 });
+
+test('JSON encoding keeps own names on records, mapped fields and string maps', async () => {
+	const { encodeJsonValue } = await import('../src/index.js');
+	const text = { kind: 'string' } as const;
+	const value = { ['__proto__']: 'own', constructor: 'name', toString: 'text' };
+	const expected = Ok('{"__proto__":"own","constructor":"name","toString":"text"}');
+	assert.deepEqual(encodeJsonValue(value, {
+		kind: 'record', name: 'Names', fields: { ['__proto__']: text, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue({ label: 'own', constructor: 'name', toString: 'text' }, {
+		kind: 'record', name: 'Mapped', fields: { label: { type: text, jsonName: '__proto__' }, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue(new Map(Object.entries(value)), {
+		kind: 'map', key: text, value: text,
+	}), expected);
+});
