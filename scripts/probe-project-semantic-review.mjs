@@ -168,7 +168,7 @@ export async function compareExperimentalProjectReview(baseDir, headDir, { inclu
 	const head = await sample(headDir);
 	return {
 		prototype: 'checked-project-review-probe-v1',
-		scope: 'Source functions and checked direct identifier calls. One possible path per public function and side. A missing path is not proof of no impact.',
+		scope: 'Partial project scope: only the configured entry and its import closure are checked. Unimported public declarations are not compared. Paths follow checked direct identifier calls, at most one per observed public function and side. An empty result does not rule out project-wide changes.',
 		notAnalyzed: [
 			'runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets',
 			'nominal type member contracts',
