@@ -3383,6 +3383,40 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 	});
 });
 
+test('a changed frontend artifact or revision schema cannot consume a checked snapshot', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => 42\n' }] };
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		for (const change of [
+			{ artifactSha256: 'b'.repeat(64) },
+			{ schema: 'virune.selfhost.frontend-parse-session.v0' },
+			{ reusedParsedModules: 0 },
+			{ modules: [] },
+		]) {
+			const frontend = createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined);
+			let corrupt = false;
+			let calls = 0;
+			const session = createCheckedProjectSession({
+				parseRevision(value) {
+					const revision = frontend.parseRevision(value);
+					if (corrupt) Object.assign(revision, change);
+					return revision;
+				},
+			}, payload => { calls++; return exports.compileProjectCheckedV2(payload); },
+			{ reuseUnchangedResult: true, reuseLoweringParses: true });
+			assert.equal(session.compile(request).accepted, true);
+			assert.equal(session.compile(request).stats.reusedEmittedModules, 1);
+			corrupt = true;
+			assert.throws(() => session.compile(request), /frontend revision/u);
+			assert.equal(calls, 1);
+		}
+	});
+});
+
 test('checked V2 reuses only the exact canonical accepted revision', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

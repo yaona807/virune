@@ -1,14 +1,14 @@
 import { validateKernelInput } from './contract.js';
 import type { ViruneResultValue } from './mvp-adapter.js';
 
-const SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
+export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
 
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
 }
 
 interface FrontendParseRevision {
-	readonly schema: typeof SESSION_VERSION;
+	readonly schema: typeof FRONTEND_PARSE_SESSION_VERSION;
 	readonly artifactSha256: string;
 	readonly modules: ReadonlyArray<{ readonly path: string; readonly parseJson: string }>;
 	readonly parsedModules: number;
@@ -66,7 +66,7 @@ export function createFrontendParseSession(
 			previous = current;
 			projectIdentity = identity;
 			return {
-				schema: SESSION_VERSION,
+				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
 				modules: Array.from(current, ([path, source]) => ({ path, parseJson: source.parseJson })),
 				parsedModules,

@@ -5,7 +5,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import type { FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -158,8 +158,29 @@ function sameProjectRequestCacheKey(
 		});
 }
 
-function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
-	const revision = parseSession.parseRevision(input);
+// Check the revision before either the unchanged snapshot or a kernel call.
+// The materializer owns the verified parser. Its identity is fixed for this session.
+function bindFrontend(parseSession: FrontendParseSession) {
+	let identity: string | undefined;
+	return (input: KernelInputV1) => {
+		const revision = parseSession.parseRevision(input);
+		const { artifactSha256, parsedModules, reusedParsedModules, modules } = revision;
+		if (revision.schema !== FRONTEND_PARSE_SESSION_VERSION
+			|| typeof artifactSha256 !== 'string' || artifactSha256.length === 0
+			|| (identity !== undefined && identity !== artifactSha256)
+			|| !Number.isInteger(parsedModules) || parsedModules < 0
+			|| !Number.isInteger(reusedParsedModules) || reusedParsedModules < 0
+			|| parsedModules + reusedParsedModules !== input.sources.length
+			|| !Array.isArray(modules) || modules.length !== input.sources.length) {
+			throw new SelfhostMvpError('Inconsistent frontend revision identity, version or coverage');
+		}
+		const frontend = prepareFrontend(input, revision);
+		identity = artifactSha256;
+		return frontend;
+	};
+}
+
+function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendParseSession['parseRevision']>) {
 	const request = projectCompilerRequest(input);
 	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
 	const packets = request.sources.map(source => {
@@ -187,10 +208,11 @@ export function createProjectFrontendSession(
 	parseSession: FrontendParseSession,
 	compilePrepared: (request: string) => ViruneResultValue<string>,
 ) {
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const encoded = unwrapResult(compilePrepared(JSON.stringify(frontend)), 'Virune prepared frontend build failed');
 			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
 			validateFrontendCounts(frontend, result);
@@ -244,6 +266,7 @@ export function createCheckedProjectSession(
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
 	} | undefined;
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const snapshot = acceptedSnapshot;
@@ -252,7 +275,7 @@ export function createCheckedProjectSession(
 			// A rejected or contradictory revision cannot leave body receipts live.
 			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
 			if (snapshot !== undefined && key !== undefined && frontend.parsedModules === 0
 				&& sameProjectRequestCacheKey(snapshot.key, key)) {
