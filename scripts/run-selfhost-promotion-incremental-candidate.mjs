@@ -137,6 +137,13 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 	} else if (row.revision.endsWith('signature-break') && implementation === 'selfhost') {
 		assert(stats.checkedModules >= 2 && stats.invalidatedModules >= 2, 'signature edit did not invalidate provider and importer work');
 	}
+	if (implementation === 'selfhost' && previous && !entryChanged) {
+		// Only the preceding revision can supply checked packets. Each hit
+		// requires identical source and a previously checked module.
+		const available = previous.stats.checkedModules + previous.stats.reusedCheckedModules;
+		assert(stats.reusedCheckedModules <= available && stats.reusedCheckedModules <= stats.reusedParsedModules,
+			'unsupported checker reuse');
+	}
 }
 
 function runWorker(implementation, workload, snapshot) {

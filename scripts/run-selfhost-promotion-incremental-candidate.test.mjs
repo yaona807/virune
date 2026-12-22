@@ -113,6 +113,20 @@ test('Self-host entry restarts preserve fresh cache accounting', () => {
 	assert.equal(validateCandidatePerformanceReport(report, expected), report);
 });
 
+test('candidate rejects checker hits without matching input or prior checked work', () => {
+	for (const missing of ['source', 'check']) {
+		const report = fixture();
+		const rows = report.workloads.find(item => item.workload === 'recovery').samples[0].selfhost.revisions;
+		const malformed = rows.find(row => row.revision === 'malformed-leaf');
+		const repaired = rows.find(row => row.revision === 'repair-leaf');
+		// Only the unchanged importer could possibly have a reusable checker packet.
+		Object.assign(malformed.stats, { checkedModules: missing === 'source' ? 2 : 0, reusedCheckedModules: 0 });
+		const hits = missing === 'source' ? 2 : 1;
+		Object.assign(repaired.stats, { checkedModules: 2 - hits, reusedCheckedModules: hits, parsedModules: 1, reusedParsedModules: 1 });
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /unsupported checker reuse/u);
+	}
+});
+
 test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
 	const report = fixture();
 	const sample = report.workloads[0].samples[0];
