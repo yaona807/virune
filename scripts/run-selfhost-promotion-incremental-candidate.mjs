@@ -93,6 +93,10 @@ export function validateCandidatePerformanceReport(report, expected) {
 					const product = [row.productSha256, row.diagnosticCount, row.artifactSizeBytes, row.emittedSourcePaths];
 					if (index === 0) baselineProducts.set(key, product);
 					else assert.deepEqual(product, baselineProducts.get(key), 'revision product changed between samples');
+					if (index > 0) {
+						const first = entry.samples[0][implementation].revisions[i];
+						assert.deepEqual(row.stats, first.stats, 'revision work changed between samples');
+					}
 					const entryChanged = i > 0 && revision.input.entryPath !== revisions[i - 1].input.entryPath;
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					previous = row;
