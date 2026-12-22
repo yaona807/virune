@@ -1441,7 +1441,7 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List
 			Some(value) => wrappedPrimitiveAliasTarget(nodes, value)
 			None => None
 		}
-		let target = if hasPublicAlias(exports, projectModule.path, alias.text) then publicScalarAliasTarget(nodes, alias) else match wrapped {
+		let target = if hasPublicAlias(exports, projectModule.path, alias.text) then publicLocalAliasTarget(projectModule, alias, exports) else match wrapped {
 			Some(value) => value
 			None => match privateAliasScalar(projectModule, declarations, alias) {
 			Some(value) => value
@@ -1453,7 +1453,7 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List
 		}
 		aliases = List.append(aliases, MvpLocalTypeAlias {
 			name: alias.text,
-			target: target,
+			target: if isPublicRecordExport(exports, projectModule.path, target) then "$LocalRecord$" + target else target,
 		})
 	}
 	return match unsupportedLocalAliasReference(projectModule, declarations, aliases, exports) {
@@ -1740,6 +1740,26 @@ fn hasPublicAliases(exports: List<ProjectLinkExport>) -> Bool {
 		}
 	}
 	return false
+}
+
+// Only a declaration in the provider can supply the nominal identity.
+// Imported aliases cannot use this local spelling in a consumer's scope.
+fn publicLocalAliasTarget(provider: ProjectLinkModulePayload, declaration: FrontendAstNode, exports: List<ProjectLinkExport>) -> String {
+	let nodes = provider.parse.nodes
+	let scalar = publicScalarAliasTarget(nodes, declaration)
+	if scalar != "" || List.length(declaration.children) != 1 {
+		return scalar
+	}
+	let id = match List.get(declaration.children, 0) {
+		Some(value) => value
+		None => -1
+	}
+	let target = projectAstNodeAt(nodes, id)
+	if target.kind != "NamedTypeReference" || !isPublicRecordExport(exports, provider.path, target.text) {
+		return ""
+	}
+	let declarations = projectAstNodeAt(nodes, provider.parse.root).children
+	return if localRecordHasTypeParameters(nodes, declarations, target.text) then "" else target.text
 }
 
 fn publicScalarAliasTarget(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> String {
@@ -2068,7 +2088,7 @@ fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name
 	return ""
 }
 
-fn directNominalReturn(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> String {
+fn directNominalReturn(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> String {
 	for provider in modules {
 		if provider.path != owner {
 			continue
@@ -2087,6 +2107,13 @@ fn directNominalReturn(modules: List<ProjectLinkModulePayload>, owner: String, n
 						None => -1
 					}
 					let value = projectAstNodeAt(nodes, typeId)
+					if value.kind == "NamedTypeReference" && hasPublicAlias(exports, owner, value.text) {
+						let alias = aliasDeclarationByName(nodes, projectAstNodeAt(nodes, provider.parse.root).children, value.text)
+						return match alias {
+							Some(item) => publicLocalAliasTarget(provider, item, exports)
+							None => ""
+						}
+					}
 					return if value.kind == "NamedTypeReference" then value.text else ""
 				}
 			}
@@ -2164,7 +2191,7 @@ fn selectRecordDependency(values: List<ProjectRecordImport>, candidates: List<Pr
 fn selectPackageReturnRecords(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, links: List<PackageFunctionLink>, candidates: List<ProjectRecordImport>, existingImports: List<ProjectRecordImport>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut imports = existingImports
 	for link in links {
-		let returnName = directNominalReturn(modules, link.owner, link.name)
+		let returnName = directNominalReturn(modules, exports, link.owner, link.name)
 		if returnName == "" {
 			continue
 		}
@@ -2243,7 +2270,7 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 							if String.contains(declaration.text, " type") {
 								continue
 							}
-							let returned = directNominalReturn(modules, owner, definition.name)
+							let returned = directNominalReturn(modules, exports, owner, definition.name)
 							let returnKey = if isPublicRecordExport(exports, owner, returned) then recordBindingKey(modules, owner, returned) else ""
 							if returnKey != "" {
 								returnDependencies = selectScopedRecord(returnDependencies, ProjectRecordImport {
