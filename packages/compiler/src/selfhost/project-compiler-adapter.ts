@@ -202,7 +202,11 @@ export function createProjectFrontendSession(
 	};
 }
 
+// Local metadata only. Symbol keys never enter the JSON request or artifact.
+const declarations = Symbol('validated function declarations');
+
 interface CheckedPacket {
+	readonly [declarations]: string | undefined;
 	readonly path: string;
 	readonly text: string;
 	readonly externalJson: string;
@@ -210,6 +214,7 @@ interface CheckedPacket {
 }
 
 interface LoweringParsePacket {
+	readonly [declarations]: string;
 	readonly path: string;
 	readonly text: string;
 	readonly aliasesJson: string;
@@ -307,7 +312,12 @@ export function createCheckedProjectSession(
 				if (nextLoweringParses.length !== (result.accepted ? sources.size : 0)) {
 					throw new SelfhostMvpError('Lowering parse coverage contradicts the compilation result');
 				}
-				for (const packet of nextLoweringParses) {
+				for (const [index, packet] of nextLoweringParses.entries()) {
+					// Both arrays must be canonical and cover every accepted source.
+					const check = checks[index];
+					if (check?.path !== packet.path || check[declarations] !== packet[declarations]) {
+						throw new SelfhostMvpError('Checked function declarations disagree with the lowering parse');
+					}
 					const cached = priorParses.get(packet.path);
 					if (cached?.text === packet.text && cached.aliasesJson === packet.aliasesJson && cached.parsedJson !== packet.parsedJson) {
 						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
@@ -478,8 +488,28 @@ function readLoweringParsePacket(
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
 	array(module.imports, `${modulePath}.imports`);
-	array(module.functions, `${modulePath}.functions`);
-	return { path, text: source, aliasesJson, parsedJson };
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath) };
+}
+
+// checkFunction preserves these fields in order. The expression and statement
+// arenas can differ after checking and are not declaration identity.
+function functionDeclarations(module: Record<string, unknown>, at: string): string {
+	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
+		const path = `${at}.functions[${index}]`;
+		const fn = object(value, path);
+		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
+		array(fn.expressions, `${path}.expressions`);
+		array(fn.statementIds, `${path}.statementIds`);
+		array(fn.statements, `${path}.statements`);
+		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
+			const location = `${path}.parameters[${i}]`;
+			const parameter = object(item, location);
+			exactKeys(parameter, ['name', 'valueType', 'span'], location);
+			return [text(parameter.name, location), object(parameter.valueType, location), validateSpan(parameter.span, location)];
+		});
+		return [text(fn.name, path), boolean(fn.isPublic, path), boolean(fn.isAsync, path),
+			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
+	}));
 }
 
 function successfulModule(value: unknown, modulePath: string): Record<string, unknown> {
@@ -518,10 +548,11 @@ function readCheckedPacket(
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
 	const diagnostics = array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
 	const modulePath = `${at}.checkedJson.hirModule`;
+	let signature: string | undefined;
 	if (diagnostics.length === 0) {
 		const module = successfulModule(checked.hirModule, modulePath);
 		exactKeys(module, ['functions'], modulePath);
-		array(module.functions, `${modulePath}.functions`);
+		signature = functionDeclarations(module, modulePath);
 	} else if (accepted) {
 		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
 	} else if (checked.hirModule !== null) {
@@ -532,7 +563,7 @@ function readCheckedPacket(
 		}
 	}
 	array(checked.exports, `${at}.checkedJson.exports`);
-	return { path, text: source, externalJson, checkedJson };
+	return { path, text: source, externalJson, checkedJson, [declarations]: signature };
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {

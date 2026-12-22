@@ -3394,6 +3394,32 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			Object.assign(packet, { unexpected: true });
 		};
 		assert.throws(() => warm.compile(two), /keys must be exactly/u);
+		// Mutate the edited helper, where the previous receipt cannot prove the result.
+		for (const corrupt of ['missing', 'renamed', 'async', 'malformed', 'wrong-parameters', 'wrong-result']) {
+			mutate = reply => {
+				const packet = reply.checks.find(item => item.path === helperPath);
+				assert.ok(packet);
+				const checked = JSON.parse(packet.checkedJson);
+				const functions = checked.hirModule.functions;
+				assert.equal(functions.length, 1);
+				if (corrupt === 'missing') functions.pop();
+				if (corrupt === 'renamed') functions[0].name = 'stale';
+				if (corrupt === 'async') functions[0].isAsync = true;
+				if (corrupt === 'malformed') functions[0] = null;
+				if (corrupt === 'wrong-parameters') functions[0].parameters = [null];
+				if (corrupt === 'wrong-result') functions[0].returnType = { tag: 'BoolType', values: [] };
+				packet.checkedJson = JSON.stringify(checked);
+			};
+			assert.throws(() => warm.compile(two), /functions|function declarations/u, corrupt);
+		}
+		mutate = reply => {
+			const packet = reply.loweringParses.find(item => item.path === helperPath);
+			assert.ok(packet);
+			const parsed = JSON.parse(packet.parsedJson);
+			parsed.parsedModule.functions[0].name = 'stale';
+			packet.parsedJson = JSON.stringify(parsed);
+		};
+		assert.throws(() => warm.compile(two), /function declarations/u);
 		mutate = undefined;
 		const { stats: warmStats, ...warmResult } = warm.compile(two);
 		const { stats: _freshStats, ...freshResult } = compileWithProjectCompilerBoundary(module, two);
