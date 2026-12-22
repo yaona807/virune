@@ -4239,3 +4239,25 @@ test('preview resolves Some and None in primitive explicit Option fields without
 		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
 	});
 });
+
+test('generated JSON conversions preserve record members named __proto__', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Names derives Json { __proto__: Int, label: String }',
+			'@jsExport',
+			'pub fn main() -> Result<String, List<JsonError>> {',
+			'	let raw = Json.parse("{\\"__proto__\\":42,\\"label\\":\\"ok\\"}")?',
+			'	let names = Json.decode<Names>(raw)?',
+			'	return Json.encode<Names>(names)',
+			'}',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const actual = await executeKernelOutputWithNode(project, preview);
+		assert.equal(actual.panic, null);
+		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: ['{"__proto__":42,"label":"ok"}'] });
+	});
+});
