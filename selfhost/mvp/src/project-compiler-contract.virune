@@ -3644,10 +3644,24 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	return diagnostics
 }
 
-fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<ProjectRecordImport>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<ProjectRecordImport>, aliasImports: List<ImportedScalarAlias>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+	// Resolve constructor names before lowering rewrites annotation aliases.
+	// A renamed record import is a constructor, a type alias never is.
+	let mut aliases: List<String> = []
+	for binding in aliasImports {
+		if binding.importer == projectModule.path {
+			aliases = List.append(aliases, binding.name)
+		}
+	}
+	for id in declarations {
+		let item = projectAstNodeAt(nodes, id)
+		if item.kind == "TypeAliasDeclaration" {
+			aliases = List.append(aliases, item.text)
+		}
+	}
 	let mut scopedRecords: List<String> = []
 	for binding in scope {
 		if binding.owner == projectModule.path && !hasFieldName(scopedRecords, binding.name) {
@@ -3663,6 +3677,13 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<
 			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule.path, nodes, node))
 		} else {
 			if node.kind == "RecordExpression" {
+				if hasFieldName(aliases, node.text) {
+					let start = legacyDiagnosticPosition(projectModule.source, node.span.start, false)
+					let end = legacyDiagnosticPosition(projectModule.source, node.span.end, true)
+					let error = parserDiagnostic("L2024", "Unknown record type " + node.text, parserSpan(start, end))
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+					continue
+				}
 				let bodyId = localRecordBody(nodes, declarations, node.text)
 				if match bodyId {
 					Some(_) => true
@@ -4206,7 +4227,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		for value in moduleRecordDiagnostics(projectModule, recordScope) {
+		for value in moduleRecordDiagnostics(projectModule, recordScope, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		let recordNames = recordImportValueNames(projectModule.path, recordScope)
