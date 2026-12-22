@@ -383,3 +383,25 @@ test('explicit enum imports retain their constructor visibility', async () => {
 		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L1012']);
 	});
 });
+
+test('internal signature diagnostics render declared names inside wrappers and preserve explicit aliases', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const [annotation, display] of [['List<Token>', 'List<Token>'], ['Token?', 'Option<Token>'], ['List<Token>?', 'Option<List<Token>>']] as const) {
+			await writeFile(join(root, 'src/consumer.virune'), `import { Token } from "./model.virune"\ninternal fn consume(value: ${annotation}) -> Int => 42\n`, 'utf8');
+			for (const alias of ['', 'Input']) {
+				const prefix = alias ? 'import type { Token as Input } from "./model.virune"\n' : '';
+				await writeFile(join(root, 'src/main.virune'), prefix + 'import { consume } from "./consumer.virune"\npub fn run() -> Int => consume(42)\n', 'utf8');
+				const fresh = await buildProject(root, { write: false });
+				assert.deepEqual(errorCodes(fresh), ['L2043']);
+				assert.equal(fresh.diagnostics.find(item => item.code === 'L2043')?.message, 'Int cannot be used as ' + display.replace('Token', alias || 'Token'));
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const warm = await builder.build(root, { write: false });
+					assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+				}
+			}
+		}
+	});
+});
