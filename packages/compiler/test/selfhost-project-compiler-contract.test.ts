@@ -595,6 +595,20 @@ test('a propagated error mismatch is not a return value mismatch', async () => {
 	});
 });
 
+test('local initializer mismatches retain the Legacy call span after Unicode text', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const prefix of ['', '// 🚀\n']) {
+			const text = prefix + 'fn read() -> Bool => false\npub fn main() -> Int {\nlet n: Int = read()\nreturn 42\n}\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		for (const text of [

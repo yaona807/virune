@@ -1842,13 +1842,10 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 			continue
 		}
 		let nodes = source.parse.nodes
-		if !isReturnedValue(nodes, item.span) {
-			break
-		}
 		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
 		let end = legacyDiagnosticPosition(source.source, item.span.end, true)
 		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
-		if !mismatchedReturn {
+		if !mismatchedReturn || !isReturnedValue(nodes, item.span) {
 			return [value]
 		}
 		for id in projectAstNodeAt(nodes, source.parse.root).children {
