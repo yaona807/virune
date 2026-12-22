@@ -491,6 +491,16 @@ function readLoweringParsePacket(
 	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath) };
 }
 
+function validateArenaReferences(value: unknown, limit: number, path: string): void {
+	const ids = array(value, path);
+	for (let i = 0; i < ids.length; i++) {
+		const id = ids[i];
+		if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id >= limit) {
+			throw new SelfhostMvpError(`${path}[${i}] must reference an existing arena entry below ${limit}`);
+		}
+	}
+}
+
 // checkFunction preserves these fields in order. The expression and statement
 // arenas can differ after checking and are not declaration identity.
 function functionDeclarations(module: Record<string, unknown>, at: string): string {
@@ -498,14 +508,16 @@ function functionDeclarations(module: Record<string, unknown>, at: string): stri
 		const path = `${at}.functions[${index}]`;
 		const fn = object(value, path);
 		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
-		array(fn.expressions, `${path}.expressions`);
-		const statements = array(fn.statements, `${path}.statements`);
-		for (const [i, id] of array(fn.statementIds, `${path}.statementIds`).entries()) {
-			const location = `${path}.statementIds[${i}]`;
-			if (integer(id, location, 0) >= statements.length) {
-				throw new SelfhostMvpError(`${location} must reference a statement in this function`);
-			}
+		// Both builders append parents after their children. Backward edges
+		// alone are sufficient to exclude cycles without a recursive walk.
+		const expressions = array(fn.expressions, `${path}.expressions`);
+		for (let i = 0; i < expressions.length; i++) {
+			const location = `${path}.expressions[${i}]`;
+			const expression = object(expressions[i], location);
+			validateArenaReferences(expression.children, i, `${location}.children`);
 		}
+		const statements = array(fn.statements, `${path}.statements`);
+		validateArenaReferences(fn.statementIds, statements.length, `${path}.statementIds`);
 		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
 			const location = `${path}.parameters[${i}]`;
 			const parameter = object(item, location);
