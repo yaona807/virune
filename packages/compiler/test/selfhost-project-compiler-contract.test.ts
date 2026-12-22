@@ -3395,10 +3395,18 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 		};
 		assert.throws(() => warm.compile(two), /keys must be exactly/u);
 		for (const arena of ['checked', 'parsed']) {
-			for (const field of ['statementIds', 'children']) {
+			for (const field of ['statementIds', 'children', 'expression', 'block']) {
 				for (const id of [-1, 0.5, '0', null, 'past-end']) {
-					const corrupt = (fn: { statementIds: unknown[]; statements: unknown[]; expressions: { children: unknown[] }[] }) => {
-						if (field === 'statementIds') {
+					const corrupt = (fn: { statementIds: unknown[]; statements: { tag: string; values: unknown[] }[]; expressions: { children: unknown[] }[] }) => {
+						if (field === 'expression') {
+							const statement = fn.statements.at(-1)!;
+							assert.equal(statement.tag, arena === 'checked' ? 'HirReturn' : 'ReturnValue');
+							statement.values[0] = id === 'past-end' ? fn.expressions.length : id;
+						} else if (field === 'block') {
+							const statement = fn.statements[0]!;
+							statement.tag = arena === 'checked' ? 'HirWhile' : 'WhileValue';
+							statement.values = [0, [id === 'past-end' ? 0 : id], statement.values.at(-1)];
+						} else if (field === 'statementIds') {
 							fn.statementIds = [id === 'past-end' ? fn.statements.length : id];
 						} else {
 							// The first expression has no valid children. A self-edge would cycle.
@@ -3418,7 +3426,7 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 							packet.parsedJson = JSON.stringify(parsed);
 						}
 					};
-					assert.throws(() => warm.compile(two), field === 'children' ? /children/u : /statementIds/u, arena + ' ' + String(id));
+					assert.throws(() => warm.compile(two), field === 'children' ? /children/u : field === 'statementIds' ? /statementIds/u : /statements/u, arena + ' ' + String(id));
 				}
 			}
 		}

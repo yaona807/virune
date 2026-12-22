@@ -488,7 +488,7 @@ function readLoweringParsePacket(
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
 	array(module.imports, `${modulePath}.imports`);
-	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath) };
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
 }
 
 function validateArenaReferences(value: unknown, limit: number, path: string): void {
@@ -501,9 +501,40 @@ function validateArenaReferences(value: unknown, limit: number, path: string): v
 	}
 }
 
+// The wire variants in model.virune differ where checking inserts a type.
+// Nested blocks are built before their containing statement in both arenas.
+type StatementLayouts = ReadonlyMap<string, readonly [arity: number, expression: number | null, ...blocks: number[]]>;
+const parsedStatements: StatementLayouts = new Map([
+	['LetValue', [5, 3]], ['AssignValue', [3, 1]], ['ForValue', [4, 1, 2]],
+	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
+	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
+]);
+const checkedStatements: StatementLayouts = new Map([
+	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
+	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
+	['HirBreak', [1, null]], ['HirContinue', [1, null]],
+]);
+
+function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {
+	const statement = object(value, path);
+	exactKeys(statement, ['tag', 'values'], path);
+	const layout = layouts.get(text(statement.tag, `${path}.tag`));
+	const values = array(statement.values, `${path}.values`);
+	if (!layout || values.length !== layout[0]) throw new SelfhostMvpError(`${path} has an invalid statement variant or arity`);
+	const expression = layout[1];
+	if (expression !== null) {
+		const location = `${path}.values[${expression}]`;
+		if (integer(values[expression], location, 0) >= expressions) throw new SelfhostMvpError(`${location} must reference an existing expression`);
+	}
+	for (let i = 2; i < layout.length; i++) {
+		const block = layout[i]!;
+		validateArenaReferences(values[block], index, `${path}.values[${block}]`);
+	}
+}
+
 // checkFunction preserves these fields in order. The expression and statement
 // arenas can differ after checking and are not declaration identity.
-function functionDeclarations(module: Record<string, unknown>, at: string): string {
+function functionDeclarations(module: Record<string, unknown>, at: string, layouts: StatementLayouts): string {
 	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
 		const path = `${at}.functions[${index}]`;
 		const fn = object(value, path);
@@ -517,6 +548,9 @@ function functionDeclarations(module: Record<string, unknown>, at: string): stri
 			validateArenaReferences(expression.children, i, `${location}.children`);
 		}
 		const statements = array(fn.statements, `${path}.statements`);
+		for (let i = 0; i < statements.length; i++) {
+			validateStatement(statements[i], layouts, i, expressions.length, `${path}.statements[${i}]`);
+		}
 		validateArenaReferences(fn.statementIds, statements.length, `${path}.statementIds`);
 		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
 			const location = `${path}.parameters[${i}]`;
@@ -569,7 +603,7 @@ function readCheckedPacket(
 	if (diagnostics.length === 0) {
 		const module = successfulModule(checked.hirModule, modulePath);
 		exactKeys(module, ['functions'], modulePath);
-		signature = functionDeclarations(module, modulePath);
+		signature = functionDeclarations(module, modulePath, checkedStatements);
 	} else if (accepted) {
 		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
 	} else if (checked.hirModule !== null) {
