@@ -350,3 +350,15 @@ test('ordinary comments break documentation association and documentation never 
 	assert.deepEqual(withDocumentation.diagnostics.filter(item => item.severity === 'error'), []);
 	assert.equal(withDocumentation.output?.code, withoutDocumentation.output?.code);
 });
+
+test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
+	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
+		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(pattern);
+		assert.deepEqual(diagnostic.span.start, { offset: start, line: 1, column: start + 1 });
+		assert.deepEqual(diagnostic.span.end, { offset: start + pattern.length - 1, line: 1, column: start + pattern.length + 1 });
+	}
+});
