@@ -4239,3 +4239,30 @@ test('preview resolves Some and None in primitive explicit Option fields without
 		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
 	});
 });
+
+test('project requests keep canonical path order across fresh and checked revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('canonical-paths', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const sources = ['src/a$b.virune', 'src/a%1%b.virune', entryPath].map((path, index) => ({
+			path, text: path === entryPath ? 'pub fn main() -> Int => 42\n' : 'pub fn value() -> Int => ' + index + '\n',
+		}));
+		for (const order of [sources, [...sources].reverse()]) {
+			const project = { ...input, entryPath, sources: order };
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual(fresh.emittedModules.map(item => item.sourcePath), sources.map(item => item.path));
+			assert.equal(warm.stats.reusedCheckedModules, order === sources ? 0 : 3);
+		}
+	});
+});
