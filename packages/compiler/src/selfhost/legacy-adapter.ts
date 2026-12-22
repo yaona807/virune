@@ -59,7 +59,7 @@ export async function compileWithLegacyKernel(value: unknown): Promise<KernelOut
 				code: module.output.code,
 				sourceMap: input.emit.sourceMap ? module.output.map : '',
 			}))
-			.sort((left, right) => left.sourcePath.localeCompare(right.sourcePath)),
+			.sort((left, right) => compareText(left.sourcePath, right.sourcePath)),
 		dependencies: collectDependencies(result.modules),
 		exportedSymbols: collectExportedSymbols(result.modules),
 		stats: copyStats(result.stats),
@@ -215,9 +215,14 @@ function compareDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1)
 	);
 }
 
+// Match the project boundary independently of locale and ICU version.
+function compareText(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function compareTuple(left: readonly string[], right: readonly string[]): number {
 	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		const comparison = (left[index] ?? '').localeCompare(right[index] ?? '');
+		const comparison = compareText(left[index] ?? '', right[index] ?? '');
 		if (comparison !== 0) return comparison;
 	}
 	return 0;

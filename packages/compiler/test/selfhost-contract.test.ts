@@ -150,6 +150,28 @@ test('legacy adapter compiles a canonical multi-module project without changing 
 	assert.equal('compileWithLegacyKernel' in stableCompilerApi, false);
 });
 
+test('legacy output uses the project boundary ordinal order for paths and exports', async () => {
+	const output = await compileWithLegacyKernel(kernelInput({
+		entryPath: 'src/main.virune',
+		sources: [
+			{ path: 'src/%.virune', text: 'pub fn first() -> Int => 20\n' },
+			{ path: 'src/$.virune', text: 'pub fn second() -> Int => 22\n' },
+			{ path: 'src/main.virune', text: [
+				'import { first } from "./%.virune"',
+				'import { second } from "./$.virune"',
+				'pub record Token { value: Int }',
+				'pub fn main() -> Int => first() + second()',
+				'',
+			].join('\n') },
+		],
+	}));
+	assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+	assert.deepEqual(output.exportedSymbols.filter(s => s.modulePath === 'src/main.virune').map(s => s.name), ['Token', 'main']);
+	assert.deepEqual(output.emittedModules.map(m => m.sourcePath), ['src/$.virune', 'src/%.virune', 'src/main.virune']);
+	assert.deepEqual(output.dependencies.map(d => d.specifier), ['./$.virune', './%.virune']);
+	assert.deepEqual(roundTripKernelOutput(output), output);
+});
+
 test('legacy adapter refuses to silently ignore a non-empty Interop Manifest', async () => {
 	await assert.rejects(
 		compileWithLegacyKernel(kernelInput({
