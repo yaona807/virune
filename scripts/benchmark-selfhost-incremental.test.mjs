@@ -248,3 +248,50 @@ test('entry configuration changes cannot claim reuse across the restart', async 
 		fresh: async () => ({ product, stats: { ...counts, parsedModules: 3, checkedModules: 3, emittedModules: 3 } }),
 	}), /switch-entry: false parse reuse claim/u);
 });
+
+test('Self-host cold and entry restart validate emission reuse and invalidation', async () => {
+	const revisions = benchmarkRevisions('configuration');
+	const product = { accepted: true };
+	const freshStats = { ...counts, parsedModules: 3, checkedModules: 3, emittedModules: 3 };
+	const warmStats = { ...freshStats, parsedModules: 0, reusedParsedModules: 3,
+		checkedModules: 0, reusedCheckedModules: 3, emittedModules: 0, reusedEmittedModules: 3 };
+	const run = (target, change) => {
+		let index = 0;
+		return measureRevisions({
+			mode: 'selfhost-checked', revisions,
+			incremental: async () => {
+				const { name } = revisions[index++];
+				const stats = name.startsWith('unchanged') ? warmStats : freshStats;
+				return { product, stats: name === target ? { ...stats, ...change } : stats };
+			},
+			fresh: async () => ({ product, stats: freshStats }),
+		});
+	};
+	const rows = await run();
+	assert.deepEqual(rows.map(row => row.stats.reusedEmittedModules), [0, 3, 0, 3, 0]);
+	for (const name of ['switch-entry', 'restore-entry', 'cold']) {
+		await assert.rejects(run(name, { emittedModules: 2, reusedEmittedModules: 1 }), /false emission reuse claim/u);
+		await assert.rejects(run(name, { invalidatedModules: 1 }), /false invalidation claim/u);
+	}
+});
+
+test('Self-host restart accounting follows the configured entry, not the revision name', async () => {
+	const [initial,, alternate] = benchmarkRevisions('configuration');
+	const freshStats = { ...counts, parsedModules: 3, checkedModules: 3, emittedModules: 3 };
+	const emitHit = { ...freshStats, emittedModules: 2, reusedEmittedModules: 1 };
+	const run = (mode, name, input, next) => {
+		let calls = 0;
+		const result = stats => ({ product: { accepted: true }, stats });
+		return measureRevisions({
+			mode, revisions: [initial, { name, input, accepted: true }],
+			incremental: async () => result(calls++ === 0 ? freshStats : next),
+			fresh: async () => result(freshStats),
+		});
+	};
+	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
+		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
+		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
+		const rows = await run(mode, 'switch-entry', initial.input, reuse);
+		assert.equal(rows[1].stats.reusedParsedModules, 3);
+	}
+});

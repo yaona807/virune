@@ -121,11 +121,11 @@ export function compareCandidateScopes(legacy, selfhost) {
 function validateCacheProgress(row, previous, implementation, sources, entryChanged) {
 	const stats = row.stats;
 	if (implementation === 'selfhost') assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
-	if (row.revision === 'cold') {
+	const cold = row.revision === 'cold';
+	if (cold || (implementation === 'selfhost' && entryChanged)) {
+		const error = cold ? 'false cold reuse' : 'false reuse across Self-host entry restart';
 		assert(stats.reusedParsedModules === 0 && stats.reusedCheckedModules === 0
-			&& stats.reusedEmittedModules === 0 && stats.invalidatedModules === 0, 'false cold reuse');
-	} else if (implementation === 'selfhost' && entryChanged) {
-		assert(stats.reusedParsedModules === 0 && stats.reusedCheckedModules === 0, 'false reuse across Self-host entry restart');
+			&& stats.reusedEmittedModules === 0 && stats.invalidatedModules === 0, error);
 	} else if (row.revision.startsWith('unchanged')) {
 		assert.equal(row.sourceSha256, previous.sourceSha256, 'unchanged revision modified source');
 		assert.equal(row.productSha256, previous.productSha256, 'unchanged revision modified product');
