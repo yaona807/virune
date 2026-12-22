@@ -423,3 +423,46 @@ test('frontend contextual aggregates require values and retain their postfix bou
 		await rm(loaded.root, { recursive: true, force: true });
 	}
 });
+
+test('frontend distinguishes generic record construction from calls and comparisons', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const argument of ['Int', 'List<Int>', 'List<List<Int>>']) {
+			const literal = 'Box<' + argument + '> { value: item }';
+			const source = 'pub record Box<T> { value: T }\npub fn get(item: ' + argument + ') -> ' + argument + ' => ' + literal + '.value\n';
+			const stable = await compileWithLegacyKernel(kernelInput(source));
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, JSON.stringify(parsed.diagnostics));
+			const record = parsed.nodes.find(node => node.kind === 'RecordExpression');
+			assert.ok(record);
+			assert.equal(record.text, 'Box');
+			assert.equal(source.slice(record.span.start.offset, record.span.end.offset), literal);
+			assert.deepEqual(record.children.map(id => parsed.nodes[id]?.kind), ['GenericTypeReference', 'RecordFieldBlock']);
+		}
+		for (const source of [
+			'pub fn f(x: Int) -> Bool => x < 42',
+			'pub fn f(x: Int) -> Int => convert<Int>(x)',
+		]) {
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, JSON.stringify(parsed.diagnostics));
+			assert.equal(parsed.nodes.some(node => node.kind === 'RecordExpression'), false);
+		}
+		for (const expression of ['Box<> { value: 1 }', 'Box<Int,> { value: 1 }', 'Box<Int { value: 1 }', 'Box <Int> { value: 1 }']) {
+			const source = 'pub record Box<T> { value: T }\npub fn f() -> Int => ' + expression + '.value';
+			const stable = await compileWithLegacyKernel(kernelInput(source));
+			assert.equal(stable.accepted, false, expression);
+			const parsed = parse(loaded.module, source);
+			const syntax = parseSource({ id: 1, path: 'src/main.virune', text: source });
+			// With no closing angle or with a space before '<', Legacy can
+			// parse a comparison, which is then rejected during checking.
+			assert.equal(parsed.accepted, syntax.diagnostics.length === 0, expression + JSON.stringify(parsed.diagnostics));
+			if (parsed.accepted) {
+				assert.ok(parsed.nodes.some(node => node.kind === 'BinaryExpression' && node.text === '<'));
+				assert.equal(parsed.nodes.some(node => node.kind === 'RecordExpression' && node.text === 'Box'), false);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
