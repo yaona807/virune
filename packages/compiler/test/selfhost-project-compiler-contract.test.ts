@@ -1318,6 +1318,45 @@ test('public scalar aliases validate import identities and module namespaces bef
 	});
 });
 
+test('explicit same-name imports retain declaration fields across provider changes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('explicit-record-field', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const main = 'import { Token } from "./model.virune"\npub fn main() -> Int {\nlet item = Token { value: 42 }\nreturn item.value\n}\n';
+		for (const [index, target] of ['Int', 'String', 'Int', 'String', 'Int'].entries()) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: index < 2 ? main : main.replace('let item', 'let answer = 42\nlet item').replace('value: 42', 'value: answer') },
+				{ path: 'src/model.virune', text: 'pub record Token { value: ' + target + ' }\n' },
+				{ path: 'src/unrelated.virune', text: 'pub fn other() -> Bool => true\n' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, target === 'Int', JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+			if (stable.accepted) {
+				const preview = projectCompilerResultToKernelOutput(fresh);
+				assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
+			} else {
+				assert.equal(fresh.diagnostics[0]?.code, stable.diagnostics[0]?.code);
+				// Literal validation rejects before the checker. A variable requires full checking.
+				assert.equal(warm.stats.checkedModules, index === 1 ? 0 : 2);
+				assert.equal(warm.stats.reusedCheckedModules, index === 1 ? 0 : 1);
+				assert.deepEqual(warm.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('aliased public record bindings check provider fields and nominal identities without stale reuse', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -4065,6 +4104,8 @@ test('function-only public imports keep the provider record identity without bin
 		const changed = model.replace('{ value: Int }', '{ next: Int }').replace('{ value: value }', '{ next: value }');
 		for (const [consumer, declaration, other, expected] of [
 			[main('return 42', ''), model, false, 42],
+			[read.replace('{ make }', '{ Item, make }'), model, false, 42],
+			[read.replace('{ make }', '{ Item as Local, make }'), model, false, 42],
 			[read, model, false, 42],
 			[main(compare('make(42)', 'make(42)')), model, false, 42],
 			[main(compare('make(42)', 'other(42)'), take + 'import { make as other } from "./other.virune"\n'), model, true, 'L2043'],

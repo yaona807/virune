@@ -29,6 +29,7 @@ record Binding {
 }
 
 pub record MvpLocalRecordField {
+	visibleName: String
 	recordName: String
 	fieldName: String
 	typeReference: String
@@ -3754,6 +3755,32 @@ fn resolveSimpleName(node: MvpExpression, name: String, context: CheckContext, e
 	}
 }
 
+// Older field and variant facts carry source names. Only an explicit
+// binding with the same spelling can supply a declaration identity.
+fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpType {
+	let name = match value {
+		NamedType(text) => text
+		NamedListType(text) => text
+		NamedOptionalType(text) => text
+		NamedListOptionalType(text) => text
+		_ => ""
+	}
+	if name != "" {
+		for field in fields {
+			if field.visibleName == name {
+				return match value {
+					NamedType(_) => MvpType.NamedType(field.recordName)
+					NamedListType(_) => MvpType.NamedListType(field.recordName)
+					NamedOptionalType(_) => MvpType.NamedOptionalType(field.recordName)
+					NamedListOptionalType(_) => MvpType.NamedListOptionalType(field.recordName)
+					_ => value
+				}
+			}
+		}
+	}
+	return value
+}
+
 fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpLocalRecordField>) -> MvpType {
 	let mut hasLocalRecord = false
 	for field in localFields {
@@ -3764,7 +3791,7 @@ fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpL
 			}
 		}
 	}
-	return if hasLocalRecord then MvpType.ErrorType else namedFieldType(name, fieldName)
+	return if hasLocalRecord then MvpType.ErrorType else bindVisibleRecord(namedFieldType(name, fieldName), localFields)
 }
 
 fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpression, context: CheckContext) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4226,7 +4253,7 @@ fn checkQualifiedVariantCall(node: MvpExpression, segments: List<String>, valueT
 	let mut index = 0
 	while index < List.length(node.children) {
 		let sourceId = childAt(node, index)?
-		let expectedType = variantPayloadType(valueType, variantName, index)
+		let expectedType = bindVisibleRecord(variantPayloadType(valueType, variantName, index), context.localRecordFields)
 		let checked = if expectedType == MvpType.ErrorType then checkExpression(sourceId, context, arena)? else checkExpectedExpression(sourceId, expectedType, context, arena)?
 		childIds = List.append(childIds, checked.expressionId)
 		arena = checked.expressions
@@ -4974,7 +5001,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		let mut arena = expressions
 		let mut index = 0
 		for sourceChildId in node.children {
-			let payloadType = variantPayloadType(targetType, node.text, index)
+			let payloadType = bindVisibleRecord(variantPayloadType(targetType, node.text, index), context.localRecordFields)
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				isAsync: context.isAsync,
 				localRecordFields: context.localRecordFields,
