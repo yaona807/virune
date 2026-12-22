@@ -583,6 +583,23 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		for (const text of [
+			'pub fn main() -> Int {\nreturn false\n}\n',
+			'fn wrong(left: Bool, right: Bool) -> Int {\nreturn left\n}\npub fn main() -> Int => 42\n',
+			'fn wrong(a: Bool) -> Int {\nif a {\nreturn false\n}\nreturn 42\n}\npub fn main() -> Int => 42\n',
+		]) {
+			const entryPath = 'src/main.virune';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('project checks declared record fields independently of imports and declaration order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
