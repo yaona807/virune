@@ -44,6 +44,16 @@ function fixture() {
 			});
 			const worker = { peakRssKb: 8000, revisions };
 			const legacy = structuredClone(worker);
+			const inputs = benchmarkRevisions(workload).map(item => item.input);
+			for (const [index, row] of revisions.entries()) {
+				const before = inputs[index - 1];
+				const current = inputs[index];
+				if (before?.entryPath !== current.entryPath) continue;
+				const hits = current.sources.filter(source => before.sources.some(
+					old => old.path === source.path && old.text === source.text)).length;
+				row.stats.reusedParsedModules = hits;
+				row.stats.parsedModules = current.sources.length - hits;
+			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
 	};
@@ -152,5 +162,15 @@ test('worker rejects substituted or malformed runtime before importing it', asyn
 		}
 	} finally {
 		await rm(temp, { recursive: true, force: true });
+	}
+});
+
+test('candidate rejects balanced parser counters inconsistent with source edits', () => {
+	for (const [revision, hits] of [[1, 1], [2, 2]]) {
+		const report = fixture();
+		const stats = selfhostRows(report)[revision].stats;
+		stats.reusedParsedModules = hits;
+		stats.parsedModules = 2 - hits;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect parser reuse/u);
 	}
 });

@@ -295,3 +295,23 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
 	}
 });
+
+test('Self-host parser counts reject missed hits and reuse of edited text', async () => {
+	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
+		for (const [revision, hits] of [[1, 1], [2, 2]]) {
+			let cold = true;
+			const product = { accepted: true };
+			const stats = { ...counts, parsedModules: 2 - hits, reusedParsedModules: hits,
+				checkedModules: 1, reusedCheckedModules: mode === 'selfhost-checked' ? 1 : 0 };
+			await assert.rejects(measureRevisions({
+				mode, revisions: [base, benchmarkRevisions()[revision]],
+				incremental: async () => {
+					const result = { product, stats: cold ? counts : stats };
+					cold = false;
+					return result;
+				},
+				fresh: async () => ({ product, stats: counts }),
+			}), /incorrect parser reuse/u);
+		}
+	}
+});
