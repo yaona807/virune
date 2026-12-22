@@ -4130,6 +4130,26 @@ test('public record aliases preserve the declaring module across return target e
 				}
 			}
 		}
+		// The alias name and layout match, but the declarations have different owners.
+		const model = 'pub record Token { value: Int }\npub type Part = Token\npub fn make() -> Part => Token { value: 42 }\n';
+		const mixed = { ...input, entryPath, sources: [
+			{ path: entryPath, text: [
+				'import { Part } from "./model.virune"',
+				'import { make } from "./other.virune"',
+				'fn read(item: Part) -> Int => item.value',
+				'pub fn main() -> Int => read(make())',
+				'',
+			].join('\n') },
+			{ path: 'src/model.virune', text: model },
+			{ path: 'src/other.virune', text: model },
+		] };
+		const legacy = await compileWithLegacyKernel(mixed);
+		const { stats: _freshMixed, ...freshMixed } = compileWithProjectCompilerBoundary(compiler, mixed);
+		const { stats: _warmMixed, ...warmMixed } = session.compile(mixed);
+		assert.deepEqual(warmMixed, freshMixed);
+		assert.equal(legacy.diagnostics[0]?.code, 'L2043');
+		assert.equal(warmMixed.diagnostics[0]?.code, 'L2043');
+		assert.deepEqual(warmMixed.emittedModules, []);
 		for (const field of ['Int', 'String']) {
 			const project = { ...input, entryPath, sources: [
 				{ path: entryPath, text: 'import { Part } from "./model.virune"\npub fn main() -> Int => 42\n' },
