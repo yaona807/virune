@@ -3396,6 +3396,8 @@ test('a changed frontend artifact or revision schema cannot consume a checked sn
 			{ schema: 'virune.selfhost.frontend-parse-session.v0' },
 			{ reusedParsedModules: 0 },
 			{ modules: [] },
+			{ parsedModules: 1, reusedParsedModules: 0 },
+			{ modules: [{ path: entryPath, parseJson: '{}' }] },
 		]) {
 			const frontend = createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined);
 			let corrupt = false;
