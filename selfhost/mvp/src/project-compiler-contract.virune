@@ -2545,6 +2545,15 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			// MVP offsets count code points. Keep the project end exclusive until
+			// the kernel adapter converts it to the Legacy inclusive offset.
+			if value.code == "L2013" {
+				let location = mvpDiagnostic(source.path, value).span
+				let start = legacyDiagnosticPosition(source.text, location.start, false)
+				let end = legacyDiagnosticPosition(source.text, location.end, false)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+				continue
+			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
 		if compilation.accepted {

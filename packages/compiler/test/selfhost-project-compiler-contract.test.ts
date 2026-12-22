@@ -85,8 +85,11 @@ function compilerReturning(module: GeneratedCompiler, result: unknown) {
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
-		for (const call of ['read()', 'read(1, 2)', 'read(read())']) {
-			const text = 'fn read(n: Int) -> Int => n\npub fn main() -> Int => ' + call + '\n';
+		for (const call of ['read()', 'read(1, 2)', 'read(read())', 'read("🚀", 2)']) {
+			const declaration = call.includes('🚀')
+				? '// 🚀\nfn read(n: String) -> Int => 1'
+				: 'fn read(n: Int) -> Int => n';
+			const text = declaration + '\npub fn main() -> Int => ' + call + '\n';
 			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
 			const stable = await compileWithLegacyKernel(project);
 			const raw = compileWithProjectCompilerBoundary(module, project);
