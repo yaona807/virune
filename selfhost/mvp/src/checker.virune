@@ -4614,6 +4614,19 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 }
 
 fn checkExpectedList(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	// Legacy infers nonempty lists before comparing the entire argument.
+	// Empty literals still need the caller's expected type.
+	let scalarList = match expectedType {
+		ListType(_) => true
+		_ => false
+	}
+	if scalarList && List.isNotEmpty(node.children) {
+		let inferred = checkList(node, context, expressions)?
+		if !typesCompatible(inferred.valueType, expectedType) {
+			return Err(typeMismatch(inferred.valueType, expectedType, node.span))
+		}
+		return Ok(inferred)
+	}
 	let elementTypeValue = listElementType(expectedType)
 	if match elementTypeValue {
 		Some(_) => false

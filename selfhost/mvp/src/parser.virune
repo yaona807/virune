@@ -462,6 +462,8 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 
 fn supportedInternalType(value: MvpType) -> Bool {
 	return match value {
+		ListType(_) => true
+		OptionalType(_) => true
 		NamedType(name) => String.startsWith(name, "$ProjectRecord$")
 		_ => isMvpScalarType(typeName(value))
 	}
@@ -502,7 +504,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar or resolved record parameters and returns"
+		let message = "Self-host lowering only supports synchronous internal functions with scalars, scalar lists and options, or resolved records"
 		if isAsync || !supportedInternalType(parsedReturn.value) {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}

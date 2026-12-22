@@ -3921,6 +3921,22 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('../node_modules/@scope/library/src/helper.virune'), internal, parent + '/src/main.virune', nested + '/src/helper.virune'), 'L4004');
 		await verify(project(invoke('./helper.virune'), internal, nested + '/src/main.virune', nested + '/src/helper.virune'), 42);
 
+		const listProvider = 'internal fn answer(value: List<Int>) -> List<Int> => value\n';
+		const listCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => List.length(answer([1, 2]))\n';
+		await verify(project(listCaller, listProvider), 2);
+		await verify(project(listCaller, listProvider.replaceAll('Int', 'String')), 'L2043');
+		await verify(project(listCaller, listProvider), 2);
+		await verify(project(listCaller.replace('[1, 2]', '[]'), listProvider), 0);
+		const optionalList = 'internal fn answer(value: List<Int>?) -> List<Int>? => value\n';
+		const optionalListCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some([1, 2])) { Some(items) => List.length(items), None => 0 }\n';
+		await verify(project(optionalListCaller, optionalList), 2);
+		const optionProvider = 'internal fn answer(value: Int?) -> Int? => value\n';
+		const optionCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some(42)) { Some(x) => x, None => 0 }\n';
+		await verify(project(optionCaller, optionProvider), 42);
+		await verify(project(optionCaller.replace('Some(42)', 'None'), optionProvider), 0);
+		await verify(project(listCaller.replace('./helper.virune', '../node_modules/library/src/helper.virune'),
+			listProvider, app, 'node_modules/library/src/helper.virune'), 'L4004');
+
 		const typeModule = 'src/types.virune';
 		const scalarSource = 'pub type Count = Int\n';
 		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {
