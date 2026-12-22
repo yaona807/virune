@@ -102,6 +102,16 @@ async fn run() -> Result<Int, String> {
 	assert.equal(statement.value.kind === 'TryExpression' ? statement.value.operand.kind : undefined, 'AwaitExpression');
 });
 
+test('expression return mismatch points to the returned value even with parameters', () => {
+	const text = 'fn wrong(value: Int) -> String => value\n';
+	const result = compileSource(source(text), { emit: false });
+	const errors = result.diagnostics.filter(item => item.code === 'L2043');
+	assert.equal(errors.length, 1);
+	const start = text.lastIndexOf('value');
+	assert.deepEqual(errors[0]!.span.start, { offset: start, line: 1, column: start + 1 });
+	assert.deepEqual(errors[0]!.span.end, { offset: start + 4, line: 1, column: start + 6 });
+});
+
 test('Unit functions may fall through without an explicit return', () => {
 	const result = compileSource(source('fn remember(value: Int) -> Unit {\n\tlet remembered = value\n}\n'), { emit: false });
 	assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);

@@ -431,7 +431,7 @@ export class TypeChecker {
 		else this.checkBlock(declaration.body as A.BlockStatement, scope);
 		this.#currentFunction = previous; this.#loopDepth = previousLoopDepth;
 		const inferred = context.returnType ?? this.commonType(context.returnTypes, declaration.span);
-		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.span);
+		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.expressionBody ? declaration.body.span : declaration.span);
 		if (!declaration.expressionBody) {
 			const controlFlow = analyzeControlFlow(declaration.body as A.BlockStatement, this.arena);
 			if (inferred !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', `Function ${declaration.name} does not return on every path`, declaration.span);
