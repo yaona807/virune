@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildProject } from '../src/project/project.js';
+import { buildProject, parseSource } from '../src/project/project.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import type { KernelInputV1 } from '../src/selfhost/contract.js';
 
@@ -393,3 +393,33 @@ async function loadFrontendParser(): Promise<{ readonly root: string; readonly m
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as FrontendParserModule };
 }
+
+test('frontend contextual aggregates require values and retain their postfix boundary', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const [expression, accepted] of [
+			['{}', true],
+			['{ value: 42 }.value', true],
+			['{ type: 1,\n nested: { ok: true }, }', true],
+			['Box <Int> { value: 1 }.value', true],
+			['{ value }', false],
+			['{ value: }', false],
+			['{ value: 1', false],
+		] as const) {
+			const source = 'pub fn f() -> Int => ' + expression + '\n';
+			const stable = parseSource({ id: 1, path: 'src/main.virune', text: source });
+			assert.equal(stable.diagnostics.length === 0, accepted, JSON.stringify(stable.diagnostics));
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, accepted, expression + JSON.stringify(parsed.diagnostics));
+			if (accepted) {
+				const aggregate = parsed.nodes.filter(node => node.kind === 'ContextualAggregateExpression').at(-1);
+				assert.ok(aggregate);
+				assert.equal(aggregate.span.start.offset, source.indexOf('{'));
+				assert.equal(aggregate.span.end.offset, source.lastIndexOf('}') + 1);
+				assert.equal(parsed.nodes.some(node => node.kind === 'RecordExpression'), false);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
