@@ -374,9 +374,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
-		value: MvpType.NamedType(named.text),
+		value: if applied == MvpType.ErrorType then MvpType.NamedType(named.text) else applied,
 	})
 }
 

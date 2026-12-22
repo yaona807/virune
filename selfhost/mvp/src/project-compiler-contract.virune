@@ -2023,8 +2023,37 @@ fn isIntrinsicRecordField(reference: String) -> Bool {
 	}
 }
 
+// The provider need not instantiate its own exported generic record.
+// Resolve the arguments in the importing AST and the fields in the owner AST.
+fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+	if String.contains(name, "<") {
+		let mut spelling = ""
+		for binding in scope {
+			if binding.key == key && binding.importer == importer && binding.localName != "" {
+				spelling = recordConstructorName(binding.localName)
+				break
+			}
+		}
+		if spelling != "" {
+			let mut applicationNodes: List<FrontendAstNode> = []
+			for consumer in modules {
+				if consumer.path == importer {
+					applicationNodes = consumer.parse.nodes
+					break
+				}
+			}
+			for provider in modules {
+				if provider.path == owner {
+					return localRecordFieldsForModule(provider, false, applicationNodes, recordConstructorName(name), spelling)
+				}
+			}
+		}
+	}
+	return localRecordFieldsForPath(modules, owner, false)
+}
+
 fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let fields = localRecordFieldsForPath(modules, owner, false)?
+	let fields = scopedProviderFields(modules, owner, name, key, importer, scope)?
 	let mut selected: List<MvpLocalRecordField> = []
 	for field in fields {
 		if field.recordName != name {
@@ -2241,6 +2270,38 @@ fn selectPublicReturnRecords(modules: List<ProjectLinkModulePayload>, exports: L
 	return Ok(records)
 }
 
+fn selectAppliedImports(modules: List<ProjectLinkModulePayload>, nodes: List<FrontendAstNode>, candidates: List<ProjectRecordImport>, prior: List<ProjectRecordImport>) -> List<ProjectRecordImport> {
+	if List.isEmpty(candidates) {
+		return prior
+	}
+	let mut selected = prior
+	for application in nodes {
+		if application.kind != "GenericTypeReference" {
+			continue
+		}
+		for binding in candidates {
+			if application.text != binding.localName {
+				continue
+			}
+			let applied = appliedRecordName(nodes, application)
+			if applied == "" {
+				continue
+			}
+			let canonical = binding.name + String.slice(applied, String.length(binding.localName), None)
+			selected = selectScopedRecord(selected, ProjectRecordImport {
+				importer: binding.importer,
+				importId: binding.importId,
+				localName: applied,
+				bindingId: binding.bindingId,
+				owner: binding.owner,
+				name: canonical,
+				key: recordBindingKey(modules, binding.owner, canonical),
+			})
+		}
+	}
+	return selected
+}
+
 fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
@@ -2317,6 +2378,7 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 				}
 			}
 		}
+		imports = selectAppliedImports(modules, nodes, candidates, imports)
 		// When signatures use a provider key for one spelling, every explicit
 		// spelling of that declaration in this module must use that same key.
 		for binding in candidates {
@@ -3298,15 +3360,16 @@ fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
 
 // Specialize only closed applications with a validated field for every
 // declaration. Never mix two instantiations of the same constructor.
-fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, bodyId: Int, identity: String, declaresEq: Bool) -> List<MvpLocalRecordField> {
+fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, bodyId: Int, identity: String, declaresEq: Bool, applicationNodes: List<FrontendAstNode>, spelling: String) -> List<MvpLocalRecordField> {
 	let parameters = declarationTypeParameterNames(nodes, declaration)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
-	for application in nodes {
-		if application.kind != "GenericTypeReference" || application.text != declaration.text || List.length(application.children) != List.length(parameters) + 1 {
+	for application in applicationNodes {
+		if application.kind != "GenericTypeReference" || application.text != spelling || List.length(application.children) != List.length(parameters) + 1 {
 			continue
 		}
-		let name = appliedRecordName(nodes, application)
+		let applied = appliedRecordName(applicationNodes, application)
+		let name = if applied == "" then "" else declaration.text + String.slice(applied, String.length(spelling), None)
 		if name == "" || hasFieldName(seen, name) {
 			continue
 		}
@@ -3315,7 +3378,7 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 		let mut index = 1
 		for parameter in parameters {
 			let target = match List.get(application.children, index) {
-				Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false, [])
+				Some(id) => supportedLocalFieldType(applicationNodes, id, true, [], true, false, [])
 				None => ""
 			}
 			bindings = List.append(bindings, MvpLocalTypeAlias {
@@ -3329,7 +3392,7 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 	return fields
 }
 
-fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool, applicationNodes: List<FrontendAstNode>, imported: String, spelling: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	// Declaration fields drive checking independently of the existing JS representation.
 	let mut emitIdentity = true
 	let nodes = projectModule.parse.nodes
@@ -3363,7 +3426,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 		let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 		if List.isNotEmpty(declarationTypeParameterNames(nodes, declaration)) {
 			let closed: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => instantiatedRecordFields(nodes, declaration, bodyId, identity, declaresEq)
+				Some(bodyId) => instantiatedRecordFields(nodes, declaration, bodyId, identity, declaresEq, if declaration.text == imported then applicationNodes else nodes, if declaration.text == imported then spelling else declaration.text)
 				None => []
 			}
 			fields = List.concat(fields, closed)
@@ -3391,7 +3454,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String, allowExplicitOption: Bool) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	for projectModule in modules {
 		if projectModule.path == path {
-			return localRecordFieldsForModule(projectModule, allowExplicitOption)
+			return localRecordFieldsForModule(projectModule, allowExplicitOption, [], "", "")
 		}
 	}
 	let noFields: List<MvpLocalRecordField> = []
