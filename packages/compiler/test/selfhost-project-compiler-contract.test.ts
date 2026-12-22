@@ -1959,6 +1959,20 @@ test('invalid contract data and malformed JSON fail closed', async () => {
 	});
 });
 
+test('project result keys permit reordering and reject equal-length key substitutions', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const project = focusedProjectInput(input);
+		const valid = compileWithProjectCompilerBoundary(module, project);
+		const entries = Object.entries(valid).reverse();
+		const read = (result: unknown) => compileWithProjectCompilerBoundary(compilerReturning(module, result), project);
+		assert.deepEqual(read(Object.fromEntries(entries)), valid);
+		for (const unexpected of ['constructor', '__proto__', 'toString']) {
+			const changed = Object.fromEntries(entries.map(([key, value]) => [key === 'accepted' ? unexpected : key, value]));
+			assert.throws(() => read(changed), /keys must be exactly accepted, contractVersion,/u);
+		}
+	});
+});
+
 test('project result paths cannot escape the request source set', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

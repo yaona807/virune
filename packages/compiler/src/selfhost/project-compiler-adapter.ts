@@ -868,9 +868,10 @@ function compareText(left: string, right: string): number {
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], path: string): void {
+	// Object.keys is unique, so equal lengths and inclusion prove the
+	// same key set. Only sort when rendering a validation error.
+	const actual = Object.keys(value);
+	if (actual.length === keys.length && actual.every(key => keys.includes(key))) return;
 	const expected = [...keys].sort(compareText);
-	const actual = Object.keys(value).sort(compareText);
-	if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-		throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
-	}
+	throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
 }
