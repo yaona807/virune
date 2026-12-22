@@ -305,22 +305,30 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const regularEntry = { ...entry, text: 'import { value as get } from "' + regularSpecifier + '"\n\npub fn main() -> Int => get()\n' };
 		const dotEntry = { ...regularEntry, text: regularEntry.text.replace(regularSpecifier, dotSpecifier) };
 		const editedNested = { ...nestedHelper, text: 'pub fn value() -> Int => 7\n' };
+		const movedHelper = { ...nestedHelper, path: 'src/moved/helper.virune' };
+		const movedSpecifier = './moved/helper.virune';
+		const movedEntry = { ...regularEntry, text: regularEntry.text.replace(regularSpecifier, movedSpecifier) };
 		const pathSession = materialized.openCheckedProjectSession();
-		for (const [sources, specifier, value, checkedReuse] of [
-			[[regularEntry, nestedHelper], regularSpecifier, 2, 0],
-			[[dotEntry, nestedHelper], dotSpecifier, 2, 1],
-			[[nestedHelper, dotEntry], dotSpecifier, 2, 2],
-			[[dotEntry, editedNested], dotSpecifier, 7, 1],
-			[[dotEntry], dotSpecifier, null, 0],
-			[[dotEntry, nestedHelper], dotSpecifier, 2, 0],
+		for (const [sources, specifier, resolvedPath, value, checkedReuse, parsedReuse] of [
+			[[regularEntry, nestedHelper], regularSpecifier, nestedHelper.path, 2, 0, 0],
+			[[dotEntry, nestedHelper], dotSpecifier, nestedHelper.path, 2, 1, 1],
+			[[nestedHelper, dotEntry], dotSpecifier, nestedHelper.path, 2, 2, 2],
+			[[dotEntry, editedNested], dotSpecifier, nestedHelper.path, 7, 1, 1],
+			[[dotEntry], dotSpecifier, null, null, 0, 1],
+			[[dotEntry, nestedHelper], dotSpecifier, nestedHelper.path, 2, 0, 1],
+			// Move without changing the provider text, repair the import, then move back atomically.
+			[[dotEntry, movedHelper], dotSpecifier, null, null, 0, 1],
+			[[movedEntry, movedHelper], movedSpecifier, movedHelper.path, 2, 0, 1],
+			[[regularEntry, nestedHelper], regularSpecifier, nestedHelper.path, 2, 0, 0],
 		] as const) {
 			const request = input(sources);
 			const fresh = await materialized.compiler.compile(request);
 			const warm = pathSession.compile(request);
 			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedParsedModules, parsedReuse);
 			assert.equal(warm.stats.reusedCheckedModules, checkedReuse);
 			assert.deepEqual(warm.dependencies.map(dependency => [dependency.specifier, dependency.resolvedPath]), [
-				[specifier, value === null ? null : nestedHelper.path],
+				[specifier, resolvedPath],
 			]);
 			if (value === null) {
 				assert.equal(warm.accepted, false);
