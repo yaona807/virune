@@ -4057,15 +4057,20 @@ test('explicit generic record applications check substituted fields on every rev
 			{ reuseUnchangedResult: true, reuseModuleBodies: true },
 		);
 		const entryPath = 'src/main.virune';
-		for (const [arg, value, output, valid] of [
+		for (const [arg, value, output, valid, field = 'T'] of [
 			['Int', '42', 'Int', true],
 			['Int', '43', 'Int', true],
+			['Int', 'Some(42)', 'Int?', true, 'T?'],
+			['Int', 'Some("wrong")', 'Int?', false, 'T?'],
+			['Int', '[42]', 'List<Int>', true, 'List<T>'],
+			['Int', '["wrong"]', 'List<Int>', false, 'List<T>'],
+			['Int', 'Some(42)', 'Int?', true, 'Option<T>'],
 			['Int', '"wrong"', 'Int', false],
 			['String', '"ok"', 'Int', false],
 			['String', '"ok"', 'String', true],
 			['Int', '42', 'Int', true],
 		] as const) {
-			const model = 'pub record Box<T> { value: T }\npub fn make() -> Box<' + arg + '> => Box<' + arg + '> { value: ' + value + ' }\n';
+			const model = 'pub record Box<T> { value: ' + field + ' }\npub fn make() -> Box<' + arg + '> => Box<' + arg + '> { value: ' + value + ' }\n';
 			const project = { ...input, entryPath, sources: [
 				{ path: entryPath, text: 'import { make } from "./model.virune"\npub fn main() -> ' + output + ' => make().value\n' },
 				{ path: 'src/model.virune', text: model },
@@ -4079,7 +4084,7 @@ test('explicit generic record applications check substituted fields on every rev
 			assert.equal(warm.accepted, valid, JSON.stringify(warm.diagnostics));
 			if (valid) {
 				const expected = (await executeKernelOutputWithNode(project, stable)).returnValue;
-				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, expected);
+				assert.deepEqual((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, expected);
 				if (value === '43') assert.equal(stats.reusedCheckedModules, 1);
 			} else {
 				assert.deepEqual(warm.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));

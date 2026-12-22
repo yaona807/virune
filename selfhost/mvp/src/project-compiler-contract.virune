@@ -2073,7 +2073,7 @@ fn appliedRecordName(nodes: List<FrontendAstNode>, application: FrontendAstNode)
 	let mut index = 1
 	while index < List.length(application.children) {
 		let argument = match List.get(application.children, index) {
-			Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false)
+			Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false, [])
 			None => ""
 		}
 		if argument == "" {
@@ -3182,24 +3182,33 @@ fn localRecordParameterCount(nodes: List<FrontendAstNode>, declarations: List<In
 	return 0
 }
 
-fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool) -> String {
+fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, bindings: List<MvpLocalTypeAlias>) -> String {
 	let value = projectAstNodeAt(nodes, typeId)
 	if value.kind == "NamedTypeReference" {
 		let name = value.text
+		for binding in bindings {
+			if binding.name == name {
+				return binding.target
+			}
+		}
 		let knownRecord = List.isEmpty(value.children) && hasFieldName(knownRecords, name)
 		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord then name else ""
 	}
 	let explicitOption = allowExplicitOption && value.kind == "GenericTypeReference" && value.text == "Option" && List.length(value.children) == 2
-	if allowOptional && (value.kind == "OptionalTypeReference" || explicitOption) {
-		let argument = if explicitOption then 1 else 0
+	let list = allowLists && value.kind == "GenericTypeReference" && value.text == "List" && List.length(value.children) == 2
+	if list && List.isEmpty(bindings) {
+		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
+	}
+	if list || allowOptional && (value.kind == "OptionalTypeReference" || explicitOption) {
+		let argument = if explicitOption || list then 1 else 0
 		let inner = match List.get(value.children, argument) {
-			Some(id) => supportedLocalFieldType(nodes, id, false, [], false, false)
+			Some(id) => supportedLocalFieldType(nodes, id, false, [], false, false, bindings)
 			None => ""
 		}
-		return if inner == "" then "" else inner + "?"
-	}
-	if allowLists && value.kind == "GenericTypeReference" && value.text == "List" {
-		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
+		if inner == "" {
+			return ""
+		}
+		return if list then "List<" + inner + ">" else inner + "?"
 	}
 	return ""
 }
@@ -3239,7 +3248,7 @@ fn recordDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -
 	return traits
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, declaresEq: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool) -> List<MvpLocalRecordField> {
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, declaresEq: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, bindings: List<MvpLocalTypeAlias>) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -3252,7 +3261,7 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			Some(id) => id
 			None => -1
 		}
-		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists, allowExplicitOption)
+		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists, allowExplicitOption, bindings)
 		if typeReference == "" {
 			return []
 		}
@@ -3291,7 +3300,6 @@ fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
 // declaration. Never mix two instantiations of the same constructor.
 fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, bodyId: Int, identity: String, declaresEq: Bool) -> List<MvpLocalRecordField> {
 	let parameters = declarationTypeParameterNames(nodes, declaration)
-	let templates = localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, parameters, true, false)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
 	for application in nodes {
@@ -3303,27 +3311,20 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 			continue
 		}
 		seen = List.append(seen, name)
-		for field in templates {
-			let mut reference = field.typeReference
-			let mut index = 0
-			for parameter in parameters {
-				index = index + 1
-				if parameter == field.typeReference {
-					reference = match List.get(application.children, index) {
-						Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false)
-						None => ""
-					}
-					break
-				}
+		let mut bindings: List<MvpLocalTypeAlias> = []
+		let mut index = 1
+		for parameter in parameters {
+			let target = match List.get(application.children, index) {
+				Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false, [])
+				None => ""
 			}
-			fields = List.append(fields, MvpLocalRecordField {
-				recordName: name,
-				fieldName: field.fieldName,
-				typeReference: reference,
-				identityLiteral: identity,
-				declaresEq: declaresEq,
+			bindings = List.append(bindings, MvpLocalTypeAlias {
+				name: parameter,
+				target: target,
 			})
+			index = index + 1
 		}
+		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, declaresEq, [], true, true, bindings))
 	}
 	return fields
 }
@@ -3368,7 +3369,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			fields = List.concat(fields, closed)
 		} else {
 			let legacy: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false, false)
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false, false, [])
 				None => []
 			}
 			if !List.isEmpty(legacy) {
@@ -3377,7 +3378,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			} else {
 				// The checker can use additional facts without changing the emitted record shape.
 				let extra: List<MvpLocalRecordField> = match body {
-					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaresEq, declaredRecords, true, allowExplicitOption && List.isEmpty(traits))
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaresEq, declaredRecords, true, allowExplicitOption && List.isEmpty(traits), [])
 					None => []
 				}
 				fields = List.concat(fields, extra)
@@ -3583,7 +3584,7 @@ fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAst
 		knownRecords = scopedRecords
 	}
 	let body = projectAstNodeAt(nodes, bodyId)
-	let fields = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, knownRecords, hasFieldName(scopedRecords, declaration.text), false)
+	let fields = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, knownRecords, hasFieldName(scopedRecords, declaration.text), false, [])
 	if List.length(fields) != List.length(body.children) {
 		return None
 	}
