@@ -3394,6 +3394,26 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			Object.assign(packet, { unexpected: true });
 		};
 		assert.throws(() => warm.compile(two), /keys must be exactly/u);
+		for (const arena of ['checked', 'parsed']) {
+			for (const id of [-1, 0.5, '0', null, 'past-end']) {
+				mutate = reply => {
+					if (arena === 'checked') {
+						const packet = reply.checks.find(item => item.path === helperPath)!;
+						const checked = JSON.parse(packet.checkedJson);
+						const fn = checked.hirModule.functions[0];
+						fn.statementIds = [id === 'past-end' ? fn.statements.length : id];
+						packet.checkedJson = JSON.stringify(checked);
+					} else {
+						const packet = reply.loweringParses.find(item => item.path === helperPath)!;
+						const parsed = JSON.parse(packet.parsedJson);
+						const fn = parsed.parsedModule.functions[0];
+						fn.statementIds = [id === 'past-end' ? fn.statements.length : id];
+						packet.parsedJson = JSON.stringify(parsed);
+					}
+				};
+				assert.throws(() => warm.compile(two), /statementIds/u, arena + ' ' + String(id));
+			}
+		}
 		// Mutate the edited helper, where the previous receipt cannot prove the result.
 		for (const corrupt of ['missing', 'renamed', 'async', 'malformed', 'wrong-parameters', 'wrong-result']) {
 			mutate = reply => {

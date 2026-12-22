@@ -499,8 +499,13 @@ function functionDeclarations(module: Record<string, unknown>, at: string): stri
 		const fn = object(value, path);
 		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
 		array(fn.expressions, `${path}.expressions`);
-		array(fn.statementIds, `${path}.statementIds`);
-		array(fn.statements, `${path}.statements`);
+		const statements = array(fn.statements, `${path}.statements`);
+		for (const [i, id] of array(fn.statementIds, `${path}.statementIds`).entries()) {
+			const location = `${path}.statementIds[${i}]`;
+			if (integer(id, location, 0) >= statements.length) {
+				throw new SelfhostMvpError(`${location} must reference a statement in this function`);
+			}
+		}
 		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
 			const location = `${path}.parameters[${i}]`;
 			const parameter = object(item, location);
