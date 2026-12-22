@@ -479,3 +479,23 @@ test('FFI encoder defines __proto__ as a normal own property', () => {
 	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
 	assert.equal(encoded.__proto__, 'safe');
 });
+
+test('JSON record decoders preserve own fields and nominal metadata without inheriting object properties', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString, makeRecord } = await import('../src/index.js');
+	const fields = { ['__proto__']: 'text', constructor: 'other' };
+	const plain = decodeRecord({ ['__proto__']: decodeString, constructor: decodeString })(fields);
+	assert.deepEqual(plain, Ok(makeRecord(fields)));
+	const descriptor = {
+		kind: 'record', name: 'Names', typeId: 'model:Names',
+		fields: { ['__proto__']: { kind: 'string' }, constructor: { kind: 'string' } },
+	} as const;
+	const result = decodeJsonValue(fields, descriptor);
+	assert.equal(result.$tag, 'Ok');
+	if (result.$tag === 'Ok') {
+		const value = result.$values[0];
+		const expected = makeRecord(fields, descriptor.typeId);
+		assert.deepEqual(value, expected);
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(value, '$type'), Object.getOwnPropertyDescriptor(expected, '$type'));
+	}
+});
