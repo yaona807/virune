@@ -4161,6 +4161,35 @@ test('explicit generic record applications check substituted fields on every rev
 				assert.deepEqual(warm.emittedModules, []);
 			}
 		}
+		for (const [declaration, application, accepted] of [
+			['pub record Marker<T> {}', 'Marker<Int>', true],
+			['pub record Marker<T> { value: T }', 'Marker<Int>', false],
+			['pub record Marker<T> {}', 'Marker<Int, Int>', false],
+			['pub record Marker<T> {}', 'Missing<Int>', false],
+			['pub record Marker<T> {}', 'Marker<String>', true],
+		] as const) {
+			const text = declaration + '\npub fn main() -> ' + application + ' => ' + application + ' {}\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const { stats: _cold, ...fresh } = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats: _warm, ...warm } = session.compile(project);
+			assert.deepEqual(warm, fresh);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(warm.accepted, accepted, JSON.stringify(warm.diagnostics));
+			if (!accepted) assert.deepEqual(warm.emittedModules, []);
+		}
+		for (const [fields, accepted] of [['', true], ['value: T', false], ['', true]] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'import { Marker as Local } from "./model.virune"\npub fn main() -> Int {\nlet x = Local<Int> {}\nreturn 42\n}\n' },
+				{ path: 'src/model.virune', text: 'pub record Marker<T> { ' + fields + ' }\n' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const { stats: _cold, ...fresh } = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats: _warm, ...warm } = session.compile(project);
+			assert.deepEqual(warm, fresh);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(warm.accepted, accepted, JSON.stringify(warm.diagnostics));
+		}
 		for (const [args, expr, expected] of [
 			['String, Int', '42', undefined],
 			['Int, String', '42', 'L2043'],

@@ -4,7 +4,7 @@
 //! project semantic context, minimal lowering pipeline, and deterministic
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
-import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
+import { MvpLocalRecordField, checkMvpProjectApplicationsJson } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
@@ -2417,11 +2417,67 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLink
 	return Ok(fields)
 }
 
-fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) {
+// A closed empty record has no field from which the checker could recover
+// its declaration. Keep the application key separate from the field layout.
+fn emptyRecordApplications(modules: List<ProjectLinkModulePayload>, path: String, scope: List<ProjectRecordImport>) -> List<String> {
+	let mut applications: List<String> = []
+	let mut owners: List<String> = [path]
+	for binding in scope {
+		if binding.importer == path && String.contains(binding.name, "<") && !hasFieldName(owners, binding.owner) {
+			owners = List.append(owners, binding.owner)
+		}
+	}
+	for provider in modules {
+		if !hasFieldName(owners, provider.path) {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		let declarations = projectAstNodeAt(nodes, provider.parse.root).children
+		for id in declarations {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "RecordDeclaration" {
+				continue
+			}
+			let count = List.length(declarationTypeParameterNames(nodes, declaration))
+			if count == 0 {
+				continue
+			}
+			let empty = match localRecordBody(nodes, declarations, declaration.text) {
+				Some(body) => List.isEmpty(projectAstNodeAt(nodes, body).children)
+				None => false
+			}
+			if !empty {
+				continue
+			}
+			if provider.path == path {
+				for node in nodes {
+					if node.kind == "GenericTypeReference" && node.text == declaration.text && List.length(node.children) == count + 1 {
+						let name = appliedRecordName(nodes, node)
+						if name != "" && !hasFieldName(applications, name) {
+							applications = List.append(applications, name)
+						}
+					}
+				}
+			} else {
+				for binding in scope {
+					if binding.importer == path && binding.owner == provider.path && binding.localName != "" && recordConstructorName(binding.name) == declaration.text && String.contains(binding.name, "<") {
+						applications = List.append(applications, binding.key)
+					}
+				}
+			}
+		}
+	}
+	return applications
+}
+
+fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
+	if List.isEmpty(fields) && List.isEmpty(emptyApplications) {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
+	if List.isNotEmpty(emptyApplications) {
+		witnesses = List.append(witnesses, "empty:" + Json.encode<List<String>>(emptyApplications)?)
+	}
 	for alias in aliases {
 		witnesses = List.append(witnesses, Json.encode<List<String>>([alias.name, alias.target])?)
 	}
@@ -2590,7 +2646,8 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let importedFields = recordScopeFields(recordScope, frontendModules, source.path)?
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, importedFields)? else externalJson
+		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
+		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, importedFields, emptyApplications)? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
@@ -2610,7 +2667,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true)?
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkMvpProjectRecordsJson(source.parsedEncoded, externalJson, List.concat(importedFields, localFields))?
+			None => checkMvpProjectApplicationsJson(source.parsedEncoded, externalJson, List.concat(importedFields, localFields), emptyApplications)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
