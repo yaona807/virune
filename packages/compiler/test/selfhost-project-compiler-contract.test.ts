@@ -583,6 +583,18 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('a propagated error mismatch is not a return value mismatch', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = 'fn wrong(value: Result<Result<Int, String>, Bool>) -> Result<Int, String> {\nreturn value?\n}\npub fn main() -> Int => 42\n';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(project);
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+		assert.deepEqual(preview.diagnostics, stable.diagnostics);
+	});
+});
+
 test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		for (const text of [

@@ -1836,7 +1836,7 @@ fn isReturnedValue(nodes: List<FrontendAstNode>, location: ParserSpan) -> Bool {
 	return false
 }
 
-fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1) -> List<ProjectCompilerDiagnosticV1> {
+fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1, mismatchedReturn: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	for source in modules {
 		if source.path != path {
 			continue
@@ -1844,6 +1844,12 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 		let nodes = source.parse.nodes
 		if !isReturnedValue(nodes, item.span) {
 			break
+		}
+		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
+		let end = legacyDiagnosticPosition(source.source, item.span.end, true)
+		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
+		if !mismatchedReturn {
+			return [value]
 		}
 		for id in projectAstNodeAt(nodes, source.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
@@ -1853,9 +1859,7 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 			for child in declaration.children {
 				if projectAstNodeAt(nodes, child).kind == "ReturnType" {
 					let header = functionDiagnosticSpan(source.source, nodes, declaration)
-					let start = legacyDiagnosticPosition(source.source, item.span.start, false)
-					let end = legacyDiagnosticPosition(source.source, item.span.end, true)
-					return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header)), sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))]
+					return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header)), value]
 				}
 			}
 		}
@@ -2588,12 +2592,12 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			let item = mvpDiagnostic(source.path, value)
-			if value.code == "L2043" {
-				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item))
+			if value.code == "ReturnMismatch" || value.code == "L2043" {
+				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
+				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			}
-			diagnostics = List.append(diagnostics, item)
+			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
 		if compilation.accepted {
 			if List.isNotEmpty(jsExports.diagnostics) {

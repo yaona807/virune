@@ -4645,6 +4645,17 @@ fn checkExpectedList(node: MvpExpression, expectedType: MvpType, context: CheckC
 }
 
 fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
+}
+
+// Preserve the origin of a mismatch until project diagnostics are projected.
+// A failing subexpression (including propagation) may cover the full return span.
+fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, returned: Bool) -> MvpDiagnostic {
+	let mismatch = typeMismatch(actual, expected, location)
+	return if returned then errorDiagnostic("ReturnMismatch", mismatch.message, location) else mismatch
+}
+
+fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
@@ -4658,13 +4669,13 @@ fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: Ch
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if typesCompatible(checked.valueType, expectedType) then Ok(checked) else Err(typeMismatch(checked.valueType, expectedType, node.span))
+			Ok(checked) => if typesCompatible(checked.valueType, expectedType) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
 	if !typesCompatible(checked.valueType, expectedType) {
-		return Err(typeMismatch(checked.valueType, expectedType, node.span))
+		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 	}
 	return Ok(checked)
 }
@@ -5593,7 +5604,7 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	let checked = checkExpectedExpression(sourceExpressionId, context.returnType, context, expressions)?
+	let checked = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)?
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
 }
 
@@ -5777,7 +5788,7 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>) -> Result<String, List<JsonError>> {
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
@@ -5794,20 +5805,34 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 		Some(value) => value
 		None => emptyMvpModule()
 	}
-	return Json.encode<MvpCheckResult>(checkMvp(moduleValue, externalSignatures, localRecordFields))
+	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields)
+	if projectDiagnostics || List.isEmpty(checked.diagnostics) {
+		return Json.encode<MvpCheckResult>(checked)
+	}
+	let mut diagnostics: List<MvpDiagnostic> = []
+	for item in checked.diagnostics {
+		diagnostics = List.append(diagnostics, if item.code == "ReturnMismatch" then errorDiagnostic("L2043", item.message, item.span) else item)
+	}
+	return Json.encode<MvpCheckResult>(MvpCheckResult {
+		hirModule: checked.hirModule,
+		diagnostics: diagnostics,
+		exports: checked.exports,
+	})
 }
 
 pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	let externalSignatures: List<MvpExternalSignature> = []
-	return checkMvpEncoded(encoded, externalSignatures, [])
+	return checkMvpEncoded(encoded, externalSignatures, [], false)
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
-	return checkMvpProjectRecordsJson(encoded, externalEncoded, [])
+	let raw = Json.parse(externalEncoded)?
+	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
+	return checkMvpEncoded(encoded, externalSignatures, [], false)
 }
 
 pub fn checkMvpProjectRecordsJson(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, true)
 }
