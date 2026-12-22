@@ -36,7 +36,7 @@ function fixture() {
 					emittedSourcePaths: accepted ? input.sources.map(({ path }) => path).sort() : [],
 					stats: {
 						parsedModules: input.sources.length - reusable, reusedParsedModules: reusable,
-						checkedModules: name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
+						checkedModules: accepted ? input.sources.length - reusable : name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
 						emittedModules: accepted ? input.sources.length : 0, reusedEmittedModules: 0,
 						invalidatedModules: name.endsWith('signature-break') ? 2 : 0,
 					},
@@ -152,5 +152,20 @@ test('worker rejects substituted or malformed runtime before importing it', asyn
 		}
 	} finally {
 		await rm(temp, { recursive: true, force: true });
+	}
+});
+
+test('candidate reader reconciles Self-host work and output with each revision', () => {
+	for (const [index, mutate, message] of [
+		[0, row => row.stats.checkedModules--, /inconsistent checker coverage/u],
+		[1, row => row.stats.reusedCheckedModules++, /inconsistent checker coverage/u],
+		[2, row => row.stats.emittedModules--, /inconsistent emission coverage/u],
+		[2, row => row.emittedSourcePaths.pop(), /inconsistent Self-host output/u],
+		[3, row => row.stats.emittedModules++, /inconsistent emission coverage/u],
+		[3, row => row.emittedSourcePaths.push(selfhostRows(fixture())[0].emittedSourcePaths[0]), /inconsistent Self-host output/u],
+	]) {
+		const report = fixture();
+		mutate(selfhostRows(report)[index]);
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), message);
 	}
 });

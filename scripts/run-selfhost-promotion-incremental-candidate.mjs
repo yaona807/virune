@@ -6,7 +6,7 @@ import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload,
+	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateSelfhostWork,
 } from './benchmark-selfhost-incremental.mjs';
 import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
@@ -120,7 +120,11 @@ export function compareCandidateScopes(legacy, selfhost) {
 
 function validateCacheProgress(row, previous, implementation, sources, entryChanged) {
 	const stats = row.stats;
-	if (implementation === 'selfhost') assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
+	if (implementation === 'selfhost') {
+		assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
+		validateSelfhostWork(stats, sources, row.accepted, row.revision);
+		assert.equal(row.emittedSourcePaths.length, row.accepted ? sources : 0, 'inconsistent Self-host output');
+	}
 	const cold = row.revision === 'cold';
 	if (cold || (implementation === 'selfhost' && entryChanged)) {
 		const error = cold ? 'false cold reuse' : 'false reuse across Self-host entry restart';
