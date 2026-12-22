@@ -4239,3 +4239,34 @@ test('preview resolves Some and None in primitive explicit Option fields without
 		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
 	});
 });
+
+test('recursive optional fields preserve declared element types and untagged representation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const next of ['Node?', 'Option<Node>']) {
+			for (const payload of ['leaf', '42']) {
+				const text = [
+					'record Node { value: Int, next: ' + next + ' }',
+					'pub fn main() -> Int {',
+					'let leaf = Node { value: 42, next: None }',
+					'let root = Node { value: 0, next: Some(' + payload + ') }',
+					'return match root.next { Some(child) => child.value, None => 0 }',
+					'}', '',
+				].join('\n');
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(project);
+				const preview = await createSelfhostProjectKernel(module).compile(project);
+				assert.equal(stable.accepted, payload === 'leaf', JSON.stringify(stable.diagnostics));
+				assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+				if (stable.accepted) {
+					assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
+					assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
+					assert.doesNotMatch(preview.emittedModules[0]!.code, /project:.*#Node/u);
+				} else {
+					assert.equal(preview.diagnostics[0]?.code, stable.diagnostics[0]?.code);
+					assert.deepEqual(preview.emittedModules, []);
+				}
+			}
+		}
+	});
+});
