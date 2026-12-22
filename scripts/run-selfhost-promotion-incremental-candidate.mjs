@@ -6,7 +6,7 @@ import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload,
+	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateFinalEmissionReuse,
 } from './benchmark-selfhost-incremental.mjs';
 import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
@@ -95,6 +95,9 @@ export function validateCandidatePerformanceReport(report, expected) {
 					else assert.deepEqual(product, baselineProducts.get(key), 'revision product changed between samples');
 					const entryChanged = i > 0 && revision.input.entryPath !== revisions[i - 1].input.entryPath;
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
+					if (implementation === 'selfhost') {
+						validateFinalEmissionReuse(row, previous, revision.input.sources.length, 'selfhost-checked');
+					}
 					previous = row;
 				}
 			}

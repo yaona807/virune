@@ -295,3 +295,27 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
 	}
 });
+
+test('Self-host final emission hits require the exact prior accepted snapshot', async () => {
+	const [cold, unchanged, edit] = benchmarkRevisions();
+	const hit = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 0,
+		reusedCheckedModules: 2, emittedModules: 0, reusedEmittedModules: 2 };
+	const run = (input, overrides = {}, mode = 'selfhost-checked', changedOutput = false) => {
+		const revisions = [cold, { ...unchanged, name: 'next', input }];
+		let index = 0;
+		const product = () => ({ accepted: true, output: changedOutput && index > 1 ? 'changed' : 'same' });
+		return measureRevisions({
+			mode, revisions,
+			incremental: async () => {
+				const stats = index++ === 0 ? counts : { ...hit, ...overrides };
+				return { product: product(), stats };
+			},
+			fresh: async () => ({ product: product(), stats: counts }),
+		});
+	};
+	await run(unchanged.input);
+	await assert.rejects(run(edit.input, { parsedModules: 1, reusedParsedModules: 1 }), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, { emittedModules: 1, reusedEmittedModules: 1 }), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, { checkedModules: 2, reusedCheckedModules: 0 }, 'selfhost-parse-only'), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, {}, 'selfhost-checked', true), /unproven final emission reuse/u);
+});
