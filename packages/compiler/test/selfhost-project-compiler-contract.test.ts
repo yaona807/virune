@@ -4188,3 +4188,54 @@ test('function-only mixed record dependencies preserve checking identity without
 		}
 	});
 });
+
+function optionalFieldProject(input: ProjectInput, fieldType: string, value: string | null, expression: string, derive = ''): ProjectInput {
+	const entryPath = 'src/main.virune';
+	return {
+		...input,
+		entryPath,
+		sources: [{
+			path: entryPath,
+			text: `record Payload${derive} {\n\tvalue: ${fieldType}\n}\n`
+				+ `pub fn main() -> Int {\n\tlet payload = Payload {${value === null ? '' : ` value: ${value} `}}\n\treturn ${expression}\n}\n`,
+		}],
+	};
+}
+
+test('preview type-checks an explicit primitive Option field even when it is not read', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const optional = 'Option<Int>';
+		const wrong = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, optional, 'Some(true)', '42'));
+		assert.equal(wrong.accepted, false);
+		assert.deepEqual(wrong.diagnostics.map(item => [item.code, item.message]), [['L2043', 'Bool cannot be used as Int']]);
+		assert.deepEqual(wrong.emittedModules, []);
+		const postfix = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, 'Int?', 'Some(true)', '42'));
+		assert.deepEqual(wrong.diagnostics.map(item => [item.code, item.message]), postfix.diagnostics.map(item => [item.code, item.message]));
+		const missing = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, optional, null, '42'));
+		assert.equal(missing.accepted, false);
+		assert.deepEqual(missing.diagnostics.map(item => [item.code, item.message]), [['L2027', 'Missing record field value']]);
+		const oldShape = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, optional, 'Some(42)', '42'));
+		assert.equal(oldShape.accepted, true);
+		assert.doesNotMatch(oldShape.emittedModules[0]!.code, /\bmakeRecord\(/u);
+	});
+});
+
+test('preview resolves Some and None in primitive explicit Option fields without changing record layout', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const read = 'match payload.value { Some(item) => item, None => 0 }';
+		for (const value of ['Some(42)', 'None']) {
+			const explicit = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, 'Option<Int>', value, read));
+			assert.equal(explicit.accepted, true, JSON.stringify(explicit.diagnostics));
+			assert.deepEqual(explicit.diagnostics, []);
+			assert.equal(explicit.emittedModules.length, 1);
+			assert.doesNotMatch(explicit.emittedModules[0]!.code, /\bmakeRecord\(/u);
+			const postfix = compileWithProjectCompilerBoundary(module, optionalFieldProject(input, 'Int?', value, read));
+			assert.equal(postfix.accepted, true);
+			assert.match(postfix.emittedModules[0]!.code, /\bmakeRecord\(/u);
+		}
+		const goodDerive = optionalFieldProject(input, 'Int?', 'Some(42)', read, ' derives Eq');
+		assert.equal(compileWithProjectCompilerBoundary(module, goodDerive).accepted, true);
+		const badDerive = optionalFieldProject(input, 'Float?', 'Some(0.5)', '42', ' derives Eq');
+		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
+	});
+});
