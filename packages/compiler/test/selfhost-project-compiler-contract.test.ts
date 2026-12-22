@@ -82,6 +82,24 @@ function compilerReturning(module: GeneratedCompiler, result: unknown) {
 	};
 }
 
+test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const call of ['read()', 'read(1, 2)', 'read(read())']) {
+			const text = 'fn read(n: Int) -> Int => n\npub fn main() -> Int => ' + call + '\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const raw = compileWithProjectCompilerBoundary(module, project);
+			const kernel = projectCompilerResultToKernelOutput(raw);
+			assert.equal(stable.diagnostics[0]?.code, 'L2013');
+			assert.equal(kernel.accepted, false);
+			const { start, end } = raw.diagnostics[0]!.span;
+			assert.equal(text.slice(start.offset, end.offset), call === 'read(read())' ? 'read()' : call);
+			assert.deepEqual(kernel.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('generated compiler exposes deterministic integrated full-language capability', async () => {
 	await withGeneratedCompiler((module) => {
 		assert.equal(hasSelfhostProjectCompilerExports(module), true);
