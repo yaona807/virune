@@ -4312,3 +4312,24 @@ test('local records derive field types from declared lists and imported nominal 
 		}
 	});
 });
+
+test('project match arm mismatches use the Legacy result diagnostic and target span', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const arms of ['Some(n) => n, None => false', 'None => false, Some(n) => n']) {
+			const text = 'fn read(x: Int?) -> Int => match x { ' + arms + ' }\npub fn main() -> Int => read(Some(42))\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, false);
+			const expected = stable.diagnostics.find(item => item.code === 'L2042');
+			assert.ok(expected, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, false);
+			const actual = fresh.diagnostics.find(item => item.code === expected.code);
+			assert.ok(actual, JSON.stringify(fresh.diagnostics));
+			assert.equal(actual.message, expected.message);
+			assert.equal(actual.sourcePath, expected.sourcePath);
+			assert.deepEqual(actual.span, expected.span);
+		}
+	});
+});
