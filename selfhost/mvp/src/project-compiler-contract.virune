@@ -2023,8 +2023,7 @@ fn isIntrinsicRecordField(reference: String) -> Bool {
 	}
 }
 
-fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let fields = localRecordFieldsForPath(modules, owner, false)?
+fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> List<MvpLocalRecordField> {
 	let mut selected: List<MvpLocalRecordField> = []
 	for field in fields {
 		if field.recordName != name {
@@ -2039,7 +2038,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 		// owner-tagged layout, and codegen retains the original layout.
 		if field.identityLiteral == "" && importer == "" || !isIntrinsicRecordField(rebound) && rebound == reference {
 			let empty: List<MvpLocalRecordField> = []
-			return Ok(empty)
+			return empty
 		}
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
@@ -2049,12 +2048,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 			declaresEq: field.declaresEq,
 		})
 	}
-	return Ok(selected)
-}
-
-fn scopedRecordFields(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let noScope: List<ProjectRecordImport> = []
-	return scopedRecordFieldsInModule(modules, owner, name, key, "", noScope)
+	return selected
 }
 
 fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> String {
@@ -2211,6 +2205,11 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
 	let mut returnDependencies: List<ProjectRecordImport> = []
+	// The provider facts are independent of the importer and binding name.
+	// Keep only the latest owner, scoped to this immutable module list.
+	let mut provider = ""
+	let mut providerFields: List<MvpLocalRecordField> = []
+	let noScope: List<ProjectRecordImport> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut candidates: List<ProjectRecordImport> = []
@@ -2264,7 +2263,11 @@ fn projectRecordScope(modules: List<ProjectLinkModulePayload>, dependencies: Lis
 							continue
 						}
 						if local != definition.name && !hasFieldName(aliasedKeys, key) {
-							let fields = scopedRecordFields(modules, owner, definition.name, key)?
+							if provider != owner {
+								providerFields = localRecordFieldsForPath(modules, owner, false)?
+								provider = owner
+							}
+							let fields = scopedRecordFieldsInModule(providerFields, owner, definition.name, key, "", noScope)
 							if List.isNotEmpty(fields) {
 								aliasedKeys = List.append(aliasedKeys, key)
 							}
@@ -2312,9 +2315,15 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
+	let mut provider = ""
+	let mut providerFields: List<MvpLocalRecordField> = []
 	for binding in scope {
 		if binding.importer == path && !hasFieldName(seen, binding.key) {
-			fields = List.concat(fields, scopedRecordFieldsInModule(modules, binding.owner, binding.name, binding.key, path, scope)?)
+			if provider != binding.owner {
+				providerFields = localRecordFieldsForPath(modules, binding.owner, false)?
+				provider = binding.owner
+			}
+			fields = List.concat(fields, scopedRecordFieldsInModule(providerFields, binding.owner, binding.name, binding.key, path, scope))
 			seen = List.append(seen, binding.key)
 		}
 	}
