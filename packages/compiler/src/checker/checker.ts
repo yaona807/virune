@@ -421,17 +421,17 @@ export class TypeChecker {
 		if (declaration.public) {
 			for (const parameter of declaration.parameters) {
 				const symbol = parameter.symbolId === undefined ? undefined : this.#symbols.get(parameter.symbolId);
-				if (symbol !== undefined && this.containsForeignType(symbol.typeId)) this.diagnostics.error('L4209', `Public function ${declaration.name} cannot expose JavaScript foreign type ${this.arena.display(symbol.typeId)}; wrap it in a Virune newtype`, parameter.span);
+				if (symbol !== undefined && this.containsForeignType(symbol.typeId)) this.diagnostics.error('L4209', `Public function ${declaration.name} cannot expose JavaScript foreign type ${this.diagnosticTypeName(symbol.typeId)}; wrap it in a Virune newtype`, parameter.span);
 			}
-			if (context.returnType !== undefined && this.containsForeignType(context.returnType)) this.diagnostics.error('L4209', `Public function ${declaration.name} cannot return JavaScript foreign type ${this.arena.display(context.returnType)}; wrap it in a Virune newtype`, declaration.span);
+			if (context.returnType !== undefined && this.containsForeignType(context.returnType)) this.diagnostics.error('L4209', `Public function ${declaration.name} cannot return JavaScript foreign type ${this.diagnosticTypeName(context.returnType)}; wrap it in a Virune newtype`, declaration.span);
 		}
 
 		if (declaration.attributes.some(attribute => attribute.name === 'jsExport')) {
 			for (const parameter of declaration.parameters) {
 				const symbol = parameter.symbolId === undefined ? undefined : this.#symbols.get(parameter.symbolId);
-				if (symbol !== undefined && !this.isSafeFfiType(symbol.typeId)) this.diagnostics.error('L4213', `@jsExport parameter ${parameter.name} has type ${this.arena.display(symbol.typeId)}, which cannot be fully validated at the JavaScript boundary; use Unknown and decode explicitly`, parameter.span);
+				if (symbol !== undefined && !this.isSafeFfiType(symbol.typeId)) this.diagnostics.error('L4213', `@jsExport parameter ${parameter.name} has type ${this.diagnosticTypeName(symbol.typeId)}, which cannot be fully validated at the JavaScript boundary; use Unknown and decode explicitly`, parameter.span);
 			}
-			if (context.returnType !== undefined && !this.isSafeFfiType(context.returnType)) this.diagnostics.error('L4213', `@jsExport return type ${this.arena.display(context.returnType)} cannot be fully validated at the JavaScript boundary; use Unknown and encode explicitly`, declaration.returnType?.span ?? declaration.span);
+			if (context.returnType !== undefined && !this.isSafeFfiType(context.returnType)) this.diagnostics.error('L4213', `@jsExport return type ${this.diagnosticTypeName(context.returnType)} cannot be fully validated at the JavaScript boundary; use Unknown and encode explicitly`, declaration.returnType?.span ?? declaration.span);
 		}
 		const previous = this.#currentFunction; const previousLoopDepth = this.#loopDepth; this.#currentFunction = context; this.#loopDepth = 0;
 		if (declaration.expressionBody) context.returnTypes.push(this.checkExpression(declaration.body as A.Expression, scope, context.returnType));
@@ -499,13 +499,13 @@ export class TypeChecker {
 				if (parameter.optional) optionalSeen = true;
 				else if (optionalSeen) this.diagnostics.error('L2115', 'Optional extern parameters must be trailing', parameter.span);
 				const parameterType = this.resolveTypeReference(parameter.type, new Map());
-				if (!declaration.unsafe && !this.isSafeFfiType(parameterType)) this.diagnostics.error('L4213', `Safe extern parameter ${parameter.name} has type ${this.arena.display(parameterType)}, which cannot be fully validated; use Unknown or an adapter`, parameter.span);
+				if (!declaration.unsafe && !this.isSafeFfiType(parameterType)) this.diagnostics.error('L4213', `Safe extern parameter ${parameter.name} has type ${this.diagnosticTypeName(parameterType)}, which cannot be fully validated; use Unknown or an adapter`, parameter.span);
 			}
 			const returnType = this.resolveTypeReference(fn.returnType, new Map());
 			if (!declaration.unsafe) {
 				const type = this.arena.get(returnType);
 				if (type.kind !== 'result' && !(type.kind === 'future' && this.arena.get(type.value).kind === 'result')) this.diagnostics.error('L4001', `Safe extern function ${fn.name} must return Result`, fn.span);
-				if (!this.isSafeFfiType(returnType)) this.diagnostics.error('L4213', `Safe extern return type ${this.arena.display(returnType)} cannot be fully validated; use Result<Unknown, E> or an adapter`, fn.returnType.span);
+				if (!this.isSafeFfiType(returnType)) this.diagnostics.error('L4213', `Safe extern return type ${this.diagnosticTypeName(returnType)} cannot be fully validated; use Result<Unknown, E> or an adapter`, fn.returnType.span);
 			}
 		}
 	}
@@ -614,9 +614,9 @@ export class TypeChecker {
 		const type = typeId === undefined ? undefined : this.arena.get(typeId);
 		if (type?.kind !== 'named') return;
 		const components = type.fields === undefined ? [...(type.variants?.values() ?? [])].flat() : [...type.fields.values()];
-		if (derives.includes('Eq')) for (const component of components) if (!this.supportsDerivedEq(component, typeId!)) { this.diagnostics.error('L2061', `${typeName} cannot derive Eq because ${this.arena.display(component)} does not support derived equality`, span); break; }
-		if (derives.includes('Hash')) { if (!derives.includes('Eq')) this.diagnostics.error('L2092', `${typeName} must derive Eq before Hash`, span); for (const component of components) if (!this.supportsHash(component)) { this.diagnostics.error('L2093', `${typeName} cannot derive Hash because ${this.arena.display(component)} is not hashable`, span); break; } }
-		if (derives.includes('Json')) for (const component of components) if (!this.supportsJson(component)) { this.diagnostics.error('L2062', `${typeName} cannot derive Json because ${this.arena.display(component)} is not JSON-compatible`, span); break; }
+		if (derives.includes('Eq')) for (const component of components) if (!this.supportsDerivedEq(component, typeId!)) { this.diagnostics.error('L2061', `${typeName} cannot derive Eq because ${this.diagnosticTypeName(component)} does not support derived equality`, span); break; }
+		if (derives.includes('Hash')) { if (!derives.includes('Eq')) this.diagnostics.error('L2092', `${typeName} must derive Eq before Hash`, span); for (const component of components) if (!this.supportsHash(component)) { this.diagnostics.error('L2093', `${typeName} cannot derive Hash because ${this.diagnosticTypeName(component)} is not hashable`, span); break; } }
+		if (derives.includes('Json')) for (const component of components) if (!this.supportsJson(component)) { this.diagnostics.error('L2062', `${typeName} cannot derive Json because ${this.diagnosticTypeName(component)} is not JSON-compatible`, span); break; }
 	}
 
 	private checkBlock(block: A.BlockStatement, parent: Scope): void {
@@ -739,10 +739,10 @@ export class TypeChecker {
 			case 'DeferStatement': {
 				if (this.#currentFunction === undefined) this.diagnostics.error('L2070', 'defer can be used only inside a function or test', statement.span);
 				const deferredType = this.checkExpression(statement.expression, scope);
-				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
+				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.diagnosticTypeName(deferredType)}`, statement.expression.span);
 				break;
 			}
-			case 'ExpressionStatement': { const result = this.checkExpression(statement.expression, scope); if (this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span); break; }
+			case 'ExpressionStatement': { const result = this.checkExpression(statement.expression, scope); if (this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.diagnosticTypeName(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span); break; }
 		}
 	}
 
@@ -1043,7 +1043,7 @@ export class TypeChecker {
 		const identityTypeId = this.checkExpression(repetition.identity, childScope);
 		const identityType = this.arena.get(identityTypeId);
 		const identityValid = identityTypeId !== this.arena.error && identityType.kind === 'primitive' && (identityType.name === 'String' || identityType.name === 'Int');
-		if (identityTypeId !== this.arena.error && !identityValid) this.diagnostics.error('L4312', `View repetition identity must be String or Int, received ${this.arena.display(identityTypeId)}`, repetition.identity.span);
+		if (identityTypeId !== this.arena.error && !identityValid) this.diagnostics.error('L4312', `View repetition identity must be String or Int, received ${this.diagnosticTypeName(identityTypeId)}`, repetition.identity.span);
 		if (identityValid && sourceKind !== undefined && itemSymbolId !== undefined && (repetition.indexName === undefined || indexSymbolId !== undefined)) {
 			repetition.checkedEvidence = { sourceKind, itemSymbolId, indexSymbolId };
 		}
@@ -1155,7 +1155,7 @@ export class TypeChecker {
 				argument.inferredTypeId = typeId;
 				const projection = this.externalInlineCallableProjection(typeId, argument);
 				if (projection === undefined) {
-					this.diagnostics.error('L4206', `Contextually typed native callback ${this.arena.display(typeId)} cannot cross the generated JavaScript callable boundary`, argument.span);
+					this.diagnostics.error('L4206', `Contextually typed native callback ${this.diagnosticTypeName(typeId)} cannot cross the generated JavaScript callable boundary`, argument.span);
 					return this.arena.error;
 				}
 				finalized.push({ expression: argument, argument: { kind: 'native-callable', callable: projection.callable }, boundary: projection.boundary, point: prepared.point });
@@ -1768,7 +1768,7 @@ export class TypeChecker {
 			const literal = this.interopLiteralValue(expression);
 			return literal === undefined ? { kind: 'native-primitive', primitive: type.name } : { kind: 'native-primitive', primitive: type.name, literal };
 		}
-		this.diagnostics.error('L4206', `Native value of type ${this.arena.display(typeId)} must be explicitly encoded before passing it to JavaScript`, span);
+		this.diagnostics.error('L4206', `Native value of type ${this.diagnosticTypeName(typeId)} must be explicitly encoded before passing it to JavaScript`, span);
 		return { kind: 'unknown' };
 	}
 
@@ -1842,7 +1842,7 @@ export class TypeChecker {
 		const calleeTypeId = this.checkExpression(expression.callee, scope);
 		const calleeType = this.arena.get(calleeTypeId);
 		if (calleeType.kind === 'foreign') return this.checkForeignCall(expression, scope, calleeType.snapshot);
-		if (calleeType.kind !== 'function') { this.diagnostics.error('L2012', `Value of type ${this.arena.display(calleeTypeId)} is not callable`, expression.callee.span); expression.arguments.forEach(arg => this.checkExpression(arg, scope)); return this.arena.error; }
+		if (calleeType.kind !== 'function') { this.diagnostics.error('L2012', `Value of type ${this.diagnosticTypeName(calleeTypeId)} is not callable`, expression.callee.span); expression.arguments.forEach(arg => this.checkExpression(arg, scope)); return this.arena.error; }
 		this.requireEffects(calleeType.effects.filter(effect => effect !== '*'), expression.span);
 		if (expression.arguments.length !== calleeType.parameters.length) this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, expression.span);
 		const substitutions = new Map<string, TypeId>();
@@ -1871,23 +1871,23 @@ export class TypeChecker {
 			const jsonTarget = expression.callee.field === 'decode' && resultType.kind === 'result' ? resultType.value : expression.callee.field === 'encode' ? argumentTypes[0] : undefined;
 			if (jsonTarget !== undefined) {
 				if (this.containsTypeVariable(jsonTarget)) this.diagnostics.error('L2047', `Cannot infer JSON target type for Json.${expression.callee.field}`, expression.span);
-				else if (!this.supportsJson(jsonTarget)) this.diagnostics.error('L2048', `Type ${this.arena.display(jsonTarget)} does not support Json`, expression.span);
+				else if (!this.supportsJson(jsonTarget)) this.diagnostics.error('L2048', `Type ${this.diagnosticTypeName(jsonTarget)} does not support Json`, expression.span);
 			}
 		}
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression') {
 			const namespace = expression.callee.target.name;
 			const target = argumentTypes[0];
-			if (namespace === 'Debug' && target !== undefined && !this.supportsDerive(target, 'Debug')) this.diagnostics.error('L2063', `Type ${this.arena.display(target)} does not support Debug`, expression.span);
+			if (namespace === 'Debug' && target !== undefined && !this.supportsDerive(target, 'Debug')) this.diagnostics.error('L2063', `Type ${this.diagnosticTypeName(target)} does not support Debug`, expression.span);
 			if (namespace === 'Map') {
 				const key = substitutions.get('T') ?? (expression.callee.field === 'empty' ? undefined : expression.callee.field === 'size' || expression.callee.field === 'keys' || expression.callee.field === 'values' || expression.callee.field === 'entries' || expression.callee.field === 'mapValues' ? this.mapKeyOf(argumentTypes[0]) : argumentTypes[1]);
-				if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2109', `Map key type ${this.arena.display(key)} must support structural Eq and Hash`, expression.span);
+				if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2109', `Map key type ${this.diagnosticTypeName(key)} must support structural Eq and Hash`, expression.span);
 			}
 			if (namespace === 'Set') {
 				const element = substitutions.get('T') ?? (expression.callee.field === 'from' ? this.listElementOf(argumentTypes[0]) : expression.callee.field === 'empty' ? undefined : this.setElementOf(argumentTypes[0]) ?? argumentTypes[1]);
-				if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2110', `Set element type ${this.arena.display(element)} must support structural Eq and Hash`, expression.span);
+				if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2110', `Set element type ${this.diagnosticTypeName(element)} must support structural Eq and Hash`, expression.span);
 			}
-			if (namespace === 'List' && expression.callee.field === 'unique') { const element = this.listElementOf(argumentTypes[0]); if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2111', `List.unique element type ${this.arena.display(element)} must support structural Eq and Hash`, expression.span); }
-			if (namespace === 'List' && expression.callee.field === 'uniqueBy') { const key = substitutions.get('U'); if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2111', `List.uniqueBy key type ${this.arena.display(key)} must support structural Eq and Hash`, expression.span); }
+			if (namespace === 'List' && expression.callee.field === 'unique') { const element = this.listElementOf(argumentTypes[0]); if (element !== undefined && (!this.supportsEq(element) || !this.supportsHash(element))) this.diagnostics.error('L2111', `List.unique element type ${this.diagnosticTypeName(element)} must support structural Eq and Hash`, expression.span); }
+			if (namespace === 'List' && expression.callee.field === 'uniqueBy') { const key = substitutions.get('U'); if (key !== undefined && (!this.supportsEq(key) || !this.supportsHash(key))) this.diagnostics.error('L2111', `List.uniqueBy key type ${this.diagnosticTypeName(key)} must support structural Eq and Hash`, expression.span); }
 		}
 		return calleeType.async ? this.arena.future(result) : result;
 	}
@@ -1926,7 +1926,7 @@ export class TypeChecker {
 		}
 		if (targetType.kind === 'named' && targetType.fields?.has(expression.field)) return targetType.fields.get(expression.field)!;
 		if (targetType.kind === 'list' && expression.field === 'length') return this.arena.int;
-		this.diagnostics.error('L2014', `Type ${this.arena.display(targetTypeId)} has no field ${expression.field}`, expression.span);
+		this.diagnostics.error('L2014', `Type ${this.diagnosticTypeName(targetTypeId)} has no field ${expression.field}`, expression.span);
 		return this.arena.error;
 	}
 
@@ -1961,13 +1961,13 @@ export class TypeChecker {
 		if (['&&', '||'].includes(expression.operator)) { this.requireBool(left, expression.left.span); this.requireBool(right, expression.right.span); return this.arena.bool; }
 		if (['==', '!='].includes(expression.operator)) {
 			if (!this.arena.equals(left, right)) this.typeMismatch(right, left, expression.right.span);
-			else if (!this.supportsEq(left)) this.diagnostics.error('L2049', `Type ${this.arena.display(left)} does not support equality`, expression.span);
+			else if (!this.supportsEq(left)) this.diagnostics.error('L2049', `Type ${this.diagnosticTypeName(left)} does not support equality`, expression.span);
 			return this.arena.bool;
 		}
 		if (['<', '<=', '>', '>='].includes(expression.operator)) { if (!this.arena.equals(left, right) || ![this.arena.int, this.arena.float, this.arena.bigint, this.arena.string].includes(left)) this.diagnostics.error('L2015', 'Comparison requires operands of the same ordered type', expression.span); return this.arena.bool; }
 		if (!this.arena.equals(left, right)) { this.typeMismatch(right, left, expression.right.span); return this.arena.error; }
 		if (expression.operator === '+' && left === this.arena.string) return this.arena.string;
-		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(left)) { this.diagnostics.error('L2016', `Operator ${expression.operator} cannot be applied to ${this.arena.display(left)}`, expression.span); return this.arena.error; }
+		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(left)) { this.diagnostics.error('L2016', `Operator ${expression.operator} cannot be applied to ${this.diagnosticTypeName(left)}`, expression.span); return this.arena.error; }
 		return left;
 	}
 
@@ -2017,7 +2017,7 @@ export class TypeChecker {
 		const returnType = this.arena.get(returnId);
 		if (operand.kind === 'result' && returnType.kind === 'result') { if (!this.arena.equals(operand.error, returnType.error)) this.typeMismatch(operand.error, returnType.error, expression.span); return operand.value; }
 		if (operand.kind === 'option' && returnType.kind === 'option') return operand.value;
-		this.diagnostics.error('L2021', `Cannot propagate ${this.arena.display(operandId)} from function returning ${this.arena.display(returnId)}`, expression.span); return this.arena.error;
+		this.diagnostics.error('L2021', `Cannot propagate ${this.diagnosticTypeName(operandId)} from function returning ${this.diagnosticTypeName(returnId)}`, expression.span); return this.arena.error;
 	}
 
 	private checkAwait(expression: A.AwaitExpression, scope: Scope): TypeId {
@@ -2026,11 +2026,11 @@ export class TypeChecker {
 		if (operand.kind === 'foreign') {
 			this.requireEffects(['JavaScript'], expression.span);
 			const awaited = this.#jsInteropProvider?.getAwaitedType(operand.ref);
-			if (awaited === undefined) { this.diagnostics.error('L2023', `await requires Future or JavaScript PromiseLike, received ${this.arena.display(operandId)}`, expression.span); return this.arena.error; }
+			if (awaited === undefined) { this.diagnostics.error('L2023', `await requires Future or JavaScript PromiseLike, received ${this.diagnosticTypeName(operandId)}`, expression.span); return this.arena.error; }
 			this.#interopUsages.push({ kind: 'await', nodeId: expression.id, span: expression.span, foreignType: awaited, mayReject: true });
 			return this.arena.foreign(awaited);
 		}
-		if (operand.kind !== 'future') { this.diagnostics.error('L2023', `await requires Future, received ${this.arena.display(operandId)}`, expression.span); return this.arena.error; }
+		if (operand.kind !== 'future') { this.diagnostics.error('L2023', `await requires Future, received ${this.diagnosticTypeName(operandId)}`, expression.span); return this.arena.error; }
 		return operand.value;
 	}
 
@@ -2147,13 +2147,13 @@ export class TypeChecker {
 						}
 					}
 				}
-				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
+				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.diagnosticTypeName(target)}`, pattern.span); return pattern.name; }
 				if (values.length !== pattern.values.length) this.diagnostics.error('L2032', `Variant ${pattern.name} expects ${values.length} patterns`, pattern.span);
 				const childKeys = pattern.values.map((item, index) => this.checkPattern(item, values[index] ?? this.arena.error, scope) ?? '?'); return `${pattern.name}(${childKeys.join(',')})`;
 			}
 			case 'RecordPattern': {
 				const typeId = this.#namedTypes.get(pattern.name); const type = typeId === undefined ? undefined : this.arena.get(typeId);
-				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.arena.display(target)}`, pattern.span);
+				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.diagnosticTypeName(target)}`, pattern.span);
 				else for (const field of pattern.fields) { const fieldType = type.fields.get(field.name); if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span); else this.checkPattern(field.pattern, fieldType, scope); }
 				return '*';
 			}
@@ -2164,7 +2164,7 @@ export class TypeChecker {
 			}
 			case 'ListPattern': {
 				const targetType = this.arena.get(target);
-				if (targetType.kind !== 'list') { this.diagnostics.error('L2074', `List pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
+				if (targetType.kind !== 'list') { this.diagnostics.error('L2074', `List pattern does not match ${this.diagnosticTypeName(target)}`, pattern.span); return '*'; }
 				for (const item of pattern.items) this.checkPattern(item, targetType.element, scope);
 				if (pattern.rest?.kind === 'BindingPattern') {
 					const symbol = this.#factory.create(pattern.rest.name, 'variable', target, pattern.rest.span, { declaration: pattern.rest });
@@ -2174,7 +2174,7 @@ export class TypeChecker {
 			}
 			case 'TuplePattern': {
 				const targetType = this.arena.get(target);
-				if (targetType.kind !== 'tuple') { this.diagnostics.error('L2111', `Tuple pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
+				if (targetType.kind !== 'tuple') { this.diagnostics.error('L2111', `Tuple pattern does not match ${this.diagnosticTypeName(target)}`, pattern.span); return '*'; }
 				if (targetType.items.length !== pattern.items.length) this.diagnostics.error('L2112', `Tuple pattern expects ${targetType.items.length} items, received ${pattern.items.length}`, pattern.span);
 				pattern.items.forEach((item, index) => this.checkPattern(item, targetType.items[index] ?? this.arena.error, scope));
 				return '*';
@@ -2387,8 +2387,12 @@ export class TypeChecker {
 		}
 	}
 
+	private diagnosticTypeName(type: TypeId): string {
+		return formatType(this.arena, type, this.#signatureDisplayNames);
+	}
+
 	private requireBool(typeId: TypeId, span: SourceSpan): void { if (!this.arena.equals(typeId, this.arena.bool)) this.typeMismatch(typeId, this.arena.bool, span); }
-	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${formatType(this.arena, actual, this.#signatureDisplayNames)} cannot be used as ${formatType(this.arena, expected, this.#signatureDisplayNames)}`, span); }
+	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${this.diagnosticTypeName(actual)} cannot be used as ${this.diagnosticTypeName(expected)}`, span); }
 
 	private unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void { this.#types.unify(pattern, actual, substitutions); }
 	private substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId { return this.#types.substitute(typeId, substitutions); }

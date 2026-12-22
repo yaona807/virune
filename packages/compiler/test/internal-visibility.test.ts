@@ -405,3 +405,26 @@ test('internal signature diagnostics render declared names inside wrappers and p
 		}
 	});
 });
+
+test('diagnostics for fields reached through an internal return type use the enum declaration name', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Kind { Active, Idle(Int) }\npub record Item { kind: Kind }\n', 'utf8');
+		await writeFile(join(root, 'src/provider.virune'), 'import { Item, Kind } from "./model.virune"\ninternal fn read() -> Item => Item { kind: Kind.Active }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const [expression, code, message] of [
+			['match read().kind { Unknown(n) => n, _ => 0 }', 'L2031', 'Variant Unknown does not belong to Kind'],
+			['read().kind.missing', 'L2014', 'Type Kind has no field missing'],
+			['read().kind()', 'L2012', 'Value of type Kind is not callable'],
+		] as const) {
+			const source = 'import { read } from "./provider.virune"\npub fn run() -> Int => ' + expression + '\n';
+			await writeFile(join(root, 'src/main.virune'), source, 'utf8');
+			const fresh = await buildProject(root, { write: false });
+			assert.equal(fresh.diagnostics.find(item => item.code === code)?.message, message);
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const warm = await builder.build(root, { write: false });
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			}
+		}
+	});
+});
