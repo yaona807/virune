@@ -171,6 +171,21 @@ pub fn main() -> Int => Cell { item: 42, next: Some("wrong") }.item
 	assert.equal(result.output, undefined);
 });
 
+test('record argument mismatches cover the constructor name, type arguments and fields', () => {
+	for (const [declaration, literal] of [
+		['record Token { value: Int }', 'Token { value: 42 }'],
+		['record Box<T> { value: T }', 'Box<Int> { value: 42 }'],
+	] as const) {
+		const text = [declaration, 'fn take(value: String) -> String => value', 'fn wrong() -> String => take(' + literal + ')', ''].join('\n');
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === 'L2043');
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(literal);
+		assert.equal(diagnostic.span.start.offset, start);
+		assert.equal(diagnostic.span.end.offset, start + literal.length - 1);
+	}
+});
+
 test('generic record construction accepts explicit type arguments', () => {
 	const result = compileSource(source(`record Encoder<T> {
 	encode: fn(T) -> String
