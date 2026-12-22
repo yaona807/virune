@@ -5252,6 +5252,18 @@ fn localRecordIdentity(name: String, fields: List<MvpLocalRecordField>) -> Strin
 }
 
 fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if String.contains(node.text, "<") {
+		let mut found = false
+		for field in context.localRecordFields {
+			if field.recordName == node.text {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return Err(errorDiagnostic("L2024", "Unknown record type " + node.text, node.span))
+		}
+	}
 	let mut expressionIds: List<Int> = []
 	let mut arena = expressions
 	let mut index = 0

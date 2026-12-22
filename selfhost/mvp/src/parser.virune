@@ -1427,6 +1427,15 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
+		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
+			let applied = match parseNamedType(cursor) {
+				Ok(value) => value
+				Err(_) => name
+			}
+			if looksLikeRecordLiteral(applied.cursor) {
+				return parseRecordLiteral(applied, expressions)
+			}
+		}
 		if looksLikeRecordLiteral(afterName) {
 			return parseRecordLiteral(name, expressions)
 		}
