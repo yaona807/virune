@@ -2058,12 +2058,28 @@ fn scopedRecordFields(modules: List<ProjectLinkModulePayload>, owner: String, na
 }
 
 fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> String {
-	let mut slot = 0
+	// A module's ordinal changes when an unrelated file sorts before it.
+	// Keep the canonical path injective inside the checker's type spelling.
 	for projectModule in modules {
 		if projectModule.path == owner {
-			return "$ProjectRecord$" + Debug.format(slot) + "$" + name + "$"
+			let reserved = "%$<>,()? \t\r\n"
+			let mut encoded = ""
+			for character in String.codePoints(owner) {
+				if !String.contains(reserved, character) {
+					encoded = encoded + character
+					continue
+				}
+				let mut index = 0
+				for symbol in String.codePoints(reserved) {
+					if symbol == character {
+						break
+					}
+					index = index + 1
+				}
+				encoded = encoded + "%" + Debug.format(index) + "%"
+			}
+			return "$ProjectRecord$" + encoded + "$" + name + "$"
 		}
-		slot = slot + 1
 	}
 	return ""
 }
