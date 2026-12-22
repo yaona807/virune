@@ -4310,5 +4310,47 @@ test('local records derive field types from declared lists and imported nominal 
 				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
 			}
 		}
+
+		const wrapped = (type: string, value: string, access: string) => [
+			'import { Item as Payload } from "./model.virune"',
+			'record Envelope { item: ' + type + ' }',
+			'fn read(box: Envelope) -> Int => match box.item { Some(x) => ' + access + ', None => 0 }',
+			'pub fn main() -> Int => read(Envelope { item: ' + value + ' })',
+			'',
+		].join('\n');
+		const valid = 'Some(Payload { value: 42 })';
+		for (const [annotation, literal, access, expected, provider = model] of [
+			['Payload?', valid, 'x.value', 42],
+			['Payload?', 'None', 'x.value', 0],
+			['Payload?', 'None', 'x.value', 'L2014', model.replace('value: Int', 'other: Int')],
+			['Payload?', 'None', 'x.value', 0],
+			['Option<Payload>', valid, 'x.value', 42],
+			['Payload?', valid, 'x.missing', 'L2014'],
+			['Payload?', 'Some(42)', 'x.value', 'L2043'],
+			['Payload?', valid, 'x.value', 42],
+		] as const) {
+			const project = { ...input, entryPath: 'src/main.virune', sources: [
+				{ path: 'src/main.virune', text: wrapped(annotation, literal, access) },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const checked = session.compile(project);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+			if (provider !== model) {
+				assert.equal(checked.stats.reusedParsedModules, 1);
+				assert.equal(checked.stats.reusedCheckedModules, 0);
+			}
+			assert.equal(stable.accepted, typeof expected === 'number', JSON.stringify(stable.diagnostics));
+			assert.equal(checked.accepted, stable.accepted, JSON.stringify(checked.diagnostics));
+			if (typeof expected === 'number') {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(checked))).returnValue, expected);
+				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
+			} else {
+				assert.deepEqual(checked.diagnostics.map(d => d.code), [expected]);
+				assert.deepEqual(stable.diagnostics.map(d => d.code), [expected]);
+				assert.deepEqual(checked.emittedModules, []);
+			}
+		}
 	});
 });
