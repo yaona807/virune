@@ -1318,6 +1318,52 @@ test('public scalar aliases validate import identities and module namespaces bef
 	});
 });
 
+test('wrapped imported signatures bind nested parameter and result types to the provider', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = [
+			'pub record Token { value: Int }',
+			'pub fn wrap() -> Result<Token, String> => Ok(Token { value: 42 })',
+			'pub fn inspect(input: Result<Token, String>) -> Int => 42',
+			'pub fn nested() -> Result<List<Token>, String> => Ok([Token { value: 42 }])',
+			'',
+		].join('\n');
+		for (const name of ['Token', 'Local']) {
+			const binding = name === 'Token' ? name : 'Token as Local';
+			const text = [
+				'import { ' + binding + ', wrap, inspect, nested } from "./model.virune"',
+				'pub fn main() -> Int {',
+				'let result: Result<' + name + ', String> = wrap()',
+				'let items: Result<List<' + name + '>, String> = nested()',
+				'return inspect(result)',
+				'}', '',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: model },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			for (const result of [stable, preview]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 42);
+			}
+			const mixed = { ...project, sources: [
+				{ path: entryPath, text: text.replace(', inspect,', ',').replace('pub fn main', 'import { Token as Other, inspect } from "./other.virune"\npub fn main')
+					.replace('return inspect(result)', 'let other: Other = Other { value: 1 }\nreturn inspect(result)') },
+				project.sources[1]!,
+				{ path: 'src/other.virune', text: model },
+			] };
+			const legacyError = await compileWithLegacyKernel(mixed);
+			const previewError = await createSelfhostProjectKernel(module).compile(mixed);
+			assert.equal(legacyError.diagnostics[0]?.code, 'L2043', JSON.stringify(legacyError.diagnostics));
+			assert.equal(previewError.diagnostics[0]?.code, 'L2043', JSON.stringify(previewError.diagnostics));
+			assert.doesNotMatch(previewError.diagnostics[0]!.message, /\$ProjectRecord\$/u);
+			assert.deepEqual(previewError.emittedModules, []);
+		}
+	});
+});
+
 test('explicit same-name imports retain declaration fields across provider changes', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {

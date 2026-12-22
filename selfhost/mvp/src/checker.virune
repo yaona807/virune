@@ -93,28 +93,49 @@ fn zeroSpan() -> MvpSpan {
 	return span(position, position)
 }
 
-fn diagnosticTypeName(value: MvpType) -> String {
-	let name = typeName(value)
-	// Module-local check identities are not user-facing type names.
-	if String.startsWith(name, "$ProjectRecord$") {
-		let mut offset = String.length("$ProjectRecord$")
-		let mut start = -1
-		for character in String.codePoints(String.slice(name, offset, None)) {
-			if character == "$" {
-				start = offset + 1
-				break
+// A type spelling can contain several module-local identities inside type arguments.
+fn diagnosticRecordNames(name: String) -> String {
+	let marker = "$ProjectRecord$"
+	if !String.contains(name, marker) {
+		return name
+	}
+	let width = String.length(marker)
+	let length = String.length(name)
+	let mut offset = 0
+	let mut start = 0
+	let mut display = ""
+	while offset + width <= length {
+		if String.slice(name, offset, Some(offset + width)) == marker {
+			display = display + String.slice(name, start, Some(offset))
+			offset = offset + width
+			for character in String.codePoints(String.slice(name, offset, None)) {
+				offset = offset + 1
+				if character == "$" {
+					break
+				}
 			}
+			start = offset
+			for character in String.codePoints(String.slice(name, offset, None)) {
+				offset = offset + 1
+				if character == "$" {
+					display = display + String.slice(name, start, Some(offset - 1))
+					start = offset
+					break
+				}
+			}
+		} else {
 			offset = offset + 1
 		}
-		if start >= 0 {
-			return String.slice(name, start, Some(String.length(name) - 1))
-		}
 	}
+	return display + String.slice(name, start, None)
+}
+
+fn diagnosticTypeName(value: MvpType) -> String {
 	if match value {
 		TupleType(_) => false
 		_ => true
 	} {
-		return typeName(value)
+		return diagnosticRecordNames(typeName(value))
 	}
 	let mut names: List<String> = []
 	for element in tupleElementTypes(value) {
