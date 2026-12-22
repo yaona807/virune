@@ -3963,7 +3963,7 @@ test('self-host links scalar internal functions only within their declaring pack
 	});
 });
 
-test('internal record returns carry declaration identity and record facts through checked revisions', async () => {
+test('internal record signatures carry declaration identity and record facts through checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
 			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
@@ -3999,8 +3999,21 @@ test('internal record returns carry declaration identity and record facts throug
 		const derivedModel = eqModel.replaceAll('derives Eq ', 'derives Eq, Hash, Json ');
 		const aliasLexer = lexer.replace('{ Token, makeSpan }', '{ Token as ResultToken, makeSpan }')
 			.replace('-> Token => Token {', '-> ResultToken => ResultToken {');
+		const consume = aliasLexer + 'internal fn consume(token: ResultToken) -> Int => token.span.start.offset\n';
+		const pass = caller('', 'return consume(read(42))').replace('{ read }', '{ read, consume }');
+		const impostor = caller('import { Token, makeSpan } from "./other.virune"\n', 'return consume(Token { span: makeSpan(42) })')
+			.replace('{ read }', '{ consume }');
+		const parameterOnly = 'import { Token } from "./model.virune"\ninternal fn consume(token: Token) -> Int => token.span.start.offset\n';
+		const directArgument = impostor.replace('./other.virune', './model.virune');
 		const equality = caller('', 'if read(42) == read(42) && read(42) != read(43) {\nreturn 42\n}\nreturn 0');
 		for (const [project, expected] of [
+			[fixture(directArgument, parameterOnly), 42],
+			[fixture(directArgument, parameterOnly, shapeEdit), 'L2043'],
+			[fixture(directArgument, parameterOnly), 42],
+			[fixture(impostor, parameterOnly, model, true), 'L2043'],
+			[fixture(pass, consume), 42],
+			[fixture(impostor, consume, model, true), 'L2043'],
+			[fixture(pass, consume), 42],
 			[fixture(main), 42],
 			[fixture(caller('import { Token as Expected } from "./model.virune"\n', 'let token: Expected = read(42)\nreturn token.span.start.offset')), 42],
 			[fixture(caller('import { Token } from "./other.virune"\n', 'let token: Token = read(42)\nreturn token.span.start.offset'), lexer, model, true), 'L2043'],
@@ -4022,7 +4035,7 @@ test('internal record returns carry declaration identity and record facts throug
 			const warm = session.compile(project);
 			assert.deepEqual(warm.diagnostics, cold.diagnostics);
 			assert.deepEqual(warm.emittedModules, cold.emittedModules);
-			assert.equal(cold.accepted, stable.accepted);
+			assert.equal(cold.accepted, stable.accepted, JSON.stringify(cold.diagnostics));
 			if (typeof expected === 'number') {
 				assert.ok(cold.accepted);
 				const preview = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold));
