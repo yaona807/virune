@@ -3930,6 +3930,14 @@ test('self-host links scalar internal functions only within their declaring pack
 		const optionalList = 'internal fn answer(value: List<Int>?) -> List<Int>? => value\n';
 		const optionalListCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some([1, 2])) { Some(items) => List.length(items), None => 0 }\n';
 		await verify(project(optionalListCaller, optionalList), 2);
+		const annotated = 'fn annotated() -> Int {\nlet items: List<Int> = [panic("boom")]\nreturn List.length(items)\n}\n';
+		const returned = 'fn returned() -> List<Int> => [panic("one"), panic("two")]\n';
+		const mixed = 'fn mixed() -> List<Int> => [panic("boom"), 42]\n';
+		await verify(project(listCaller, listProvider + annotated), 'L2043');
+		await verify(project(listCaller, listProvider + returned), 'L2043');
+		await verify(project(listCaller, listProvider + mixed), 2);
+		await verify(project(listCaller, listProvider + mixed.replace(', 42]', ', "wrong"]')), 'L2043');
+		await verify(project(listCaller, listProvider + mixed), 2);
 		const optionProvider = 'internal fn answer(value: Int?) -> Int? => value\n';
 		const optionCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some(42)) { Some(x) => x, None => 0 }\n';
 		await verify(project(optionCaller, optionProvider), 42);

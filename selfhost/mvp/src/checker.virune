@@ -5096,6 +5096,22 @@ fn checkList(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 		arena = checked.expressions
 		index = index + 1
 	}
+	// panic contributes no concrete element to a mixed list. If every
+	// checked item is a panic, Legacy infers List<Never>, which is invariant.
+	// Other uses of ErrorType are not evidence of divergence.
+	if elementType == MvpType.ErrorType {
+		let mut diverges = true
+		for sourceId in node.children {
+			let source = sourceExpressionAt(context, sourceId)?
+			if source.kind != "call" || source.text != "panic" {
+				diverges = false
+				break
+			}
+		}
+		if diverges {
+			elementType = MvpType.NamedType("Never")
+		}
+	}
 	let valueType = match listType(elementType) {
 		Some(value) => value
 		None => MvpType.ErrorType
