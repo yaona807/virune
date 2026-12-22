@@ -958,7 +958,12 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
-				typeText = typeText + token.text
+				// Type applications must use the same declaration keys as annotations.
+				let spelling = if token.kind == MvpTokenKind.Identifier then match localAliasType(current.aliases, token.text) {
+					NamedType(name) => name
+					_ => token.text
+				} else token.text
+				typeText = typeText + spelling
 				scan = advance(scan)
 			}
 			if !valid || tokenAt(advance(scan)).text != "(" {
