@@ -4239,3 +4239,33 @@ test('preview resolves Some and None in primitive explicit Option fields without
 		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
 	});
 });
+
+test('preview validates derives for a closed primitive record using explicit Option', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const fixture = (fieldType: string, derives: string, value: string) =>
+			optionalFieldProject(input, fieldType, value, '42', ' derives ' + derives);
+		for (const [leaf, derives, value, codes] of [
+			['Float', 'Eq', 'Some(0.5)', ['L2061']],
+			['Float', 'Eq, Hash', 'Some(0.5)', ['L2061', 'L2093']],
+			['Int', 'Hash', 'Some(42)', ['L2092']],
+			['Int', 'Bogus', 'Some(42)', ['L2003']],
+			['Int', 'Eq, Eq', 'Some(42)', ['L2060']],
+		] as const) {
+			const explicit = compileWithProjectCompilerBoundary(module, fixture(`Option<${leaf}>`, derives, value));
+			const canonical = compileWithProjectCompilerBoundary(module, fixture(`${leaf}?`, derives, value));
+			assert.equal(explicit.accepted, false);
+			assert.deepEqual(explicit.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(explicit.diagnostics, canonical.diagnostics);
+			assert.deepEqual(explicit.emittedModules, []);
+		}
+		for (const [field, derives, value] of [
+			['Option<Int>', 'Eq, Hash', 'Some(42)'],
+			['Option<Float>', 'Json', 'Some(0.5)'],
+			['Option<Float>', 'Debug', 'Some(0.5)'],
+		] as const) {
+			const valid = compileWithProjectCompilerBoundary(module, fixture(field, derives, value));
+			assert.equal(valid.accepted, true);
+			assert.deepEqual(valid.diagnostics, []);
+		}
+	});
+});
