@@ -1351,8 +1351,8 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 			if !first {
 				bindings = bindings + ", "
 			}
-			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else binding.importedName
-			let localName = if packageAccess then safeName(binding.localName) else binding.localName
+			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else if enumAllowed then safeName(binding.importedName) else binding.importedName
+			let localName = if packageAccess || enumAllowed then safeName(binding.localName) else binding.localName
 			bindings = bindings + importBindingText(emittedName, localName)
 			first = false
 		}
@@ -5302,7 +5302,7 @@ fn externalVariantSourceName(signature: ProjectExternalSignature) -> String {
 	if String.length(base) == 0 || String.length(variant) == 0 || variant == externalNamespaceMarkerVariant() {
 		return ""
 	}
-	return base + "." + variant
+	return safeName(base) + "." + variant
 }
 
 // Validate the signature shape when constructing the table. Qualify a
@@ -5494,7 +5494,7 @@ fn normalizeExternalVariantExpression(value: MvpHirExpression, signatures: List<
 	if value.kind == "variant" && hasFieldName(localEnums, typeName(value.valueType)) {
 		return MvpHirExpression {
 			kind: if List.isEmpty(value.children) then "local" else "externalVariant",
-			text: typeName(value.valueType) + "." + value.text,
+			text: safeName(typeName(value.valueType)) + "." + value.text,
 			valueType: value.valueType,
 			children: value.children,
 			span: value.span,
@@ -5596,11 +5596,6 @@ fn normalizeExternalVariantHir(encoded: String, signatures: List<ProjectExternal
 		diagnostics: diagnostics,
 		exports: checked.exports,
 	})
-}
-
-fn runtimeSafeName(name: String) -> String {
-	let reserved = ["await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
-	return if containsPath(reserved, name) then "$v_" + name else name
 }
 
 fn enumNeedsRuntimeValue(modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, targetPath: String, enumName: String) -> Bool {
@@ -5737,13 +5732,14 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List
 					}
 				}
 				memberNames = List.append(memberNames, member.name)
-				let runtimeName = runtimeSafeName(member.name)
+				let runtimeName = safeName(member.name)
 				if !firstMember {
 					namespaceBindings = namespaceBindings + ", "
 				}
-				namespaceBindings = namespaceBindings + runtimeName
-				firstMember = false
 				let encodedVariant = Json.encode<String>(member.name)?
+				// JS bindings may be escaped, but namespace properties retain source names.
+				namespaceBindings = namespaceBindings + "[" + encodedVariant + "]: " + runtimeName
+				firstMember = false
 				if List.isEmpty(member.typeIds) {
 					lines = List.append(lines, "export const " + runtimeName + " = Object.freeze(makeVariant(" + encodedVariant + ", [], " + encodedTypeId + "));")
 				} else {
@@ -5761,7 +5757,7 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List
 					lines = List.append(lines, "export function " + runtimeName + "(" + constructorArguments + ") { return makeVariant(" + encodedVariant + ", [" + constructorArguments + "], " + encodedTypeId + "); }")
 				}
 			}
-			lines = List.append(lines, "export const " + runtimeSafeName(declaration.name) + " = Object.freeze({ " + namespaceBindings + " });")
+			lines = List.append(lines, "export const " + safeName(declaration.name) + " = Object.freeze({ " + namespaceBindings + " });")
 			lines = List.append(lines, "")
 		}
 	}

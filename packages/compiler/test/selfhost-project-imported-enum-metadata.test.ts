@@ -465,3 +465,26 @@ test('function-only imports preserve nominal enum identity without a constructor
 		}
 	});
 });
+
+test('enum namespace properties retain source names when JavaScript bindings need escaping', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [binding, local, expression, tag, values] of [
+			['Status', 'Status', 'class', 'class', []],
+			['Status as switch', 'switch', 'default(42)', 'default', [42]],
+			['Status as Alias', 'Alias', '__proto__', '__proto__', []],
+		] as const) {
+			const input = projectInput(
+				'pub enum Status {\n class\n default(Int)\n __proto__\n}\n',
+				`import { ${binding} } from "./domain.virune"\npub fn main() -> ${local} => ${local}.${expression}\n`,
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const self = await kernel.compile(input);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(self.accepted, true, JSON.stringify(self.diagnostics));
+			const actual = await executeKernelOutputWithNode(input, self);
+			assert.deepEqual(actual.returnValue, { $tag: tag, $values: values });
+			assert.deepEqual(actual, await executeKernelOutputWithNode(input, legacy));
+		}
+	});
+});
