@@ -227,10 +227,12 @@ test('repeated samples can vary in time and RSS but must perform the same work',
 		for (const stats of [first, second]) {
 			stats.checkedModules = 1;
 			stats.reusedCheckedModules = 2;
+			if (implementation === 'selfhost') stats.invalidatedModules = 1;
 		}
 		assert.equal(validateCandidatePerformanceReport(report, identity), report);
 		second.checkedModules++;
 		second.reusedCheckedModules--;
+		if (implementation === 'selfhost') second.invalidatedModules++;
 		assert.throws(() => validateCandidatePerformanceReport(report, identity), /work changed between samples/u);
 		Object.assign(second, first);
 	}
