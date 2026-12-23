@@ -137,7 +137,9 @@ function projectCompilerRequest(input: KernelInputV1) {
 		languageVersion: input.languageVersion,
 		platform: input.platform,
 		entryPath: input.entryPath,
-		sources: input.sources.map(source => ({ path: source.path, text: source.text })),
+		// Kernel input uses locale order, but the project boundary compares paths with <.
+		sources: input.sources.map(source => ({ path: source.path, text: source.text }))
+			.sort((left, right) => compareText(left.path, right.path)),
 		emit: input.emit,
 	};
 }
