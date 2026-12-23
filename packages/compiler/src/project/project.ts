@@ -437,7 +437,7 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 					types = contentHash(JSON.stringify([...closure].map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))])));
 					reexportTypes.set(entry, types);
 				}
-				return { ...signature, types };
+				return { ...signature, types, typeOnly: entry.typeOnly };
 			}
 			if (entry.visibility !== 'internal' || entry.declaration.kind !== 'FunctionDeclaration') return signature;
 			const resolved = resolveSignature(entry);
@@ -608,6 +608,8 @@ function declarationHasRuntimeExport(declaration: A.Declaration): boolean {
 type ExportVisibility = 'internal' | 'public';
 
 interface ExportEntry {
+	// A type-only edge removes the runtime binding for every downstream hop.
+	readonly typeOnly?: boolean;
 	readonly declaration: A.Declaration;
 	readonly originPath: string;
 	readonly originModule: A.ModuleNode;
@@ -669,7 +671,7 @@ function buildModuleInterfaces(
 					continue;
 				}
 				if (exports.has(item.local)) { diagnostics.error('L4016', `Duplicate public export ${item.local}`, item.span); continue; }
-				exports.set(item.local, exported);
+				exports.set(item.local, importDeclaration.typeOnly ? { ...exported, typeOnly: true } : exported);
 			}
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
@@ -739,12 +741,13 @@ function buildImportModel(
 			const group = groups.get(exported.originPath) ?? { module: exported.originModule, entries: [] };
 			group.entries.push({ item, exported });
 			groups.set(exported.originPath, group);
-			if (!importDeclaration.typeOnly && declarationHasRuntimeExport(exported.declaration)) runtimeItems.push(item);
+			if (!importDeclaration.typeOnly && !exported.typeOnly && declarationHasRuntimeExport(exported.declaration)) runtimeItems.push(item);
 		}
 
 		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
 		for (const [originPath, group] of groups) {
 			const explicitAliases = new Map<string, string>();
+			const valueTypes = new Set<string>();
 			const roots = new Set<string>();
 			const valueImports: Array<{ readonly declaration: A.Declaration; readonly localName: string }> = [];
 
@@ -758,6 +761,7 @@ function buildImportModel(
 					const previous = explicitAliases.get(declaration.name);
 					if (previous !== undefined && previous !== entry.item.local) diagnostics.error('L4012', `Type ${declaration.name} cannot be imported under multiple local names`, entry.item.span);
 					else explicitAliases.set(declaration.name, entry.item.local);
+					if (!importDeclaration.typeOnly && !entry.exported.typeOnly) valueTypes.add(declaration.name);
 					roots.add(declaration.name);
 				} else valueImports.push({ declaration, localName: entry.item.local });
 				for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
@@ -786,7 +790,7 @@ function buildImportModel(
 				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReferencesFor(declaration), next);
 				signatureOnly.add(clone.id);
 				if (!explicitAliases.has(name)) signatureDependencyNodeIds.add(clone.id);
-				if (!explicitAliases.has(name) || importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
+				if (!valueTypes.has(name)) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
 
