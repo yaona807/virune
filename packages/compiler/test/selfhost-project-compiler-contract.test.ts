@@ -98,6 +98,22 @@ test('generated compiler exposes deterministic integrated full-language capabili
 	});
 });
 
+test('multi-line function bodies retain exact output across line batches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const count of [0, 63, 64, 65, 130]) {
+			const statements = Array.from({ length: count }, (_, i) => `let line${i} = ${i}\n`).join('');
+			const text = `pub fn main() -> Int {\n${statements}return 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code));
+		}
+	});
+});
+
 test('valid empty project flows through parse, link, semantics, lowering, and deterministic emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);
