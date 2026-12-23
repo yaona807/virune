@@ -646,11 +646,125 @@ fn providerBindingName(binding: String) -> String {
 	return String.slice(binding, 0, Some(end))
 }
 
+// A rejected binding cannot supply a type. Walk only declarations, respecting
+// type parameters and local declarations that supply their own names.
+fn unavailableTypeName(node: FrontendAstNode, unavailable: List<String>, parameters: List<String>) -> Bool {
+	return (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference") && hasFieldName(unavailable, node.text) && !hasFieldName(parameters, node.text) && !isBuiltinDataTypeName(node.text)
+}
+
+fn unavailableTypeUses(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, unavailable: List<String>, parameters: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	if unavailableTypeName(node, unavailable, parameters) {
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, node.span.start, false), legacyDiagnosticPosition(projectModule.source, node.span.end, true))
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2040", "Unknown type " + node.text, span)))
+	}
+	for id in node.children {
+		let child = projectAstNodeAt(projectModule.parse.nodes, id)
+		if node.kind != "GenericTypeReference" || Some(id) != List.get(node.children, 0) {
+			diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, child, unavailable, parameters))
+		}
+	}
+	return diagnostics
+}
+
+// Only descend into expressions that cannot introduce a shadowing binding.
+// An unvisited subtree has unknown status and cannot justify a derived error.
+fn recoverParameterExpression(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, invalid: List<String>) -> (String, ParserPosition, List<ProjectCompilerDiagnosticV1>) {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	if node.kind == "IdentifierExpression" {
+		return (if hasFieldName(invalid, node.text) then "<invalid>" else "", node.span.start, diagnostics)
+	}
+	if node.kind != "FieldExpression" && node.kind != "BinaryExpression" && node.kind != "ParenthesizedExpression" && node.kind != "CallExpression" && node.kind != "UnaryExpression" {
+		return (directRecordLiteralType(node), node.span.start, diagnostics)
+	}
+	let mut start = node.span.start
+	let mut left = ""
+	let mut right = ""
+	let mut rightSpan = node.span
+	let mut index = 0
+	for id in node.children {
+		let expression = projectAstNodeAt(projectModule.parse.nodes, id)
+		let child = recoverParameterExpression(projectModule, expression, invalid)
+		diagnostics = match child {
+			(_, _, errors) => List.concat(diagnostics, errors)
+		}
+		start = match child {
+			(_, position, _) => if position.offset < start.offset then position else start
+		}
+		if index == 0 {
+			left = match child {
+				(name, _, _) => name
+			}
+		} else {
+			right = match child {
+				(name, _, _) => name
+			}
+			rightSpan = match child {
+				(_, position, _) => parserSpan(position, expression.span.end)
+			}
+		}
+		index = index + 1
+	}
+	let field = node.kind == "FieldExpression"
+	let arithmetic = node.kind == "BinaryExpression" && hasFieldName(["+", "-", "*", "/", "%"], node.text)
+	if arithmetic && left != "" && right != "" && left != right && (left == "<invalid>" || right == "<invalid>") {
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, rightSpan.start, false), legacyDiagnosticPosition(projectModule.source, rightSpan.end, true))
+		let message = right + " cannot be used as " + left
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2043", message, span)))
+		return ("<invalid>", start, diagnostics)
+	}
+	if left == "<invalid>" && (field || arithmetic && right == "<invalid>") {
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, start, false), legacyDiagnosticPosition(projectModule.source, node.span.end, true))
+		let message = if field then "Type <invalid> has no field " + node.text else "Operator " + node.text + " cannot be applied to <invalid>"
+		let code = if field then "L2014" else "L2016"
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span)))
+		return ("<invalid>", start, diagnostics)
+	}
+	return (if node.kind == "ParenthesizedExpression" then left else "", start, diagnostics)
+}
+
+// The project contract requires unique diagnostics. Resolve each annotation
+// once even when both signature collection and body checking would reject it.
+fn unavailableFunctionTypes(projectModule: ProjectLinkModulePayload, declaration: FrontendAstNode, unavailable: List<String>, parameters: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut invalid: List<String> = []
+	for id in declaration.children {
+		let child = projectAstNodeAt(nodes, id)
+		if child.kind == "Parameters" {
+			for parameterId in child.children {
+				let parameter = projectAstNodeAt(nodes, parameterId)
+				for typeId in parameter.children {
+					let annotation = projectAstNodeAt(nodes, typeId)
+					let errors = unavailableTypeUses(projectModule, annotation, unavailable, parameters)
+					diagnostics = List.concat(diagnostics, errors)
+					if unavailableTypeName(annotation, unavailable, parameters) {
+						invalid = List.append(invalid, parameter.text)
+					}
+				}
+			}
+		} else {
+			if child.kind == "ReturnType" {
+				diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, child, unavailable, parameters))
+			} else {
+				if List.isNotEmpty(invalid) {
+					diagnostics = match recoverParameterExpression(projectModule, child, invalid) {
+						(_, _, errors) => List.concat(diagnostics, errors)
+					}
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
 	let mut bindings: List<PackageFunctionLink> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
+		let mut unavailable: List<String> = []
+		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
@@ -671,7 +785,15 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					// Visibility must be checked before alias lowering can hide a
 					// missing binding, for both ordinary and type-only imports.
 					let imported = providerBindingName(binding.text)
-					if owner == "" || hasDirectProjectExport(exports, owner, imported) {
+					let localName = if binding.text == imported then imported else String.slice(binding.text, String.length(imported) + 4, None)
+					if owner == "" {
+						continue
+					}
+					let kind = directProjectExportKind(exports, owner, imported)
+					if kind != "" {
+						if dataTypeDeclaration(kind) {
+							localTypes = List.append(localTypes, localName)
+						}
 						continue
 					}
 					let internalBinding = hasDirectProjectExport(definitions, owner, imported)
@@ -680,15 +802,20 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						continue
 					}
 					let visible = internalBinding && importerScope != "" && importerScope == projectPackageScope(owner)
+					if visible && hasRecordDeclaration(definitions, owner, imported) {
+						localTypes = List.append(localTypes, localName)
+					}
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
+						if !visible {
+							unavailable = List.append(unavailable, localName)
+						}
 						let span = importedNameSpan(projectModule.source, binding.span.start, imported)
 						let message = if visible then "Public import cannot re-export internal declaration " + imported else "Module " + dependency.specifier + " does not export " + imported
 						let code = if visible then "L4018" else "L4004"
 						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span)))
 					} else {
 						if !hasRecordDeclaration(definitions, owner, imported) && !typeOnly {
-							let localName = if binding.text == imported then imported else String.slice(binding.text, String.length(imported) + 4, None)
 							bindings = List.append(bindings, PackageFunctionLink {
 								importer: projectModule.path,
 								owner: owner,
@@ -700,6 +827,27 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				}
 				// Other import modes may have a second edge to the same provider.
 				break
+			}
+		}
+		if List.isNotEmpty(unavailable) {
+			let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
+			for id in ids {
+				let declaration = projectAstNodeAt(nodes, id)
+				if dataTypeDeclaration(declaration.kind) {
+					localTypes = List.append(localTypes, declaration.text)
+				}
+			}
+			for id in ids {
+				let declaration = projectAstNodeAt(nodes, id)
+				if dataTypeDeclaration(declaration.kind) {
+					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+					diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, declaration, unavailable, parameters))
+				} else {
+					if declaration.kind == "FunctionDeclaration" {
+						let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+						diagnostics = List.concat(diagnostics, unavailableFunctionTypes(projectModule, declaration, unavailable, parameters))
+					}
+				}
 			}
 		}
 	}
@@ -736,13 +884,17 @@ fn dependencyTargetPath(dependencies: List<ProjectLinkDependency>, modulePath: S
 	return ""
 }
 
-fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
+fn directProjectExportKind(exports: List<ProjectLinkExport>, path: String, name: String) -> String {
 	for exported in exports {
 		if exported.modulePath == path && exported.name == name {
-			return true
+			return exported.declarationKind
 		}
 	}
-	return false
+	return ""
+}
+
+fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
+	return directProjectExportKind(exports, path, name) != ""
 }
 
 // A public function may expose a type declared in its own module, but not
