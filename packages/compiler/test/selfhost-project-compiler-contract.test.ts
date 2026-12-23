@@ -98,6 +98,22 @@ test('generated compiler exposes deterministic integrated full-language capabili
 	});
 });
 
+test('multi-line function bodies retain exact output across line batches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const count of [0, 63, 64, 65, 130]) {
+			const statements = Array.from({ length: count }, (_, i) => `let line${i} = ${i}\n`).join('');
+			const text = `pub fn main() -> Int {\n${statements}return 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code));
+		}
+	});
+});
+
 test('valid empty project flows through parse, link, semantics, lowering, and deterministic emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);
@@ -554,6 +570,72 @@ test('local record literals reject definite String and Bool field type mismatche
 			assert.equal(result.accepted, expected, text);
 			assert.deepEqual(result.diagnostics.map(({ notes: _notes, ...diagnostic }) => diagnostic), reference.diagnostics, text);
 			if (!expected) assert.deepEqual(result.emittedModules, [], text);
+		}
+	});
+});
+
+test('internal record fields cannot expose module-private declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [definition, field] of [
+			['record Secret { value: Int }', 'Secret'],
+			['enum Secret { Hidden }', 'List<Secret>'],
+			['type Secret = Int', 'Secret?'],
+		]) {
+			const text = definition + '\ninternal record Item { secret: ' + field + ' }\npub fn main() -> Int => 42\n';
+			const project = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4010'], text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('public signatures cannot expose a package-local record', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const declaration of [
+			'pub fn leak(item: Item) -> Int => item.value',
+			'pub fn leak() -> Item => Item { value: 42 }',
+			'pub fn leak(items: List<Item>) -> Int => List.length(items)',
+			'pub fn leak(item: Item) -> Item => item',
+			'pub record Box { item: Item }',
+			'pub record Box { item: List<Item> }',
+			'pub enum Box { Wrap(Item) }',
+			'pub type Box = Item',
+		]) {
+			const text = 'internal record Item { value: Int }\n' + declaration + '\npub fn main() -> Int => 42\n';
+			const project = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4010'], declaration);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, declaration);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('internal record declarations keep local field checks and stay out of public exports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [field, code] of [['value', null], ['missing', 'L2014']] as const) {
+			const text = 'internal record Item { value: Int }\n'
+				+ 'pub fn main() -> Int {\nlet item = Item { value: 42 }\nreturn item.' + field + '\n}\n';
+			const request = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, code === null);
+			assert.deepEqual(candidate.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code));
+			assert.equal(candidate.accepted, stable.accepted);
+			if (code === null) {
+				assert.deepEqual(candidate.exportedSymbols, stable.exportedSymbols);
+				assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(candidate))).returnValue, 42);
+			} else {
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), [code]);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
 		}
 	});
 });
@@ -3481,6 +3563,23 @@ test('checker reports independent function-body errors without emitting a reject
 	});
 });
 
+test('failed record initializers keep the declared field types for later diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const text = 'record Ticket { value: String }\npub fn main() -> Int {\nlet n = 42\nlet ticket = Ticket { value: n }\nlet bad: Int = ticket.value\nreturn 42\n}\n';
+		const request = { ...input, entryPath: path, sources: [{ path, text }] };
+		const stable = await compileWithLegacyKernel(request);
+		const actual = await createSelfhostProjectKernel(module).compile(request);
+		assert.equal(actual.accepted, false);
+		assert.deepEqual(actual.emittedModules, []);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
+		const locations = (items: typeof stable.diagnostics) => items.map(item => ({
+			code: item.code, message: item.message, path: item.sourcePath, start: item.span?.start,
+		}));
+		assert.deepEqual(locations(actual.diagnostics), locations(stable.diagnostics));
+	});
+});
+
 test('checker recovers through nested blocks without leaking their bindings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
@@ -4240,6 +4339,28 @@ test('preview resolves Some and None in primitive explicit Option fields without
 	});
 });
 
+test('generated JSON conversions preserve record members named __proto__', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Names derives Json { __proto__: Int, label: String }',
+			'@jsExport',
+			'pub fn main() -> Result<String, List<JsonError>> {',
+			'	let raw = Json.parse("{\\"__proto__\\":42,\\"label\\":\\"ok\\"}")?',
+			'	let names = Json.decode<Names>(raw)?',
+			'	return Json.encode<Names>(names)',
+			'}',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const actual = await executeKernelOutputWithNode(project, preview);
+		assert.equal(actual.panic, null);
+		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: ['{"__proto__":42,"label":"ok"}'] });
+	});
+});
+
 test('local records derive field types from declared lists and imported nominal annotations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
@@ -4351,6 +4472,36 @@ test('local records derive field types from declared lists and imported nominal 
 				assert.deepEqual(stable.diagnostics.map(d => d.code), [expected]);
 				assert.deepEqual(checked.emittedModules, []);
 			}
+		}
+	});
+});
+
+test('preview validates derives for a closed primitive record using explicit Option', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const fixture = (fieldType: string, derives: string, value: string) =>
+			optionalFieldProject(input, fieldType, value, '42', ' derives ' + derives);
+		for (const [leaf, derives, value, codes] of [
+			['Float', 'Eq', 'Some(0.5)', ['L2061']],
+			['Float', 'Eq, Hash', 'Some(0.5)', ['L2061', 'L2093']],
+			['Int', 'Hash', 'Some(42)', ['L2092']],
+			['Int', 'Bogus', 'Some(42)', ['L2003']],
+			['Int', 'Eq, Eq', 'Some(42)', ['L2060']],
+		] as const) {
+			const explicit = compileWithProjectCompilerBoundary(module, fixture(`Option<${leaf}>`, derives, value));
+			const canonical = compileWithProjectCompilerBoundary(module, fixture(`${leaf}?`, derives, value));
+			assert.equal(explicit.accepted, false);
+			assert.deepEqual(explicit.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(explicit.diagnostics, canonical.diagnostics);
+			assert.deepEqual(explicit.emittedModules, []);
+		}
+		for (const [field, derives, value] of [
+			['Option<Int>', 'Eq, Hash', 'Some(42)'],
+			['Option<Float>', 'Json', 'Some(0.5)'],
+			['Option<Float>', 'Debug', 'Some(0.5)'],
+		] as const) {
+			const valid = compileWithProjectCompilerBoundary(module, fixture(field, derives, value));
+			assert.equal(valid.accepted, true);
+			assert.deepEqual(valid.diagnostics, []);
 		}
 	});
 });
