@@ -1395,23 +1395,22 @@ fn localSignatureVisibilityDiagnostics(projectModule: ProjectLinkModulePayload, 
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut internalRecords: List<String> = []
-	let mut privateAliases: List<String> = []
+	let mut privateTypes: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind == "RecordDeclaration" {
-			let start = declaration.span.start.offset
-			if String.slice(projectModule.source, start, Some(start + 8)) == "internal" {
+		if !dataTypeDeclaration(declaration.kind) || hasDirectProjectExport(exports, projectModule.path, declaration.text) {
+			continue
+		}
+		let start = declaration.span.start.offset
+		if String.slice(projectModule.source, start, Some(start + 8)) == "internal" {
+			if declaration.kind == "RecordDeclaration" {
 				internalRecords = List.append(internalRecords, declaration.text)
 			}
-		}
-		if declaration.kind == "TypeAliasDeclaration" {
-			let start = declaration.span.start.offset
-			if String.slice(projectModule.source, start, Some(start + 4)) == "type" {
-				privateAliases = List.append(privateAliases, declaration.text)
-			}
+		} else {
+			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
-	if List.isEmpty(privateAliases) && List.isEmpty(internalRecords) {
+	if List.isEmpty(privateTypes) && List.isEmpty(internalRecords) {
 		return []
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
@@ -1422,8 +1421,9 @@ fn localSignatureVisibilityDiagnostics(projectModule: ProjectLinkModulePayload, 
 			continue
 		}
 		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
-		let restricted = if isPublic then internalRecords else privateAliases
-		if List.isEmpty(restricted) || !isPublic && !isInternalFunctionDeclaration(nodes, owner) {
+		let restricted = if isPublic then internalRecords else privateTypes
+		let internalRecord = owner.kind == "RecordDeclaration" && hasFieldName(internalRecords, owner.text)
+		if List.isEmpty(restricted) || !isPublic && !internalRecord && !isInternalFunctionDeclaration(nodes, owner) {
 			continue
 		}
 		let mut reported: List<String> = []

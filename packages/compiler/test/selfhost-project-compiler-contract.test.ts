@@ -558,6 +558,25 @@ test('local record literals reject definite String and Bool field type mismatche
 	});
 });
 
+test('internal record fields cannot expose module-private declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [definition, field] of [
+			['record Secret { value: Int }', 'Secret'],
+			['enum Secret { Hidden }', 'List<Secret>'],
+			['type Secret = Int', 'Secret?'],
+		]) {
+			const text = definition + '\ninternal record Item { secret: ' + field + ' }\npub fn main() -> Int => 42\n';
+			const project = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4010'], text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('public signatures cannot expose a package-local record', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
