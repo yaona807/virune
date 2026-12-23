@@ -105,8 +105,8 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 	const diagnostics: readonly unknown[] = record.diagnostics;
 	for (const value of diagnostics) {
 		const diagnostic = exactRecord(value, ['code', 'severity', 'message', 'span']);
-		if (typeof diagnostic.code !== 'string' || diagnostic.severity !== 'error'
-			|| typeof diagnostic.message !== 'string') {
+		if (typeof diagnostic.code !== 'string' || diagnostic.code.length === 0 || diagnostic.severity !== 'error'
+			|| typeof diagnostic.message !== 'string' || diagnostic.message.length === 0) {
 			throw new Error('Malformed Self-host frontend parser diagnostic');
 		}
 		validateSpan(diagnostic.span);

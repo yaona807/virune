@@ -371,3 +371,23 @@ test('contradictory parser packets fail closed without replacing the previous re
 	assert.deepEqual(session.parseRevision(input()).modules, previous.modules);
 	assert.equal(calls.length, 4);
 });
+
+test('empty diagnostic codes or messages cannot replace cached frontend packets', () => {
+	const point = { offset: 0, line: 1, column: 1 };
+	const span = { start: point, end: point };
+	const root = { id: 0, kind: 'Module', text: '', span, children: [], documentation: [] };
+	const diagnostic = { code: 'L0002', severity: 'error', message: 'Expected expression', span };
+	for (const key of ['code', 'message']) {
+		const session = createFrontendParseSession('a'.repeat(64), source => {
+			const diagnostics = source === '?' ? [{ ...diagnostic, [key]: '' }] : [diagnostic];
+			const packet = { accepted: false, root: 0, nodes: [root], diagnostics };
+			return { $tag: 'Ok', $values: [JSON.stringify(packet)] };
+		}, () => {});
+		const original = input([{ ...entry, text: '!' }]);
+		const previous = session.parseRevision(original);
+		assert.throws(() => session.parseRevision(input([{ ...entry, text: '?' }])), /Malformed Self-host frontend parser diagnostic/u);
+		const repeated = session.parseRevision(original);
+		assert.equal(repeated.reusedParsedModules, 1);
+		assert.deepEqual(repeated.modules, previous.modules);
+	}
+});
