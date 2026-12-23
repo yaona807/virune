@@ -390,3 +390,15 @@ test('Self-host final emission hits require the exact prior accepted snapshot', 
 	await assert.rejects(run(unchanged.input, { checkedModules: 2, reusedCheckedModules: 0 }, 'selfhost-parse-only'), /unproven final emission reuse/u);
 	await assert.rejects(run(unchanged.input, {}, 'selfhost-checked', true), /unproven final emission reuse/u);
 });
+
+test('an edited source cannot claim a checker hit even with matching fresh output', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const falseHits = { ...counts, parsedModules: 1, reusedParsedModules: 1,
+		checkedModules: 0, reusedCheckedModules: 2 };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : falseHits }),
+		fresh: async () => ({ product, stats: counts }),
+	}), /checker hits exceed unchanged sources/u);
+});

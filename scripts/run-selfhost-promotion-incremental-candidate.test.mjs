@@ -217,3 +217,11 @@ test('candidate reader distinguishes full accepted snapshots from partial emissi
 	unchanged.stats.emittedModules++;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
 });
+
+test('candidate rejects checker hits exceeding unchanged sources on repair', () => {
+	const report = fixture();
+	const repair = selfhostRows(report).find(row => row.revision === 'signature-repair');
+	assert.equal(repair.stats.reusedParsedModules, 1);
+	Object.assign(repair.stats, { checkedModules: 0, reusedCheckedModules: 2 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /checker hits exceed unchanged sources/u);
+});

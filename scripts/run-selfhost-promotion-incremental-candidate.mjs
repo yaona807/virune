@@ -6,7 +6,7 @@ import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateFinalEmissionReuse, validateParserReuse, validateRepeatedChecks,
+	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateFinalEmissionReuse, validateParserReuse, validateCheckerReuse,
 } from './benchmark-selfhost-incremental.mjs';
 import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
@@ -97,7 +97,7 @@ export function validateCandidatePerformanceReport(report, expected) {
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					if (implementation === 'selfhost' && i > 0 && !entryChanged) {
 						validateParserReuse(row.stats, revisions[i - 1].input, revision.input, revision.name);
-						validateRepeatedChecks(row.stats, revisions[i - 1], revision);
+						validateCheckerReuse(row.stats, revisions[i - 1], revision);
 					}
 					if (implementation === 'selfhost') {
 						validateFinalEmissionReuse(row, previous, revision.input.sources.length, 'selfhost-checked');

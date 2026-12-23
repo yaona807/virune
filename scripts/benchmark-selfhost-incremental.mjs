@@ -136,8 +136,10 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
-// A successful request supplies a complete checker snapshot for an identical repeat.
-export function validateRepeatedChecks(stats, previous, current) {
+// Parser counts have already been checked against exact path and source identity.
+export function validateCheckerReuse(stats, previous, current) {
+	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
+	// A successful request supplies a complete checker snapshot for an identical repeat.
 	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
 		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
 	}
@@ -204,7 +206,6 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		}
 		if (mode !== 'legacy' && previous && !restarted && name !== 'cold') {
 			validateParserReuse(stats, previous.input, input, name);
-			if (mode === 'selfhost-checked') validateRepeatedChecks(stats, previous, revisions[index]);
 		}
 		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
 		if (mode !== 'legacy') {
@@ -221,6 +222,9 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			} : {}),
 		};
 		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
+			validateCheckerReuse(stats, previous, revisions[index]);
+		}
 		result.push(row);
 	}
 	return result;
