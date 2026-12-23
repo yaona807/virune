@@ -61,7 +61,7 @@ async function sample(dir) {
 			assert.ok(!byAnchor.has(declarationAnchor) && !facts.has(key), 'Duplicate function identity');
 			byAnchor.set(declarationAnchor, key);
 			facts.set(key, {
-				checked, symbols: module.semantic.symbols, public: checked.public === true,
+				checked, symbols: module.semantic.symbols, public: checked.public === true, internal: checked.internal === true,
 				declaredEffects: sorted(new Set(checked.effects)).join(','),
 				signature: module.semantic.arena.display(symbol.typeId),
 				content: digest(declarationText), targets: new Set(), unknown: new Map(),
@@ -151,8 +151,19 @@ function compareFacts(base, head) {
 	};
 }
 
+function compareCheckedInternalSignatureDisplays(base, head) {
+	return sorted(base.keys()).flatMap(key => {
+		const before = base.get(key);
+		const after = head.get(key);
+		if (!before.internal || before.public || !after?.internal || after.public || before.signature === after.signature) {
+			return [];
+		}
+		return [{ function: key, before: before.signature, after: after.signature }];
+	});
+}
+
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
-export async function compareExperimentalProjectReview(baseDir, headDir) {
+export async function compareExperimentalProjectReview(baseDir, headDir, { includeInternalSignatureDisplays = false } = {}) {
 	const base = await sample(baseDir);
 	const head = await sample(headDir);
 	return {
@@ -164,6 +175,11 @@ export async function compareExperimentalProjectReview(baseDir, headDir) {
 		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
+		// Opt-in display evidence only. Equal displays do not establish nominal
+		// compatibility; these observations do not change the graph or its paths.
+		...(includeInternalSignatureDisplays === true ? {
+			experimentalCheckedInternalSignatureDisplayChanges: compareCheckedInternalSignatureDisplays(base.facts, head.facts),
+		} : {}),
 	};
 }
 
