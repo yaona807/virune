@@ -1179,6 +1179,43 @@ test('local non-generic alias chains lower to their scalar type in either declar
 	});
 });
 
+test('public alias chains follow provider declarations through edits and renamed imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('alias-chain', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const reverse of [false, true]) {
+			// Reversing declarations changes Count's declaration ID. Swapping
+			// only its dependencies leaves the import identity and type intact.
+			for (const [type, swap, hits] of [['Int ', false, 0], ['Bool', false, 0], ['Int ', false, 0],
+				['Int ', true, 1], ['Int ', true, 2]] as const) {
+				const declarations = ['pub type Count = Middle', 'pub type Middle = Base', 'pub type Base = ' + type];
+				if (swap) declarations.push(declarations.splice(1, 1)[0]!);
+				if (reverse) declarations.reverse();
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: 'import { Count as N } from "./model.virune"\nfn value() -> N => 42\npub fn main() -> Int => 42\n' },
+					{ path: 'src/model.virune', text: declarations.join('\n') + '\n' },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+				assert.equal(legacy.accepted, type !== 'Bool', JSON.stringify(legacy.diagnostics));
+				assert.equal(fresh.accepted, legacy.accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), legacy.diagnostics.map(item => item.code));
+				assert.equal(warm.stats.reusedCheckedModules, hits);
+				if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('public scalar alias imports check against their current provider declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
