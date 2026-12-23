@@ -152,6 +152,12 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 	} else if (row.revision.endsWith('signature-break') && implementation === 'selfhost') {
 		assert(stats.checkedModules >= 2 && stats.invalidatedModules >= 2, 'signature edit did not invalidate provider and importer work');
 	}
+	if (implementation === 'legacy') {
+		// Legacy may emit only a subset of the supplied modules, even on
+		// failure. Each actual output is either newly emitted or reused.
+		assert.equal(stats.emittedModules + stats.reusedEmittedModules,
+			row.emittedSourcePaths.length, 'inconsistent Legacy emission coverage');
+	}
 }
 
 function runWorker(implementation, workload, snapshot) {

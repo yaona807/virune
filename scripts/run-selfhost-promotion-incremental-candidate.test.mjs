@@ -135,12 +135,30 @@ test('retains incomparable partial and unequal-output rows and forbids relabelin
 	unchanged.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.artifactSizeBytes = 73;
+	// Legacy can emit just the reachable subset, including on rejection.
+	cold.stats.emittedModules = 1;
+	unchanged.stats.emittedModules = 0;
+	unchanged.stats.reusedEmittedModules = 1;
+	rejected.stats.emittedModules = 1;
 	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
 	assert.deepEqual(sample.comparison[0], { revision: 'cold', comparable: false, reason: 'different-emitted-scope' });
 	assert.deepEqual(sample.comparison[3], { revision: 'signature-break', comparable: false, reason: 'different-emitted-scope' });
 	assert.equal(validateCandidatePerformanceReport(report, expected), report);
 	sample.comparison[3].comparable = true;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect comparison scope/u);
+});
+
+test('Legacy emitted work must account for the actual output paths, including partial failures', () => {
+	for (const [index, key, delta] of [
+		[0, 'emittedModules', -1],
+		[1, 'reusedEmittedModules', 1],
+		[3, 'emittedModules', 1],
+	]) {
+		const report = fixture();
+		const row = report.workloads[0].samples[0].legacy.revisions[index];
+		row.stats[key] += delta;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /inconsistent Legacy emission coverage/u);
+	}
 });
 
 test('worker rejects substituted or malformed runtime before importing it', async () => {
