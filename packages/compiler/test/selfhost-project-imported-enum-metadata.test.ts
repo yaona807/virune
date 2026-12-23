@@ -433,3 +433,35 @@ test('enum scope follows provider functions and derive-only revisions', async ()
 		}
 	});
 });
+
+test('function-only imports preserve nominal enum identity without a constructor binding', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		for (const derives of [false, true]) {
+			const provider = `pub enum Status${derives ? ' derives Eq' : ''} {\n Pending\n Failed(String)\n}\npub fn value() -> Status => Status.Pending\n`;
+			for (const distinct of [false, true]) {
+				const source = 'import { value } from "./domain.virune"\n'
+					+ (distinct ? 'import { value as other } from "./other.virune"\n' : '')
+					+ `pub fn main() -> Bool => value() == ${distinct ? 'other' : 'value'}()\n`;
+				const base = projectInput(provider, source);
+				const input = distinct ? validateKernelInput({
+					...base, sources: [...base.sources, { path: 'src/other.virune', text: provider }],
+				}) : base;
+				const legacy = await compileWithLegacyKernel(input);
+				const self = await kernel.compile(input);
+				assert.equal(legacy.accepted, derives && !distinct);
+				assert.equal(self.accepted, legacy.accepted);
+				if (legacy.accepted) {
+					assert.deepEqual(await executeKernelOutputWithNode(input, self), await executeKernelOutputWithNode(input, legacy));
+				} else {
+					assert.deepEqual(self.emittedModules, []);
+					assert.deepEqual(self.diagnostics.map(d => d.code), [distinct ? 'L2043' : 'L2049']);
+					for (const output of [legacy, self]) {
+						assert.equal(output.diagnostics[0]?.sourcePath, 'src/main.virune');
+						assert.equal(output.diagnostics[0]?.span.start.offset, source.indexOf(distinct ? 'other()' : 'value()'));
+					}
+				}
+			}
+		}
+	});
+});

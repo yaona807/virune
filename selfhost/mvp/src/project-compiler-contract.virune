@@ -1128,6 +1128,10 @@ fn renameSignatureType(value: MvpType, target: String) -> MvpType {
 	}
 }
 
+fn opaqueEnumIdentity(owner: String, name: String) -> String {
+	return "$ProjectEnum$" + owner + "#" + name
+}
+
 fn bindSignatureType(value: MvpType, scope: List<ProjectRecordImport>, projectModule: ParsedMvpProjectSource, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, owner: String) -> MvpType {
 	let name = match value {
 		NamedType(text) => text
@@ -1142,6 +1146,7 @@ fn bindSignatureType(value: MvpType, scope: List<ProjectRecordImport>, projectMo
 		if local != "" {
 			return renameSignatureType(value, local)
 		}
+		return renameSignatureType(value, opaqueEnumIdentity(owner, name))
 	}
 	return bindImportedRecordType(value, scope, projectModule.path, owner)
 }
@@ -2830,11 +2835,13 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let enumTraits = collectEnumTraits(frontendModules)
 	let mut enumProviders: List<EnumProvider> = []
 	for provider in frontendModules {
-		if runtimeEnumExportCount(parsedSources, frontendModules, exports, dependencies, provider.path) > 0 {
+		let names = runtimeEnumNames(parsedSources, frontendModules, exports, dependencies, provider.path)
+		if List.isNotEmpty(names) {
 			// The fixed Seed cannot import a public signature returning a foreign record.
 			let rawProvider = Json.parse(checkFrontendDataTypesJson(provider.source)?)?
 			enumProviders = List.append(enumProviders, EnumProvider {
 				path: provider.path,
+				names: names,
 				semantic: Json.decode<FrontendSemanticResult>(rawProvider)?,
 			})
 		}
@@ -2920,12 +2927,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			Ok(values) => values
 			Err(_) => noSignatures
 		}
-		let mut localEnums: List<String> = []
-		for symbol in exports {
-			if symbol.modulePath == source.path && symbol.declarationKind == "EnumDeclaration" && enumHasRuntimeValueImporter(parsedSources, frontendModules, exports, dependencies, source.path, symbol.name) {
-				localEnums = List.append(localEnums, symbol.name)
-			}
-		}
+		let localEnums = runtimeEnumNamesForPath(enumProviders, source.path)
 		let decodeTypes = if usesJsonDecoder(source.moduleValue) then enumDecodeBindings(source, enumProviders, dependencies, frontendModules)? else ""
 		let importedVariants = importedEnumSignatures(source, frontendModules, exports, dependencies, recordScope, enumProviders)?
 		let mut variants = importedVariants
@@ -2999,7 +3001,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			Some(value) => value
 			None => panic("Missing project module while emitting public enum runtime")
 		}
-		let runtimeSummary = publicEnumRuntimeLines(projectModule, parsedSources, frontendModules, exports, dependencies, enumProviders)?
+		let runtimeSummary = publicEnumRuntimeLines(projectModule, exports, localEnums, enumProviders)?
 		for value in runtimeSummary.diagnostics {
 			diagnostics = List.append(diagnostics, value)
 		}
@@ -5601,9 +5603,23 @@ fn runtimeSafeName(name: String) -> String {
 	return if containsPath(reserved, name) then "$v_" + name else name
 }
 
-fn enumHasRuntimeValueImporter(modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, targetPath: String, enumName: String) -> Bool {
+fn enumNeedsRuntimeValue(modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, targetPath: String, enumName: String) -> Bool {
 	if !enumIsPublicExport(exports, targetPath, enumName) {
 		return false
+	}
+	// Provider expressions can construct a public enum even when consumers
+	// import only functions. Never add these names to a consumer's bindings.
+	let prefix = enumName + "."
+	for source in modules {
+		if source.path == targetPath {
+			for function in source.moduleValue.functions {
+				for expression in function.expressions {
+					if (expression.kind == "identifier" || expression.kind == "call") && String.startsWith(expression.text, prefix) {
+						return true
+					}
+				}
+			}
+		}
 	}
 	for source in modules {
 		if source.path != targetPath {
@@ -5621,14 +5637,14 @@ fn enumHasRuntimeValueImporter(modules: List<ParsedMvpProjectSource>, projectMod
 	return false
 }
 
-fn runtimeEnumExportCount(modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, targetPath: String) -> Int {
-	let mut count = 0
+fn runtimeEnumNames(modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, targetPath: String) -> List<String> {
+	let mut names: List<String> = []
 	for value in exports {
-		if value.modulePath == targetPath && value.declarationKind == "EnumDeclaration" && enumHasRuntimeValueImporter(modules, projectModules, exports, dependencies, targetPath, value.name) {
-			count = count + 1
+		if value.modulePath == targetPath && value.declarationKind == "EnumDeclaration" && enumNeedsRuntimeValue(modules, projectModules, exports, dependencies, targetPath, value.name) {
+			names = List.append(names, value.name)
 		}
 	}
-	return count
+	return names
 }
 
 fn runtimeMetadataFailure(path: String) -> ProjectRuntimeSummary {
@@ -5638,8 +5654,8 @@ fn runtimeMetadataFailure(path: String) -> ProjectRuntimeSummary {
 	}
 }
 
-fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, modules: List<ParsedMvpProjectSource>, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, enumProviders: List<EnumProvider>) -> Result<ProjectRuntimeSummary, List<JsonError>> {
-	let exportCount = runtimeEnumExportCount(modules, projectModules, exports, dependencies, projectModule.path)
+fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, names: List<String>, enumProviders: List<EnumProvider>) -> Result<ProjectRuntimeSummary, List<JsonError>> {
+	let exportCount = List.length(names)
 	if exportCount == 0 {
 		return Ok(ProjectRuntimeSummary {
 			diagnostics: [],
@@ -5664,7 +5680,7 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, modules: List
 	let mut emittedNames: List<String> = []
 	let mut emittedCount = 0
 	for exportValue in exports {
-		if exportValue.modulePath == projectModule.path && exportValue.declarationKind == "EnumDeclaration" && enumHasRuntimeValueImporter(modules, projectModules, exports, dependencies, projectModule.path, exportValue.name) {
+		if exportValue.modulePath == projectModule.path && exportValue.declarationKind == "EnumDeclaration" && hasFieldName(names, exportValue.name) {
 			let declarationValue = semanticDeclaration(semantic.declarations, exportValue.name)
 			if match declarationValue {
 				Some(_) => false
@@ -5797,6 +5813,9 @@ fn enumsWithoutEquality(source: ParsedMvpProjectSource, scopes: List<EnumTraitSc
 			if scope.path != target {
 				continue
 			}
+			for name in scope.withoutEq {
+				names = List.append(names, opaqueEnumIdentity(target, name))
+			}
 			for binding in entry.bindings {
 				if hasFieldName(scope.withoutEq, binding.importedName) && importLocalBindingCount(source.moduleValue.imports, binding.localName) == 1 {
 					names = List.append(names, binding.localName)
@@ -5828,7 +5847,17 @@ fn importedEnumSignatures(projectModule: ParsedMvpProjectSource, projectModules:
 	return Ok(safeExternalSignatures(signatures))
 }
 
+fn runtimeEnumNamesForPath(providers: List<EnumProvider>, path: String) -> List<String> {
+	for provider in providers {
+		if provider.path == path {
+			return provider.names
+		}
+	}
+	return []
+}
+
 record EnumProvider {
+	names: List<String>
 	path: String
 	semantic: FrontendSemanticResult
 }
