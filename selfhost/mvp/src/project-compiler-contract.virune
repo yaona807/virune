@@ -10,7 +10,7 @@ import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticMember, SemanticType } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson, builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { genericArgument, MvpExport, MvpExpression, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpImportBinding, listType, optionalType, MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
+import { genericArgument, MvpExport, MvpExpression, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpImportBinding, listType, optionalType, MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -1117,6 +1117,35 @@ fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, impo
 	return value
 }
 
+fn renameSignatureType(value: MvpType, target: String) -> MvpType {
+	return match value {
+		NamedType(_) => MvpType.NamedType(target)
+		NamedListType(_) => MvpType.NamedListType(target)
+		NamedOptionalType(_) => MvpType.NamedOptionalType(target)
+		NamedListOptionalType(_) => MvpType.NamedListOptionalType(target)
+		FutureType(_) => MvpType.FutureType(target)
+		_ => value
+	}
+}
+
+fn bindSignatureType(value: MvpType, scope: List<ProjectRecordImport>, projectModule: ParsedMvpProjectSource, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, owner: String) -> MvpType {
+	let name = match value {
+		NamedType(text) => text
+		NamedListType(text) => text
+		NamedOptionalType(text) => text
+		NamedListOptionalType(text) => text
+		FutureType(text) => text
+		_ => ""
+	}
+	if name != "" && enumIsPublicExport(exports, owner, name) {
+		let local = importedPayloadLocalName(projectModule, modules, dependencies, owner, name)
+		if local != "" {
+			return renameSignatureType(value, local)
+		}
+	}
+	return bindImportedRecordType(value, scope, projectModule.path, owner)
+}
+
 fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	for importValue in projectModule.moduleValue.imports {
@@ -1186,18 +1215,15 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 							return Err(unavailableSignatureType(projectModule, importValue, exposed))
 						}
 					}
-					let mut resolvedParameters = parameters
-					if List.isNotEmpty(records) {
-						resolvedParameters = []
-						for parameter in parameters {
-							resolvedParameters = List.append(resolvedParameters, bindImportedRecordType(parameter, records, projectModule.path, targetPath))
-						}
+					let mut resolvedParameters: List<MvpType> = []
+					for parameter in parameters {
+						resolvedParameters = List.append(resolvedParameters, bindSignatureType(parameter, records, projectModule, frontendModules, exports, dependencies, targetPath))
 					}
 					signatures = List.append(signatures, ProjectExternalSignature {
 						name: binding.localName,
 						isAsync: function.isAsync,
 						parameters: resolvedParameters,
-						returnType: bindImportedRecordType(function.returnType, records, projectModule.path, targetPath),
+						returnType: bindSignatureType(function.returnType, records, projectModule, frontendModules, exports, dependencies, targetPath),
 						span: binding.span,
 					})
 				} else {
@@ -2897,7 +2923,25 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			}
 		}
 		let decodeTypes = if usesJsonDecoder(source.moduleValue) then enumDecodeBindings(source, enumProviders, dependencies, frontendModules)? else ""
-		let variants = importedEnumSignatures(source, frontendModules, exports, dependencies, recordScope, enumProviders)?
+		let importedVariants = importedEnumSignatures(source, frontendModules, exports, dependencies, recordScope, enumProviders)?
+		let mut variants = importedVariants
+		for provider in frontendModules {
+			if provider.path != source.path || List.isEmpty(localEnums) {
+				continue
+			}
+			let nodes = provider.parse.nodes
+			for id in projectAstNodeAt(nodes, provider.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind == "EnumDeclaration" && hasFieldName(localEnums, declaration.text) {
+					let location = MvpSpan {
+						start: mvpDeclarationPosition(declaration.span.start),
+						end: mvpDeclarationPosition(declaration.span.end),
+					}
+					let local = enumConstructorSignatures(source, declaration.text, declaration.text, location, source.path, frontendModules, exports, dependencies, recordScope, enumProviders)?
+					variants = List.concat(variants, local)
+				}
+			}
+		}
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(List.concat(signatures, variants))?
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let importedFields = recordScopeFields(recordScope, frontendModules, source.path)?
@@ -5056,7 +5100,7 @@ fn semanticPayloadTypeToMvp(semantic: FrontendSemanticResult, typeId: Int, proje
 					None => panic("Missing semantic payload declaration after presence check")
 				}
 				if declaration.name == sourceType.name && declarationIsPublicTypeExport(exports, targetPath, declaration) {
-					let localName = importedPayloadLocalName(projectModule, projectModules, dependencies, targetPath, declaration.name)
+					let localName = if targetPath == projectModule.path then declaration.name else importedPayloadLocalName(projectModule, projectModules, dependencies, targetPath, declaration.name)
 					if String.length(localName) > 0 {
 						let identity = typeName(bindImportedRecordType(MvpType.NamedType(declaration.name), recordScope, projectModule.path, targetPath))
 						return Some(MvpType.NamedType(if identity == declaration.name then localName else identity))
@@ -5116,9 +5160,9 @@ fn enumNamespaceMarker(binding: MvpImportBinding) -> ProjectExternalSignature {
 	}
 }
 
-fn enumConstructorSignatures(projectModule: ParsedMvpProjectSource, binding: MvpImportBinding, targetPath: String, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, recordScope: List<ProjectRecordImport>, enumProviders: List<EnumProvider>) -> Result<List<ProjectExternalSignature>, List<JsonError>> {
+fn enumConstructorSignatures(projectModule: ParsedMvpProjectSource, declared: String, local: String, location: MvpSpan, targetPath: String, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, recordScope: List<ProjectRecordImport>, enumProviders: List<EnumProvider>) -> Result<List<ProjectExternalSignature>, List<JsonError>> {
 	let mut signatures: List<ProjectExternalSignature> = []
-	if !enumIsPublicExport(exports, targetPath, binding.importedName) {
+	if !enumIsPublicExport(exports, targetPath, declared) {
 		return Ok(signatures)
 	}
 	let provider = enumProviderSemantic(enumProviders, targetPath)
@@ -5135,7 +5179,7 @@ fn enumConstructorSignatures(projectModule: ParsedMvpProjectSource, binding: Mvp
 	if !semantic.accepted {
 		return Ok(signatures)
 	}
-	let declarationValue = semanticDeclaration(semantic.declarations, binding.importedName)
+	let declarationValue = semanticDeclaration(semantic.declarations, declared)
 	if match declarationValue {
 		Some(_) => false
 		None => true
@@ -5199,10 +5243,10 @@ fn enumConstructorSignatures(projectModule: ParsedMvpProjectSource, binding: Mvp
 		if memberSupported {
 			signatures = List.append(signatures, ProjectExternalSignature {
 				isAsync: false,
-				name: binding.localName + "." + externalVariantPrefix() + member.name,
+				name: local + "." + externalVariantPrefix() + member.name,
 				parameters: parameters,
-				returnType: MvpType.NamedType(binding.localName),
-				span: binding.span,
+				returnType: MvpType.NamedType(local),
+				span: location,
 			})
 		}
 	}
@@ -5721,7 +5765,7 @@ fn importedEnumSignatures(projectModule: ParsedMvpProjectSource, projectModules:
 				if enumIsPublicExport(exports, targetPath, binding.importedName) {
 					signatures = List.append(signatures, enumNamespaceMarker(binding))
 				}
-				for signature in enumConstructorSignatures(projectModule, binding, targetPath, projectModules, exports, dependencies, recordScope, enumProviders)? {
+				for signature in enumConstructorSignatures(projectModule, binding.importedName, binding.localName, binding.span, targetPath, projectModules, exports, dependencies, recordScope, enumProviders)? {
 					signatures = List.append(signatures, signature)
 				}
 			}
@@ -5966,4 +6010,12 @@ fn decoderPrologue(bindings: String) -> List<String> {
 	let table = "const types = new Map(); for (const {owner,member,target} of JSON.parse(" + Debug.format(bindings) + ")) { if (!types.has(owner)) types.set(owner,new Map()); types.get(owner).set(member,target); }"
 	let convert = "const convert = (value,owner) => { if (Array.isArray(value)) return value.map(item => convert(item,owner)); if (value === null || typeof value !== 'object') return value; const members = types.get(owner); if (typeof value.tag === 'string' && Array.isArray(value.values)) { const args = value.values.map((item,index) => convert(item, members?.get(value.tag+'#'+index) ?? (value.tag==='Some' ? owner : undefined))); return owner && members?.get(value.tag) === owner ? makeVariant(value.tag,args,owner) : ({$tag:value.tag,$values:args}); } return Object.fromEntries(Object.keys(value).map(key => [key, convert(value[key],members?.get(key))])); };"
 	return ["const $viruneDecodeBound = (() => {", table, convert, "return (input, root) => ({$tag:'Ok',$values:[convert(input,types.get('')?.get(root))]});", "})();", ""]
+}
+
+fn mvpDeclarationPosition(position: ParserPosition) -> MvpPosition {
+	return MvpPosition {
+		offset: position.offset,
+		line: position.line,
+		column: position.column,
+	}
 }
