@@ -384,6 +384,35 @@ test('explicit enum imports retain their constructor visibility', async () => {
 	});
 });
 
+test('imported public return annotations cannot bind to a consumer record of the same name', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n');
+		const lexer = join(root, 'src/lexer.virune');
+		const source = 'import { Token as Lexeme } from "./model.virune"\n'
+			+ 'pub fn scan() -> Lexeme => Lexeme { value: 42 }\n';
+		const binding = 'import { scan } from "./lexer.virune"';
+		for (const local of ['', 'record Lexeme { value: Bool }\n']) {
+			await writeFile(join(root, 'src/main.virune'), binding + '\n' + local + 'pub fn main() -> Int => scan().value\n');
+			for (const visible of [true, false, true]) {
+				await writeFile(lexer, visible ? source : source.replace('pub fn', 'internal fn'));
+				const fresh = await buildProject(root, { write: false });
+				const warm = await builder.build(root, { write: false });
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+				assert.deepEqual(warm.modules.map(item => item.output?.code), fresh.modules.map(item => item.output?.code));
+				assert.deepEqual([...errorCodes(fresh)].sort(), visible ? ['L2014', 'L4011'] : []);
+				if (visible) {
+					const item = fresh.diagnostics.find(d => d.code === 'L4011')!;
+					assert.match(item.message, /Lexeme/);
+					assert.equal(item.span.start.offset, binding.indexOf('scan'));
+					assert.equal(binding.slice(item.span.start.offset, item.span.end.offset + 1), 'scan');
+				}
+			}
+		}
+	});
+});
+
 test('unavailable alias targets stay in the declaring module across imports and repair', async () => {
 	await withProject(async root => {
 		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
