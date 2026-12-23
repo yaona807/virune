@@ -2353,12 +2353,46 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 	return aliases
 }
 
+// The checker and its cache key share one fact stream. An empty field
+// name cannot denote a source member and carries declaration traits only.
+// Require a parsed empty body so missing field facts never grant equality.
+fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>) -> List<MvpLocalRecordField> {
+	for provider in modules {
+		if provider.path != binding.owner {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "RecordDeclaration" || declaration.text != binding.name {
+				continue
+			}
+			for childId in declaration.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if child.kind == "RecordBody" && List.isEmpty(child.children) {
+					let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+					return [MvpLocalRecordField {
+						recordName: binding.key,
+						fieldName: "",
+						typeReference: binding.localName,
+						identityLiteral: "",
+						declaresEq: hasFieldName(traits, "Eq"),
+					}]
+				}
+			}
+		}
+	}
+	return []
+}
+
 fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
 	for binding in scope {
 		if binding.importer == path && !hasFieldName(seen, binding.key) {
-			fields = List.concat(fields, scopedRecordFieldsInModule(modules, binding.owner, binding.name, binding.key, path, scope)?)
+			let selected = scopedRecordFieldsInModule(modules, binding.owner, binding.name, binding.key, path, scope)?
+			let facts = if List.isEmpty(selected) then emptyRecordFacts(binding, modules) else selected
+			fields = List.concat(fields, facts)
 			seen = List.append(seen, binding.key)
 		}
 	}
@@ -2382,7 +2416,7 @@ fn declaredRecordFieldCount(modules: List<ProjectLinkModulePayload>, owner: Stri
 fn hasPackageRecordShape(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, fields: List<MvpLocalRecordField>) -> Bool {
 	let mut count = 0
 	for field in fields {
-		if field.recordName == binding.key {
+		if field.recordName == binding.key && field.fieldName != "" {
 			count = count + 1
 		}
 	}

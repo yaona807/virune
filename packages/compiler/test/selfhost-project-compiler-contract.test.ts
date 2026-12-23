@@ -3966,6 +3966,12 @@ test('self-host links scalar internal functions only within their declaring pack
 			return cold;
 		};
 
+		const emptyEq = 'internal record Ticket derives Eq {}\n';
+		const compareEmpty = 'import { Ticket as Pass } from "./helper.virune"\npub fn main() -> Int => if Pass {} == Pass {} then 42 else 0\n';
+		await verify(project(compareEmpty, emptyEq), 42);
+		await verify(project(compareEmpty, emptyEq.replace(' derives Eq', '')), 'L2049');
+		await verify(project(compareEmpty, emptyEq), 42);
+
 		const packageRecord = 'internal record Ticket { value: Int }\n';
 		const useTicket = 'import { Ticket as Pass } from "./helper.virune"\npub fn main() -> Int {\nlet t: Pass = Pass { value: 42 }\nreturn t.value\n}\n';
 		await verify(project(useTicket, packageRecord), 42);
