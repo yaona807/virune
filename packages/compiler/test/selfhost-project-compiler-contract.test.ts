@@ -3954,7 +3954,7 @@ test('self-host links scalar internal functions only within their declaring pack
 				assert.ok(diagnostic && stableDiagnostic, JSON.stringify({ cold: cold.diagnostics, stable: stable.diagnostics, expected }));
 				assert.equal(diagnostic.sourcePath, stableDiagnostic.sourcePath);
 				assert.equal(diagnostic.message, stableDiagnostic.message);
-				if (expected === 'L4010') assert.deepEqual(diagnostic.span, stableDiagnostic.span);
+				if (expected === 'L4010' || expected === 'L4004' || expected === 'L4018') assert.deepEqual(diagnostic.span, stableDiagnostic.span);
 				assert.deepEqual(cold.emittedModules, []);
 			} else {
 				assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
