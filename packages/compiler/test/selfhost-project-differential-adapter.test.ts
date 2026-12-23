@@ -40,8 +40,8 @@ const acceptedProjectResult = (): ProjectCompilerResultV1 => ({
 	}],
 	dependencies: [{
 		modulePath: 'src/main.virune',
-		sourceKind: 'virune',
-		specifier: './missing.virune',
+		sourceKind: 'javascript',
+		specifier: 'node:path',
 		resolvedPath: null,
 		typeOnly: false,
 		public: false,
@@ -166,6 +166,7 @@ test('project result conversion preserves the shared Kernel contract and omits n
 	assert.equal(output.accepted, true);
 	assert.equal(output.platform, 'node');
 	assert.equal(output.emittedModules[0]?.code, 'export function main() { return 7; }\n');
+	assert.equal(output.dependencies[0]?.sourceKind, 'javascript');
 	assert.equal('resolvedPath' in (output.dependencies[0] ?? {}), false);
 	assert.deepEqual(output.exportedSymbols, [
 		{ modulePath: 'src/main.virune', name: 'main', declarationKind: 'FunctionDeclaration' },
