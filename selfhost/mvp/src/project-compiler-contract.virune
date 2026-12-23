@@ -2482,7 +2482,7 @@ fn lowerProjectSources(sources: List<ProjectCompilerSourceV1>, frontendModules: 
 						})
 					}
 				}
-				if List.isEmpty(bindings) {
+				if List.isEmpty(bindings) && List.isEmpty(source.moduleValue.imports) {
 					continue
 				}
 				// A signature dependency is usable through its value but

@@ -47,7 +47,6 @@ record ParsedFunction {
 }
 
 record ParsedImport {
-	typeOnly: Bool
 	cursor: Cursor
 	value: MvpImport
 }
@@ -395,10 +394,9 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 }
 
-fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
-	let typeOnly = tokenAt(current).text == "type"
 	if typeOnly {
 		current = skipNewLines(advance(current))
 	}
@@ -443,7 +441,6 @@ fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 	let specifier = decodedString(source)?
 	current = consumeLineEnd(advance(current))?
 	return Ok(ParsedImport {
-		typeOnly: typeOnly,
 		cursor: current,
 		value: MvpImport {
 			specifier: specifier,
@@ -1546,8 +1543,9 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
 		if tokenAt(cursor).text == "import" {
-			let parsedImport = parseImport(cursor)?
-			if !parsedImport.typeOnly {
+			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
+			let parsedImport = parseImport(cursor, typeOnly)?
+			if !typeOnly {
 				imports = List.append(imports, parsedImport.value)
 			}
 			cursor = skipNewLines(parsedImport.cursor)
