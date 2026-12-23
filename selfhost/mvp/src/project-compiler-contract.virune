@@ -4,7 +4,7 @@
 //! project semantic context, minimal lowering pipeline, and deterministic
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
-import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
+import { MvpLocalRecordField, checkMvpProjectTypesJson } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticMember, SemanticType } from "./frontend-semantic-model.virune"
@@ -2652,7 +2652,7 @@ fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModul
 			for childId in declaration.children {
 				let child = projectAstNodeAt(nodes, childId)
 				if child.kind == "RecordBody" && List.isEmpty(child.children) {
-					let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+					let traits = declarationDerivedTraits(nodes, declarationDeriveClause(nodes, declaration))
 					return [MvpLocalRecordField {
 						recordName: binding.key,
 						fieldName: "",
@@ -2705,11 +2705,14 @@ fn hasPackageRecordShape(binding: ProjectRecordImport, modules: List<ProjectLink
 	return count == declaredRecordFieldCount(modules, binding.owner, binding.name)
 }
 
-fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, localEnums: List<String>, decodeTypes: String) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) && List.isEmpty(localEnums) && decodeTypes == "" {
+fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, localEnums: List<String>, unequalEnums: List<String>, decodeTypes: String) -> Result<String, List<JsonError>> {
+	if List.isEmpty(unequalEnums) && List.isEmpty(fields) && List.isEmpty(localEnums) && decodeTypes == "" {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
+	if List.isNotEmpty(unequalEnums) {
+		witnesses = List.append(witnesses, "noEq:" + Json.encode<List<String>>(unequalEnums)?)
+	}
 	if decodeTypes != "" {
 		witnesses = List.append(witnesses, "decode:" + decodeTypes)
 	}
@@ -2824,6 +2827,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
 	// A provider's typed semantic result is shared by all importers and emission.
+	let enumTraits = collectEnumTraits(frontendModules)
 	let mut enumProviders: List<EnumProvider> = []
 	for provider in frontendModules {
 		if runtimeEnumExportCount(parsedSources, frontendModules, exports, dependencies, provider.path) > 0 {
@@ -2953,7 +2957,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, importedTypes, recordAliases)?
 		let fields = List.concat(importedFields, localFields)
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, localEnums, decodeTypes)? else externalJson
+		let unequalEnums = enumsWithoutEquality(source, enumTraits, dependencies)
+		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, localEnums, unequalEnums, decodeTypes)? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
@@ -2972,7 +2977,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => if List.isEmpty(variants) && List.isEmpty(localEnums) && decodeTypes == "" then checkMvpProjectRecordsJson(source.parsedEncoded, externalJson, fields)? else normalizeExternalVariantHir(checkMvpProjectRecordsJson(prepareExternalVariantInput(source.parsedEncoded, variants)?, externalJson, fields)?, variants, localEnums, decodeTypes)?
+			None => if List.isEmpty(variants) && List.isEmpty(localEnums) && decodeTypes == "" then checkMvpProjectTypesJson(source.parsedEncoded, externalJson, fields, unequalEnums)? else normalizeExternalVariantHir(checkMvpProjectTypesJson(prepareExternalVariantInput(source.parsedEncoded, variants)?, externalJson, fields, unequalEnums)?, variants, localEnums, decodeTypes)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -3676,7 +3681,7 @@ fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<Json
 	return Ok(escaped)
 }
 
-fn recordDeriveClause(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> FrontendAstNode? {
+fn declarationDeriveClause(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> FrontendAstNode? {
 	for childId in declaration.children {
 		let child = projectAstNodeAt(nodes, childId)
 		if child.kind == "Derives" {
@@ -3686,7 +3691,7 @@ fn recordDeriveClause(nodes: List<FrontendAstNode>, declaration: FrontendAstNode
 	return None
 }
 
-fn recordDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -> List<String> {
+fn declarationDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -> List<String> {
 	let mut traits: List<String> = []
 	let children: List<Int> = match clause {
 		Some(value) => value.children
@@ -3778,7 +3783,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 		}
 		if !localRecordHasTypeParameters(nodes, declarations, declaration.text) {
 			let body = localRecordBody(nodes, declarations, declaration.text)
-			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+			let traits = declarationDerivedTraits(nodes, declarationDeriveClause(nodes, declaration))
 			let declaresEq = hasFieldName(traits, "Eq")
 			let identity = if emitIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 			let legacy: List<MvpLocalRecordField> = match body {
@@ -4031,7 +4036,7 @@ fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: L
 		for id in declarations {
 			let dependency = projectAstNodeAt(nodes, id)
 			if dependency.kind == "RecordDeclaration" && dependency.text == fieldType {
-				declared = hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait)
+				declared = hasFieldName(declarationDerivedTraits(nodes, declarationDeriveClause(nodes, dependency)), trait)
 				break
 			}
 		}
@@ -4046,8 +4051,8 @@ fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: L
 
 fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode, scopedRecords: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
-	let clause = recordDeriveClause(nodes, declaration)
-	let traits = recordDerivedTraits(nodes, clause)
+	let clause = declarationDeriveClause(nodes, declaration)
+	let traits = declarationDerivedTraits(nodes, clause)
 	if List.isEmpty(traits) {
 		return []
 	}
@@ -5751,6 +5756,55 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, modules: List
 		diagnostics: [],
 		lines: lines,
 	})
+}
+
+record EnumTraitScope {
+	path: String
+	withoutEq: List<String>
+}
+
+fn collectEnumTraits(modules: List<ProjectLinkModulePayload>) -> List<EnumTraitScope> {
+	let mut scopes: List<EnumTraitScope> = []
+	for provider in modules {
+		let mut names: List<String> = []
+		let nodes = provider.parse.nodes
+		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind == "EnumDeclaration" && !hasFieldName(declarationDerivedTraits(nodes, declarationDeriveClause(nodes, declaration)), "Eq") {
+				names = List.append(names, declaration.text)
+			}
+		}
+		if List.isNotEmpty(names) {
+			scopes = List.append(scopes, EnumTraitScope {
+				path: provider.path,
+				withoutEq: names,
+			})
+		}
+	}
+	return scopes
+}
+
+fn enumsWithoutEquality(source: ParsedMvpProjectSource, scopes: List<EnumTraitScope>, dependencies: List<ProjectLinkDependency>) -> List<String> {
+	let mut names: List<String> = []
+	for scope in scopes {
+		if scope.path == source.path {
+			names = List.concat(names, scope.withoutEq)
+		}
+	}
+	for entry in source.moduleValue.imports {
+		let target = dependencyTargetPath(dependencies, source.path, entry.specifier)
+		for scope in scopes {
+			if scope.path != target {
+				continue
+			}
+			for binding in entry.bindings {
+				if hasFieldName(scope.withoutEq, binding.importedName) && importLocalBindingCount(source.moduleValue.imports, binding.localName) == 1 {
+					names = List.append(names, binding.localName)
+				}
+			}
+		}
+	}
+	return names
 }
 
 fn importedEnumSignatures(projectModule: ParsedMvpProjectSource, projectModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, dependencies: List<ProjectLinkDependency>, recordScope: List<ProjectRecordImport>, enumProviders: List<EnumProvider>) -> Result<List<ProjectExternalSignature>, List<JsonError>> {

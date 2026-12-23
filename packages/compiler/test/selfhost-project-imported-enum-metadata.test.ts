@@ -18,7 +18,7 @@ import {
 } from '../src/selfhost/differential-harness.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
-import { createSelfhostProjectKernel } from '../src/selfhost/project-differential-adapter.js';
+import { createSelfhostProjectKernel, projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const mvpRoot = join(repositoryRoot, 'selfhost', 'mvp');
@@ -384,7 +384,7 @@ test('enum payload edits invalidate consumers even when the imported alias and c
 	});
 });
 
-test('enum scope follows provider functions and consumer aliases', async () => {
+test('enum scope follows provider functions and derive-only revisions', async () => {
 	await withGeneratedCompiler(async module => {
 		const kernel = createSelfhostProjectKernel(module);
 		const domain = 'pub enum Status {\n Pending\n Failed(String)\n}\n';
@@ -399,6 +399,37 @@ test('enum scope follows provider functions and consumer aliases', async () => {
 			assert.equal(legacy.accepted, true);
 			assert.deepEqual(self.diagnostics, legacy.diagnostics);
 			assert.deepEqual(await executeKernelOutputWithNode(input, self), await executeKernelOutputWithNode(input, legacy));
+		}
+		const compiler = module as unknown as {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('enum-equality', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		for (const [index, derives] of [true, false, true, true].entries()) {
+			const input = projectInput(
+				derives ? domain.replace('Status {', 'Status derives Eq {') : domain,
+				'import { Status } from "./domain.virune"\npub fn main() -> Bool => Status.Pending == Status.Pending\n',
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const fresh = compileWithProjectCompilerBoundary(module, input);
+			const checked = session.compile(input);
+			assert.equal(legacy.accepted, derives);
+			assert.equal(fresh.accepted, derives);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
+			if (!derives) {
+				assert.equal(fresh.diagnostics[0]?.code, 'L2049');
+				assert.equal(fresh.diagnostics[0]?.span.end.offset, legacy.diagnostics[0]!.span.end.offset + 1);
+			}
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+			if (index === 1 || index === 2) {
+				assert.equal(checked.stats.reusedParsedModules, 1);
+				assert.equal(checked.stats.reusedCheckedModules, 0);
+			}
+			if (index === 3) assert.equal(checked.stats.reusedEmittedModules, 2);
 		}
 	});
 });

@@ -78,9 +78,11 @@ function toKernelDiagnostic(
 ): KernelDiagnosticV1 {
 	const { span } = diagnostic;
 	// Project uses an exclusive end offset; Legacy uses an inclusive offset
-	// for token-derived unknown identifiers, but an exclusive column.
-	const endOffset = diagnostic.sourcePath !== null && diagnostic.code === 'L1010'
-		&& diagnostic.message.startsWith('Unknown name ') && span.end.offset > span.start.offset
+	// for token-derived identifier and equality expression spans, but an exclusive column.
+	const tokenSpan = (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '))
+		|| diagnostic.code === 'L2049';
+	const endOffset = diagnostic.sourcePath !== null && tokenSpan
+		&& span.end.offset > span.start.offset
 		? span.end.offset - 1 : span.end.offset;
 	return {
 		code: diagnostic.code,
