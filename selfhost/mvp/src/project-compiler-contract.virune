@@ -2092,11 +2092,8 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 		}
 		let nodes = source.parse.nodes
 		let explicitReturn = isReturnedValue(nodes, item.span)
-		if !explicitReturn && !mismatchedReturn {
-			break
-		}
 		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
-		let end = legacyDiagnosticPosition(source.source, item.span.end, true)
+		let end = legacyDiagnosticPosition(source.source, item.span.end, item.span.end.offset > item.span.start.offset)
 		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
 		if !mismatchedReturn {
 			return [value]

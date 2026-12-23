@@ -5661,9 +5661,39 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
-fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
-	let checked = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)?
-	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
+// A bad argument does not change a resolved callee's declared result.
+// Recover only for diagnostics, never to construct HIR or accept the call.
+fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if error.code != "L2043" {
+		return [error]
+	}
+	return match sourceExpressionAt(context, id) {
+		Ok(call) => failedCallDiagnostics(call, context, error)
+		Err(_) => [error]
+	}
+}
+
+fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
+		return [error]
+	}
+	if match findBinding(context.bindings, call.text) {
+		Some(_) => true
+		None => false
+	} {
+		return [error]
+	}
+	return match findSignature(context.signatures, call.text) {
+		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true), error]
+		None => [error]
+	}
+}
+
+fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true) {
+		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
+		Err(error) => Err(failedReturnDiagnostics(sourceExpressionId, context, error))
+	}
 }
 
 fn checkBreak(statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, MvpDiagnostic> {
@@ -5704,7 +5734,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
-		ReturnValue(expressionId, valueSpan) => statementDiagnostics(checkReturn(expressionId, valueSpan, context, statements, expressions))
+		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}
 }
 

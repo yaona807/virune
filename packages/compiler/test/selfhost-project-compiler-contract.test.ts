@@ -695,6 +695,31 @@ test('expression body mismatches use the annotated declaration span', async () =
 	});
 });
 
+test('failed arguments retain independent return diagnostics from resolved signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const name of ['remote', 'local']) {
+			for (const block of [false, true]) {
+				for (const result of ['Int', 'String']) {
+					const body = block ? '{\n return ' + name + '(1)\n}' : '=> ' + name + '(1)';
+					const text = 'import { remote } from "./domain.virune"\nfn local(s: String) -> String => s\n'
+						+ 'pub fn main() -> ' + result + ' ' + body + '\n';
+					const project = { ...input, entryPath, sources: [
+						{ path: 'src/domain.virune', text: 'pub fn remote(s: String) -> String => s\n' },
+						{ path: entryPath, text },
+					] };
+					const stable = await compileWithLegacyKernel(project);
+					const preview = await kernel.compile(project);
+					assert.equal(stable.diagnostics.length, result === 'String' ? 1 : block ? 3 : 2);
+					assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+					assert.deepEqual(preview.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		for (const text of [
