@@ -6,7 +6,7 @@ import test from 'node:test';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
 
-async function project(context, helperText, mainText) {
+async function project(context, helperText, mainText, typesText) {
 	const root = await mkdtemp(join(tmpdir(), 'virune-project-review-'));
 	context.after(() => rm(root, { recursive: true, force: true }));
 	await mkdir(join(root, 'src'));
@@ -16,6 +16,7 @@ async function project(context, helperText, mainText) {
 	}));
 	await writeFile(join(root, 'src', 'helper.virune'), helperText);
 	await writeFile(join(root, 'src', 'main.virune'), mainText);
+	if (typesText !== undefined) await writeFile(join(root, 'src', 'types.virune'), typesText);
 	return root;
 }
 
@@ -153,4 +154,54 @@ pub fn example(value: Phase) -> Int => match value { Ready => 1, Closed => 0 }
 	const clientAfter = await project(t, afterApi, client);
 	assert.deepEqual((await buildProject(clientBefore, { write: false })).diagnostics, []);
 	assert.deepEqual((await buildProject(clientAfter, { write: false })).diagnostics.map(item => item.code), ['L3004']);
+});
+
+const packageInternalAlias = `import { Count as Scalar } from "./types.virune"
+internal fn answer(value: Scalar) -> Scalar => value
+`;
+const countAlias = type => `pub type Count = ${type}\n`;
+const internalSignatureDisplayOption = { includeInternalSignatureDisplays: true };
+const expectedInternalAnswerChange = [{
+	function: 'src/helper.virune#answer', before: 'fn(Int) -> Int', after: 'fn(String) -> String',
+}];
+
+test('PR 927 package-internal alias signatures are opt-in checked display evidence', async t => {
+	const main = `import { answer as class } from "./helper.virune"
+pub fn main() -> Int => if class(42) == class(42) then 42 else 0
+`;
+	const before = await project(t, packageInternalAlias, main, countAlias('Int'));
+	const after = await project(t, packageInternalAlias, main.replaceAll('class(42)', 'class("ok")'), countAlias('String'));
+	const bad = await project(t, packageInternalAlias, main, countAlias('String'));
+
+	const baseline = await compareExperimentalProjectReview(before, after);
+	const { experimentalCheckedInternalSignatureDisplayChanges, ...existing } =
+		await compareExperimentalProjectReview(before, after, internalSignatureDisplayOption);
+	assert.deepEqual(experimentalCheckedInternalSignatureDisplayChanges, expectedInternalAnswerChange);
+	assert.deepEqual(existing, baseline);
+	assert.deepEqual(existing.implementationTextChanged, ['src/main.virune#main']);
+	assert.deepEqual(existing.checkedPublicSignatureChanged, []);
+	assert.deepEqual(existing.observedDirectTargetChanges, []);
+	assert.deepEqual((await buildProject(bad, { write: false })).diagnostics.map(item => item.code), ['L2043', 'L2043']);
+	await assert.rejects(compareExperimentalProjectReview(before, bad, internalSignatureDisplayOption), /^Error: Invalid project \(2 errors\): L2043:/u);
+});
+
+test('internal display changes do not invent paths through private or opaque calls', async t => {
+	const main = `import { answer as class } from "./helper.virune"
+import { Count } from "./types.virune"
+fn forward(value: Count) -> Bool => class(value) == class(value)
+pub fn opaque(fnValue: fn (Int) -> Int) -> Int => fnValue(42)
+pub fn main() -> Int => 0
+`;
+	const before = await project(t, packageInternalAlias, main, countAlias('Int'));
+	const after = await project(t, packageInternalAlias, main, countAlias('String'));
+	const { experimentalCheckedInternalSignatureDisplayChanges, ...existing } =
+		await compareExperimentalProjectReview(before, after, internalSignatureDisplayOption);
+	assert.deepEqual(experimentalCheckedInternalSignatureDisplayChanges, expectedInternalAnswerChange);
+	assert.deepEqual(existing.implementationTextChanged, []);
+	assert.deepEqual(existing.checkedPublicSignatureChanged, []);
+	assert.deepEqual(existing.observedDirectTargetChanges, []);
+	assert.deepEqual(existing.basePaths, []);
+	assert.deepEqual(existing.headPaths, []);
+	assert.deepEqual(existing.coverage.base, { functions: 4, knownDistinctEdges: 1, unresolvedCallSites: { parameter: 1 } });
+	assert.deepEqual(existing.coverage.head, existing.coverage.base);
 });
