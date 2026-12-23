@@ -2432,7 +2432,82 @@ fn selectPublicReturnRecords(modules: List<ProjectLinkModulePayload>, exports: L
 	return Ok(records)
 }
 
-fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
+// An imported spelling is a binding to the original declaration. Only public
+// declarations seed this closure. Unresolved cycles cannot mint an identity.
+record ForwardedRecord {
+	path: String
+	name: String
+	owner: String
+	declaredName: String
+}
+
+fn forwardedRecords(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<ForwardedRecord> {
+	let mut result: List<ForwardedRecord> = []
+	let mut changed = true
+	while changed {
+		changed = false
+		for source in modules {
+			let nodes = source.parse.nodes
+			for id in projectAstNodeAt(nodes, source.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind != "ImportDeclaration" || !String.contains(declaration.text, " public") || !String.contains(declaration.text, " type") {
+					continue
+				}
+				for dependency in dependencies {
+					if dependency.modulePath != source.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
+						continue
+					}
+					let target = optionText(dependency.resolvedPath)
+					for itemId in declaration.children {
+						let item = projectAstNodeAt(nodes, itemId)
+						if item.kind != "ImportItem" {
+							continue
+						}
+						let imported = providerBindingName(item.text)
+						let local = if item.text == imported then imported else String.slice(item.text, String.length(imported) + 4, None)
+						let mut owner = if hasRecordDeclaration(exports, target, imported) then target else ""
+						let mut name = imported
+						let mut known = hasDirectProjectExport(exports, source.path, local)
+						for binding in result {
+							if binding.path == source.path && binding.name == local {
+								known = true
+							}
+							if binding.path == target && binding.name == imported {
+								owner = binding.owner
+								name = binding.declaredName
+							}
+						}
+						if owner != "" && local != "" && !known {
+							result = List.append(result, ForwardedRecord {
+								path: source.path,
+								name: local,
+								owner: owner,
+								declaredName: name,
+							})
+							changed = true
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	return result
+}
+
+fn visibleRecordExports(exports: List<ProjectLinkExport>, forwarded: List<ForwardedRecord>) -> List<ProjectLinkExport> {
+	let mut visible = exports
+	for binding in forwarded {
+		visible = List.append(visible, ProjectLinkExport {
+			modulePath: binding.path,
+			name: binding.name,
+			declarationKind: "RecordDeclaration",
+		})
+	}
+	return visible
+}
+
+fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>, forwarded: List<ForwardedRecord>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
 	let mut returnDependencies: List<ProjectRecordImport> = []
@@ -2454,9 +2529,9 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 					if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
 						continue
 					}
-					let owner = optionText(dependency.resolvedPath)
+					let providerPath = optionText(dependency.resolvedPath)
 					for definition in exports {
-						if definition.modulePath != owner || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" {
+						if definition.modulePath != providerPath || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" {
 							continue
 						}
 						let prefix = definition.name + " as "
@@ -2464,6 +2539,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 						if !keepsName && !String.startsWith(item.text, prefix) {
 							continue
 						}
+						let mut owner = providerPath
 						if definition.declarationKind == "FunctionDeclaration" {
 							if String.contains(declaration.text, " type") {
 								continue
@@ -2484,16 +2560,24 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							continue
 						}
 						let local = if keepsName then definition.name else String.slice(item.text, String.length(prefix), None)
-						let key = recordBindingKey(modules, owner, definition.name)
+						let mut declared = definition.name
+						for binding in forwarded {
+							if binding.path == providerPath && binding.name == definition.name {
+								owner = binding.owner
+								declared = binding.declaredName
+								break
+							}
+						}
+						let key = recordBindingKey(modules, owner, declared)
 						if key == "" {
 							continue
 						}
-						if hasRecordDeclaration(records, owner, definition.name) && !hasFieldName(aliasedKeys, key) {
+						if hasRecordDeclaration(records, owner, declared) && !hasFieldName(aliasedKeys, key) {
 							// An empty record still carries its declaration visibility.
 							aliasedKeys = List.append(aliasedKeys, key)
 						}
-						if local != definition.name && !hasFieldName(aliasedKeys, key) {
-							let fields = scopedRecordFields(modules, owner, definition.name, key)?
+						if (local != declared || String.contains(declaration.text, " type")) && !hasFieldName(aliasedKeys, key) {
+							let fields = scopedRecordFields(modules, owner, declared, key)?
 							if List.isNotEmpty(fields) {
 								aliasedKeys = List.append(aliasedKeys, key)
 							}
@@ -2504,7 +2588,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							localName: local,
 							bindingId: itemId,
 							owner: owner,
-							name: definition.name,
+							name: declared,
 							key: key,
 						})
 					}
@@ -4485,7 +4569,9 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
 	let definitions = packageDeclarations(parsed.modules)
-	let packageLinks = packageFunctionLinks(linked.exportedSymbols, definitions, parsed.modules, linked.dependencies)
+	let forwarded = forwardedRecords(parsed.modules, linked.dependencies, linked.exportedSymbols)
+	let visible = visibleRecordExports(linked.exportedSymbols, forwarded)
+	let packageLinks = packageFunctionLinks(visible, definitions, parsed.modules, linked.dependencies)
 	// Only expose record facts to lowering when every import passed package
 	// and re-export checks. The linker retains the original public exports.
 	let mut records: List<ProjectLinkExport> = []
@@ -4495,7 +4581,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 	}
 	let accessible = match packageLinks {
-		Ok(_) => List.concat(linked.exportedSymbols, records)
+		Ok(_) => List.concat(visible, records)
 		Err(_) => linked.exportedSymbols
 	}
 	let localLinks: List<PackageFunctionLink> = match packageLinks {
@@ -4503,7 +4589,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Err(_) => []
 	}
 	let publicAliasImports: List<ImportedScalarAlias> = []
-	let recordScope = projectRecordScope(records, parsed.modules, linked.dependencies, accessible, localLinks)?
+	let recordScope = projectRecordScope(records, parsed.modules, linked.dependencies, accessible, localLinks, forwarded)?
 	let aliasBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = if hasPublicAliases(linked.exportedSymbols) || List.isNotEmpty(recordScope) then resolvedPublicAliasImports(parsed.modules, linked.dependencies, linked.exportedSymbols, recordScope) else Ok(publicAliasImports)
 	let aliasBindingDiagnostics: List<ProjectCompilerDiagnosticV1> = match aliasBindings {
 		Ok(_) => []
