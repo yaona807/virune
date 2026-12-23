@@ -4062,6 +4062,10 @@ test('self-host links scalar internal functions only within their declaring pack
 		const packageRecord = 'internal record Ticket { value: Int }\n';
 		const useTicket = 'import { Ticket as Pass } from "./helper.virune"\npub fn main() -> Int {\nlet t: Pass = Pass { value: 42 }\nreturn t.value\n}\n';
 		await verify(project(useTicket, packageRecord), 42);
+		const prefix = '// 🌱 internal is not a modifier here\nrecord Local { n: Int }\n';
+		await verify(project(useTicket, prefix + packageRecord), 42);
+		await verify(project(useTicket, prefix + packageRecord.replace('internal ', '')), 'L4004');
+		await verify(project(useTicket, prefix + packageRecord), 42);
 		await verify(project(useTicket.replace('Ticket as Pass', 'Ticket').replaceAll('Pass', 'Ticket'), packageRecord), 42);
 		await verify(project(useTicket + 'pub fn leak(t: Pass) -> Int => t.value\n', packageRecord), 'L4010');
 		const typeOnly = useTicket.replace('import {', 'import type {');
