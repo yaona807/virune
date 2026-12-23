@@ -139,6 +139,19 @@ test('retains incomparable partial and unequal-output rows and forbids relabelin
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect comparison scope/u);
 });
 
+test('Linux candidate worker excludes the inherited pre-exec RSS peak', { skip: process.platform !== 'linux' }, () => {
+	const script = fileURLToPath(new URL('./run-selfhost-promotion-incremental-candidate.mjs', import.meta.url));
+	// Model a large bootstrap parent without allocating that memory in CI.
+	const preload = 'process.resourceUsage = () => ({ maxRSS: Number.MAX_SAFE_INTEGER })';
+	const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), script, '--worker'], {
+		encoding: 'utf8', input: JSON.stringify({ implementation: 'legacy', workload: 'linked', snapshot: null }),
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const { peakRssKb } = JSON.parse(result.stdout);
+	assert(Number.isSafeInteger(peakRssKb) && peakRssKb > 0);
+	assert.notEqual(peakRssKb, Number.MAX_SAFE_INTEGER);
+});
+
 test('worker rejects substituted or malformed runtime before importing it', async () => {
 	const temp = await mkdtemp(join(tmpdir(), 'virune-candidate-artifact-'));
 	try {

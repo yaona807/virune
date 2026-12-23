@@ -181,7 +181,12 @@ async function measureWorker(request) {
 			mode: loaded ? 'selfhost-checked' : 'legacy', revisions, artifactEvidence: true,
 			open: loaded?.openCheckedProjectSession, compileFresh: loaded?.compiler.compile,
 		});
-		return { peakRssKb: process.resourceUsage().maxRSS, revisions: rows };
+		// On Linux getrusage can retain the parent's resident footprint across
+		// exec. VmHWM belongs to this worker's current address space.
+		const status = readFileSync('/proc/self/status', 'utf8');
+		const peakRssKb = Number(/^VmHWM:[ \t]+([0-9]+)[ \t]+kB$/mu.exec(status)?.[1]);
+		assert(Number.isSafeInteger(peakRssKb) && peakRssKb > 0, 'missing Linux worker peak RSS');
+		return { peakRssKb, revisions: rows };
 	} finally {
 		await loaded?.dispose();
 	}
