@@ -384,6 +384,34 @@ test('explicit enum imports retain their constructor visibility', async () => {
 	});
 });
 
+test('unavailable alias targets stay in the declaring module across imports and repair', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const compare = async () => {
+			const fresh = await buildProject(root, { write: false });
+			const warm = await builder.build(root, { write: false });
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.modules.map(item => item.output?.code), fresh.modules.map(item => item.output?.code));
+			return fresh;
+		};
+		const model = join(root, 'src/model.virune');
+		const source = 'pub type ResultId = Base\npub type Base = Missing\n';
+		for (const local of ['', 'record Missing { value: Bool }\n']) {
+			await writeFile(join(root, 'src/main.virune'), 'import type { ResultId as Id } from "./model.virune"\n'
+				+ local + 'fn value() -> Id => 42\npub fn main() -> Int => 42\n');
+			await writeFile(model, source);
+			const rejected = await compare();
+			assert.deepEqual([...errorCodes(rejected)].sort(), ['L2040', 'L4011']);
+			const unknown = rejected.diagnostics.find(item => item.code === 'L2040')!;
+			assert.equal(unknown.span.start.offset, source.indexOf('Missing'));
+			await writeFile(model, source.replace('Missing', 'Int'));
+			const repaired = await compare();
+			assert.deepEqual(errorCodes(repaired), []);
+		}
+	});
+});
+
 test('rejected imports diagnose each unavailable function annotation once', async () => {
 	await withProject(async root => {
 		await writeFile(join(root, 'src/model.virune'), 'record Ticket { value: Int }\n');
