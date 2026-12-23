@@ -1049,8 +1049,11 @@ fn importedRecordName(name: String, scope: List<ProjectRecordImport>, importer: 
 // parseNamedType embeds nested type arguments in the name. Bind complete
 // leaves in the provider scope, preserving constructors and separators.
 fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer: String, owner: String) -> String {
-	if !String.contains(name, "<") {
-		return importedRecordName(name, scope, importer, owner)
+	// A closed application can itself be a declared provider binding.
+	// Prefer its identity before resolving arguments of a wrapper.
+	let direct = importedRecordName(name, scope, importer, owner)
+	if direct != name || !String.contains(name, "<") {
+		return direct
 	}
 	let mut result = ""
 	let mut part = ""
