@@ -204,3 +204,16 @@ test('a repeated accepted candidate cannot hide unnecessary checker work', () =>
 	Object.assign(repeat.stats, { checkedModules: 1, reusedCheckedModules: 1 });
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed checker reuse/u);
 });
+
+test('candidate reader distinguishes full accepted snapshots from partial emission claims', () => {
+	const report = fixture();
+	const [, unchanged] = selfhostRows(report);
+	Object.assign(unchanged.stats, {
+		parsedModules: 0, reusedParsedModules: 2, checkedModules: 0, reusedCheckedModules: 2,
+		emittedModules: 0, reusedEmittedModules: 2,
+	});
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	unchanged.stats.reusedEmittedModules--;
+	unchanged.stats.emittedModules++;
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
+});

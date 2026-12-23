@@ -211,7 +211,7 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			validateSelfhostWork(baseline.stats, input.sources.length, accepted, freshLabel);
 			validateSelfhostWork(stats, input.sources.length, accepted, `${mode}/${name}`);
 		}
-		result.push({
+		const row = {
 			revision: name, sourceSha256: digest(input), productSha256: digest(measured.product),
 			accepted: measured.product.accepted, diagnosticCount: measured.product.diagnostics?.length ?? 0,
 			stats, milliseconds,
@@ -219,9 +219,24 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 				freshProductSha256: digest(baseline.product),
 				...measureEmittedArtifact(measured.product, mode, input.emit.sourceMap),
 			} : {}),
-		});
+		};
+		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		result.push(row);
 	}
 	return result;
+}
+
+export function validateFinalEmissionReuse(row, prior, size, mode) {
+	const { stats } = row;
+	if (stats.reusedEmittedModules === 0) return;
+	// The checked Host currently reuses final output only by replaying
+	// the entire previous accepted result. Body receipts are not final output.
+	assert(mode === 'selfhost-checked' && row.accepted && prior?.accepted
+		&& prior.sourceSha256 === row.sourceSha256 && prior.productSha256 === row.productSha256
+		&& stats.reusedEmittedModules === size && stats.emittedModules === 0
+		&& stats.reusedParsedModules === size && stats.parsedModules === 0
+		&& stats.reusedCheckedModules === size && stats.checkedModules === 0
+		&& stats.invalidatedModules === 0, `${mode}/${row.revision}: unproven final emission reuse`);
 }
 
 function measureEmittedArtifact(product, mode, includeSourceMap) {
