@@ -2041,6 +2041,23 @@ test('invalid contract data and malformed JSON fail closed', async () => {
 	});
 });
 
+test('rejected project diagnostics must fit the source identified by their path', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const project = focusedProjectInput(input);
+		const source = project.sources.find(item => item.path === project.entryPath);
+		assert.ok(source);
+		const invalid = { ...project, sources: project.sources.map(item => item === source ? { ...item, text: '?' } : item) };
+		const result = compileWithProjectCompilerBoundary(module, invalid);
+		assert.equal(result.accepted, false);
+		const diagnostic = result.diagnostics.find(item => item.sourcePath === source.path);
+		assert.ok(diagnostic);
+		const altered = { ...diagnostic, span: { ...diagnostic.span, end: { offset: 2, line: 1, column: 3 } } };
+		assert.throws(() => compileWithProjectCompilerBoundary(compilerReturning(module, {
+			...result, diagnostics: [altered],
+		}), invalid), /diagnostic span exceeds/u);
+	});
+});
+
 test('project result paths cannot escape the request source set', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);
