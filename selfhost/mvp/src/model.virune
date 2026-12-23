@@ -665,6 +665,10 @@ fn isTypeOnlyDeclarationStart(chars: List<String>, index: Int) -> Bool {
 	if matchesWord(chars, index, "record") || matchesWord(chars, index, "enum") {
 		return true
 	}
+	if matchesWord(chars, index, "internal") {
+		let afterInternal = skipWhitespace(chars, index + 8)
+		return matchesWord(chars, afterInternal, "record")
+	}
 	if !matchesWord(chars, index, "pub") {
 		return false
 	}
