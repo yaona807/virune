@@ -116,8 +116,9 @@ test('Self-host entry restarts preserve fresh cache accounting', () => {
 test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
 	const report = fixture();
 	const sample = report.workloads[0].samples[0];
-	const [cold, , , rejected] = sample.legacy.revisions;
+	const [cold, unchanged, , rejected] = sample.legacy.revisions;
 	cold.emittedSourcePaths = cold.emittedSourcePaths.slice(0, 1);
+	unchanged.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.artifactSizeBytes = 73;
 	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
@@ -152,5 +153,23 @@ test('worker rejects substituted or malformed runtime before importing it', asyn
 		}
 	} finally {
 		await rm(temp, { recursive: true, force: true });
+	}
+});
+
+test('unchanged products cannot change diagnostics, emitted paths or byte counts', () => {
+	for (const implementation of ['legacy', 'selfhost']) {
+		for (const change of [
+			row => row.artifactSizeBytes++,
+			row => row.diagnosticCount++,
+			row => row.emittedSourcePaths.pop(),
+		]) {
+			const report = fixture();
+			const sample = report.workloads[0].samples[0];
+			const [cold, unchanged] = sample[implementation].revisions;
+			assert.equal(cold.productSha256, unchanged.productSha256);
+			change(unchanged);
+			sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
+			assert.throws(() => validateCandidatePerformanceReport(report, expected), /unchanged revision modified product|inconsistent Self-host output/u);
+		}
 	}
 });
