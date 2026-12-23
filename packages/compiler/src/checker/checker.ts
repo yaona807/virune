@@ -105,6 +105,13 @@ export class TypeChecker {
 	readonly diagnostics = new DiagnosticBag();
 	readonly globalScope = new Scope();
 	readonly #factory = new SymbolFactory();
+	// Registration and body checking must share the same type variables.
+	// Key by declaration, since even a duplicate name gets its body checked.
+	readonly #functionSignatures = new WeakMap<A.FunctionDeclaration, {
+		readonly typeParameters: ReadonlyMap<string, TypeId>;
+		readonly parameters: readonly TypeId[];
+		readonly result: TypeId;
+	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #namedTypes = new Map<string, TypeId>();
 	readonly #recordDeclarations = new Map<string, A.RecordDeclaration>();
@@ -331,6 +338,7 @@ export class TypeChecker {
 				const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 				const parameters = declaration.parameters.map(item => this.resolveTypeReference(item.type, typeParameters));
 				const result = declaration.returnType === undefined ? this.arena.error : this.resolveTypeReference(declaration.returnType, typeParameters);
+				this.#functionSignatures.set(declaration, { typeParameters, parameters, result });
 				const typeId = this.arena.function(parameters, result, declaration.typeParameters.map(item => item.name), declaration.async, declaration.effects);
 				const symbol = this.defineValue(declaration.name, 'function', typeId, declaration.span, declaration.public, declaration);
 				if (symbol !== undefined) declaration.symbolId = symbol.id;
@@ -405,17 +413,17 @@ export class TypeChecker {
 		if (declaration.public && declaration.returnType === undefined) this.diagnostics.error('L2001', 'Public functions require an explicit return type', declaration.span);
 		if ((declaration.async || declaration.typeParameters.length > 0) && declaration.returnType === undefined) this.diagnostics.error('L2002', 'Async and generic functions require an explicit return type', declaration.span);
 		const scope = new Scope(this.globalScope);
-		const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
-		for (const parameter of declaration.parameters) {
+		const { typeParameters, parameters, result } = this.#functionSignatures.get(declaration)!;
+		for (const [index, parameter] of declaration.parameters.entries()) {
 			if (parameter.optional) this.diagnostics.error('L2114', 'Optional parameters are supported only in extern js declarations', parameter.span);
-			const typeId = this.resolveTypeReference(parameter.type, typeParameters);
+			const typeId = parameters[index]!;
 			const parameterType = this.arena.get(typeId);
 			if (this.containsOpenEffect(typeId) && !(parameterType.kind === 'function' && parameterType.effects.includes('*'))) this.diagnostics.error('L2113', 'uses * is allowed only on a direct non-escaping callback parameter', parameter.span);
 			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration });
 			if (!scope.define(symbol)) this.diagnostics.error('L1006', `Parameter ${parameter.name} shadows an existing name`, parameter.span);
 			else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 		}
-		const resolvedReturnType = declaration.returnType === undefined ? undefined : this.resolveTypeReference(declaration.returnType, typeParameters);
+		const resolvedReturnType = declaration.returnType === undefined ? undefined : result;
 		if (resolvedReturnType !== undefined && this.containsOpenEffect(resolvedReturnType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be returned', declaration.returnType?.span ?? declaration.span);
 		const context: FunctionContext = { declaration, scope, async: declaration.async, returnTypes: [], typeParameters, effects: new Set(declaration.effects), ...(resolvedReturnType === undefined ? {} : { returnType: resolvedReturnType }) };
 		if (declaration.public) {

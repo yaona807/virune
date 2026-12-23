@@ -545,30 +545,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "MvpLocalRecordField" && fieldName == "declaresEq" {
 		return MvpType.BoolType
 	}
-	if base == "CheckContext" && fieldName == "isAsync" {
-		return MvpType.BoolType
-	}
-	if base == "CheckContext" && fieldName == "localRecordFields" {
-		return typeFromName("List" + "<" + "MvpLocalRecordField" + ">")
-	}
-	if base == "CheckContext" && fieldName == "bindings" {
-		return typeFromName("List" + "<" + "Binding" + ">")
-	}
-	if base == "CheckContext" && fieldName == "loopDepth" {
-		return typeFromName("Int")
-	}
-	if base == "CheckContext" && fieldName == "returnType" {
-		return typeFromName("MvpType")
-	}
-	if base == "CheckContext" && fieldName == "signatures" {
-		return typeFromName("List" + "<" + "Signature" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceExpressions" {
-		return typeFromName("List" + "<" + "MvpExpression" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceStatements" {
-		return typeFromName("List" + "<" + "MvpStatement" + ">")
-	}
 	if base == "CheckedArguments" && fieldName == "expressionIds" {
 		return typeFromName("List" + "<" + "Int" + ">")
 	}
@@ -4778,7 +4754,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + diagnosticTypeName(left.valueType) + " does not support equality", node.span))
+			return Err(errorDiagnostic("L2049", "Type " + equalityDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
@@ -4862,6 +4838,18 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 		index = index + 1
 	}
 	return elements
+}
+
+// A declaration-only fact retains its local type reference for diagnostics.
+// The scoped key still controls nominal identity and trait checking.
+fn equalityDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
+	let name = typeName(value)
+	for field in fields {
+		if field.recordName == name && field.fieldName == "" && field.typeReference != "" {
+			return field.typeReference
+		}
+	}
+	return diagnosticTypeName(value)
 }
 
 fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
@@ -5429,14 +5417,36 @@ fn checkAssignment(name: String, sourceExpressionId: Int, statementSpan: MvpSpan
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirAssign(name, binding.valueType, checked.expressionId, statementSpan)))
 }
 
+// A field mismatch does not erase the declared constructor identity.
+// Keep it only for diagnostic recovery, never for successful lowering.
+fn recoveredInitializerType(id: Int, context: CheckContext, errors: List<MvpDiagnostic>) -> MvpType {
+	let mismatch = match List.get(errors, 0) {
+		Some(value) => value.code == "L2043"
+		None => false
+	}
+	if !mismatch || List.length(errors) != 1 {
+		return MvpType.ErrorType
+	}
+	let name = match sourceExpressionAt(context, id) {
+		Ok(node) => if node.kind == "record" then node.text else ""
+		Err(_) => ""
+	}
+	for field in context.localRecordFields {
+		if field.recordName == name && name != "" {
+			return MvpType.NamedType(name)
+		}
+	}
+	return MvpType.ErrorType
+}
+
 // A failed initializer leaves the declaration in the current scope, without HIR.
-fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>) -> List<Binding> {
+fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>, context: CheckContext, errors: List<MvpDiagnostic>) -> List<Binding> {
 	return match statement {
-		LetValue(name, mutable, annotation, _, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
+		LetValue(name, mutable, annotation, id, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
 		name: name,
 		valueType: match annotation {
 			Some(value) => value
-			None => MvpType.ErrorType
+			None => recoveredInitializerType(id, context, errors)
 		},
 		mutable: mutable,
 	}) else bindings
@@ -5467,8 +5477,8 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		}
 		blockBindings = match checked {
 			Ok(value) => value.bindings
-			Err(_) => match List.get(context.sourceStatements, sourceStatementId) {
-			Some(statement) => recoveredStatementBindings(statement, blockBindings)
+			Err(errors) => match List.get(context.sourceStatements, sourceStatementId) {
+			Some(statement) => recoveredStatementBindings(statement, blockBindings, context, errors)
 			None => blockBindings
 		}
 		}
