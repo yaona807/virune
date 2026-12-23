@@ -142,10 +142,16 @@ export function validateCheckerReuse(stats, previous, current, priorStats) {
 	// Only the immediately preceding revision can supply checker packets.
 	const available = priorStats.checkedModules + priorStats.reusedCheckedModules;
 	assert(stats.reusedCheckedModules <= available, `${current.name}: checker hits exceed prior checked work`);
-	// A successful request supplies a complete checker snapshot for an identical repeat.
-	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
+	// Rejections can omit receipts. With two complete accepted snapshots
+	// every shared path contributes exactly one hit or invalidation.
+	if (!previous.accepted || !current.accepted) return;
+	if (isDeepStrictEqual(previous.input, current.input)) {
 		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
 	}
+	const paths = new Set(previous.input.sources.map(source => source.path));
+	const shared = current.input.sources.filter(source => paths.has(source.path)).length;
+	assert.equal(stats.invalidatedModules + stats.reusedCheckedModules, shared,
+		`${current.name}: inconsistent checker invalidations`);
 }
 
 // The Self-host frontend retains only the previous revision in this session.

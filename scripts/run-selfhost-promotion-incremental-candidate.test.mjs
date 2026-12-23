@@ -57,6 +57,10 @@ function fixture() {
 					row.stats.checkedModules = 0;
 					row.stats.reusedCheckedModules = current.sources.length;
 				}
+				if (row.accepted && revisions[index - 1].accepted) {
+					const shared = current.sources.filter(source => before.sources.some(old => old.path === source.path));
+					row.stats.invalidatedModules = shared.length - row.stats.reusedCheckedModules;
+				}
 			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
@@ -239,4 +243,16 @@ test('candidate rejects checker hits exceeding unchanged sources on repair', () 
 	assert.equal(repair.stats.reusedParsedModules, 1);
 	Object.assign(repair.stats, { checkedModules: 0, reusedCheckedModules: 2 });
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /checker hits exceed unchanged sources/u);
+});
+
+test('candidate counts only overlapping paths as previous checks on module restoration', () => {
+	const report = fixture();
+	const membership = report.workloads.find(item => item.workload === 'membership');
+	const restored = membership.samples[0].selfhost.revisions.find(row => row.revision === 'restore-leaf-edited');
+	Object.assign(restored.stats, { checkedModules: 2, reusedCheckedModules: 1, invalidatedModules: 1 });
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	for (const count of [0, 2]) {
+		restored.stats.invalidatedModules = count;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /inconsistent checker invalidations/u);
+	}
 });

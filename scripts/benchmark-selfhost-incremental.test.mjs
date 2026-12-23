@@ -415,3 +415,17 @@ test('a repaired source cannot reuse checker work absent from the prior revision
 		fresh: async input => input === broken.input ? failed : { product, stats: counts },
 	}), /checker hits exceed prior checked work/u);
 });
+
+test('a checked edit must account for the changed path as invalidated', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const run = invalidatedModules => measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : {
+			...counts, parsedModules: 1, reusedParsedModules: 1, checkedModules: 1, reusedCheckedModules: 1, invalidatedModules,
+		} }),
+		fresh: async () => ({ product, stats: counts }),
+	});
+	await run(1);
+	for (const count of [0, 2]) await assert.rejects(run(count), /inconsistent checker invalidations/u);
+});
