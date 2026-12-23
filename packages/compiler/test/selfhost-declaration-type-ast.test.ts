@@ -115,6 +115,40 @@ test('enum derives retain the declared traits, source ranges and body', async ()
 	}
 });
 
+test('one optional suffix per type reference preserves explicit nesting', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const source of [
+			'record Box { value: TYPE }\n',
+			'enum Kind { Wrap(TYPE) }\n',
+			'type Alias = TYPE\n',
+			'newtype Wrapper = TYPE\n',
+			'fn take(v: TYPE) -> Int => 1\n',
+			'fn make() -> TYPE => None\n',
+			'fn useLambda() -> Int {\n let f = fn(v: TYPE) => 1\n return 2\n}\n',
+		]) {
+			for (const type of ['Int?', 'Option<Int?>', 'List<Int?>?']) {
+				const result = parse(loaded.module, source.replace('TYPE', type));
+				assert.equal(result.accepted, true, source + type);
+			}
+			const malformed = source.replace('TYPE', 'Int??');
+			const result = parse(loaded.module, malformed);
+			assert.equal(result.accepted, false, malformed);
+			assert.equal(result.diagnostics[0]?.code, 'L0002', malformed);
+			assert.equal(result.diagnostics[0]?.span.start.offset, malformed.indexOf('??') + 1, malformed);
+		}
+		for (const kind of ['type', 'newtype']) {
+			const source = kind + ' Box = Int extra\npub fn after() -> Int => 42\n';
+			const result = parse(loaded.module, source);
+			assert.equal(result.accepted, false);
+			assert.equal(result.diagnostics[0]?.span.start.offset, source.indexOf('extra'));
+			findNode(result, 'FunctionDeclaration', 'after');
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('type declaration headers allow one optional visibility and recover after invalid modifiers', async () => {
 	const loaded = await loadFrontendParser();
 	try {
