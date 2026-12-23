@@ -4244,7 +4244,21 @@ test('internal record signatures carry declaration identity and record facts thr
 		const parameterOnly = 'import { Token } from "./model.virune"\ninternal fn consume(token: Token) -> Int => token.span.start.offset\n';
 		const directArgument = impostor.replace('./other.virune', './model.virune');
 		const equality = caller('', 'if read(42) == read(42) && read(42) != read(43) {\nreturn 42\n}\nreturn 0');
+		const dependency = (signature: string): ProjectInput => ({
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'node_modules/library/src/model.virune', text: 'pub record Token { value: Int }\n' },
+				{ path: 'src/lexer.virune', text: 'import { Token as Output } from "../node_modules/library/src/model.virune"\n' + signature },
+				{ path: 'src/main.virune', text: caller('import { Token as Local } from "../node_modules/library/src/model.virune"\n',
+					'let token: Local = read(42)\nreturn token.value') },
+			],
+		});
+		const readDependency = 'internal fn read(value: Int) -> Output => Output { value: value }\n';
 		for (const [project, expected] of [
+			[dependency(readDependency), 42],
+			[dependency(readDependency.replace('internal fn', 'fn')), 'L4004'],
+			[dependency(readDependency), 42],
 			[fixture(directArgument, parameterOnly), 42],
 			[fixture(directArgument, parameterOnly, shapeEdit), 'L2043'],
 			[fixture(directArgument, parameterOnly), 42],

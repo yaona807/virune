@@ -1068,7 +1068,8 @@ fn internalSignatureTypeInScope(value: MvpType, records: List<ProjectRecordImpor
 		return true
 	}
 	for scoped in records {
-		if scoped.importer == importer && scoped.key == name && projectPackageScope(scoped.owner) == projectPackageScope(importer) {
+		// Function access is package-checked separately. A public record may come from a dependency.
+		if scoped.importer == importer && scoped.key == name {
 			return true
 		}
 	}
