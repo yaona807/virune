@@ -383,3 +383,22 @@ test('enum payload edits invalidate consumers even when the imported alias and c
 		}
 	});
 });
+
+test('enum scope follows provider functions and consumer aliases', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		const domain = 'pub enum Status {\n Pending\n Failed(String)\n}\n';
+		for (const name of ['Status', 'S']) {
+			const binding = name === 'Status' ? name : 'Status as S';
+			const input = projectInput(
+				domain + 'pub fn value() -> Status => Status.Failed("bad")\n',
+				`import { ${binding}, value } from "./domain.virune"\npub fn main() -> ${name} => value()\n`,
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const self = await kernel.compile(input);
+			assert.equal(legacy.accepted, true);
+			assert.deepEqual(self.diagnostics, legacy.diagnostics);
+			assert.deepEqual(await executeKernelOutputWithNode(input, self), await executeKernelOutputWithNode(input, legacy));
+		}
+	});
+});
