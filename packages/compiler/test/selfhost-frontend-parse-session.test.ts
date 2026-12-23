@@ -355,7 +355,10 @@ test('contradictory parser packets fail closed without replacing the previous re
 	const session = createFrontendParseSession('a'.repeat(64), source => {
 		calls.push(source);
 		const node = source === 'bad packet' ? { ...root, children: [0] } : root;
-		const nodes = source === 'accepted recovery' ? [
+		const nodes = source === 'nested module' ? [
+			root,
+			{ ...root, id: 1, children: [0] },
+		] : source === 'accepted recovery' ? [
 			{ ...root, kind: 'FunctionTypeReference', children: [-1] },
 			{ ...root, id: 1, children: [0] },
 		] : [node];
@@ -370,4 +373,29 @@ test('contradictory parser packets fail closed without replacing the previous re
 	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'accepted recovery' }])), /Malformed Self-host frontend AST node/u);
 	assert.deepEqual(session.parseRevision(input()).modules, previous.modules);
 	assert.equal(calls.length, 4);
+	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'nested module' }])), /Malformed Self-host frontend AST node/u);
+	const repeated = session.parseRevision(input());
+	assert.deepEqual(repeated.modules, previous.modules);
+	assert.equal(repeated.reusedParsedModules, 2);
+	assert.equal(calls.length, 5);
+});
+
+test('empty diagnostic codes or messages cannot replace cached frontend packets', () => {
+	const point = { offset: 0, line: 1, column: 1 };
+	const span = { start: point, end: point };
+	const root = { id: 0, kind: 'Module', text: '', span, children: [], documentation: [] };
+	const diagnostic = { code: 'L0002', severity: 'error', message: 'Expected expression', span };
+	for (const key of ['code', 'message']) {
+		const session = createFrontendParseSession('a'.repeat(64), source => {
+			const diagnostics = source === '?' ? [{ ...diagnostic, [key]: '' }] : [diagnostic];
+			const packet = { accepted: false, root: 0, nodes: [root], diagnostics };
+			return { $tag: 'Ok', $values: [JSON.stringify(packet)] };
+		}, () => {});
+		const original = input([{ ...entry, text: '!' }]);
+		const previous = session.parseRevision(original);
+		assert.throws(() => session.parseRevision(input([{ ...entry, text: '?' }])), /Malformed Self-host frontend parser diagnostic/u);
+		const repeated = session.parseRevision(original);
+		assert.equal(repeated.reusedParsedModules, 1);
+		assert.deepEqual(repeated.modules, previous.modules);
+	}
 });
