@@ -3481,6 +3481,23 @@ test('checker reports independent function-body errors without emitting a reject
 	});
 });
 
+test('failed record initializers keep the declared field types for later diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const text = 'record Ticket { value: String }\npub fn main() -> Int {\nlet n = 42\nlet ticket = Ticket { value: n }\nlet bad: Int = ticket.value\nreturn 42\n}\n';
+		const request = { ...input, entryPath: path, sources: [{ path, text }] };
+		const stable = await compileWithLegacyKernel(request);
+		const actual = await createSelfhostProjectKernel(module).compile(request);
+		assert.equal(actual.accepted, false);
+		assert.deepEqual(actual.emittedModules, []);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
+		const locations = (items: typeof stable.diagnostics) => items.map(item => ({
+			code: item.code, message: item.message, path: item.sourcePath, start: item.span?.start,
+		}));
+		assert.deepEqual(locations(actual.diagnostics), locations(stable.diagnostics));
+	});
+});
+
 test('checker recovers through nested blocks without leaking their bindings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
@@ -4237,5 +4254,27 @@ test('preview resolves Some and None in primitive explicit Option fields without
 		assert.equal(compileWithProjectCompilerBoundary(module, goodDerive).accepted, true);
 		const badDerive = optionalFieldProject(input, 'Float?', 'Some(0.5)', '42', ' derives Eq');
 		assert.deepEqual(compileWithProjectCompilerBoundary(module, badDerive).diagnostics.map(item => item.code), ['L2061']);
+	});
+});
+
+test('generated JSON conversions preserve record members named __proto__', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Names derives Json { __proto__: Int, label: String }',
+			'@jsExport',
+			'pub fn main() -> Result<String, List<JsonError>> {',
+			'	let raw = Json.parse("{\\"__proto__\\":42,\\"label\\":\\"ok\\"}")?',
+			'	let names = Json.decode<Names>(raw)?',
+			'	return Json.encode<Names>(names)',
+			'}',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const actual = await executeKernelOutputWithNode(project, preview);
+		assert.equal(actual.panic, null);
+		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: ['{"__proto__":42,"label":"ok"}'] });
 	});
 });

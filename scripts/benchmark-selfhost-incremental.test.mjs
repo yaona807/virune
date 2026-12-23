@@ -33,6 +33,38 @@ test('a matching product cannot hide reuse or missing statistics in the fresh bu
 	}
 });
 
+test('Self-host measurements reject partial and double counted work even when products agree', async () => {
+	const product = { accepted: true };
+	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
+		for (const side of ['fresh', 'incremental']) {
+			for (const key of ['checkedModules', 'emittedModules']) {
+				const run = count => async () => ({ product, stats: { ...counts, [key]: count } });
+				await assert.rejects(measureRevisions({
+					mode, revisions: [base], fresh: run(2), incremental: run(2), [side]: run(1),
+				}), /inconsistent (checker|emission) coverage/u);
+			}
+		}
+	}
+	const rejected = { accepted: false };
+	const failed = { ...counts, checkedModules: 1, emittedModules: 0 };
+	const measureFailure = stats => measureRevisions({
+		mode: 'selfhost-checked', revisions: [{ ...base, accepted: false }],
+		fresh: async () => ({ product: rejected, stats: failed }),
+		incremental: async () => ({ product: rejected, stats }),
+	});
+	await measureFailure(failed);
+	await assert.rejects(measureFailure({ ...failed, emittedModules: 1 }), /inconsistent emission coverage/u);
+	const unchanged = benchmarkRevisions()[1];
+	const stats = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 0, reusedCheckedModules: 2 };
+	for (const extra of [{ checkedModules: 1 }, { reusedEmittedModules: 1 }]) {
+		await assert.rejects(measureRevisions({
+			mode: 'selfhost-checked', revisions: [unchanged],
+			fresh: async () => ({ product, stats: counts }),
+			incremental: async () => ({ product, stats: { ...stats, ...extra } }),
+		}), /inconsistent (checker|emission) coverage/u);
+	}
+});
+
 test('legacy parity rejects a stale output path or source map even if the code matches', async () => {
 	const builtModule = {
 		source: { path: 'src/main.virune' },
