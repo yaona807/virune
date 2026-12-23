@@ -209,10 +209,16 @@ function resolveRelativeKernelImport(modulePath: string, specifier: string): str
 }
 
 function compareDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	return compareTuple(
-		[left.sourcePath ?? '', String(left.span.start.offset).padStart(12, '0'), left.code, left.message],
-		[right.sourcePath ?? '', String(right.span.start.offset).padStart(12, '0'), right.code, right.message],
-	);
+	// Follow the project diagnostic key, including nested spans with a shared start.
+	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
+		|| left.span.start.offset - right.span.start.offset
+		|| left.span.end.offset - right.span.end.offset
+		|| left.span.start.line - right.span.start.line
+		|| left.span.start.column - right.span.start.column
+		|| left.span.end.line - right.span.end.line
+		|| left.span.end.column - right.span.end.column
+		|| compareText(left.code, right.code)
+		|| compareText(left.message, right.message);
 }
 
 // Match the project boundary independently of locale and ICU version.
