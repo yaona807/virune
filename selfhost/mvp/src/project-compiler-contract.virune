@@ -5302,7 +5302,7 @@ fn externalVariantSourceName(signature: ProjectExternalSignature) -> String {
 	if String.length(base) == 0 || String.length(variant) == 0 || variant == externalNamespaceMarkerVariant() {
 		return ""
 	}
-	return safeName(base) + "." + variant
+	return safeName(base) + "." + safeName(variant)
 }
 
 // Validate the signature shape when constructing the table. Qualify a
@@ -5494,7 +5494,7 @@ fn normalizeExternalVariantExpression(value: MvpHirExpression, signatures: List<
 	if value.kind == "variant" && hasFieldName(localEnums, typeName(value.valueType)) {
 		return MvpHirExpression {
 			kind: if List.isEmpty(value.children) then "local" else "externalVariant",
-			text: safeName(typeName(value.valueType)) + "." + value.text,
+			text: safeName(typeName(value.valueType)) + "." + safeName(value.text),
 			valueType: value.valueType,
 			children: value.children,
 			span: value.span,
@@ -5737,8 +5737,8 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List
 					namespaceBindings = namespaceBindings + ", "
 				}
 				let encodedVariant = Json.encode<String>(member.name)?
-				// JS bindings may be escaped, but namespace properties retain source names.
-				namespaceBindings = namespaceBindings + "[" + encodedVariant + "]: " + runtimeName
+				// Legacy emits shorthand properties. Access and declaration use the same binding.
+				namespaceBindings = namespaceBindings + runtimeName
 				firstMember = false
 				if List.isEmpty(member.typeIds) {
 					lines = List.append(lines, "export const " + runtimeName + " = Object.freeze(makeVariant(" + encodedVariant + ", [], " + encodedTypeId + "));")
