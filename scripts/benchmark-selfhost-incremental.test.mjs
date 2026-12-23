@@ -367,6 +367,22 @@ test('identical accepted inputs require every available checker hit even after r
 	}
 });
 
+test('a checked repeat cannot silently regenerate the previous accepted output', async () => {
+	const product = { accepted: true };
+	const repeat = { ...counts, parsedModules: 0, reusedParsedModules: 2,
+		checkedModules: 0, reusedCheckedModules: 2 };
+	let cold = true;
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, { ...base, name: 'repeat' }],
+		incremental: async () => {
+			const stats = cold ? counts : repeat;
+			cold = false;
+			return { product, stats };
+		},
+		fresh: async () => ({ product, stats: counts }),
+	}), /missed final emission reuse/u);
+});
+
 test('Self-host final emission hits require the exact prior accepted snapshot', async () => {
 	const [cold, unchanged, edit] = benchmarkRevisions();
 	const hit = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 0,

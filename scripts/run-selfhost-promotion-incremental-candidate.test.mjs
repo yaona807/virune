@@ -56,6 +56,8 @@ function fixture() {
 				if (row.sourceSha256 === revisions[index - 1].sourceSha256) {
 					row.stats.checkedModules = 0;
 					row.stats.reusedCheckedModules = current.sources.length;
+					row.stats.emittedModules = 0;
+					row.stats.reusedEmittedModules = current.sources.length;
 				}
 			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
@@ -203,6 +205,14 @@ test('a repeated accepted candidate cannot hide unnecessary checker work', () =>
 	const [, repeat] = selfhostRows(report);
 	Object.assign(repeat.stats, { checkedModules: 1, reusedCheckedModules: 1 });
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed checker reuse/u);
+});
+
+test('candidate rejects missed final emission reuse on an accepted repeat after repair', () => {
+	const report = fixture();
+	const recovery = report.workloads.find(item => item.workload === 'recovery');
+	const repeat = recovery.samples[0].selfhost.revisions.find(row => row.revision === 'unchanged-after-repair');
+	Object.assign(repeat.stats, { emittedModules: 2, reusedEmittedModules: 0 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed final emission reuse/u);
 });
 
 test('candidate reader distinguishes full accepted snapshots from partial emission claims', () => {
