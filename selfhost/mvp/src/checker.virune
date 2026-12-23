@@ -5441,14 +5441,36 @@ fn checkAssignment(name: String, sourceExpressionId: Int, statementSpan: MvpSpan
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirAssign(name, binding.valueType, checked.expressionId, statementSpan)))
 }
 
+// A field mismatch does not erase the declared constructor identity.
+// Keep it only for diagnostic recovery, never for successful lowering.
+fn recoveredInitializerType(id: Int, context: CheckContext, errors: List<MvpDiagnostic>) -> MvpType {
+	let mismatch = match List.get(errors, 0) {
+		Some(value) => value.code == "L2043"
+		None => false
+	}
+	if !mismatch || List.length(errors) != 1 {
+		return MvpType.ErrorType
+	}
+	let name = match sourceExpressionAt(context, id) {
+		Ok(node) => if node.kind == "record" then node.text else ""
+		Err(_) => ""
+	}
+	for field in context.localRecordFields {
+		if field.recordName == name && name != "" {
+			return MvpType.NamedType(name)
+		}
+	}
+	return MvpType.ErrorType
+}
+
 // A failed initializer leaves the declaration in the current scope, without HIR.
-fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>) -> List<Binding> {
+fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>, context: CheckContext, errors: List<MvpDiagnostic>) -> List<Binding> {
 	return match statement {
-		LetValue(name, mutable, annotation, _, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
+		LetValue(name, mutable, annotation, id, _) => if canBindLocal(name, bindings) then List.append(bindings, Binding {
 		name: name,
 		valueType: match annotation {
 			Some(value) => value
-			None => MvpType.ErrorType
+			None => recoveredInitializerType(id, context, errors)
 		},
 		mutable: mutable,
 	}) else bindings
@@ -5479,8 +5501,8 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		}
 		blockBindings = match checked {
 			Ok(value) => value.bindings
-			Err(_) => match List.get(context.sourceStatements, sourceStatementId) {
-			Some(statement) => recoveredStatementBindings(statement, blockBindings)
+			Err(errors) => match List.get(context.sourceStatements, sourceStatementId) {
+			Some(statement) => recoveredStatementBindings(statement, blockBindings, context, errors)
 			None => blockBindings
 		}
 		}
