@@ -137,11 +137,28 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
+		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value() }\n' };
+		// Warm one artifact before opening a checked session on the replacement.
+		// Identical source paths and contents must not transfer any receipts.
+		const requestBeforeSwap = input([linkedEntry, helper]);
+		const beforeSwap = materialized.openCheckedProjectSession();
+		const previousCold = beforeSwap.compile(requestBeforeSwap);
+		assert.equal(previousCold.accepted, true);
+		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
+		const replacement = other.openCheckedProjectSession();
+		const afterSwap = replacement.compile(requestBeforeSwap);
+		assert.deepEqual(afterSwap, await other.compiler.compile(requestBeforeSwap));
+		assert.deepEqual(afterSwap, previousCold);
+		assert.equal(afterSwap.stats.reusedParsedModules, 0);
+		assert.equal(afterSwap.stats.reusedCheckedModules, 0);
+		assert.equal(afterSwap.stats.reusedEmittedModules, 0);
+		assert.equal(replacement.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
 		await other.dispose();
+		assert.throws(() => replacement.compile(requestBeforeSwap), /compiler has been disposed/u);
+		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();
-		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value() }\n' };
 		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x }\n' };
 		const signatureEntry = { ...linkedEntry, text: linkedEntry.text.replace('value()', 'value(7)') };
 		const extra = { path: 'src/extra.virune', text: 'pub fn extra() -> Int { return 11 }\n' };
