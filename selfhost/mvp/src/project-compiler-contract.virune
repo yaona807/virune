@@ -1984,7 +1984,20 @@ fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAst
 	return false
 }
 
-fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
+fn importedAliasTarget(provider: ProjectLinkModulePayload, declaration: FrontendAstNode, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, importer: String) -> String {
+	let target = publicLocalAliasTarget(provider, declaration, exports)
+	if target == "" || isMvpScalarType(target) {
+		return target
+	}
+	for binding in scope {
+		if binding.importer == importer && binding.owner == provider.path && binding.name == target {
+			return binding.key
+		}
+	}
+	return ""
+}
+
+fn directPublicAlias(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
 	for moduleValue in modules {
 		if moduleValue.path != owner {
 			continue
@@ -1995,7 +2008,7 @@ fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, exports: Lis
 			Some(value) => Some(ImportedScalarAlias {
 			importer: importer,
 			name: localName,
-			target: optionText(scalarAliasTarget(moduleValue, value, exports)),
+			target: importedAliasTarget(moduleValue, value, exports, scope, importer),
 			owner: owner,
 			declarationId: value.id,
 			bindingId: bindingId,
@@ -2104,7 +2117,7 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 							}
 							continue
 						}
-						let alias = directPublicScalarAlias(modules, exports, owner, exported.name, projectModule.path, local, binding.id)
+						let alias = directPublicAlias(modules, exports, records, owner, exported.name, projectModule.path, local, binding.id)
 						let nextBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = match alias {
 							Some(value) => if differentAliasForSameDeclaration(declarationBindings, value) then Err(sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", "Type " + exported.name + " cannot be imported under multiple local names", binding.span))) else Ok(List.append(declarationBindings, value))
 							None => Ok(declarationBindings)
@@ -2291,6 +2304,20 @@ fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name
 	return ""
 }
 
+fn directAliasTarget(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> String {
+	for provider in modules {
+		if provider.path == owner {
+			let nodes = provider.parse.nodes
+			let alias = aliasDeclarationByName(nodes, projectAstNodeAt(nodes, provider.parse.root).children, name)
+			return match alias {
+				Some(item) => publicLocalAliasTarget(provider, item, exports)
+				None => ""
+			}
+		}
+	}
+	return ""
+}
+
 fn directNominalReturn(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> String {
 	for provider in modules {
 		if provider.path != owner {
@@ -2311,11 +2338,7 @@ fn directNominalReturn(modules: List<ProjectLinkModulePayload>, exports: List<Pr
 					}
 					let value = projectAstNodeAt(nodes, typeId)
 					if value.kind == "NamedTypeReference" && hasPublicAlias(exports, owner, value.text) {
-						let alias = aliasDeclarationByName(nodes, projectAstNodeAt(nodes, provider.parse.root).children, value.text)
-						return match alias {
-							Some(item) => publicLocalAliasTarget(provider, item, exports)
-							None => ""
-						}
+						return directAliasTarget(modules, exports, owner, value.text)
 					}
 					return if value.kind == "NamedTypeReference" then value.text else ""
 				}
@@ -2437,6 +2460,15 @@ fn selectPublicReturnRecords(modules: List<ProjectLinkModulePayload>, exports: L
 	return Ok(records)
 }
 
+fn referencesAliasType(nodes: List<FrontendAstNode>, name: String) -> Bool {
+	for node in nodes {
+		if node.text == name && (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference") {
+			return true
+		}
+	}
+	return false
+}
+
 fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
@@ -2461,7 +2493,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 					}
 					let owner = optionText(dependency.resolvedPath)
 					for definition in exports {
-						if definition.modulePath != owner || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" {
+						if definition.modulePath != owner || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" && definition.declarationKind != "TypeAliasDeclaration" {
 							continue
 						}
 						let prefix = definition.name + " as "
@@ -2469,12 +2501,21 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 						if !keepsName && !String.startsWith(item.text, prefix) {
 							continue
 						}
-						if definition.declarationKind == "FunctionDeclaration" {
-							if String.contains(declaration.text, " type") {
+						if definition.declarationKind != "RecordDeclaration" {
+							let alias = definition.declarationKind == "TypeAliasDeclaration"
+							if !alias && String.contains(declaration.text, " type") {
 								continue
 							}
-							let returned = directNominalReturn(modules, exports, owner, definition.name)
+							let returned = if alias then directAliasTarget(modules, exports, owner, definition.name) else directNominalReturn(modules, exports, owner, definition.name)
 							let returnKey = if hasRecordDeclaration(exports, owner, returned) then recordBindingKey(modules, owner, returned) else ""
+							// An unused alias still reserves its local name. Only its
+							// type uses depend on the target's field layout.
+							if alias && returnKey != "" {
+								let spelling = if keepsName then definition.name else String.slice(item.text, String.length(prefix), None)
+								if !referencesAliasType(nodes, spelling) {
+									continue
+								}
+							}
 							if returnKey != "" {
 								returnDependencies = selectScopedRecord(returnDependencies, ProjectRecordImport {
 									importer: projectModule.path,

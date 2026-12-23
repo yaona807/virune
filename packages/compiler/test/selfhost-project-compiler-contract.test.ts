@@ -4339,30 +4339,65 @@ test('public record aliases preserve the declaring module across return target e
 			{ reuseUnchangedResult: true, reuseModuleBodies: true },
 		);
 		const entryPath = 'src/main.virune';
-		for (const target of ['Token', 'Label', 'Token']) {
-			const project = { ...input, entryPath, sources: [
-				{ path: entryPath, text: 'import { make } from "./model.virune"\npub fn main() -> Int => make().value\n' },
-				{ path: 'src/model.virune', text: [
-					'pub record Token { value: Int }',
-					'pub record Label { value: String }',
-					'pub type Part = ' + target,
-					'pub fn make() -> Part => ' + (target === 'Token' ? 'Token { value: 42 }' : 'Label { value: "x" }'),
-					'',
-				].join('\n') },
-			] };
-			const stable = await compileWithLegacyKernel(project);
-			const cold = compileWithProjectCompilerBoundary(compiler, project);
-			const { stats: _freshStats, ...preview } = cold;
-			const { stats: _warmStats, ...warm } = session.compile(project);
-			assert.deepEqual(warm, preview);
-			assert.equal(stable.accepted, target === 'Token', JSON.stringify(stable.diagnostics));
-			assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
-			assert.deepEqual(preview.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
-			if (stable.accepted) {
-				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, 42);
-			} else {
-				assert.deepEqual(preview.emittedModules, []);
+		for (const [binding, annotation] of [['make', ''], ['Part, make', 'Part'], ['make, Part as Local', 'Local']] as const) {
+			const reader = annotation ? 'fn read(item: ' + annotation + ') -> Int => item.value\n' : '';
+			const body = annotation ? 'read(make())' : 'make().value';
+			for (const target of ['Token', 'Label', 'Token']) {
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: 'import { ' + binding + ' } from "./model.virune"\n' + reader + 'pub fn main() -> Int => ' + body + '\n' },
+					{ path: 'src/model.virune', text: [
+						'pub record Token { value: Int }',
+						'pub record Label { value: String }',
+						'pub type Part = ' + target,
+						'pub fn make() -> Part => ' + (target === 'Token' ? 'Token { value: 42 }' : 'Label { value: "x" }'),
+						'',
+					].join('\n') },
+				] };
+				const stable = await compileWithLegacyKernel(project);
+				const cold = compileWithProjectCompilerBoundary(compiler, project);
+				const { stats: _freshStats, ...preview } = cold;
+				const { stats: _warmStats, ...warm } = session.compile(project);
+				assert.deepEqual(warm, preview);
+				assert.equal(stable.accepted, target === 'Token', JSON.stringify(stable.diagnostics));
+				assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+				assert.deepEqual(preview.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+				if (stable.accepted) {
+					assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, 42);
+				} else {
+					assert.deepEqual(preview.emittedModules, []);
+				}
 			}
+		}
+		// The alias name and layout match, but the declarations have different owners.
+		const model = 'pub record Token { value: Int }\npub type Part = Token\npub fn make() -> Part => Token { value: 42 }\n';
+		const mixed = { ...input, entryPath, sources: [
+			{ path: entryPath, text: [
+				'import { Part } from "./model.virune"',
+				'import { make } from "./other.virune"',
+				'fn read(item: Part) -> Int => item.value',
+				'pub fn main() -> Int => read(make())',
+				'',
+			].join('\n') },
+			{ path: 'src/model.virune', text: model },
+			{ path: 'src/other.virune', text: model },
+		] };
+		const legacy = await compileWithLegacyKernel(mixed);
+		const { stats: _freshMixed, ...freshMixed } = compileWithProjectCompilerBoundary(compiler, mixed);
+		const { stats: _warmMixed, ...warmMixed } = session.compile(mixed);
+		assert.deepEqual(warmMixed, freshMixed);
+		assert.equal(legacy.diagnostics[0]?.code, 'L2043');
+		assert.equal(warmMixed.diagnostics[0]?.code, 'L2043');
+		assert.deepEqual(warmMixed.emittedModules, []);
+		for (const field of ['Int', 'String']) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'import { Part } from "./model.virune"\npub fn main() -> Int => 42\n' },
+				{ path: 'src/model.virune', text: 'pub record Token { value: ' + field + ' }\npub type Part = Token\n' },
+			] };
+			const { stats: _cold, ...fresh } = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats, ...actual } = session.compile(project);
+			assert.deepEqual(actual, fresh);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			if (field === 'String') assert.equal(stats.reusedCheckedModules, 1);
 		}
 	});
 });
