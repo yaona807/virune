@@ -20,6 +20,7 @@ type ParseResult = {
 	readonly diagnostics: readonly unknown[];
 };
 type ParserApi = {
+	readonly compileProjectMvp: (request: string) => ViruneResult<string>;
 	readonly parseFrontendContract: (source: string) => ViruneResult<string>;
 };
 type LinkerApi = {
@@ -76,6 +77,33 @@ test('project linker extracts imports and public declarations from parser AST', 
 		]);
 		assert.deepEqual(result.reachableModules, ['src/helper.virune', 'src/main.virune']);
 		assert.deepEqual(result.unreachableModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('typed project linking agrees with standalone JSON on imports, declaration offsets and missing modules', async () => {
+	const loaded = await loadLinker();
+	try {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: '// 😀\nfn hidden() -> Int => 1\npub fn value() -> Int => hidden()\n' };
+		const main = { path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => value()\n' };
+		for (const sources of [[helper, main], [main]]) {
+			const standalone = link(loaded, entryPath, sources.map(({ path, text }) => ({
+				path, source: text, parse: parse(loaded.parser, text),
+			})));
+			const reply = loaded.parser.compileProjectMvp(JSON.stringify({
+				contractVersion: '1', languageVersion: '1.0', platform: 'node', entryPath, sources,
+				emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
+			}));
+			assert.equal(reply.$tag, 'Ok');
+			const integrated = JSON.parse(reply.$values[0]) as Pick<LinkResult, 'accepted' | 'dependencies' | 'exportedSymbols' | 'diagnostics'>;
+			assert.equal(integrated.accepted, sources.length === 2);
+			assert.equal(integrated.accepted, standalone.accepted);
+			assert.deepEqual(integrated.dependencies, standalone.dependencies);
+			assert.deepEqual(integrated.exportedSymbols, standalone.exportedSymbols);
+			assert.deepEqual(integrated.diagnostics.map(d => d.code), standalone.diagnostics.map(d => d.code));
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
