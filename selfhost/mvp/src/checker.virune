@@ -545,30 +545,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "MvpLocalRecordField" && fieldName == "declaresEq" {
 		return MvpType.BoolType
 	}
-	if base == "CheckContext" && fieldName == "isAsync" {
-		return MvpType.BoolType
-	}
-	if base == "CheckContext" && fieldName == "localRecordFields" {
-		return typeFromName("List" + "<" + "MvpLocalRecordField" + ">")
-	}
-	if base == "CheckContext" && fieldName == "bindings" {
-		return typeFromName("List" + "<" + "Binding" + ">")
-	}
-	if base == "CheckContext" && fieldName == "loopDepth" {
-		return typeFromName("Int")
-	}
-	if base == "CheckContext" && fieldName == "returnType" {
-		return typeFromName("MvpType")
-	}
-	if base == "CheckContext" && fieldName == "signatures" {
-		return typeFromName("List" + "<" + "Signature" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceExpressions" {
-		return typeFromName("List" + "<" + "MvpExpression" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceStatements" {
-		return typeFromName("List" + "<" + "MvpStatement" + ">")
-	}
 	if base == "CheckedArguments" && fieldName == "expressionIds" {
 		return typeFromName("List" + "<" + "Int" + ">")
 	}
@@ -4778,7 +4754,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + diagnosticTypeName(left.valueType) + " does not support equality", node.span))
+			return Err(errorDiagnostic("L2049", "Type " + equalityDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
@@ -4862,6 +4838,18 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 		index = index + 1
 	}
 	return elements
+}
+
+// A declaration-only fact retains its local type reference for diagnostics.
+// The scoped key still controls nominal identity and trait checking.
+fn equalityDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
+	let name = typeName(value)
+	for field in fields {
+		if field.recordName == name && field.fieldName == "" && field.typeReference != "" {
+			return field.typeReference
+		}
+	}
+	return diagnosticTypeName(value)
 }
 
 fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
