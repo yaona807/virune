@@ -640,18 +640,27 @@ fn importedPackageName(definitions: List<ProjectLinkExport>, owner: String, bind
 	return ""
 }
 
-fn packageFunctionLinks(definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
+fn typeImportName(binding: String) -> String {
+	let mut end = 0
+	while end < String.length(binding) && String.slice(binding, end, Some(end + 1)) != " " {
+		end = end + 1
+	}
+	return String.slice(binding, 0, Some(end))
+}
+
+fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
 	let mut bindings: List<PackageFunctionLink> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
-	if List.isEmpty(definitions) {
-		return Ok(bindings)
-	}
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind != "ImportDeclaration" || !String.startsWith(declaration.text, "virune") {
+				continue
+			}
+			let typeOnly = String.contains(declaration.text, " type")
+			if !typeOnly && List.isEmpty(definitions) {
 				continue
 			}
 			for dependency in dependencies {
@@ -664,11 +673,13 @@ fn packageFunctionLinks(definitions: List<ProjectLinkExport>, modules: List<Proj
 					if binding.kind != "ImportItem" {
 						continue
 					}
-					let imported = importedPackageName(definitions, owner, binding.text)
-					if imported == "" {
+					let packageName = importedPackageName(definitions, owner, binding.text)
+					// Type-only bindings have no runtime import to diagnose missing exports.
+					if packageName == "" && (!typeOnly || importedPackageName(exports, owner, binding.text) != "" || owner == "") {
 						continue
 					}
-					let visible = importerScope != "" && importerScope == projectPackageScope(owner)
+					let imported = if packageName == "" then typeImportName(binding.text) else packageName
+					let visible = packageName != "" && importerScope != "" && importerScope == projectPackageScope(owner)
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
 						let start = legacyDiagnosticPosition(projectModule.source, binding.span.start, false)
@@ -677,7 +688,7 @@ fn packageFunctionLinks(definitions: List<ProjectLinkExport>, modules: List<Proj
 						let code = if visible then "L4018" else "L4004"
 						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, parserSpan(start, end))))
 					} else {
-						if !hasRecordDeclaration(definitions, owner, imported) && !String.contains(declaration.text, " type") {
+						if !hasRecordDeclaration(definitions, owner, imported) && !typeOnly {
 							let localName = if binding.text == imported then imported else String.slice(binding.text, String.length(imported) + 4, None)
 							bindings = List.append(bindings, PackageFunctionLink {
 								importer: projectModule.path,
@@ -4187,7 +4198,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
 	let definitions = packageDeclarations(parsed.modules)
-	let packageLinks = packageFunctionLinks(definitions, parsed.modules, linked.dependencies)
+	let packageLinks = packageFunctionLinks(linked.exportedSymbols, definitions, parsed.modules, linked.dependencies)
 	// Only expose record facts to lowering when every import passed package
 	// and re-export checks. The linker retains the original public exports.
 	let mut records: List<ProjectLinkExport> = []

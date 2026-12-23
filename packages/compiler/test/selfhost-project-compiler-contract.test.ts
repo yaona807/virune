@@ -3972,6 +3972,7 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(useTicket.replace('Ticket as Pass', 'Ticket').replaceAll('Pass', 'Ticket'), packageRecord), 42);
 		await verify(project(useTicket + 'pub fn leak(t: Pass) -> Int => t.value\n', packageRecord), 'L4010');
 		const typeOnly = useTicket.replace('import {', 'import type {');
+		await verify(project(typeOnly, packageRecord.replace('internal ', '')), 'L4004');
 		await verify(project(typeOnly, packageRecord), 42);
 		await verify(project(typeOnly.replace('value: 42', ''), packageRecord), 'L2027');
 		await verify(project(typeOnly, packageRecord), 42);
