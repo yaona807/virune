@@ -4785,3 +4785,52 @@ test('project requests keep canonical path order across fresh and checked revisi
 		}
 	});
 });
+
+test('a named record import keeps function return fields across provider edits and moves', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-return-edit', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [step, provider, target, type, value] of [
+			['cold', 'helper', 'helper', 'Int', '42'],
+			['body', 'helper', 'helper', 'Int', '43'],
+			['field', 'helper', 'helper', 'String', '"x"'],
+			['undo', 'helper', 'helper', 'Int', '42'],
+			['move', 'lib', 'helper', 'Int', '42'],
+			['repair', 'lib', 'lib', 'Int', '42'],
+			['restore', 'helper', 'helper', 'Int', '42'],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: `src/${provider}.virune`, text: `pub record Packet { value: ${type} }\npub fn make() -> Packet => Packet { value: ${value} }\n` },
+				{ path: entryPath, text: `import { Packet, make } from "./${target}.virune"\npub fn main() -> Int => make().value\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, step);
+			assert.equal(legacy.accepted, step !== 'field' && step !== 'move');
+			assert.equal(warm.accepted, legacy.accepted, step);
+			if (step === 'body' || step === 'field' || step === 'undo') {
+				assert.equal(warm.stats.reusedParsedModules, 1);
+				assert.equal(warm.stats.reusedCheckedModules, step === 'body' ? 1 : 0);
+				assert.equal(warm.stats.invalidatedModules, step === 'body' ? 1 : 2);
+			}
+			if (step === 'field') assert.deepEqual(warm.diagnostics.map(d => d.code), legacy.diagnostics.map(d => d.code));
+			if (!legacy.accepted) {
+				assert.deepEqual(warm.emittedModules, []);
+				continue;
+			}
+			assert.deepEqual(warm.dependencies, legacy.dependencies);
+			const result = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
+			assert.deepEqual(result, await executeKernelOutputWithNode(request, legacy));
+			assert.equal(result.returnValue, Number(value));
+		}
+	});
+});
