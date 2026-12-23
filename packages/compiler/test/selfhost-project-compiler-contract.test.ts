@@ -1179,6 +1179,43 @@ test('local non-generic alias chains lower to their scalar type in either declar
 	});
 });
 
+test('public alias chains follow provider declarations through edits and renamed imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('alias-chain', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV2, { reuseLoweringParses: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const reverse of [false, true]) {
+			// Reversing declarations changes Count's declaration ID. Swapping
+			// only its dependencies leaves the import identity and type intact.
+			for (const [type, swap, hits] of [['Int ', false, 0], ['Bool', false, 0], ['Int ', false, 0],
+				['Int ', true, 1], ['Int ', true, 2]] as const) {
+				const declarations = ['pub type Count = Middle', 'pub type Middle = Base', 'pub type Base = ' + type];
+				if (swap) declarations.push(declarations.splice(1, 1)[0]!);
+				if (reverse) declarations.reverse();
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: 'import { Count as N } from "./model.virune"\nfn value() -> N => 42\npub fn main() -> Int => 42\n' },
+					{ path: 'src/model.virune', text: declarations.join('\n') + '\n' },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+				assert.equal(legacy.accepted, type !== 'Bool', JSON.stringify(legacy.diagnostics));
+				assert.equal(fresh.accepted, legacy.accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), legacy.diagnostics.map(item => item.code));
+				assert.equal(warm.stats.reusedCheckedModules, hits);
+				if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('public scalar alias imports check against their current provider declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -4412,5 +4449,108 @@ test('generated JSON conversions preserve record members named __proto__', async
 		const actual = await executeKernelOutputWithNode(project, preview);
 		assert.equal(actual.panic, null);
 		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: ['{"__proto__":42,"label":"ok"}'] });
+	});
+});
+
+test('local records derive field types from declared lists and imported nominal annotations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-list-fields', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const model = 'pub record Item { value: Int }\npub enum Mode { Active, Idle }\n';
+		const text = [
+			'import { Mode, Item } from "./model.virune"',
+			'record State { enabled: Bool, mode: Mode, items: List<Item>, pending: List<Job> }',
+			'record Job { id: Int }',
+			'fn count(state: State) -> Int => if state.enabled then List.length(state.items) + List.length(state.pending) else 0',
+			'pub fn main() -> Int => 42',
+			'',
+		].join('\n');
+		for (const [source, code] of [
+			[text, null],
+			[text.replace('enabled: Bool', 'enabled: Int'), 'L2043'],
+			[text, null],
+			[text.replace('state.enabled', 'state.absent'), 'L2014'],
+			[text, null],
+		] as const) {
+			const project = { ...input, entryPath: 'src/main.virune', sources: [
+				{ path: 'src/main.virune', text: source },
+				{ path: 'src/model.virune', text: model },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, code === null, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+			if (code !== null) {
+				assert.ok(stable.diagnostics.some(item => item.code === code), JSON.stringify(stable.diagnostics));
+				assert.ok(fresh.diagnostics.some(item => item.code === code), JSON.stringify(fresh.diagnostics));
+			}
+		}
+
+		// Only the provider changes. The local annotation uses the imported spelling.
+		const consumer = [
+			'import { Item as Payload } from "./model.virune"',
+			'record Envelope { item: Payload }',
+			'fn read(box: Envelope) -> Int => box.item.value',
+			'pub fn main() -> Int => read(Envelope { item: Payload { value: 42 } })',
+			'',
+		].join('\n');
+		const reordered = 'pub enum Mode { Active, Idle }\npub record Item { value: Int }\n';
+		for (const [provider, accepted] of [
+			[model, true], [reordered, true], [reordered.replace('value: Int', 'value: Bool'), false], [model, true],
+		] as const) {
+			const project = { ...input, entryPath: 'src/main.virune', sources: [
+				{ path: 'src/main.virune', text: consumer },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			if (accepted) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
+			}
+		}
+	});
+});
+
+test('preview validates derives for a closed primitive record using explicit Option', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const fixture = (fieldType: string, derives: string, value: string) =>
+			optionalFieldProject(input, fieldType, value, '42', ' derives ' + derives);
+		for (const [leaf, derives, value, codes] of [
+			['Float', 'Eq', 'Some(0.5)', ['L2061']],
+			['Float', 'Eq, Hash', 'Some(0.5)', ['L2061', 'L2093']],
+			['Int', 'Hash', 'Some(42)', ['L2092']],
+			['Int', 'Bogus', 'Some(42)', ['L2003']],
+			['Int', 'Eq, Eq', 'Some(42)', ['L2060']],
+		] as const) {
+			const explicit = compileWithProjectCompilerBoundary(module, fixture(`Option<${leaf}>`, derives, value));
+			const canonical = compileWithProjectCompilerBoundary(module, fixture(`${leaf}?`, derives, value));
+			assert.equal(explicit.accepted, false);
+			assert.deepEqual(explicit.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(explicit.diagnostics, canonical.diagnostics);
+			assert.deepEqual(explicit.emittedModules, []);
+		}
+		for (const [field, derives, value] of [
+			['Option<Int>', 'Eq, Hash', 'Some(42)'],
+			['Option<Float>', 'Json', 'Some(0.5)'],
+			['Option<Float>', 'Debug', 'Some(0.5)'],
+		] as const) {
+			const valid = compileWithProjectCompilerBoundary(module, fixture(field, derives, value));
+			assert.equal(valid.accepted, true);
+			assert.deepEqual(valid.diagnostics, []);
+		}
 	});
 });
