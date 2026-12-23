@@ -3383,6 +3383,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 					}
 					fields = List.append(fields, MvpLocalRecordField {
 						recordName: field.recordName,
+						visibleName: field.visibleName,
 						fieldName: field.fieldName,
 						typeReference: reference,
 						identityLiteral: field.identityLiteral,
