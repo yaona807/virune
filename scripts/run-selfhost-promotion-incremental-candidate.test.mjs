@@ -208,3 +208,16 @@ test('candidate reader reconciles Self-host work and output with each revision',
 		assert.throws(() => validateCandidatePerformanceReport(report, expected), message);
 	}
 });
+
+test('candidate reader distinguishes full accepted snapshots from partial emission claims', () => {
+	const report = fixture();
+	const [, unchanged] = selfhostRows(report);
+	Object.assign(unchanged.stats, {
+		parsedModules: 0, reusedParsedModules: 2, checkedModules: 0, reusedCheckedModules: 2,
+		emittedModules: 0, reusedEmittedModules: 2,
+	});
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	unchanged.stats.reusedEmittedModules--;
+	unchanged.stats.emittedModules++;
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
+});
