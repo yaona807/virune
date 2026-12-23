@@ -169,7 +169,7 @@ fn emitJsonParse(valueCode: String) -> String {
 
 // Assignment to __proto__ on a normal object would invoke the inherited setter.
 fn emitJsonRecordConversion() -> String {
-	return "const output = {}; for (const [key, item] of Object.entries(value)) { const field = convert(item); if (key === \"__proto__\") Object.defineProperty(output, key, {value: field, enumerable: true, writable: true, configurable: true}); else output[key] = field; } return output;"
+	return "const output = {}; for (const key of Object.keys(value)) { const field = convert(value[key]); if (key === \"__proto__\") Object.defineProperty(output, key, {value: field, enumerable: true, writable: true, configurable: true}); else output[key] = field; } return output;"
 }
 
 fn emitJsonDecode(valueCode: String) -> String {
