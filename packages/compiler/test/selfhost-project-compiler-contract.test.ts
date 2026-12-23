@@ -3481,6 +3481,23 @@ test('checker reports independent function-body errors without emitting a reject
 	});
 });
 
+test('failed record initializers keep the declared field types for later diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		const text = 'record Ticket { value: String }\npub fn main() -> Int {\nlet n = 42\nlet ticket = Ticket { value: n }\nlet bad: Int = ticket.value\nreturn 42\n}\n';
+		const request = { ...input, entryPath: path, sources: [{ path, text }] };
+		const stable = await compileWithLegacyKernel(request);
+		const actual = await createSelfhostProjectKernel(module).compile(request);
+		assert.equal(actual.accepted, false);
+		assert.deepEqual(actual.emittedModules, []);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
+		const locations = (items: typeof stable.diagnostics) => items.map(item => ({
+			code: item.code, message: item.message, path: item.sourcePath, start: item.span?.start,
+		}));
+		assert.deepEqual(locations(actual.diagnostics), locations(stable.diagnostics));
+	});
+});
+
 test('checker recovers through nested blocks without leaking their bindings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
