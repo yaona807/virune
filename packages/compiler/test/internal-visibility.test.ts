@@ -383,3 +383,21 @@ test('explicit enum imports retain their constructor visibility', async () => {
 		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), ['L1012']);
 	});
 });
+
+test('rejected imports diagnose each unavailable function annotation once', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'record Ticket { value: Int }\n');
+		for (const keyword of ['import', 'import type']) {
+			const text = keyword + ' { Ticket as Pass } from "./model.virune"\n'
+				+ 'fn get(t: Pass) -> Int => t.value\n'
+				+ 'fn echo(t: Pass) -> Pass => t\n'
+				+ 'pub fn main() -> Int => 42\n';
+			await writeFile(join(root, 'src/main.virune'), text);
+			const result = await buildProject(root, { write: false });
+			const unknown = result.diagnostics.filter(item => item.code === 'L2040');
+			assert.deepEqual(unknown.map(item => item.span.start.offset).sort((a, b) => a - b),
+				[...text.matchAll(/Pass/gu)].slice(1).map(item => item.index));
+			assert.deepEqual([...errorCodes(result)].sort(), ['L2014', 'L2040', 'L2040', 'L2040', 'L4004']);
+		}
+	});
+});
