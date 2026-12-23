@@ -1,34 +1,109 @@
 # JavaScript相互運用モデル
 
-[English](js-interop.md) | [日本語](js-interop_ja.md)
+[英語版](js-interop.md)
 
-本書はJavaScript相互運用architectureの規範仕様です。低levelの`extern js`規則は[`ffi_ja.md`](ffi_ja.md)に記載します。
+低レベルの`extern js`規則は[JavaScript FFI](ffi_ja.md)で定めます。
 
-## Three-Tier
+## `[interop.direct]` 直接利用（Direct Facade）
 
-1. **Direct Facade**：`import js`で型宣言済みJavaScript APIの保守的subsetを公開し、依存sourceは変換せず実行します。
-2. **Compiled Adapter**：複雑なTypeScript APIを`*.interop.ts`へ隔離し、固定TypeScript Providerで型検査してからESMへ出力します。
-3. **Unsafe境界**：利用可能な型宣言がないAPIや本質的に動的なAPIだけ`unsafe extern js`を使用します。
+`import js`では、型宣言のあるJavaScript APIのうち、安全に扱えると確認できた範囲だけを利用できます。依存パッケージのソースコードは変換せず、そのまま実行します。
 
-## Direct Facade
+対応するのは、デフォルトインポート、名前付きインポート、名前空間インポート、副作用のみのインポート、名前付きの型専用インポート、プロパティ参照、関数・メソッド呼び出し、外部ハンドル（Foreignハンドル）の受け渡しです。型宣言上Promise互換（Promise-like）の戻り値には`await`も使用できます。
 
-Direct Facadeはdefault／named／namespace／side-effect／named type-only import、property参照、function・method呼び出し、Foreign handleの転送、Promise-like戻り値への`await`を対象にします。
+JavaScriptの呼び出しは、Providerが呼び出し先と実引数の型だけを使って解決します。Virune側で期待する戻り値の型を、オーバーロードやジェネリクスの選択に使ってはいけません。
 
-JavaScript callの解決にはcalleeと実引数型だけを使用します。Virune側の期待戻り値型をJavaScript overload・generic選択へ参加させてはいけません。戻り値だけに現れるgeneric parameterはTypeScriptのdefaultまたはbase constraintから確定できる場合のみ許可します。callback typing、constructor構文、構造object literal、双方向推論、曖昧なoverload、複雑なConditional／Mapped型が必要なAPIはAdapter対象です。
+戻り値にしか現れないジェネリックパラメーターは、TypeScriptのデフォルト型または基底制約から確定できる場合に限り解決できます。呼び出し先と実引数の型だけで対応する呼び出しを1つに絞れない場合は、アダプターを使わなければなりません。
 
-CommonJS Runtimeのnamed importはportableではないため拒否します。default／namespace importまたはAdapterを使用します。
+Virune側の関数を対応しているJavaScriptのコールバック位置へ渡せるのは、後述する生成コールバック境界を経由する場合だけです。Virune関数の生の実行時表現をJavaScriptへ直接渡してはいけません。
 
-TypeScript `any` importはDirect Facadeで拒否します。TypeScript `unknown`はForeign unknownとして保持し、より狭い型を仮定せずVirune `Unknown`へ移せます。
+CommonJSとして実行されるモジュールからの名前付きインポートは拒否します。ブラウザやバンドラーで実際に使う実行時モジュールの解決は、バンドラーの責任です。
 
-## Foreign値
+ソースコードの検査が終わっても、ビルド時に確認する`runtime-resolution`（実行時のモジュール解決）の義務が残る場合があります。`check`で診断エラーが出なかっただけでは、実行は許可されません。`virune run`または`virune test`で生成JavaScriptを実行する前に、実際に実行するモジュールの依存関係全体を確認します。実行時のモジュール読み込みすべてについて、当該ビルドと一致し、プロバイダーに依存しない解決の証拠が揃い、義務が解消されていなければなりません。解決が保留中または未解決の場合や、証拠が欠けている、不正である、矛盾している場合は、処理を失敗させなければなりません。Node.jsは起動しません。
 
-Foreign値はJavaScriptのidentity、prototype、method receiver、Promise挙動、module binding semanticsを維持します。別のForeign callへそのまま渡せます。Viruneの算術、比較、pattern match、collection semantics、Native methodを使う前にNative型へBridgeする必要があります。
+TypeScriptで`any`と宣言されたインポートは、直接利用では拒否します。TypeScriptの`unknown`は型が不明な外部値として保持し、より狭い型を仮定せずにViruneの`Unknown`へ渡せます。
 
-Foreign型をViruneのpublic signatureへ公開できません。外部handleはVirune `newtype`型で隠します。
+### 文脈付きExternal操作
 
-## Bridge
+文脈付き集約リテラル`{ field: value }`を通常のJavaScriptオブジェクトとして扱えるのは、固定したProviderが、期待される`External`構造型に対してオブジェクトの使い方全体を検証できた場合だけです。期待する型は、JavaScriptの名前付き型専用インポートから取得することもできます。この場合、実行時のインポートは追加しません。
 
-暗黙Bridgeは実行時表現が一対一のものだけです。
+入れ子の集約リテラルや、対応するVirune関数をプロパティに指定した場合も、同じTypeScriptの使い方全体で検証します。プロパティの不足や余分なプロパティ、型の不一致、古い・部分的・不正な証拠、`any`、`unknown`は拒否しなければなりません。Viruneの`record`、`List`、タプルなどを、JavaScriptオブジェクトへ暗黙に変換してはいけません。
+
+文脈付きオブジェクトのプロパティは、左から右へ、それぞれ正確に1回評価します。プロパティ名は計算されたデータプロパティとして出力するため、`__proto__`のような名前でもオブジェクトのプロトタイプは変更されず、通常のオブジェクト自身が持つデータプロパティとして扱われます。Virune関数をプロパティに指定するときは、後述する生成コールバック境界を使います。Virune関数の生の実行時表現をJavaScriptオブジェクトへ漏らしてはなりません。
+
+`value[index]`でインデックス参照できるのは、実際の対象とインデックスに対して、TypeScriptが参照可能だと証明できた場合だけです。対象とインデックスはJavaScriptの評価順に従い、それぞれ1回だけ評価します。結果は、許可されたBridgeによって変換するまでは外部値として扱います。未対応のインデックス、未解決の参照、`any`や`unknown`の証拠は拒否しなければなりません。
+
+`External`値のプロパティやインデックスには、宣言された対象へのその代入をTypeScriptが受理した場合だけ代入できます。`readonly`など、書き込めない対象への代入は拒否しなければなりません。
+
+生成するJavaScriptは、元の参照の意味と評価順を維持します。プロパティ代入では対象、値の順、インデックス代入では対象、インデックス、値の順に評価します。setter、Proxyのトラップ、同期例外もJavaScriptの動作をそのまま保ちます。
+
+通常の関数呼び出しとして解決できず、Providerが呼び出し先と実引数からコンストラクターとして使えることを証明した場合に限り、コンストラクター呼び出しを生成できます。関数としてもコンストラクターとしても使える値は曖昧なので、勝手にコンストラクターだと判断してはいけません。
+
+`private`などアクセスできないコンストラクター、戻り値の型が決まらないジェネリクス、不正または古い証拠、未対応のコンストラクター選択は拒否しなければなりません。対応するオーバーロードやジェネリクスの選択は、実引数だけを使ってTypeScriptに委ねます。生成コードでは、JavaScriptのコンストラクター呼び出しの意味、引数の評価順、例外の動作を維持します。
+
+文脈付きオブジェクト、インデックス参照、代入、コンストラクター呼び出しの検証結果は、Providerに依存しない`External Operation`の証拠として記録しなければなりません。Provider内部のハンドルや生成番号は型検査時の証拠としてのみ使い、安定した操作の出力へ含めてはいけません。
+
+コンパイラーはコードを生成する前に、証拠が現在のものであり、欠落がなく、構造が正規形に従い、実際の使用箇所に対応していることを確認しなければなりません。TypeScriptの一般的な代入互換性をVirune側で再実装してはいけません。
+
+### 生成コールバック境界
+
+Virune関数をJavaScriptへコールバックとして渡せるのは、固定したProviderがJavaScriptの呼び出し全体を1つに確定し、引数に対応するコールバック型を安全に扱えると証明した場合だけです。
+
+証拠が欠落している、古い、不正、曖昧、未解決、または`unknown`である場合は拒否し、アダプターを要求しなければなりません。コンストラクター専用の値、未解決のジェネリクス、省略可能引数や可変長引数を持つ型、必須プロパティ付きの呼び出し可能なオブジェクトについても、同様に拒否してアダプターを要求しなければなりません。TypeScriptの`any`は、後述するコールバック戻り値の限定的な処理を除き対応しません。TypeScriptの一般的な代入互換性をViruneコンパイラーで再実装してはいけません。
+
+TypeScriptで明示された`this`引数を取り除けるのは、次の条件を両方満たす場合だけです。
+
+- 固定したProviderが、`this`に依存しない具体的なVirune関数を使ったJavaScript呼び出し全体を受理している
+- 選択したコールバックが、`this`以外の点で既存の生成コールバックの形式に適合している
+
+この`this`はTypeScript側だけの型情報として扱います。Virune側で型を分類し直すこと、値として取り出すこと、デコードすること、コールバック引数として公開すること、正規化したコールバックの記述子や安定した検証結果に含めることは禁止します。
+
+TypeScriptで`thisParameter`として解決できない場合や、呼び出し全体またはコールバックの形式に関する証拠が欠落・古い・不正・曖昧・未対応である場合は拒否しなければなりません。
+
+プリミティブ型を扱うコールバックとして渡せるVirune関数は、名前付き・非ジェネリック・`@jsExport`なしの関数に限ります。引数と戻り値は、対応するプリミティブ型または`Unit`だけで構成し、副作用の集合も具体的に確定していなければなりません。
+
+また、JavaScript呼び出しの引数位置に直接書いた、引数なしの同期ラムダも使用できます。ただし、戻り値は対応するプリミティブ型か`Unit`であり、副作用の集合が確定している場合に限ります。
+
+ラムダがキャプチャーした値は通常のクロージャーの状態として保持し、コールバック境界の引数や戻り値として検査・エンコード・再分類してはいけません。JavaScriptへ渡すのは生成されたshimだけです。固定したProviderは、引数なしのコールバックを含むJavaScript呼び出し全体を受理しなければなりません。
+
+`uses *`、Virune側の複合値、`Unknown`へ型消去した値は、このプリミティブ境界を越えて渡せません。TypeScriptの`number`だけではViruneの`Int`入力を保証できないため、`Int`入力は拒否します。一方、Viruneの`Int`戻り値はTypeScriptの`number`へ変換できます。
+
+`External`型を文脈から決めるコールバックには、次の条件があります。対象はJavaScript呼び出しの最後の引数に直接書かれた、型注釈のない同期または`async`ラムダです。引数を1個以上受け取り、固定したProviderが、文脈から決まるすべての引数を具体的な非プリミティブ`External`オブジェクト型として暫定的に証明できた場合だけ利用できます。これらの証拠は、同じ現在のProvider生成番号とワークスペースに属していなければなりません。
+
+暫定的な証拠は、ラムダ本体の型検査にだけ使います。検査後は確定したViruneの関数型をProviderへ渡し直し、JavaScript呼び出し全体が受理されたことを確認してから、安定した検証結果を確定しなければなりません。
+
+`any`、`unknown`、未解決または曖昧な型、古い証拠やProviderが一致しない証拠、Virune側の複合値、Virune関数やケイパビリティの生の値、未対応のコールバック形式を、`External`コールバックのデータや戻り値として受理してはいけません。戻り値として認めるのは、最終的な使用箇所全体をTypeScriptで検証して受理された`External`値そのもの、または`Never`だけです。それ以外のViruneの戻り値は拒否しなければなりません。
+
+生成するコールバックの正規化済みの記述子はコンパイラーが管理し、Providerには依存させません。記述子には、バージョン、引数と戻り値の分類、非同期かどうか、具体的な副作用、JavaScript側から新たな呼び出しとして実行することを記録します。
+
+プリミティブ型の記述子では、既存のSafe FFIの検証と変換の規則を使います。文脈付き`External`の記述子には、コンパイラーが管理する`External`マーカーと、戻らない結果を表す`Never`だけを記録します。Providerのハンドル、生成番号、ワークスペースの同一性、TypeScript内部の型の同一性は、型検査時の証拠にとどめなければなりません。
+
+生成したJavaScriptのshimは、`External`の引数や戻り値をViruneの複合値としてデコード・エンコードせず、同一性を保って受け渡します。Viruneのラムダは新しいルートタスクコンテキストで呼び出します。また、`panic`と制御フローに関する情報の外部流出を防ぐ処理、同期例外、Promiseの拒否（rejection）、JavaScriptでの引数の評価順を維持しなければなりません。
+
+TypeScriptの`void`は、Viruneの関数が返した値を自由に捨ててよいという意味ではありません。同期の`() => void`に渡せるのは、同期で`Unit`を返すVirune関数だけです。非同期の`Promise<void>`に渡せるのは、非同期で`Unit`を返すVirune関数だけです。
+
+TypeScript側のコールバックの戻り値が`any`というだけでは、生成コールバックを許可しません。
+
+固定したProviderが呼び出し全体を受理している場合に限り、同期で`Unit`を返すViruneコールバックの戻り値を、コンパイラーが管理する`undefined`表現で満たすことができます。これは、既知の`Unit`を外向けの`undefined`へ変換する処理だけです。`any`そのものを安定した証拠にしたり、外部値をより狭いVirune型へ変換したりしてはいけません。
+
+非同期コールバックや、`Unit`以外を返すViruneコールバックでは、`any`を戻り値とする対象への受け渡しを拒否しなければなりません。
+
+生成したJavaScript関数の同一性は、元のVirune関数と正規化した境界の記述子の組み合わせで決まります。同じ関数を同じ記述子で繰り返し変換した場合は、同じJavaScript関数オブジェクトを返します。記述子が異なる場合は、元の関数が同じでも関数オブジェクトを共有してはいけません。
+
+バージョン付きキャッシュは、Virune関数にあるコンパイラー内部の列挙できないプロパティに保持します。このために公開プロジェクト用のヘルパー、元の関数のエクスポート、Runtime ABIやFFI ABIのエントリーポイントを追加してはいけません。
+
+安定した検証結果には、生成された`callable-shim`であること、正規化した記述子、Virune側で保証した安全性と未解決の義務、JavaScript呼び出しにおけるコールバック引数の位置、`External Operation`列へ挿入する位置を含めなければなりません。型検査の内部だけで使う使用箇所のインデックスは、安定した契約へ含めてはいけません。
+
+## `[interop.foreign-values]` 外部値（Foreign値）
+
+外部値はJavaScriptの値として扱います。オブジェクトの同一性、プロトタイプ、メソッドのレシーバー（呼び出し時の`this`）、Promiseの動作、モジュールのバインディングは維持されます。別の外部呼び出しへそのまま渡すこともできます。
+
+Viruneの算術演算、比較、パターンマッチ、コレクションの規則、Virune固有の型のメソッドを使う場合は、先にBridgeでViruneの型へ変換しなければなりません。
+
+外部値をViruneの公開シグネチャへ含めてはいけません。外部ハンドルはViruneの`newtype`型を通じて公開します。
+
+## `[interop.bridges]` 値の変換（Bridge）
+
+暗黙のBridgeは、実行時表現が一対一に対応するものだけです。
 
 - JavaScript `boolean` → `Bool`
 - JavaScript `string` → `String`
@@ -37,28 +112,16 @@ Foreign型をViruneのpublic signatureへ公開できません。外部handleは
 - TypeScript `void` → 戻り値を破棄して`Unit`
 - TypeScript `unknown` → Virune `Unknown`
 
-JavaScript `number`から`Int`、Arrayから`List`、objectからrecord、Map／Set、byte、nullable、Native複合値からJavaScriptへの変換は明示codecを要求します。
+JavaScript `number`から`Int`、配列から`List`、オブジェクトから`record`、`Map` / `Set`の変換、バイト変換、null許容値変換、Virune側の複合値（Native複合値）からJavaScriptへの変換には、明示的なコーデックが必要です。
 
-暗黙primitive検査の失敗は`ForeignContractError`です。通常のJavaScript例外Resultへ混在させません。回復可能な外部data不整合は明示decoderで処理します。
+暗黙のプリミティブ検査に失敗した場合は`ForeignContractError`になります。通常のJavaScript例外を表す結果へは変換しません。回復可能な外部データの検証には、明示的なデコーダーを使用します。
 
-## Interop ABI v1
+## `[interop.abi-v1]` Interop ABI v1
 
-Adapter exportは単一の非generic call signatureでなければなりません。callback parameter、overload、Array、Tuple、匿名構造object、Adapter内だけのobject型、Intersection、`any`、nested Promise-likeをABI v1値にできません。構造dataは`unknown`でexportし、Virune側でdecodeします。外部packageの名前付きclass／objectはForeign handleとしてexportできます。
+アダプターは`*.interop.ts`のソースファイルで、固定されたTypeScript Providerによる型検査を行い、Viruneを実行する前にESMとして出力します。
 
-Adapter成果物は`.interop.mjs`、source map、`.virune-abi.json`です。ABI metadataはdeterministicで、schema version、ABI version、固定TypeScript Provider version、source hash、ABI hash、正規化済みexport、source pathを含みます。
+アダプターからのエクスポートは、単一の非ジェネリック呼び出しシグネチャでなければなりません。コールバック引数、オーバーロード、配列、タプル、匿名の構造的オブジェクト、アダプター内部だけで使うオブジェクト型、交差型、`any`、入れ子のPromise互換値はABI v1の値として扱えません。構造データは`unknown`としてエクスポートし、Virune側でデコードします。外部の名前付きクラスやオブジェクトは外部ハンドルとしてエクスポートできます。
 
-AdapterからVirune生成物をimportしてはいけません。JavaScript package → TypeScript Adapter → Virune moduleという非循環build順序を維持します。
+アダプターの成果物は`.interop.mjs`、ソースマップ、`.virune-abi.json`です。ABIメタデータは決定的で、スキーマバージョン、ABIバージョン、固定されたTypeScript Providerのバージョン、ソースハッシュ、ABIハッシュ、正規化したエクスポート、ソースパスを含みます。
 
-## ResolutionとStable IR
-
-型宣言解決とRuntime module解決を分離して記録します。WitnessにはRuntime／宣言package identity、entry、module形式、condition、Provider version、hashを含めます。browser／bundlerの実Runtime解決はbundlerの責任です。
-
-TypeScript compiler objectはProvider解析中だけ有効です。型検査後はserialize可能でProvider非依存のUsage IRだけを保存します。Codegenは`ts.Type`、`ts.Symbol`、live TypeScript `Program`へ依存してはいけません。
-
-## Trust境界
-
-- Virune Native codeはVirune compilerが検査します。
-- Foreignの静的形状はTypeScript宣言から取得します。
-- Primitive BridgeはRuntime検査を行います。
-- Composite codecは明示budgetと構造防御を用いて検証・copyします。
-- JavaScript実装の挙動と宣言の正確性は依存packageのtrust boundaryです。
+アダプターからViruneの生成物をインポートしてはいけません。

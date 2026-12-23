@@ -6,18 +6,20 @@ import { fileURLToPath } from 'node:url';
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const documentationFiles = new Set([
 	'CODE_OF_CONDUCT.md',
+	'CODE_OF_CONDUCT_ja.md',
+	'COMPATIBILITY.md',
+	'COMPATIBILITY_ja.md',
 	'CONTRIBUTING.md',
+	'CONTRIBUTING_ja.md',
 	'README.md',
 	'README_ja.md',
 	'SECURITY.md',
+	'SECURITY_ja.md',
 ]);
 const documentationDirectories = Object.freeze([
 	'.github/PULL_REQUEST_TEMPLATE/',
-	'.github/self-hosting-operations/',
-	'docs/',
 ]);
 const selfhostInventoryFiles = new Set([
-	'.github/actions-policy.json',
 	'package.json',
 	'package-lock.json',
 	'tsconfig.json',
@@ -29,8 +31,22 @@ const selfhostInventoryFiles = new Set([
 	'scripts/classify-ci-changes.mjs',
 	'scripts/classify-ci-changes.test.mjs',
 ]);
+export const reviewedNonSelfhostInventoryWorkflowFiles = Object.freeze([
+	'.github/workflows/browser-conformance.yml',
+	'.github/workflows/codeql.yml',
+	'.github/workflows/dependency-review.yml',
+	'.github/workflows/performance.yml',
+	'.github/workflows/release-dry-run.yml',
+	'.github/workflows/release-public-verify.yml',
+	'.github/workflows/release-repair.yml',
+	'.github/workflows/release-restore.yml',
+	'.github/workflows/release.yml',
+	'.github/workflows/repository-metadata-audit.yml',
+	'.github/workflows/reproducible-release-required.yml',
+	'.github/workflows/typescript-7-prototype.yml',
+	'.github/workflows/vsix-smoke.yml',
+]);
 const selfhostInventoryDirectories = Object.freeze([
-	'.github/workflows/',
 	'integration/',
 	'packages/compiler/src/',
 	'packages/compiler/test/selfhost',
@@ -63,7 +79,7 @@ const selfhostRequiredGateDirectories = Object.freeze([
 ]);
 
 export function classifyChangedPaths(paths) {
-	const normalized = [...new Set(paths.map(path => path.trim().replaceAll('\\', '/')).filter(Boolean))].sort();
+	const normalized = [...new Set(paths.filter(path => path.length > 0))].sort();
 	const documentationOnly = normalized.length > 0 && normalized.every(isDocumentationPath);
 	const selfhostInventoryRequired = normalized.length === 0
 		|| normalized.some(isSelfhostInventoryPath);
@@ -84,6 +100,9 @@ export function isDocumentationPath(path) {
 }
 
 export function isSelfhostInventoryPath(path) {
+	if (path.startsWith('.github/workflows/')) {
+		return !reviewedNonSelfhostInventoryWorkflowFiles.includes(path);
+	}
 	return selfhostInventoryFiles.has(path)
 		|| selfhostInventoryDirectories.some(directory => path.startsWith(directory))
 		|| selfhostInventoryScriptPrefixes.some(prefix => path.startsWith(prefix));
@@ -97,6 +116,14 @@ export function isSelfhostRequiredGatePath(path) {
 		|| (path.startsWith('scripts/') && path.includes('selfhost'));
 }
 
+export function buildChangedPathDiffArguments(base, head) {
+	return ['diff', '--name-only', '--no-renames', '-z', `${base}...${head}`];
+}
+
+export function parseGitChangedPaths(output) {
+	return output.split('\0').filter(path => path.length > 0);
+}
+
 async function main() {
 	const argumentsMap = parseArguments(process.argv.slice(2));
 	let classification;
@@ -108,7 +135,7 @@ async function main() {
 		if (argumentsMap.base === undefined || argumentsMap.head === undefined) {
 			throw new Error('Provide --base and --head, --paths-file, or --force-full.');
 		}
-		const result = spawnSync('git', ['diff', '--name-only', '--diff-filter=ACMR', `${argumentsMap.base}...${argumentsMap.head}`], {
+		const result = spawnSync('git', buildChangedPathDiffArguments(argumentsMap.base, argumentsMap.head), {
 			cwd: repositoryRoot,
 			encoding: 'utf8',
 			maxBuffer: 16 * 1024 * 1024,
@@ -116,7 +143,7 @@ async function main() {
 		if (result.error !== undefined || result.status !== 0) {
 			throw new Error(`Unable to classify changed files: ${result.stderr || result.error?.message}`);
 		}
-		classification = classifyChangedPaths(result.stdout.split(/\r?\n/u));
+		classification = classifyChangedPaths(parseGitChangedPaths(result.stdout));
 	}
 
 	const payload = `${JSON.stringify(classification, null, '\t')}\n`;

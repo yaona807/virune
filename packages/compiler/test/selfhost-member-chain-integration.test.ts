@@ -101,6 +101,11 @@ test('member chains resolve typed fields and callable fields through the generat
 		assert.equal(nonCallable.accepted, false);
 		assert.equal(nonCallable.diagnostics[0]?.code, 'L2012');
 		assert.equal(nonCallable.diagnostics[0]?.message, 'Value of type Int is not callable');
+		const callee = nonCallableSource.lastIndexOf('value');
+		assert.deepEqual(nonCallable.diagnostics[0]?.span, {
+			start: { offset: callee, line: 2, column: 10 },
+			end: { offset: callee + 4, line: 2, column: 15 },
+		});
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

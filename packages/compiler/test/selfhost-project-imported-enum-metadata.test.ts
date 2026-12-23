@@ -3,6 +3,8 @@ import { mkdir, rm } from 'node:fs/promises';
 import test from 'node:test';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createFrontendParseSession } from '../src/selfhost/frontend-parse-session.js';
+import { compileWithProjectCompilerBoundary, createCheckedProjectSession } from '../src/selfhost/project-compiler-adapter.js';
 import { buildProject } from '../src/project/project.js';
 import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
 import {
@@ -200,11 +202,8 @@ test('imported enum metadata remains fail-closed outside the supported public va
 			const output = await kernel.compile(input);
 			assert.equal(output.accepted, false);
 			assertEntryNotEmitted(output, 'private enum use must not emit the rejected entry module');
-			assert.ok(output.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L1010'
-				&& item.message === 'Unknown name Status.Pending'
-			));
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L4004', 'L2040', 'L1010', 'L2014']);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
 		});
 
 		await t.test('public enum from another module remains unavailable without an import binding', async () => {
@@ -257,7 +256,7 @@ test('imported enum metadata remains fail-closed outside the supported public va
 			));
 		});
 
-		await t.test('type-only import remains fail-closed at the current #380 parser boundary', async () => {
+		await t.test('type-only imports reject value access at the qualified expression', async () => {
 			const input = projectInput(
 				'pub enum Status {\n\tPending\n}\n',
 				'import type { Status } from "./domain.virune"\n\npub fn main() -> Status {\n\treturn Status.Pending\n}\n',
@@ -268,11 +267,8 @@ test('imported enum metadata remains fail-closed outside the supported public va
 			const output = await kernel.compile(input);
 			assert.equal(output.accepted, false);
 			assertEntryNotEmitted(output, 'type-only runtime use must not emit the rejected entry module');
-			assert.ok(output.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L0002'
-				&& item.message === 'Expected { but found type'
-			));
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L1012']);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
 		});
 
 		await t.test('duplicate local import aliases never select one external enum signature', async () => {
@@ -352,5 +348,38 @@ test('imported enum metadata remains fail-closed outside the supported public va
 				&& item.message === 'Unknown name Box.Full'
 			));
 		});
+	});
+});
+
+test('enum payload edits invalidate consumers even when the imported alias and caller are unchanged', async () => {
+	await withGeneratedCompiler(async module => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('enum-payload', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		for (const [index, type] of ['String', 'Int', 'String', 'String'].entries()) {
+			const input = { ...payloadAliasInput, sources: payloadAliasInput.sources.map(source =>
+				source.path === 'src/domain.virune'
+					? { ...source, text: source.text.replace('Failed(String)', 'Failed(' + type + ')') }
+					: source) };
+			const legacy = await compileWithLegacyKernel(input);
+			const fresh = compileWithProjectCompilerBoundary(module, input);
+			const checked = session.compile(input);
+			assert.equal(legacy.accepted, type === 'String');
+			assert.equal(fresh.accepted, legacy.accepted);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+			if (index === 1) {
+				assert.equal(checked.stats.reusedParsedModules, 1);
+				assert.equal(checked.stats.reusedCheckedModules, 0);
+				assert.deepEqual(checked.emittedModules, []);
+				assert.deepEqual(checked.diagnostics.map(d => d.code), legacy.diagnostics.map(d => d.code));
+			}
+			if (index === 3) assert.equal(checked.stats.reusedEmittedModules, 2);
+		}
 	});
 });

@@ -1,5 +1,4 @@
 //! Deterministic async context, await operand, and required-effect validation.
-
 record FrontendAsyncContext derives Eq, Debug, Json {
 	kind: String
 	name: String
@@ -73,14 +72,7 @@ fn maybeInt(value: Int) -> Int? {
 	return if value >= 0 then Some(value) else None
 }
 
-fn asyncAwaitDiagnostic(
-	code: String,
-	message: String,
-	contextId: Int?,
-	expressionId: Int?,
-	effect: String?,
-	help: String?,
-) -> SemanticAsyncAwaitDiagnostic {
+fn asyncAwaitDiagnostic(code: String, message: String, contextId: Int?, expressionId: Int?, effect: String?, help: String?) -> SemanticAsyncAwaitDiagnostic {
 	return SemanticAsyncAwaitDiagnostic {
 		code: code,
 		severity: "error",
@@ -93,19 +85,7 @@ fn asyncAwaitDiagnostic(
 }
 
 fn knownEffects() -> List<String> {
-	return [
-		"Console",
-		"Task",
-		"File",
-		"Process",
-		"Network",
-		"Timer",
-		"Clock",
-		"Storage",
-		"Dom",
-		"Random",
-		"JavaScript",
-	]
+	return ["Console", "Task", "File", "Process", "Network", "Timer", "Clock", "Storage", "Dom", "Random", "JavaScript"]
 }
 
 fn containsString(values: List<String>, expected: String) -> Bool {
@@ -164,34 +144,13 @@ fn buildContexts(values: List<FrontendAsyncContext>) -> ContextBuildResult {
 	let mut id = 0
 	for value in values {
 		if !validContextKind(value.kind) {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Unknown async context kind " + value.kind,
-				Some(id),
-				None,
-				None,
-				Some("Use module, function, or test."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Unknown async context kind " + value.kind, Some(id), None, None, Some("Use module, function, or test.")))
 		}
 		if String.length(value.name) == 0 {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Async context name cannot be empty",
-				Some(id),
-				None,
-				None,
-				Some("Use the canonical module, function, or test name."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Async context name cannot be empty", Some(id), None, None, Some("Use the canonical module, function, or test name.")))
 		}
 		if String.length(value.name) > 0 && duplicateContext(contexts, value.name) {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L1001",
-				"Duplicate async context " + value.name,
-				Some(id),
-				None,
-				None,
-				Some("Use a unique context entry in this async await request."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L1001", "Duplicate async context " + value.name, Some(id), None, None, Some("Use a unique context entry in this async await request.")))
 		}
 		contexts = List.append(contexts, SemanticAsyncContext {
 			id: id,
@@ -203,7 +162,10 @@ fn buildContexts(values: List<FrontendAsyncContext>) -> ContextBuildResult {
 		})
 		id = id + 1
 	}
-	return ContextBuildResult { contexts: contexts, diagnostics: diagnostics }
+	return ContextBuildResult {
+		contexts: contexts,
+		diagnostics: diagnostics,
+	}
 }
 
 fn validOperandKind(kind: String) -> Bool {
@@ -224,11 +186,7 @@ fn optionalStringPresent(value: String?) -> Bool {
 	}
 }
 
-fn buildExpressions(
-	values: List<FrontendAwaitExpression>,
-	contexts: List<SemanticAsyncContext>,
-	diagnosticsValue: List<SemanticAsyncAwaitDiagnostic>,
-) -> ExpressionBuildResult {
+fn buildExpressions(values: List<FrontendAwaitExpression>, contexts: List<SemanticAsyncContext>, diagnosticsValue: List<SemanticAsyncAwaitDiagnostic>) -> ExpressionBuildResult {
 	let mut expressions: List<SemanticAwaitExpression> = []
 	let mut diagnostics = diagnosticsValue
 	let mut id = 0
@@ -243,57 +201,22 @@ fn buildExpressions(
 		let mut requiredEffects: List<String> = []
 		let mut missingEffects: List<String> = []
 		if !contextReferenceValid {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Await expression references an unknown async context",
-				maybeInt(value.contextId),
-				Some(id),
-				None,
-				Some("Reference a context ID from the canonical async context arena."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Await expression references an unknown async context", maybeInt(value.contextId), Some(id), None, Some("Reference a context ID from the canonical async context arena.")))
 		} else {
 			let context = contextAt(contexts, value.contextId)
 			contextValid = (context.kind == "function" || context.kind == "test") && context.isAsync
 			if !contextValid {
-				diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-					"L2022",
-					"await can only be used in an async function or test",
-					Some(value.contextId),
-					Some(id),
-					None,
-					Some("Mark the enclosing function or test async, or remove await."),
-				))
+				diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L2022", "await can only be used in an async function or test", Some(value.contextId), Some(id), None, Some("Mark the enclosing function or test async, or remove await.")))
 			}
 		}
 		if !operandTypeValid {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Await operand type cannot be empty",
-				maybeInt(value.contextId),
-				Some(id),
-				None,
-				Some("Pass the canonical inferred operand type name."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Await operand type cannot be empty", maybeInt(value.contextId), Some(id), None, Some("Pass the canonical inferred operand type name.")))
 		}
 		if !awaitedHandleValid {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Resolved awaited type cannot be empty",
-				maybeInt(value.contextId),
-				Some(id),
-				None,
-				Some("Pass a non-empty awaited type name or null for a non-PromiseLike foreign operand."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Resolved awaited type cannot be empty", maybeInt(value.contextId), Some(id), None, Some("Pass a non-empty awaited type name or null for a non-PromiseLike foreign operand.")))
 		}
 		if !operandKindValid {
-			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-				"L9001",
-				"Unknown await operand kind " + value.operandKind,
-				maybeInt(value.contextId),
-				Some(id),
-				None,
-				Some("Use future, foreign, or other."),
-			))
+			diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Unknown await operand kind " + value.operandKind, maybeInt(value.contextId), Some(id), None, Some("Use future, foreign, or other.")))
 		}
 		if operandKindValid && value.operandKind == "foreign" {
 			requiredEffects = ["JavaScript"]
@@ -301,14 +224,7 @@ fn buildExpressions(
 				let context = contextAt(contexts, value.contextId)
 				if !context.wildcard && !containsString(context.declaredEffects, "JavaScript") {
 					missingEffects = ["JavaScript"]
-					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-						"L2076",
-						"Effect JavaScript is not declared by the enclosing function; add uses JavaScript",
-						Some(value.contextId),
-						Some(id),
-						Some("JavaScript"),
-						Some("Add uses JavaScript to the enclosing function or remove the foreign await."),
-					))
+					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L2076", "Effect JavaScript is not declared by the enclosing function; add uses JavaScript", Some(value.contextId), Some(id), Some("JavaScript"), Some("Add uses JavaScript to the enclosing function or remove the foreign await.")))
 				}
 			}
 		}
@@ -318,38 +234,19 @@ fn buildExpressions(
 					operandValid = true
 					resultType = value.awaitedType
 				} else {
-					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-						"L9001",
-						"Future await requires a resolved awaited type",
-						maybeInt(value.contextId),
-						Some(id),
-						None,
-						Some("Pass the canonical Future value type as awaitedType."),
-					))
-				}
-			} else if value.operandKind == "foreign" {
-				if optionalStringPresent(value.awaitedType) {
-					operandValid = true
-					resultType = value.awaitedType
-				} else {
-					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-						"L2023",
-						"await requires Future or JavaScript PromiseLike, received " + value.operandType,
-						maybeInt(value.contextId),
-						Some(id),
-						None,
-						Some("Await a Future or a Host-validated JavaScript PromiseLike value."),
-					))
+					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L9001", "Future await requires a resolved awaited type", maybeInt(value.contextId), Some(id), None, Some("Pass the canonical Future value type as awaitedType.")))
 				}
 			} else {
-				diagnostics = List.append(diagnostics, asyncAwaitDiagnostic(
-					"L2023",
-					"await requires Future, received " + value.operandType,
-					maybeInt(value.contextId),
-					Some(id),
-					None,
-					Some("Await a Future value."),
-				))
+				if value.operandKind == "foreign" {
+					if optionalStringPresent(value.awaitedType) {
+						operandValid = true
+						resultType = value.awaitedType
+					} else {
+						diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L2023", "await requires Future or JavaScript PromiseLike, received " + value.operandType, maybeInt(value.contextId), Some(id), None, Some("Await a Future or a Host-validated JavaScript PromiseLike value.")))
+					}
+				} else {
+					diagnostics = List.append(diagnostics, asyncAwaitDiagnostic("L2023", "await requires Future, received " + value.operandType, maybeInt(value.contextId), Some(id), None, Some("Await a Future value.")))
+				}
 			}
 		}
 		expressions = List.append(expressions, SemanticAwaitExpression {
@@ -363,17 +260,14 @@ fn buildExpressions(
 			operandValid: operandValid,
 			requiredEffects: requiredEffects,
 			missingEffects: missingEffects,
-			valid: contextReferenceValid
-				&& contextValid
-				&& operandKindValid
-				&& operandTypeValid
-				&& awaitedHandleValid
-				&& operandValid
-				&& List.length(missingEffects) == 0,
+			valid: contextReferenceValid && contextValid && operandKindValid && operandTypeValid && awaitedHandleValid && operandValid && List.length(missingEffects) == 0,
 		})
 		id = id + 1
 	}
-	return ExpressionBuildResult { expressions: expressions, diagnostics: diagnostics }
+	return ExpressionBuildResult {
+		expressions: expressions,
+		diagnostics: diagnostics,
+	}
 }
 
 fn accepted(values: List<SemanticAsyncAwaitDiagnostic>) -> Bool {

@@ -1,3 +1,17 @@
+import type { RecordDeclaration } from '../ast/nodes.js';
+import type { SourceSpan } from '../source.js';
+
+// Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
+const recordDeclarationSpans = new WeakMap<RecordDeclaration, SourceSpan>();
+
+export function setRecordDeclarationSpan(node: RecordDeclaration, span: SourceSpan): void {
+	recordDeclarationSpans.set(node, span);
+}
+
+export function recordDeclarationSpanOf(node: RecordDeclaration): SourceSpan {
+	return recordDeclarationSpans.get(node) ?? node.span;
+}
+
 const syntaxStarts = new WeakMap<object, number>();
 
 /**

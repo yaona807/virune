@@ -115,8 +115,19 @@ const shadowCases = [
 	},
 ] as const;
 
-test('imported enum constructor lowering preserves lexical shadowing', async () => {
-	for (const visibleCase of visibleAliasCases) {
+// A binder may not shadow an import even when its own scope has ended
+// before the constructor use. Keep the original cases and positive controls.
+const controls = [
+	'let item = state.Pending\n\treturn item',
+	'for item in [1] {\n\t\treturn state.Pending\n\t}\n\treturn state.Pending',
+	'return match 1 {\n\t\titem => state.Pending\n\t}',
+].map((body, index) => ({
+	name: 'distinct local binding ' + index,
+	input: projectInput('import { Status as state } from "./domain.virune"\n\npub fn main() -> state {\n\t' + body + '\n}\n'),
+}));
+
+test('imported enum constructor lowering preserves binding diagnostics', async () => {
+	for (const visibleCase of controls) {
 		const legacy = await compileWithLegacyKernel(visibleCase.input);
 		assert.equal(legacy.accepted, true, `${visibleCase.name}: ${JSON.stringify(legacy.diagnostics, null, 2)}`);
 		assert.deepEqual(legacy.diagnostics, [], `${visibleCase.name}: Legacy diagnostics`);
@@ -127,23 +138,9 @@ test('imported enum constructor lowering preserves lexical shadowing', async () 
 		assert.deepEqual(execution.returnValue, { $tag: 'Pending', $values: [] }, `${visibleCase.name}: Legacy runtime value`);
 	}
 
-	for (const shadowCase of shadowCases) {
-		const legacy = await compileWithLegacyKernel(shadowCase.input);
-		assert.equal(legacy.accepted, false, `${shadowCase.name}: Legacy unexpectedly accepted the shadowed enum access`);
-		assert.deepEqual(legacy.emittedModules, [], `${shadowCase.name}: Legacy emitted code for a rejected project`);
-		assert.ok(
-			legacy.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L2014'
-				&& item.message === 'Type Int has no field Pending'
-			),
-			`${shadowCase.name}: Legacy rejection must be caused by lexical shadowing`,
-		);
-	}
-
 	await withGeneratedCompiler(async module => {
 		const kernel = createSelfhostProjectKernel(module);
-		for (const visibleCase of visibleAliasCases) {
+		for (const visibleCase of controls) {
 			const output = await kernel.compile(visibleCase.input);
 			assert.equal(output.accepted, true, `${visibleCase.name}: ${JSON.stringify(output.diagnostics, null, 2)}`);
 			assert.deepEqual(output.diagnostics, [], `${visibleCase.name}: Self-host diagnostics`);
@@ -154,18 +151,16 @@ test('imported enum constructor lowering preserves lexical shadowing', async () 
 			assert.deepEqual(execution.returnValue, { $tag: 'Pending', $values: [] }, `${visibleCase.name}: Self-host runtime value`);
 		}
 
-		for (const shadowCase of shadowCases) {
+		const cases = [...visibleAliasCases, ...shadowCases];
+		const codes = ['L1007', 'L1008', 'L1011', 'L1006', 'L1007', 'L1008', 'L1011'];
+		for (const [index, shadowCase] of cases.entries()) {
+			const legacy = await compileWithLegacyKernel(shadowCase.input);
 			const output = await kernel.compile(shadowCase.input);
-			assert.equal(output.accepted, false, `${shadowCase.name}: Self-host unexpectedly accepted the shadowed enum access`);
-			assert.deepEqual(output.emittedModules, [], `${shadowCase.name}: Self-host emitted code for a rejected project`);
-			assert.ok(
-				output.diagnostics.some(item =>
-					item.sourcePath === 'src/main.virune'
-					&& item.code === 'L1010'
-					&& item.message === 'Unknown name state.Pending'
-				),
-				`${shadowCase.name}: Self-host must not rewrite the shadowed name into imported enum metadata`,
-			);
+			assert.equal(legacy.accepted, false, shadowCase.name);
+			assert.equal(output.accepted, false, shadowCase.name);
+			assert.deepEqual(output.emittedModules, [], shadowCase.name);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), [codes[index]], shadowCase.name);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, shadowCase.name);
 		}
 	});
 });

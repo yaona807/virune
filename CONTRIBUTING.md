@@ -2,196 +2,311 @@
 
 日本語: [CONTRIBUTING_ja.md](CONTRIBUTING_ja.md)
 
-Thank you for contributing to Virune. This document defines the repository-level workflow for issues, branches, pull requests, validation, review, and contribution rights.
+Contributions to Virune are welcome. This guide explains how to set up the project, implement and test a change, and open a Pull Request.
 
-## Principles
+## Before you start
 
-Prioritize correctness, safety, compatibility, determinism, reproducibility, maintainability, performance, then implementation speed.
+Follow the [Code of Conduct](CODE_OF_CONDUCT.md) for project interactions.
 
-Do not weaken language semantics, safety boundaries, tests, quality/security/compatibility/reproducibility gates, or public API/ABI contracts merely to make implementation or CI easier. Treat unknown or unresolved states conservatively; do not upgrade them to safe or successful without evidence.
+Do not disclose security issues in public Issues. Report them according to the [Security Policy](SECURITY.md).
 
-Repository-owned configuration, scripts, and CI are canonical for formatting and validation. Check existing commands before adding a new validation path.
+Typos and small bug fixes may be submitted without opening an Issue first.
 
-## Security reports
+For changes with a larger impact, discuss the purpose and scope in an Issue before implementation. This includes:
 
-Do not disclose suspected security vulnerabilities in public issues, discussions, pull requests, or other public channels. Follow [`SECURITY.md`](SECURITY.md) for private vulnerability reporting and the fallback procedure when private reporting is unavailable.
+- large features or design changes
+- changes to language syntax or type rules
+- changes to the Compiler API used by external tools
+- changes to how generated code connects to the Runtime or JavaScript interop
+- changes that affect compatibility for existing users
+- changes that affect CI or release safety
 
-## Contributor rights and licensing
+If a large feature spans several Pull Requests, you can use one Issue to track the whole feature and separate Issues for the individual changes.
 
-Virune's current project-owned repository snapshot is distributed under the [Apache License 2.0](LICENSE). Unless you explicitly state otherwise, a Contribution that you intentionally submit for inclusion in Virune is submitted under the terms and conditions of Apache License 2.0, without additional terms or conditions, consistent with Section 5 of that license. If this guide conflicts with the license text, the license text controls.
+If a change addresses an existing Issue, reference that Issue from the Pull Request.
 
-By submitting a Contribution, you are responsible for ensuring that you have the rights and authorization necessary to submit it. Do not submit material that you do not have permission to contribute, including code or content copied from an employer, another project, a private source, or any other third party when the applicable terms do not permit the submission.
+## Development setup
 
-When a Contribution includes or is derived from third-party code, data, documentation, generated material, or other content, identify the source and applicable license or permission when that information is material to review. Do not remove required copyright, attribution, license, or notice information. Unknown or unresolved provenance or licensing must not be treated as project-owned Apache-2.0 material; raise it in the issue or pull request so it can be resolved before merge.
+The required Node.js version is listed in the `engines` field of the root `package.json`.
 
-Using code generation or AI-assisted development does not, by itself, require a special disclosure. The person submitting the Contribution remains responsible for its correctness, safety, provenance, licensing, and compliance with this repository's review and validation requirements. Do not rely on a tool's output as evidence that material is safe to submit or compatible with the project's license.
+Clone the repository and run:
 
-Virune records project attribution in [`NOTICE`](NOTICE). Contributors retain whatever copyright they hold in their original contributions; submitting a Contribution under the terms above does not transfer copyright ownership to the project. Do not add or rewrite project-wide copyright or attribution notices without a separately reviewed governance reason.
+```bash
+git clone https://github.com/yaona807/virune.git
+cd virune
+npm run bootstrap
+npm run build
+```
 
-Virune does not currently require a Contributor License Agreement (CLA), Developer Certificate of Origin (DCO), or `Signed-off-by` line. These mechanisms may be reconsidered only if a concrete future requirement independently justifies them; they are not implied by ordinary contribution acceptance today.
+`npm run bootstrap` installs the development dependencies according to the lockfile.
 
-Acceptance of a Contribution does not represent or guarantee that the project will be able to relicense that Contribution under different terms in the future.
+After setup, run this command to check that the CLI starts:
 
-## Issues
+```bash
+npm run virune -- --version
+```
 
-Implementation changes should normally be linked to an issue. Distinguish tracking issues from implementation issues.
+Run the main compiler and Runtime tests with:
 
-Include the following when relevant:
+```bash
+npm run test:core
+```
 
-- Background / Problem
-- Goal
-- Scope
-- Acceptance Criteria
-- Non-goals
-- Architecture / invariants
-- Dependencies
-- Compatibility / safety boundaries
+For other development commands and tests, check the `scripts` field in the root `package.json`.
 
-A merged PR does not by itself mean an issue is complete. Close an issue when its Acceptance Criteria are satisfied on current `main`. If Nightly, release, observation-period, or other post-merge evidence is required, keep the issue open until that evidence exists.
+## Repository structure
 
-Use `Refs #...` by default in PRs. Use `Closes #...` only when merging the PR itself satisfies all Acceptance Criteria.
+The main directories are:
 
-### Label taxonomy
+| Path | Primary role |
+|---|---|
+| `packages/compiler` | Compiler that parses Virune code, checks types, and generates JavaScript |
+| `packages/runtime` | Runtime used by generated JavaScript |
+| `packages/stdlib` | Standard library available to Virune programs |
+| `packages/formatter` | Virune code formatter |
+| `packages/js-interop` | JavaScript / TypeScript library interop |
+| `packages/cli` | `virune` command |
+| `packages/language-server` | Language Server for editor completion and diagnostics |
+| `packages/vscode` | VS Code extension |
+| `spec` | Virune Language Specification and Runtime ABI |
+| `conformance` | Tests that check behavior against the Language Specification |
+| `integration` | Tests that exercise multiple components together |
+| `selfhost` | Self-hosted compiler implemented in Virune |
+| `.github` | GitHub Actions, CI, release, and related configuration |
+| `scripts` | Build and validation scripts |
 
-Labels are organizational metadata only. They must not determine safety, required CI, or merge eligibility.
+### Compiler flow
 
-**Type** — normally exactly one:
+When changing the compiler, it helps to identify which stage owns the behavior you want to change.
 
-`type:bug`, `type:feature`, `type:refactor`, `type:test`, `type:ci`, `type:docs`, `type:security`, `type:chore`
+At a high level:
 
-**Area** — zero or more as needed:
+```text
+Virune source code
+  ↓
+Lexer / Parser
+  ↓
+AST
+  ↓
+name resolution / type checking
+  ↓
+HIR / MIR
+  ↓
+JavaScript / Source Map
+```
 
-`area:compiler`, `area:selfhost`, `area:interop`, `area:runtime`, `area:stdlib`, `area:cli`, `area:dx`, `area:release`, `area:governance`
+The AST represents the structure of parsed source code.
 
-**Priority** — optional, at most one:
+After names and types are checked, the compiler transforms the program into internal intermediate representations called HIR and MIR before generating JavaScript.
 
-`priority:p0` through `priority:p3`
+AST, HIR, MIR, and similar internal representations are not exposed directly through the Stable Compiler API.
 
-**Workflow** — exceptional states only:
+## Making a change
 
-`workflow:validation-only`, `workflow:superseded`, `workflow:blocked`
+A typical change follows this workflow:
 
-Backlog issues may remain unassigned. Assign the person who is currently accountable for the work. Assignees are ownership metadata, not concurrency locks.
+1. Check related Issues and Pull Requests.
+2. Create a working branch from the latest `main`.
+3. Implement the change and run tests close to the changed code.
+4. When behavior changes, add a regression test when appropriate.
+5. If the change affects the Language Specification or public API / ABI, update the related specification or snapshot as part of the same change.
+6. Run the necessary tests and open a Pull Request.
 
-## Branches
+If CI or review finds a problem, fix it and rerun the tests affected by the change.
 
-Start independent work from current `main`.
+Avoid mixing unrelated formatting, refactoring, or renaming into the same Pull Request.
 
-Prefer branch names that identify the purpose and, when practical, the issue, for example:
+### Stacked Pull Requests
 
-- `feat/326-interop-provider-facts`
-- `fix/349-selfhost-propagation`
-- `docs/269-contributor-workflow`
+A Pull Request may be stacked when its change depends on another Pull Request.
 
-Stacked PRs are exceptional. Prefer stack depth 1 and do not exceed 2.
+Changes that can be implemented and tested independently should each start from `main`.
 
-After a parent PR is squash-merged, prefer reconstructing a child cleanly from current `main` when history repair would be noisy. Do not create ancestry-repair-only PRs as normal workflow, and do not force-update an old or superseded branch merely to make it appear current.
+Stacks are limited to two levels: one parent Pull Request and one child Pull Request.
 
-## Pull requests
+After the parent is merged, change the child Pull Request base to `main` and bring in the latest `main` when needed.
 
-Keep each PR to one logical, reviewable change. Prefer Conventional Commit-style titles such as `feat(interop): ...`, `fix(selfhost): ...`, `test(selfhost): ...`, `ci(selfhost): ...`, or `docs(governance): ...`.
+## Testing
 
-Document, as relevant:
+Start with tests close to the code you changed, then expand the validation scope as needed.
 
-- Summary / Scope
-- Related issue
-- Exact base / current head when evidence depends on them
-- Changed boundaries
-- Non-goals / invariants
-- Validation
-- Compatibility / safety impact
-- Stack or superseded relationship
+Common commands are:
 
-For safety-sensitive changes, state both what changed and what intentionally did not change.
+| Change | Main command |
+|---|---|
+| Check TypeScript types or the build | `npm run check` |
+| Change the compiler or Runtime | `npm run test:core` |
+| Change language syntax or type rules | `npm run spec:check` |
+| Change the external Compiler API | `npm run api:check` |
+| Change the public Runtime or Interop interface | `npm run abi:check` |
+| Run broad repository validation | `npm run verify` |
 
-Use Draft PRs while implementation is incomplete, dependencies are pending, formal validation has not completed, the PR is validation-only, or design review is still required.
+Other tests may be required depending on the change. Available commands are listed in the `scripts` field of `package.json`.
 
-A validation-only PR must be explicitly identified and must not be merged. Close it after the required evidence is captured. A superseded PR must identify its replacement and must not be merged.
+For bug fixes, add a regression test that fails before the fix and passes after it whenever practical.
 
-Squash merge is the default merge method.
+Depending on the change, also consider invalid input, boundary values, missing or duplicate data, partial failure, and cleanup behavior.
 
-## Tests and validation
+For operations that must be deterministic, check that execution order or environment does not change the result for the same input.
 
-Behavior changes require tests. Bug fixes should include a regression test when practical.
+Do not special-case a particular input only to make a test pass, and do not weaken safety checks or existing validation for that purpose.
 
-Choose cases appropriate to the change, including positive/negative, malformed, stale, partial, unknown, boundary, cleanup/rollback, determinism, and compatibility cases.
+## Changes with a larger impact
 
-Review the tests themselves: assertions must be strong enough to detect a wrong implementation, and tests must not simply encode the same misunderstanding as the implementation.
+Read the relevant section below when your change touches one of these areas.
 
-Prefer existing repository-owned commands. Relevant commands are defined in `package.json`, including general verification and focused Self-hosting inventory, differential, reconstruction, bootstrap, and rollback checks.
+### Language Specification
 
-## CI evidence
+Virune syntax and type rules are documented under [`spec/`](spec/README.md).
 
-Formal CI evidence belongs to the exact PR head SHA. After the head changes, do not use success from an older head as evidence for the new head.
+Examples of Language Specification changes include:
 
-Before merge, verify as applicable:
+- adding new syntax
+- changing the meaning of existing syntax
+- changing type-checking rules
+- changing language-defined behavior such as `Option` or `Result`
 
-- required formal checks succeed on the current head
-- required checks are not unexpectedly missing or skipped
-- unresolved review threads are zero
-- the PR is conflict-free
-- issue/PR-specific gates are satisfied
-- the final adversarial review passes
+For these changes, update the relevant specification in the same Pull Request as the implementation and tests.
 
-Classify CI failures before acting:
+If the specification, implementation, and tests disagree, do not simply change one to match another. Check the relevant Issue and existing specification, clarify the intended behavior, and then fix the inconsistency.
 
-- **Repository / implementation failure:** fix the cause and validate the new head. Do not blindly rerun the same head until it turns green.
-- **Infrastructure failure:** a same-head rerun is acceptable only when evidence shows the repository change is not the cause.
+### Compiler API
 
-If a diagnostic is repeatedly useful, make it a repository-owned command or workflow instead of relying on temporary validation infrastructure.
+The Virune compiler exposes an API that external tools can use in addition to the CLI. This is the Compiler API.
 
-## Adversarial review
+Public functions and types are also recorded in `packages/compiler/api/stable-api.snapshot.json`. This file is used to detect unintended changes to the public API.
 
-Design, implementation, PR readiness, and merge decisions require adversarial review. The purpose is to find ways the change can fail, not to defend the implementation.
+After changing the Compiler API, run:
 
-Repeat this cycle:
+```bash
+npm run api:check
+```
 
-1. Re-check requirements, Acceptance Criteria, and invariants.
-2. Review the current implementation/diff adversarially.
-3. List actionable findings.
-4. If any finding exists, fix it.
-5. Run focused validation as needed.
-6. Review the changed state again from the beginning.
-7. Continue until a complete review pass finds zero new actionable findings.
+Removing a public function or changing its parameters or return type can break existing tools that use the API.
 
-An actionable finding is a concrete issue affecting correctness, safety, specification compliance, compatibility, determinism, reproducibility, failure handling, security boundaries, test validity, maintainability, scope integrity, documentation, or recovery.
+For that reason, when `api:check` fails, do not update the snapshot only to make the check pass.
 
-Do not manufacture style-only findings after the review reaches zero actionable findings.
+If a public API change is intentional, read the [Compatibility Policy](COMPATIBILITY.md) and use an Issue to document why the change is needed and how it affects existing users.
 
-At minimum, challenge:
+### Runtime ABI / Interop ABI
 
-- narrow interpretations of Acceptance Criteria
-- happy-path-only behavior
-- malformed, stale, partial, duplicate, or out-of-order inputs
-- unknown-to-safe promotion and fail-open behavior
-- Language Specification, Compiler API, Runtime ABI, Interop ABI, and target compatibility
-- nondeterminism from locale, time, randomness, paths, filesystem ordering, or concurrency ordering
-- weak tests or tests that share the implementation's assumptions
-- weakened required checks or skip paths
-- stale CI/evidence
-- unrelated refactors or temporary workarounds
-- cleanup, rollback, and retry after partial failure
+Generated Virune JavaScript calls functions provided by the Runtime. JavaScript library interop also depends on agreed formats for passing values across the boundary.
 
-If source, tests, configuration, workflows, artifact contracts, the relevant base, or the relevant specification changes, reset the zero-finding result and review again.
+The rules used to connect these components are called ABIs.
 
-## Final exact-head review
+Virune mainly has:
 
-After the adversarial review reaches zero actionable findings, run the required formal CI on the current exact head. Then perform a final adversarial review covering the exact head identity, formal CI, final diff, unexpected files, review threads, Acceptance Criteria, evidence, remaining TODO/temporary paths, and superseded relationships.
+- the Runtime ABI between generated code and the Runtime
+- the Interop ABI between Virune and JavaScript interop
 
-If the final review finds any actionable issue, do not merge. Fix it, rerun the required formal CI for the new head, and repeat the final review.
+Changing these rules can break previously generated code or existing interop code.
 
-Completion requires zero actionable findings on the final exact head; CI green alone is not sufficient.
+For changes to a public ABI, check `packages/public-abi.snapshot.json` and [`spec/runtime-abi.md`](spec/runtime-abi.md), then run:
 
-## Self-hosting guardrail
+```bash
+npm run abi:check
+```
 
-Self-hosting convenience must not change Virune's language semantics or safety model. Follow the current canonical Self-hosting issue/policy.
+If the change affects compatibility for existing users, also review the [Compatibility Policy](COMPATIBILITY.md).
 
-Do not add grammar/keywords, relax unsafe rules, add compiler-only language features, add Self-host-only public stdlib APIs, break public API/ABI contracts, or weaken quality/reproducibility gates merely to make Self-hosting easier.
+### Self-hosting
 
-Prefer, in order:
+Virune includes a Self-hosting system in which parts of the Virune compiler are implemented in Virune itself.
 
-1. redesign using existing language features
-2. internal algorithm improvements
-3. data-only contract improvements
-4. leaving responsibility on the Host side
-5. a separate language proposal only when the capability is independently justified for general users
+This does not mean every compiler responsibility should move into Virune.
+
+Work such as lexing, parsing, and type checking can be implemented on the Virune side when it can take explicit inputs and return explicit results.
+
+Environment-dependent work remains on the JavaScript / TypeScript side, including:
+
+- file I/O
+- path resolution
+- processes and environment variables
+- TypeScript declaration analysis
+- CLI and editor communication
+- packaging and release operations
+
+Moving this boundary only to make Self-hosting easier would make the language or public API more complex. Do not change the Virune Language Specification, Compiler API, Runtime ABI, Interop ABI, or public standard library solely for Self-hosting convenience.
+
+For the current Self-hosting implementation and validation, check `.github/self-hosting/`, `selfhost/`, and the related scripts and tests.
+
+Do not bypass existing Self-hosting checks.
+
+### Release changes
+
+Most code changes do not need this section.
+
+Changes to release conditions or publishing behavior can affect release-specific validation in addition to normal CI.
+
+Relevant configuration and code include:
+
+- `.github/stable-release-gate.json`
+- `.github/release/`
+- release-related GitHub Actions workflows
+- release verification scripts
+
+Do not weaken or bypass release checks.
+
+Do not overwrite an already-published release artifact with different contents.
+
+## CI
+
+GitHub Actions run according to the contents of each Pull Request.
+
+A CI result applies to the commit on which that CI run executed. If code changes after CI runs, make sure the required checks also succeed on the updated commit.
+
+When CI fails, inspect the logs first.
+
+If the cause is code or tests, fix the problem.
+
+If the failure is confirmed to be temporary infrastructure trouble, such as GitHub Actions or a runner problem, rerunning the same commit is acceptable.
+
+Avoid repeatedly rerunning a failure until it turns green without first identifying the cause.
+
+## Documentation changes
+
+We keep permanently maintained documentation to the minimum needed.
+
+Before adding a new Markdown file, check whether the information belongs in an existing README, CONTRIBUTING, COMPATIBILITY document, or under `spec/`.
+
+Explanations needed only for one Issue or Pull Request should stay in that Issue or Pull Request.
+
+Paired Japanese and English documents should contain the same rules and meaning.
+
+Prefer natural writing in each language over literal translation.
+
+When possible, link to the relevant document instead of copying the same explanation into several places.
+
+## Pull Requests
+
+Keep each Pull Request focused on one purpose when possible.
+
+Depending on the change, include the following in the description:
+
+- what changed
+- related Issue
+- why the change is needed
+- tests that were run
+- compatibility or safety impact, when relevant
+
+Use a Draft Pull Request when implementation or required validation is still in progress.
+
+During review, check that the change behaves as intended, has the necessary tests, and does not break existing compatibility.
+
+Also check error and partial-failure handling, unrelated changes, and leftover debugging code.
+
+After making a fix, rerun tests affected by that change.
+
+Before merge, make sure required CI has passed, review comments are resolved, and the diff contains no unintended changes.
+
+Virune uses squash merge by default.
+
+Do not close a related Issue only because its Pull Request was merged. Close it after the required change is present on `main` and the Issue's requirements are satisfied.
+
+## License
+
+Virune is distributed under the [Apache License 2.0](LICENSE).
+
+Unless explicitly stated otherwise, code and documentation submitted for inclusion in Virune are provided under the Apache License 2.0 terms.
+
+If a contribution includes third-party code, text, images, or other material, confirm that its license allows the project to use it and preserve any required notices.

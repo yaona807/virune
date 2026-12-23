@@ -9,6 +9,7 @@ import {
 	loadBootstrapCompilerCandidate,
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
 import { compileWithProjectCompilerBoundary } from '../src/selfhost/project-compiler-adapter.js';
 
@@ -69,7 +70,7 @@ pub fn main() -> Int {
 `;
 
 test('record construction lowers through Pure Core AST, HIR, and ES2022 emission', async () => {
-	await withGeneratedCompiler((module, input) => {
+	await withGeneratedCompiler(async (module, input) => {
 		const projectInput: ProjectInput = {
 			...input,
 			entryPath: 'src/main.virune',
@@ -83,7 +84,12 @@ test('record construction lowers through Pure Core AST, HIR, and ES2022 emission
 		assert.equal(result.stats.emittedModules, 1);
 		const code = result.emittedModules[0]?.code ?? '';
 		assert.match(code, /function makeBox/u);
-		assert.match(code, /return \(\{point: \(\{x: 20, y: 22\}\), label: "answer"\}\);/u);
+		assert.ok(code.includes(
+			'return makeRecord({ point: makeRecord({ x: 20, y: 22 }, "project:src\\u002Fmain.virune#Point"), label: "answer" }, "project:src\\u002Fmain.virune#Box");',
+		), code);
+		const legacy = await compileWithLegacyKernel(projectInput);
+		assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+		assert.deepEqual(result.emittedModules, legacy.emittedModules);
 		assert.match(code, /export function main/u);
 	});
 });

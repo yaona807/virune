@@ -1,26 +1,7 @@
 //! Deterministic local must-use classification and value-consumption analysis.
-
-import {
-	FrontendAstNode,
-	FrontendParseResult,
-	ParserPosition,
-	ParserSpan,
-	parserPosition,
-	parserSpan,
-} from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
-import {
-	FrontendSemanticResult,
-	SemanticDeclaration,
-	SemanticDiagnostic,
-	SemanticInstantiation,
-	SemanticPosition,
-	SemanticSpan,
-	SemanticType,
-	semanticDiagnostic,
-	semanticPosition,
-	semanticSpan,
-} from "./frontend-semantic-model.virune"
+import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticPosition, SemanticSpan, SemanticType, semanticDiagnostic, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson } from "./frontend-semantic.virune"
 
 record FrontendValueUse derives Eq, Debug, Json {
@@ -175,10 +156,7 @@ fn maybeInt(value: Int) -> Int? {
 }
 
 fn toSemanticSpan(value: ParserSpan) -> SemanticSpan {
-	return semanticSpan(
-		semanticPosition(value.start.offset, value.start.line, value.start.column),
-		semanticPosition(value.end.offset, value.end.line, value.end.column),
-	)
+	return semanticSpan(semanticPosition(value.start.offset, value.start.line, value.start.column), semanticPosition(value.end.offset, value.end.line, value.end.column))
 }
 
 fn containsInt(values: List<Int>, expected: Int) -> Bool {
@@ -224,12 +202,7 @@ fn typeForDeclaration(declarationId: Int, semantics: FrontendSemanticResult) -> 
 	return optionalInt(declarationAt(semantics.declarations, declarationId).targetType)
 }
 
-fn lookupType(
-	name: String,
-	span: SemanticSpan,
-	semantics: FrontendSemanticResult,
-	diagnosticsValue: List<SemanticDiagnostic>,
-) -> TypeLookup {
+fn lookupType(name: String, span: SemanticSpan, semantics: FrontendSemanticResult, diagnosticsValue: List<SemanticDiagnostic>) -> TypeLookup {
 	let declarationId = declarationIndex(semantics.declarations, name)
 	if declarationId >= 0 {
 		return TypeLookup {
@@ -249,28 +222,16 @@ fn lookupType(
 	return TypeLookup {
 		id: -1,
 		declarationId: -1,
-		diagnostics: List.append(diagnosticsValue, semanticDiagnostic(
-			"L2040",
-			"Unknown must-use type " + name,
-			span,
-			Some("Declare the type in this module before checking value consumption."),
-		)),
+		diagnostics: List.append(diagnosticsValue, semanticDiagnostic("L2040", "Unknown must-use type " + name, span, Some("Declare the type in this module before checking value consumption."))),
 	}
 }
 
 fn validMustUseTarget(kind: String) -> Bool {
-	return kind == "RecordDeclaration"
-		|| kind == "EnumDeclaration"
-		|| kind == "NewtypeDeclaration"
+	return kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration"
 }
 
 fn declarationNode(kind: String) -> Bool {
-	return validMustUseTarget(kind)
-		|| kind == "TypeAliasDeclaration"
-		|| kind == "FunctionDeclaration"
-		|| kind == "ExternDeclaration"
-		|| kind == "TestDeclaration"
-		|| kind == "TopLevelValueDeclaration"
+	return validMustUseTarget(kind) || kind == "TypeAliasDeclaration" || kind == "FunctionDeclaration" || kind == "ExternDeclaration" || kind == "TestDeclaration" || kind == "TopLevelValueDeclaration"
 }
 
 fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
@@ -294,10 +255,7 @@ fn hasMustUseAttribute(declaration: FrontendAstNode, parse: FrontendParseResult)
 	return false
 }
 
-fn validateMustUseAttributes(
-	parse: FrontendParseResult,
-	diagnosticsValue: List<SemanticDiagnostic>,
-) -> List<SemanticDiagnostic> {
+fn validateMustUseAttributes(parse: FrontendParseResult, diagnosticsValue: List<SemanticDiagnostic>) -> List<SemanticDiagnostic> {
 	let mut diagnostics = diagnosticsValue
 	for declaration in parse.nodes {
 		if declarationNode(declaration.kind) {
@@ -306,20 +264,10 @@ fn validateMustUseAttributes(
 				if attribute.kind == "Attribute" && attribute.text == "mustUse" {
 					let span = toSemanticSpan(attribute.span)
 					if !validMustUseTarget(declaration.kind) {
-						diagnostics = List.append(diagnostics, semanticDiagnostic(
-							"L2090",
-							"@mustUse can be used only on record, enum, or newtype declarations",
-							span,
-							Some("Move @mustUse to a record, enum, or newtype declaration."),
-						))
+						diagnostics = List.append(diagnostics, semanticDiagnostic("L2090", "@mustUse can be used only on record, enum, or newtype declarations", span, Some("Move @mustUse to a record, enum, or newtype declaration.")))
 					}
 					if attributeArgumentCount(attribute, parse) > 0 {
-						diagnostics = List.append(diagnostics, semanticDiagnostic(
-							"L2091",
-							"@mustUse does not accept arguments",
-							span,
-							Some("Remove the @mustUse arguments."),
-						))
+						diagnostics = List.append(diagnostics, semanticDiagnostic("L2091", "@mustUse does not accept arguments", span, Some("Remove the @mustUse arguments.")))
 					}
 				}
 			}
@@ -328,10 +276,7 @@ fn validateMustUseAttributes(
 	return diagnostics
 }
 
-fn collectMustUseDeclarations(
-	parse: FrontendParseResult,
-	semantics: FrontendSemanticResult,
-) -> List<SemanticMustUseDeclaration> {
+fn collectMustUseDeclarations(parse: FrontendParseResult, semantics: FrontendSemanticResult) -> List<SemanticMustUseDeclaration> {
 	let mut values: List<SemanticMustUseDeclaration> = []
 	for declaration in semantics.declarations {
 		let node = nodeAt(parse.nodes, declaration.sourceNodeId)
@@ -371,41 +316,50 @@ fn aliasTarget(typeId: Int, semantics: FrontendSemanticResult) -> Int {
 	return optionalInt(declaration.targetType)
 }
 
-fn classifyMustUse(
-	typeId: Int,
-	semantics: FrontendSemanticResult,
-	annotated: List<Int>,
-	seen: List<Int>,
-) -> MustUseClassification {
+fn classifyMustUse(typeId: Int, semantics: FrontendSemanticResult, annotated: List<Int>, seen: List<Int>) -> MustUseClassification {
 	if typeId < 0 || containsInt(seen, typeId) {
-		return MustUseClassification { mustUse: false, reason: "ordinary" }
+		return MustUseClassification {
+			mustUse: false,
+			reason: "ordinary",
+		}
 	}
 	let value = typeAt(semantics.types, typeId)
 	if value.kind == "builtin" && value.name == "Result" {
-		return MustUseClassification { mustUse: true, reason: "result" }
+		return MustUseClassification {
+			mustUse: true,
+			reason: "result",
+		}
 	}
 	let declarationId = optionalInt(value.declarationId)
 	if declarationId >= 0 && containsInt(annotated, declarationId) {
-		return MustUseClassification { mustUse: true, reason: "attribute" }
+		return MustUseClassification {
+			mustUse: true,
+			reason: "attribute",
+		}
 	}
 	let target = aliasTarget(typeId, semantics)
 	if target >= 0 {
 		let inner = classifyMustUse(target, semantics, annotated, List.append(seen, typeId))
 		if inner.mustUse {
-			return MustUseClassification { mustUse: true, reason: "alias" }
+			return MustUseClassification {
+				mustUse: true,
+				reason: "alias",
+			}
 		}
 	}
-	return MustUseClassification { mustUse: false, reason: "ordinary" }
+	return MustUseClassification {
+		mustUse: false,
+		reason: "ordinary",
+	}
 }
 
-fn classifyLookup(
-	lookup: TypeLookup,
-	semantics: FrontendSemanticResult,
-	annotated: List<Int>,
-) -> MustUseClassification {
+fn classifyLookup(lookup: TypeLookup, semantics: FrontendSemanticResult, annotated: List<Int>) -> MustUseClassification {
 	if lookup.declarationId >= 0 {
 		if containsInt(annotated, lookup.declarationId) {
-			return MustUseClassification { mustUse: true, reason: "attribute" }
+			return MustUseClassification {
+				mustUse: true,
+				reason: "attribute",
+			}
 		}
 		let declaration = declarationAt(semantics.declarations, lookup.declarationId)
 		if declaration.kind == "alias" {
@@ -413,7 +367,10 @@ fn classifyLookup(
 			if target >= 0 {
 				let inner = classifyMustUse(target, semantics, annotated, [])
 				if inner.mustUse {
-					return MustUseClassification { mustUse: true, reason: "alias" }
+					return MustUseClassification {
+						mustUse: true,
+						reason: "alias",
+					}
 				}
 			}
 		}
@@ -422,20 +379,11 @@ fn classifyLookup(
 }
 
 fn validDisposition(value: String) -> Bool {
-	return value == "expression"
-		|| value == "bind"
-		|| value == "return"
-		|| value == "discard"
-		|| value == "await"
-		|| value == "handle"
+	return value == "expression" || value == "bind" || value == "return" || value == "discard" || value == "await" || value == "handle"
 }
 
 fn dispositionConsumed(value: String) -> Bool {
-	return value == "bind"
-		|| value == "return"
-		|| value == "discard"
-		|| value == "await"
-		|| value == "handle"
+	return value == "bind" || value == "return" || value == "discard" || value == "await" || value == "handle"
 }
 
 fn accepted(values: List<SemanticDiagnostic>) -> Bool {
@@ -478,21 +426,11 @@ fn checkFrontendMustUse(request: FrontendMustUseRequest) -> Result<FrontendMustU
 		let classification = classifyLookup(lookup, semantics, annotated)
 		let mut consumed = dispositionConsumed(value.disposition)
 		if !validDisposition(value.disposition) {
-			diagnostics = List.append(diagnostics, semanticDiagnostic(
-				"L9001",
-				"Unknown must-use value disposition " + value.disposition,
-				value.span,
-				Some("Use expression, bind, return, discard, await, or handle."),
-			))
+			diagnostics = List.append(diagnostics, semanticDiagnostic("L9001", "Unknown must-use value disposition " + value.disposition, value.span, Some("Use expression, bind, return, discard, await, or handle.")))
 			consumed = false
 		}
 		if classification.mustUse && value.disposition == "expression" {
-			diagnostics = List.append(diagnostics, semanticDiagnostic(
-				"L2097",
-				"Value of type " + value.typeName + " must be used; bind it, return it, await it, handle it, or write discard",
-				value.span,
-				Some("Consume the value explicitly or write discard when ignoring it is intentional."),
-			))
+			diagnostics = List.append(diagnostics, semanticDiagnostic("L2097", "Value of type " + value.typeName + " must be used; bind it, return it, await it, handle it, or write discard", value.span, Some("Consume the value explicitly or write discard when ignoring it is intentional.")))
 		}
 		values = List.append(values, SemanticValueUseResult {
 			index: index,

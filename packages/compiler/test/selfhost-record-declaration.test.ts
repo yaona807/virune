@@ -73,8 +73,10 @@ test('project lowering preserves record AST metadata while erasing its runtime d
 		assert.equal(result.stats.emittedModules, 1);
 		assert.equal(result.emittedModules.length, 1);
 		assert.equal(result.emittedModules[0]?.sourcePath, 'src/main.virune');
-		assert.match(result.emittedModules[0]?.code ?? '', /export function main/u);
-		assert.doesNotMatch(result.emittedModules[0]?.code ?? '', /record User/u);
+		const code = result.emittedModules[0]?.code ?? '';
+		assert.match(code, /^\/\/ record User$/mu);
+		assert.match(code, /export function main/u);
+		assert.doesNotMatch(code, /^(?:export )?(?:class|const|function|let|var) User\b/mu);
 	});
 });
 

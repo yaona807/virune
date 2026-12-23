@@ -3,7 +3,6 @@
 //! The project linker can collect module dependencies and public declarations
 //! without filesystem or TypeScript state. This module validates the next
 //! data-only boundary: imported names, local aliases, and type-only bindings.
-
 pub record ProjectImportBinding derives Eq, Debug, Json {
 	modulePath: String
 	targetModulePath: String
@@ -168,8 +167,14 @@ pub fn validateProjectImportBindings(request: ProjectImportBindingRequest) -> Pr
 			seenLocalBindings = List.append(seenLocalBindings, localKey)
 		}
 		let exported = findExport(request.exportedSymbols, binding.targetModulePath, binding.importedName)
-		if match exported { Some(_) => true, None => false } {
-			let declarationKind = match exported { Some(symbol) => symbol.declarationKind, None => "" }
+		if match exported {
+			Some(_) => true
+			None => false
+		} {
+			let declarationKind = match exported {
+				Some(symbol) => symbol.declarationKind
+				None => ""
+			}
 			if binding.typeOnly && !isTypeDeclaration(declarationKind) {
 				diagnostics = List.append(diagnostics, bindingDiagnostic("SHP2203", "Type-only import requires a type declaration", binding))
 			}

@@ -1,6 +1,6 @@
 # JavaScript interop corpus
 
-This corpus pins representative npm surfaces used to validate Virune's three-tier JavaScript interoperability model.
+This test corpus uses representative npm package APIs to validate Virune's three tiers of JavaScript interoperability. Package versions are pinned.
 
 - Tier 1: conservative direct facade.
 - Tier 2: compiled TypeScript adapter.

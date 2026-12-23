@@ -1,5 +1,4 @@
 //! Deterministic control-flow termination and unreachable-statement analysis.
-
 record FrontendFlowNode derives Eq, Debug, Json {
 	kind: String
 	children: List<Int>
@@ -71,13 +70,7 @@ fn maybeInt(value: Int) -> Int? {
 	return if value >= 0 then Some(value) else None
 }
 
-fn flowDiagnostic(
-	code: String,
-	message: String,
-	functionId: Int?,
-	nodeId: Int?,
-	help: String?,
-) -> SemanticFlowDiagnostic {
+fn flowDiagnostic(code: String, message: String, functionId: Int?, nodeId: Int?, help: String?) -> SemanticFlowDiagnostic {
 	return SemanticFlowDiagnostic {
 		code: code,
 		severity: "error",
@@ -106,16 +99,7 @@ fn nodeAt(values: List<SemanticFlowNode>, id: Int) -> SemanticFlowNode {
 }
 
 fn validKind(kind: String) -> Bool {
-	return kind == "block"
-		|| kind == "return"
-		|| kind == "expression"
-		|| kind == "discard"
-		|| kind == "break"
-		|| kind == "continue"
-		|| kind == "if"
-		|| kind == "while"
-		|| kind == "for"
-		|| kind == "noop"
+	return kind == "block" || kind == "return" || kind == "expression" || kind == "discard" || kind == "break" || kind == "continue" || kind == "if" || kind == "while" || kind == "for" || kind == "noop"
 }
 
 fn validChildCount(kind: String, count: Int) -> Bool {
@@ -133,17 +117,26 @@ fn validChildCount(kind: String, count: Int) -> Bool {
 
 fn childKindValid(node: SemanticFlowNode, nodes: List<SemanticFlowNode>) -> Bool {
 	if node.kind == "if" {
-		let thenNode = nodeAt(nodes, match List.get(node.children, 0) { Some(value) => value None => -1 })
+		let thenNode = nodeAt(nodes, match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		})
 		if thenNode.kind != "block" {
 			return false
 		}
 		if List.length(node.children) == 2 {
-			let elseNode = nodeAt(nodes, match List.get(node.children, 1) { Some(value) => value None => -1 })
+			let elseNode = nodeAt(nodes, match List.get(node.children, 1) {
+				Some(value) => value
+				None => -1
+			})
 			return elseNode.kind == "block" || elseNode.kind == "if"
 		}
 	}
 	if node.kind == "while" || node.kind == "for" {
-		let body = nodeAt(nodes, match List.get(node.children, 0) { Some(value) => value None => -1 })
+		let body = nodeAt(nodes, match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		})
 		return body.kind == "block"
 	}
 	return true
@@ -156,34 +149,16 @@ fn buildNodes(values: List<FrontendFlowNode>) -> NodeBuildResult {
 	let mut id = 0
 	for value in values {
 		if !validKind(value.kind) {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L9001",
-				"Unknown control-flow node kind " + value.kind,
-				None,
-				Some(id),
-				Some("Use block, return, expression, discard, break, continue, if, while, for, or noop."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Unknown control-flow node kind " + value.kind, None, Some(id), Some("Use block, return, expression, discard, break, continue, if, while, for, or noop.")))
 			valid = false
 		}
 		if !validChildCount(value.kind, List.length(value.children)) {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L9001",
-				"Invalid child layout for control-flow node " + value.kind,
-				None,
-				Some(id),
-				Some("Use the canonical child layout for this node kind."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Invalid child layout for control-flow node " + value.kind, None, Some(id), Some("Use the canonical child layout for this node kind.")))
 			valid = false
 		}
 		for childId in value.children {
 			if childId <= id || childId >= List.length(values) {
-				diagnostics = List.append(diagnostics, flowDiagnostic(
-					"L9001",
-					"Control-flow child must reference a later node in the canonical arena",
-					None,
-					Some(id),
-					Some("Use a valid later node ID so the flow arena remains acyclic."),
-				))
+				diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Control-flow child must reference a later node in the canonical arena", None, Some(id), Some("Use a valid later node ID so the flow arena remains acyclic.")))
 				valid = false
 			}
 		}
@@ -198,17 +173,15 @@ fn buildNodes(values: List<FrontendFlowNode>) -> NodeBuildResult {
 	}
 	for node in nodes {
 		if validKind(node.kind) && validChildCount(node.kind, List.length(node.children)) && !childKindValid(node, nodes) {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L9001",
-				"Control-flow branch or loop body has an invalid node kind",
-				None,
-				Some(node.id),
-				Some("Use a block for branch and loop bodies; an else branch may also be an if node."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Control-flow branch or loop body has an invalid node kind", None, Some(node.id), Some("Use a block for branch and loop bodies; an else branch may also be an if node.")))
 			valid = false
 		}
 	}
-	return NodeBuildResult { nodes: nodes, diagnostics: diagnostics, valid: valid }
+	return NodeBuildResult {
+		nodes: nodes,
+		diagnostics: diagnostics,
+		valid: valid,
+	}
 }
 
 fn appendInts(values: List<Int>, additions: List<Int>) -> List<Int> {
@@ -229,7 +202,10 @@ fn optionalStringEquals(value: String?, expected: String) -> Bool {
 fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
 	let node = nodeAt(nodes, nodeId)
 	if node.kind == "return" || node.kind == "break" || node.kind == "continue" {
-		return FlowAnalysis { terminates: true, unreachable: [] }
+		return FlowAnalysis {
+			terminates: true,
+			unreachable: [],
+		}
 	}
 	if node.kind == "expression" || node.kind == "discard" {
 		return FlowAnalysis {
@@ -249,15 +225,27 @@ fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
 				terminated = result.terminates
 			}
 		}
-		return FlowAnalysis { terminates: terminated, unreachable: unreachable }
+		return FlowAnalysis {
+			terminates: terminated,
+			unreachable: unreachable,
+		}
 	}
 	if node.kind == "if" {
-		let thenId = match List.get(node.children, 0) { Some(value) => value None => -1 }
+		let thenId = match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		}
 		let thenResult = analyzeNode(thenId, nodes)
 		if List.length(node.children) < 2 {
-			return FlowAnalysis { terminates: false, unreachable: thenResult.unreachable }
+			return FlowAnalysis {
+				terminates: false,
+				unreachable: thenResult.unreachable,
+			}
 		}
-		let elseId = match List.get(node.children, 1) { Some(value) => value None => -1 }
+		let elseId = match List.get(node.children, 1) {
+			Some(value) => value
+			None => -1
+		}
 		let elseResult = analyzeNode(elseId, nodes)
 		return FlowAnalysis {
 			terminates: thenResult.terminates && elseResult.terminates,
@@ -265,7 +253,10 @@ fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
 		}
 	}
 	if node.kind == "while" {
-		let bodyId = match List.get(node.children, 0) { Some(value) => value None => -1 }
+		let bodyId = match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		}
 		let bodyResult = analyzeNode(bodyId, nodes)
 		return FlowAnalysis {
 			terminates: optionalStringEquals(node.condition, "true") && bodyResult.terminates,
@@ -273,11 +264,20 @@ fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
 		}
 	}
 	if node.kind == "for" {
-		let bodyId = match List.get(node.children, 0) { Some(value) => value None => -1 }
+		let bodyId = match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		}
 		let bodyResult = analyzeNode(bodyId, nodes)
-		return FlowAnalysis { terminates: false, unreachable: bodyResult.unreachable }
+		return FlowAnalysis {
+			terminates: false,
+			unreachable: bodyResult.unreachable,
+		}
 	}
-	return FlowAnalysis { terminates: false, unreachable: [] }
+	return FlowAnalysis {
+		terminates: false,
+		unreachable: [],
+	}
 }
 
 fn duplicateFunction(values: List<SemanticFlowFunction>, name: String) -> Bool {
@@ -289,67 +289,33 @@ fn duplicateFunction(values: List<SemanticFlowFunction>, name: String) -> Bool {
 	return false
 }
 
-fn buildFunctions(
-	values: List<FrontendFlowFunction>,
-	nodes: List<SemanticFlowNode>,
-	arenaValid: Bool,
-	diagnosticsValue: List<SemanticFlowDiagnostic>,
-) -> ControlFlowFunctionBuildResult {
+fn buildFunctions(values: List<FrontendFlowFunction>, nodes: List<SemanticFlowNode>, arenaValid: Bool, diagnosticsValue: List<SemanticFlowDiagnostic>) -> ControlFlowFunctionBuildResult {
 	let mut functions: List<SemanticFlowFunction> = []
 	let mut diagnostics = diagnosticsValue
 	let mut id = 0
 	for value in values {
 		let nameValid = String.length(value.name) > 0
-		let bodyValid = value.bodyNodeId >= 0
-			&& value.bodyNodeId < List.length(nodes)
-			&& nodeAt(nodes, value.bodyNodeId).kind == "block"
+		let bodyValid = value.bodyNodeId >= 0 && value.bodyNodeId < List.length(nodes) && nodeAt(nodes, value.bodyNodeId).kind == "block"
 		if !nameValid {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L9001",
-				"Control-flow function name cannot be empty",
-				Some(id),
-				None,
-				Some("Use the canonical enclosing function name."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Control-flow function name cannot be empty", Some(id), None, Some("Use the canonical enclosing function name.")))
 		}
 		if nameValid && duplicateFunction(functions, value.name) {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L1001",
-				"Duplicate control-flow function " + value.name,
-				Some(id),
-				None,
-				Some("Use a unique function entry in this control-flow request."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L1001", "Duplicate control-flow function " + value.name, Some(id), None, Some("Use a unique function entry in this control-flow request.")))
 		}
 		if !bodyValid {
-			diagnostics = List.append(diagnostics, flowDiagnostic(
-				"L9001",
-				"Control-flow function body must reference a block node",
-				Some(id),
-				maybeInt(value.bodyNodeId),
-				Some("Reference a valid block node from the canonical flow arena."),
-			))
+			diagnostics = List.append(diagnostics, flowDiagnostic("L9001", "Control-flow function body must reference a block node", Some(id), maybeInt(value.bodyNodeId), Some("Reference a valid block node from the canonical flow arena.")))
 		}
-		let mut analysis = FlowAnalysis { terminates: false, unreachable: [] }
+		let mut analysis = FlowAnalysis {
+			terminates: false,
+			unreachable: [],
+		}
 		if arenaValid && bodyValid {
 			analysis = analyzeNode(value.bodyNodeId, nodes)
 			if value.returnType != "Unit" && !analysis.terminates {
-				diagnostics = List.append(diagnostics, flowDiagnostic(
-					"L3001",
-					"Function " + value.name + " does not return on every path",
-					Some(id),
-					Some(value.bodyNodeId),
-					Some("Return a value or terminate on every control-flow path."),
-				))
+				diagnostics = List.append(diagnostics, flowDiagnostic("L3001", "Function " + value.name + " does not return on every path", Some(id), Some(value.bodyNodeId), Some("Return a value or terminate on every control-flow path.")))
 			}
 			for unreachableId in analysis.unreachable {
-				diagnostics = List.append(diagnostics, flowDiagnostic(
-					"L3006",
-					"Unreachable statement",
-					Some(id),
-					Some(unreachableId),
-					Some("Remove the statement or move it before the terminating statement."),
-				))
+				diagnostics = List.append(diagnostics, flowDiagnostic("L3006", "Unreachable statement", Some(id), Some(unreachableId), Some("Remove the statement or move it before the terminating statement.")))
 			}
 		}
 		functions = List.append(functions, SemanticFlowFunction {
@@ -362,7 +328,10 @@ fn buildFunctions(
 		})
 		id = id + 1
 	}
-	return ControlFlowFunctionBuildResult { functions: functions, diagnostics: diagnostics }
+	return ControlFlowFunctionBuildResult {
+		functions: functions,
+		diagnostics: diagnostics,
+	}
 }
 
 fn accepted(values: List<SemanticFlowDiagnostic>) -> Bool {

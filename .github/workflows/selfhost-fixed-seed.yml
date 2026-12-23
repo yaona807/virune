@@ -4,16 +4,6 @@ on:
   pull_request:
     branches:
       - main
-    paths:
-      - '.github/workflows/selfhost-fixed-seed.yml'
-      - '.github/self-hosting/**'
-      - 'scripts/run-selfhost-fixed-seed-bootstrap.mjs'
-      - 'scripts/run-selfhost-fixed-seed-bootstrap.test.mjs'
-      - 'scripts/verify-selfhost-seed.mjs'
-      - 'scripts/verify-selfhost-seed.test.mjs'
-      - 'packages/compiler/**'
-      - 'selfhost/mvp/**'
-      - 'package-lock.json'
   push:
     branches:
       - main
@@ -35,17 +25,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  classify:
+    name: Classify fixed Seed impact
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      formal_required: ${{ steps.changes.outputs.formal_required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Classify changed paths
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/classify-formal-ci-changes.mjs --lane fixed-seed --base "$BASE_SHA" --head "$HEAD_SHA"
+          else
+            node scripts/classify-formal-ci-changes.mjs --lane fixed-seed --force-full
+          fi
+
   fixed-seed-bootstrap:
     name: Fixed Seed -> Stage 1 -> Stage 2 -> Stage 3 fixed point
-    runs-on: ubuntu-24.04
+    needs: classify
+    if: needs.classify.outputs.formal_required == 'true'
+    runs-on: ubuntu-26.04
     timeout-minutes: 180
     env:
       VIRUNE_CI_JOB: selfhost-fixed-seed-bootstrap
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Install dependencies
         run: node scripts/run-ci-command.mjs --id install -- npm ci
@@ -61,7 +80,7 @@ jobs:
         run: node scripts/write-ci-summary.mjs
       - name: Upload fixed Seed bootstrap evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: selfhost-fixed-seed-bootstrap-${{ github.sha }}
           path: |
@@ -71,3 +90,27 @@ jobs:
             .cache/ci-failures/
           if-no-files-found: warn
           retention-days: 30
+
+  required-fixed-seed-gate:
+    name: Required fixed Seed gate
+    needs: [classify, fixed-seed-bootstrap]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - name: Require reviewed fixed Seed disposition
+        env:
+          FORMAL_REQUIRED: ${{ needs.classify.outputs.formal_required }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          FIXED_SEED_RESULT: ${{ needs.fixed-seed-bootstrap.result }}
+        run: >-
+          node scripts/verify-formal-ci-gate.mjs
+          --kind optional
+          --label fixed-seed
+          --required "$FORMAL_REQUIRED"
+          --classify-result "$CLASSIFY_RESULT"
+          --upstream-result "$FIXED_SEED_RESULT"

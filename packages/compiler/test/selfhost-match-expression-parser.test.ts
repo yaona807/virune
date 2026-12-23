@@ -101,6 +101,34 @@ test('Pure Core parser supports nested match expressions', async () => {
 	}
 });
 
+test('Pure Core parser preserves the flat arena across expression chunk boundaries', async () => {
+	const loaded = await loadParserStages();
+	try {
+		for (const terms of [32, 33, 64, 65, 101]) {
+			const source = Array.from({ length: terms }, (_, index) => String(index + 1)).join(' + ');
+			for (const body of [`{\nreturn ${source}\n}`, `=> ${source}`]) {
+				const result = parse(loaded.module, `pub fn inspect() -> Int ${body}\n`);
+				assert.deepEqual(result.diagnostics, []);
+				const expressions = findExpressionArena(result.parsedModule);
+				assert.ok(expressions);
+				assert.equal(expressions.length, 2 * terms - 1);
+				assert.equal(expressions[0]?.text, '1');
+				for (let index = 1; index < terms; index++) {
+					const binaryId = 2 * index;
+					assert.equal(expressions[binaryId - 1]?.text, String(index + 1));
+					const binary: ExpressionNode | undefined = expressions[binaryId];
+					assert.ok(binary);
+					assert.equal(binary.kind, 'binary');
+					assert.equal(binary.text, '+');
+					assert.deepEqual(binary.children, [binaryId - 2, binaryId - 1]);
+				}
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('Pure Core parser reports a missing match arm arrow', async () => {
 	const loaded = await loadParserStages();
 	try {

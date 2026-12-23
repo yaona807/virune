@@ -6,7 +6,6 @@
 //! operations, symbol scopes, module visibility, pattern coverage, local
 //! must-use analysis, effect requirements, control-flow termination, defer,
 //! async／await, parallel, and FFI validation cross module boundaries only as JSON.
-
 import { checkMvpJson } from "./checker.virune"
 import { emitMvpJson } from "./emitter.virune"
 import { checkFrontendAsyncAwaitJson } from "./frontend-async-await.virune"
@@ -25,7 +24,7 @@ import { buildFrontendSymbolScopeJson } from "./frontend-symbol-scope.virune"
 import { checkFrontendTypeOperationsJson } from "./frontend-type-operations.virune"
 import { lexMvpJson } from "./lexer.virune"
 import { parseMvpJson } from "./parser.virune"
-import { compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
+import { compileProjectCheckedCanonicalJson, compileProjectCheckedCanonicalJsonV2, compileProjectCheckedCanonicalJsonV3, compileProjectFrontendCanonicalJson, compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
 import { projectCompilerCapabilityJson } from "./project-compiler-contract.virune"
 
 @jsExport
@@ -44,6 +43,24 @@ pub fn projectCompilerCapability() -> Result<String, List<JsonError>> {
 @jsExport
 pub fn compileProjectMvp(request: String) -> Result<String, List<JsonError>> {
 	return compileProjectMvpCanonicalJson(request)
+}
+
+@jsExport
+pub fn compileProjectFrontendV1(request: String) -> Result<String, List<JsonError>> {
+	return compileProjectFrontendCanonicalJson(request)
+}
+
+@jsExport
+pub fn compileProjectCheckedV1(request: String) -> Result<String, List<JsonError>> {
+	return compileProjectCheckedCanonicalJson(request)
+}
+
+pub fn compileProjectCheckedV2(request: String) -> Result<String, List<JsonError>> {
+	return compileProjectCheckedCanonicalJsonV2(request)
+}
+
+pub fn compileProjectCheckedV3(request: String) -> Result<String, List<JsonError>> {
+	return compileProjectCheckedCanonicalJsonV3(request)
 }
 
 @jsExport

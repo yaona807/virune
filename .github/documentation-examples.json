@@ -1,0 +1,24 @@
+{
+	"schemaVersion": 1,
+	"documents": {
+		"README.md": [
+			{
+				"index": 0,
+				"mode": "run",
+				"id": "hello-virune",
+				"stdout": "Hello from Virune\n",
+				"sync": "exact"
+			}
+		],
+		"README_ja.md": [
+			{
+				"index": 0,
+				"mode": "run",
+				"id": "hello-virune",
+				"stdout": "Hello from Virune\n",
+				"sync": "exact"
+			}
+		]
+	},
+	"inlineDocuments": []
+}

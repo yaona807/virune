@@ -1,15 +1,24 @@
 # Evaluation and Control Flow
 
-[English](evaluation.md) | [日本語](evaluation_ja.md)
+[日本語版](evaluation_ja.md)
 
 ## `[eval.order]` Evaluation order
-Function callee, arguments, record fields, collection elements, and binary operands are evaluated left-to-right. `&&` and `||` short-circuit. Match arms are tested top-to-bottom; only the selected guard and expression execute.
+Function callee, arguments, record fields, contextual aggregate entries, collection elements, and binary operands are evaluated left-to-right. For indexed access, the receiver is evaluated before the index expression. For member assignment, the receiver is evaluated before the assigned value. For indexed assignment, the receiver, index expression, and assigned value are evaluated in that order. `&&` and `||` short-circuit. Match arms are tested top-to-bottom; only the selected guard and expression execute.
+
+## `[eval.contextual-source-forms]` Context-directed aggregate, index, and assignment forms
+The bare aggregate form `{ name: value }`, postfix index form `receiver[index]`, and member or index assignment are valid only where the corresponding operation can be proven statically. The syntax alone does not establish that a value is compatible with an aggregate, can be indexed, or can be written to.
+
+A bare aggregate is distinct from nominal native record construction such as `Config { timeout: 3000 }`. It does not structurally project a native record or collection into another representation. If no supported contextual aggregate operation is proven, compilation fails.
+
+Indexed access does not introduce universal indexing for native values. Member or index assignment does not change native record or `List` immutability. An assignment target must be a mutable name, member target, or index target, and the corresponding writable operation must be statically proven. Unknown, unresolved, or ambiguous operation capability is a compile error rather than permission to perform the operation.
+
+These forms follow the evaluation order in `[eval.order]`. A semantic provider that accepts a form must preserve that order and the observable runtime behavior of the operation it proved.
 
 ## `[eval.integer]` Integer operations
 `Int` arithmetic checks the JavaScript safe-integer range. Overflow, division by zero, and remainder by zero panic. Integer division truncates toward zero.
 
 ## `[eval.match]` Pattern matching
-`match` over closed types must be exhaustive. Guards do not contribute to exhaustiveness. Unreachable arms are rejected. OR-pattern alternatives cannot bind names in Virune 1.0; use a surrounding match arm or nested match when bindings are required.
+`match` over closed types must be exhaustive. Guards do not contribute to exhaustiveness. Unreachable arms are rejected. OR-pattern alternatives cannot bind names in Virune 1.0.
 
 ## `[eval.return]` Function completion
 A non-`Unit` function returns a value on every reachable path. `Never` marks expressions that do not complete normally. Unreachable statements are diagnosed.
@@ -19,9 +28,6 @@ A non-`Unit` function returns a value on every reachable path. `Never` marks exp
 
 ## `[eval.panic]` Panic
 Panic represents a violated invariant or unrecoverable runtime failure. Normal Virune code does not catch panic. Task, test, CLI, and JavaScript export boundaries may translate or report it.
-
-## `[eval.reference]` Reference evaluator
-The repository includes a deliberately small evaluator for the pure core. It is a verification oracle, not the production runtime. Unsupported effectful constructs are rejected by that evaluator.
 
 ## `[eval.loop-control]` Loop control
 `break` exits the nearest enclosing `for` or `while`; `continue` starts its next iteration. Both are compile errors outside a loop and cannot cross a function or lambda boundary. Deferred cleanup remains scoped to function or lambda completion rather than each loop iteration.

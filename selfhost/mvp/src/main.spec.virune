@@ -36,3 +36,77 @@ test "MVP reports unknown names with stable diagnostic codes and spans" {
 	expect(String.contains(result, "\"line\":2"))
 	expect(String.contains(result, "\"column\":9"))
 }
+
+test "MVP checks and emits an expression body like an explicit return" {
+	let short = encoded("pub fn value() -> Int => 20 + 22")
+	let block = encoded("pub fn value() -> Int {\n\treturn 20 + 22\n}\n")
+	expect(String.contains(short, "\"accepted\":true"))
+	expect(short == block)
+	let wrongType = encoded("pub fn value() -> Int => \"not an Int\"")
+	expect(String.contains(wrongType, "\"accepted\":false"))
+}
+
+test "MVP rejects split arrows and trailing tokens in expression bodies" {
+	let splitArrow = encoded("pub fn value() -> Int = > 42")
+	let trailingToken = encoded("pub fn value() -> Int => 42 13")
+	expect(String.contains(splitArrow, "\"accepted\":false"))
+	expect(String.contains(trailingToken, "\"accepted\":false"))
+}
+
+test "MVP emits the Virune panic as the match fallback" {
+	let source = "pub fn main() -> Int {\n\tlet value = 3\n\treturn match value {\n\t\t0 => 10\n\t\t_ => 30\n\t}\n}\n"
+	let result = encoded(source)
+	expect(String.contains(result, "\"accepted\":true"))
+	expect(String.contains(result, "return panic('Non-exhaustive match reached at runtime');"))
+	expect(!String.contains(result, "throw new Error"))
+}
+
+test "MVP rejects Int and String matches without a catch-all arm" {
+	let incompleteInt = encoded("pub fn main() -> Int {\n\treturn match 3 {\n\t\t0 => 10\n\t}\n}")
+	let incompleteString = encoded("pub fn main() -> Int {\n\tlet result = match \"a\" {\n\t\t\"b\" => 1\n\t}\n\treturn result\n}")
+	let completeBinding = encoded("pub fn main() -> Int {\n\treturn match 3 {\n\t\tother => other\n\t}\n}")
+	expect(String.contains(incompleteInt, "\"code\":\"L3005\""))
+	expect(String.contains(incompleteString, "\"code\":\"L3005\""))
+	expect(String.contains(completeBinding, "\"accepted\":true"))
+}
+
+test "MVP numbers nested match temporaries in module emission order" {
+	let source = "fn first(value: Int) -> Int {\n\treturn match value {\n\t\t0 => match value + 1 {\n\t\t\t_ => 10\n\t\t}\n\t\t_ => 20\n\t}\n}\n\npub fn main() -> Int {\n\tlet next = first(0)\n\treturn match next {\n\t\t_ => next\n\t}\n}"
+	let result = encoded(source)
+	expect(String.contains(result, "\"accepted\":true"))
+	expect(String.contains(result, "const $match0 = value;"))
+	expect(String.contains(result, "const $match1 = intAdd(value, 1);"))
+	expect(String.contains(result, "const $match2 = next;"))
+	expect(!String.contains(result, "const $match3"))
+}
+
+test "MVP rejects binding names that would shadow built-in variants" {
+	let functionSource = "fn Ok(value: Int) -> Int {\n\treturn value\n}\n\npub fn main() -> Int {\n\treturn 2\n}"
+	let localSource = "pub fn main() -> Result<Int, String> {\n\tlet Ok = 1\n\treturn Result.Ok(2)\n}"
+	let parameterSource = "pub fn main(Err: Int) -> Int {\n\treturn 2\n}"
+	expect(String.contains(encoded(functionSource), "\"code\":\"L1005\""))
+	expect(String.contains(encoded(localSource), "\"code\":\"L1007\""))
+	expect(String.contains(encoded(parameterSource), "\"code\":\"L1006\""))
+}
+
+test "MVP checks Int literal range before JavaScript emission" {
+	let allowed = "pub fn main() -> Int {\n\treturn 9007199254740991\n}"
+	let tooLarge = "pub fn main() -> Int {\n\treturn 9007199254740992\n}"
+	let negativeTooLarge = "pub fn main() -> Int {\n\treturn -9007199254740992\n}"
+	let float = "pub fn main() -> Float {\n\treturn 9007199254740992.0\n}"
+	expect(!String.contains(encoded(allowed), "\"code\":\"L2065\""))
+	expect(String.contains(encoded(tooLarge), "\"code\":\"L2065\""))
+	expect(String.contains(encoded(negativeTooLarge), "\"code\":\"L2065\""))
+	expect(!String.contains(encoded(float), "\"code\":\"L2065\""))
+}
+
+test "MVP Option match requires both constructors or a catch-all" {
+	let missingNone = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t}\n}"
+	let missingSome = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tNone => \"missing\"\n\t}\n}"
+	let complete = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t\tNone => \"missing\"\n\t}\n}"
+	let catchAll = "fn label(value: String?) -> String {\n\treturn match value {\n\t\tSome(text) => text\n\t\t_ => \"missing\"\n\t}\n}"
+	expect(String.contains(encoded(missingNone), "Non-exhaustive match: missing None"))
+	expect(String.contains(encoded(missingSome), "Non-exhaustive match: missing Some"))
+	expect(String.contains(encoded(complete), "\"accepted\":true"))
+	expect(String.contains(encoded(catchAll), "\"accepted\":true"))
+}

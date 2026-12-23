@@ -20,18 +20,18 @@ concurrency:
 jobs:
   restore:
     name: Restore from retained immutable evidence
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout the reviewed recovery request
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: npm
       - name: Resolve the single recovery request added by this commit
         id: request
@@ -173,7 +173,7 @@ jobs:
           await writeFile('.cache/release-restore/recovery-report.json', `${JSON.stringify(report, null, '\t')}\n`);
           NODE
       - name: Upload immutable recovery evidence
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-recovery-${{ steps.verified.outputs.tag }}-${{ github.run_id }}
           path: |

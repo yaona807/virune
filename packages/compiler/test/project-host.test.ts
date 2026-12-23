@@ -123,3 +123,206 @@ test('public signature changes invalidate dependent modules', async () => {
 		assert.ok(changed.diagnostics.some(diagnostic => diagnostic.severity === 'error'));
 	});
 });
+
+test('public imported signatures resolve chained aliases before checking the caller', async () => {
+	await withProject(async root => {
+		const source = join(root, 'src/main.virune');
+		const provider = join(root, 'src/api.virune');
+		const direct = [
+			'pub record Box<T> { value: T }',
+			'pub record Twin<T> { value: T }',
+			'pub type Middle = Box<Int>',
+			'pub type Intermediate = Middle',
+			'pub type Chosen = Box<Int>',
+			'pub type Tree = List<Tree>',
+			'pub fn empty(input: Tree) -> Int => 1',
+			'pub fn echo(input: List<Chosen>) -> List<Chosen> => input',
+		].join('\n');
+		for (const typeImports of [
+			'import type { Box } from "./api.virune"',
+			'import type { Box, Chosen, Intermediate, Middle } from "./api.virune"',
+		]) {
+			const files = new Map([
+				[source, ['import { echo, empty } from "./api.virune"', typeImports,
+					'pub fn main() -> Int => List.length(echo([Box { value: 7 }]))'].join('\n')],
+				[provider, direct],
+			]);
+			const host = overlayHost(files);
+			const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+			const builder = new IncrementalProjectBuilder();
+			const baseline = await builder.build(root, { write: false, host });
+			assert.deepEqual(baseline.diagnostics, []);
+			const contents = (result: typeof baseline) => result.modules.map(module => module.output?.code);
+			const chained = direct.replace('Chosen = Box<Int>', 'Chosen = Intermediate');
+			for (const api of [chained, chained, chained.replace('Middle = Box<Int>', 'Middle = Twin<Int>'), chained]) {
+				files.set(provider, api);
+				const cold = await buildProject(root, { write: false, host });
+				const warm = await builder.build(root, { write: false, host });
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(contents(warm), contents(cold));
+				if (api === chained) {
+					assert.deepEqual(warm.diagnostics, []);
+					assert.deepEqual(contents(warm), contents(baseline));
+				} else {
+					assert.deepEqual(warm.diagnostics.map(diagnostic => diagnostic.code), ['L2043']);
+					assert.equal(warm.modules.find(module => module.source.path === source)?.output, undefined);
+				}
+			}
+		}
+	});
+});
+
+test('public re-exports invalidate callers only for reachable signature changes', async () => {
+	await withProject(async root => {
+		const source = join(root, 'src/main.virune');
+		const provider = join(root, 'src/api.virune');
+		const api = [
+			'pub type Input = Int',
+			'pub type Unrelated = Int',
+			'pub fn echo(input: List<Input>) -> List<Input> => input',
+		].join('\n');
+		const files = new Map([
+			[source, 'import { echo } from "./barrel.virune"\npub fn main() -> Int => List.length(echo([7]))\n'],
+			[join(root, 'src/barrel.virune'), 'pub import { echo } from "./api.virune"\n'],
+			[provider, api],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const distinct = api.replace('Input = Int', 'Input = String');
+		for (const [edit, checked] of [
+			[api, 3],
+			[api.replace('Unrelated = Int', 'Unrelated = String'), 2],
+			[distinct, 3],
+			[distinct, 0],
+			[api, 3],
+		] as const) {
+			files.set(provider, edit);
+			const cold = await buildProject(root, { write: false, host });
+			const warm = await builder.build(root, { write: false, host });
+			assert.equal(warm.stats.checkedModules, checked);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.modules.map(module => module.output?.code), cold.modules.map(module => module.output?.code));
+			const client = warm.modules.find(module => module.source.path === source);
+			if (edit === distinct) {
+				assert.deepEqual(warm.diagnostics.map(diagnostic => diagnostic.code), ['L2043']);
+				assert.equal(client?.output, undefined);
+			} else {
+				assert.deepEqual(warm.diagnostics, []);
+				assert.ok(client?.output);
+			}
+		}
+	});
+});
+
+test('public import closure preserves the order of recursive nominal declarations', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const api = join(root, 'src/api.virune');
+		const host = overlayHost(new Map([
+			[api, [
+				'pub record Node<T> { children: List<Edge<T>> }',
+				'pub record Edge<T> { target: Node<T>, value: T }',
+			].join('\n')],
+			[entry, [
+				'import type { Node, Edge } from "./api.virune"',
+				'pub fn depth(input: Edge<Int>) -> Int => List.length(input.target.children)',
+			].join('\n')],
+		]));
+		const result = await buildProject(root, { write: false, host });
+		assert.deepEqual(result.diagnostics, []);
+		assert.ok(result.modules.find(module => module.source.path === entry)?.output);
+	});
+});
+
+test('incremental checks bind package targets to each import, even when the same files stay reachable', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const pkg = join(root, 'node_modules/rows');
+		const row = 'pub record Row { value: Int }\n';
+		const files = new Map([
+			[join(pkg, 'a.virune'), row],
+			[join(pkg, 'b.virune'), row],
+			[join(root, 'src/provider.virune'), 'import type { Row } from "rows/original"\ninternal fn get() -> Row => Row { value: 42 }\n'],
+			[entry, [
+				'import { get } from "./provider.virune"',
+				'import type { Row as Left } from "rows/left"',
+				'import type { Row as Right } from "rows/right"',
+				'fn take(row: Left) -> Int => row.value',
+				'pub fn run() -> Int => take(get())',
+			].join('\n')],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const a = { virune: './a.virune' };
+		const b = { virune: './b.virune' };
+		for (const [left, right, checked] of [
+			[a, b, 4], [a, b, 0], [b, a, 1], [b, a, 0], [a, b, 1],
+			[a, undefined, 1], [undefined, a, 1],
+		] as const) {
+			files.set(join(pkg, 'package.json'), JSON.stringify({ exports: { './original': a, './left': left, './right': right } }));
+			const cold = await buildProject(root, { write: false, host });
+			const warm = await builder.build(root, { write: false, host });
+			if (left !== undefined && right !== undefined) {
+				assert.deepEqual(cold.diagnostics.map(item => item.code), left === a ? [] : ['L2043']);
+			}
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.modules.map(module => module.output?.code), cold.modules.map(module => module.output?.code));
+			assert.equal(warm.stats.checkedModules, checked);
+		}
+	});
+});
+
+test('public imports distinguish generic parameters from a nominal import alias', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const files = new Map([[join(root, 'src/api.virune'), [
+			'pub record Row { code: Int }',
+			'pub fn take<T>(row: Row, other: T) -> Int => row.code',
+			'pub fn identity<Row>(item: Row) -> Row => item',
+		].join('\n')]]);
+		const host = overlayHost(files);
+		for (const [call, codes] of [
+			['take(T { code: 42 }, "other")', []],
+			['take("not a row", "other")', ['L2043']],
+			['identity(42)', []],
+		] as const) {
+			files.set(entry, 'import { Row as T, take, identity } from "./api.virune"\npub fn run() -> Int => ' + call + '\n');
+			const result = await buildProject(root, { write: false, host });
+			assert.deepEqual(result.diagnostics.map(item => item.code), codes, call);
+			assert.equal(result.modules.find(module => module.source.path === entry)?.output !== undefined, codes.length === 0);
+		}
+	});
+});
+
+test('public re-exports preserve both field bindings of a generic record under an import alias', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const files = new Map([
+			[join(root, 'src/api.virune'), [
+				'pub record Row { code: Int }',
+				'pub record Box<T> { row: Row, other: T }',
+				'pub fn make() -> Box<String> => Box<String> { row: Row { code: 42 }, other: "other" }',
+			].join('\n')],
+			[join(root, 'src/barrel.virune'), 'pub import { Row as Item, make } from "./api.virune"\n'],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const [body, codes] of [
+			['Int => make().row.code', []],
+			['String => make().row', ['L2043']],
+			['String => make().other', []],
+		] as const) {
+			files.set(entry, 'import { Item as T, make } from "./barrel.virune"\npub fn run() -> ' + body + '\n');
+			const cold = await buildProject(root, { write: false, host });
+			assert.deepEqual(cold.diagnostics.map(item => item.code), codes, body);
+			for (let repeat = 0; repeat < 2; repeat++) {
+				const warm = await builder.build(root, { write: false, host });
+				assert.deepEqual(warm.diagnostics, cold.diagnostics);
+				assert.deepEqual(warm.modules.map(module => module.output), cold.modules.map(module => module.output));
+			}
+		}
+	});
+});

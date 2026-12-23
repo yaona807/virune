@@ -1,9 +1,11 @@
+import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
 	normalizeKernelPath,
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
+import type { FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -123,17 +125,392 @@ export function compileWithProjectCompilerBoundary(
 	}
 	const input = validateProjectCompilerInput(value);
 	const encoded = unwrapResult(
-		module.compileProjectMvp(JSON.stringify({
-			contractVersion: input.contractVersion,
-			languageVersion: input.languageVersion,
-			platform: input.platform,
-			entryPath: input.entryPath,
-			sources: input.sources.map(source => ({ path: source.path, text: source.text })),
-			emit: input.emit,
-		})),
+		module.compileProjectMvp(JSON.stringify(projectCompilerRequest(input))),
 		'Virune project compiler request failed',
 	);
 	return validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+}
+
+function projectCompilerRequest(input: KernelInputV1) {
+	return {
+		contractVersion: input.contractVersion,
+		languageVersion: input.languageVersion,
+		platform: input.platform,
+		entryPath: input.entryPath,
+		// Kernel input uses locale order, but the project boundary compares paths with <.
+		sources: input.sources.map(source => ({ path: source.path, text: source.text }))
+			.sort((left, right) => compareText(left.path, right.path)),
+		emit: input.emit,
+	};
+}
+
+function projectRequestCacheKey({ sources, ...header }: ReturnType<typeof projectCompilerRequest>) {
+	// Keep header encoding exact without serializing all the source texts.
+	return { headerJson: JSON.stringify(header), sources };
+}
+
+function sameProjectRequestCacheKey(
+	left: ReturnType<typeof projectRequestCacheKey>,
+	right: ReturnType<typeof projectRequestCacheKey>,
+): boolean {
+	return left.headerJson === right.headerJson && left.sources.length === right.sources.length
+		&& left.sources.every((source, index) => {
+			const current = right.sources[index];
+			return source.path === current?.path && source.text === current.text;
+		});
+}
+
+function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
+	const revision = parseSession.parseRevision(input);
+	const request = projectCompilerRequest(input);
+	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
+	const packets = request.sources.map(source => {
+		const parseJson = packetsByPath.get(source.path);
+		if (parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
+		return { ...source, parseJson };
+	});
+	return {
+		schema: 'virune.selfhost.project-frontend.v1',
+		request,
+		packets,
+		parsedModules: revision.parsedModules,
+	};
+}
+
+function validateFrontendCounts(frontend: ReturnType<typeof prepareFrontend>, result: ProjectCompilerResultV1) {
+	if (result.stats.parsedModules !== frontend.parsedModules
+		|| result.stats.reusedParsedModules !== frontend.packets.length - frontend.parsedModules
+		|| result.stats.reusedEmittedModules !== 0) {
+		throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
+	}
+}
+
+export function createProjectFrontendSession(
+	parseSession: FrontendParseSession,
+	compilePrepared: (request: string) => ViruneResultValue<string>,
+) {
+	return {
+		compile(value: unknown): ProjectCompilerResultV1 {
+			const input = validateProjectCompilerInput(value);
+			const frontend = prepareFrontend(input, parseSession);
+			const encoded = unwrapResult(compilePrepared(JSON.stringify(frontend)), 'Virune prepared frontend build failed');
+			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+			validateFrontendCounts(frontend, result);
+			if (result.stats.reusedCheckedModules !== 0) {
+				throw new SelfhostMvpError('Frontend-only builds cannot report checked module reuse');
+			}
+			return result;
+		},
+	};
+}
+
+interface CheckedPacket {
+	readonly path: string;
+	readonly text: string;
+	readonly externalJson: string;
+	readonly checkedJson: string;
+}
+
+interface LoweringParsePacket {
+	readonly path: string;
+	readonly text: string;
+	readonly aliasesJson: string;
+	readonly parsedJson: string;
+}
+
+interface BodyPacket {
+	readonly path: string;
+	readonly jsExportsJson: string;
+	readonly nativeExportsJson: string;
+	readonly codeBody: string;
+	readonly reused: boolean;
+}
+
+/** The checked transport stays private to the Host session and its verified compiler module. */
+export function createCheckedProjectSession(
+	parseSession: FrontendParseSession,
+	compileChecked: (request: string) => ViruneResultValue<string>,
+	options: {
+		readonly reuseUnchangedResult?: boolean;
+		readonly reuseLoweringParses?: boolean;
+		readonly reuseModuleBodies?: boolean;
+	} = {},
+) {
+	const bodiesEnabled = options.reuseModuleBodies === true;
+	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
+	let previous: readonly CheckedPacket[] = [];
+	let previousLoweringParses: readonly LoweringParsePacket[] = [];
+	let previousBodies: readonly BodyPacket[] = [];
+	let previousPublicAliases = false;
+	let acceptedSnapshot: {
+		readonly key: ReturnType<typeof projectRequestCacheKey>;
+		readonly resultJson: string;
+	} | undefined;
+	return {
+		compile(value: unknown): ProjectCompilerResultV1 {
+			const snapshot = acceptedSnapshot;
+			const priorBodies = previousBodies;
+			acceptedSnapshot = undefined;
+			// A rejected or contradictory revision cannot leave body receipts live.
+			previousBodies = [];
+			const input = validateProjectCompilerInput(value);
+			const frontend = prepareFrontend(input, parseSession);
+			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
+			if (snapshot !== undefined && key !== undefined && frontend.parsedModules === 0
+				&& sameProjectRequestCacheKey(snapshot.key, key)) {
+				// Re-decode the validated snapshot so callers never share mutable outputs.
+				const result = validateProjectCompilerResult(JSON.parse(snapshot.resultJson) as unknown, input);
+				acceptedSnapshot = snapshot;
+				previousBodies = priorBodies;
+				return { ...result, stats: {
+					parsedModules: 0,
+					reusedParsedModules: frontend.packets.length,
+					checkedModules: 0,
+					reusedCheckedModules: previous.length,
+					emittedModules: 0,
+					reusedEmittedModules: result.emittedModules.length,
+					invalidatedModules: 0,
+				} };
+			}
+			const sources = new Map(input.sources.map(source => [source.path, source.text]));
+			const prior = new Map(previous.map(packet => [packet.path, packet]));
+			const offeredBodies = priorBodies.filter(packet => {
+				const previousCheck = prior.get(packet.path);
+				return previousCheck !== undefined && sources.get(packet.path) === previousCheck.text;
+			});
+			const request = {
+				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
+					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
+				frontend,
+				checks: previous,
+				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
+				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
+			};
+			const encoded = unwrapResult(compileChecked(JSON.stringify(request)), 'Virune checked project build failed');
+			const reply = object(JSON.parse(encoded) as unknown, '$');
+			exactKeys(reply, [
+				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
+			], '$');
+			const resultJson = text(reply.resultJson, '$.resultJson');
+			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
+			validateFrontendCounts(frontend, result);
+			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
+			assertCanonical(checks, packet => packet.path, '$.checks');
+			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
+			const nextLoweringParses = loweringParses
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index))
+				: [];
+			if (loweringParses) {
+				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
+				if (nextLoweringParses.length !== (result.accepted ? sources.size : 0)) {
+					throw new SelfhostMvpError('Lowering parse coverage contradicts the compilation result');
+				}
+				for (const packet of nextLoweringParses) {
+					const cached = priorParses.get(packet.path);
+					if (cached?.text === packet.text && cached.aliasesJson === packet.aliasesJson && cached.parsedJson !== packet.parsedJson) {
+						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
+					}
+				}
+			}
+			// V1's existing checked packet has no lowering-input evidence. For the
+			// newly supported public alias case, it is deliberately cold.
+			const publicAliases = result.exportedSymbols.some(item => item.declarationKind === 'TypeAliasDeclaration');
+			const freshV1AliasChecks = !loweringParses && publicAliases;
+			// A rejection can report checked work, but the existing reply deliberately
+			// returns no lowering receipts. Only bound those hits by the exact old and
+			// new check packets; never retain a check whose alias proof is unavailable.
+			const rejectedAliasChecks = loweringParses && (publicAliases || previousPublicAliases) && !result.accepted;
+			let priorCoverage = 0;
+			let compatibleRejectedChecks = 0;
+			const currentParses = new Map(nextLoweringParses.map(packet => [packet.path, packet]));
+			const reusedChecks = new Set<string>();
+			let reused = 0;
+			let invalidatedModules = 0;
+			for (const packet of checks) {
+				const cached = prior.get(packet.path);
+				if (cached === undefined) continue;
+				if (rejectedAliasChecks) {
+					priorCoverage++;
+					if (cached.text === packet.text && cached.externalJson === packet.externalJson && cached.checkedJson === packet.checkedJson) {
+						compatibleRejectedChecks++;
+					}
+					continue;
+				}
+				const oldParse = priorParses.get(packet.path);
+				const currentParse = currentParses.get(packet.path);
+				const sameLowering = !loweringParses || !result.accepted || (!publicAliases && oldParse === undefined) || (oldParse !== undefined && currentParse !== undefined
+					&& oldParse.text === currentParse.text && oldParse.aliasesJson === currentParse.aliasesJson);
+				if (freshV1AliasChecks || !sameLowering || cached.text !== packet.text || cached.externalJson !== packet.externalJson) {
+					invalidatedModules++;
+					continue;
+				}
+				if (cached.checkedJson !== packet.checkedJson) throw new SelfhostMvpError('Checked packet changed for identical checker inputs');
+				reused++;
+				reusedChecks.add(packet.path);
+			}
+			const { checkedModules, reusedCheckedModules } = result.stats;
+			if (rejectedAliasChecks) {
+				if (reusedCheckedModules > compatibleRejectedChecks) {
+					throw new SelfhostMvpError('Rejected project claimed more hits than its compatible check packets');
+				}
+				reused = reusedCheckedModules;
+				invalidatedModules = priorCoverage - reused;
+			}
+			if (reused !== reusedCheckedModules
+				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
+				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
+			}
+			if (bodiesEnabled) {
+				const bodies = array(reply.bodies, '$.bodies').map(readBodyPacket);
+				assertCanonical(bodies, packet => packet.path, '$.bodies');
+				if (bodies.length !== (result.accepted ? sources.size : 0)) {
+					throw new SelfhostMvpError('Module body receipts must cover exactly the accepted output');
+				}
+				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
+				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
+				if (emittedSources.size !== result.emittedModules.length) {
+					throw new SelfhostMvpError('Duplicate emitted source in module body receipt response');
+				}
+				const nextBodies: BodyPacket[] = [];
+				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
+				for (const body of bodies) {
+					const current = currentChecks.get(body.path);
+					const emittedCode = emittedSources.get(body.path);
+					if (current === undefined || emittedCode === undefined) {
+						throw new SelfhostMvpError('Module body receipt lacks its current checker packet or emitted module');
+					}
+					const old = prior.get(body.path);
+					const cached = offered.get(body.path);
+					const expectedReuse = reusedChecks.has(body.path) && old !== undefined && current.text === old.text
+						&& current.externalJson === old.externalJson && current.checkedJson === old.checkedJson
+						&& cached !== undefined
+						&& body.jsExportsJson === cached.jsExportsJson && body.nativeExportsJson === cached.nativeExportsJson;
+					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
+						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
+					}
+					const emittedBody = checkedEmittedBody(emittedCode);
+					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
+						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
+					}
+					// Unknown shapes and valid empty bodies confer no reuse.
+					if (emittedBody) nextBodies.push(body);
+				}
+				previousBodies = nextBodies;
+			}
+			previousLoweringParses = nextLoweringParses;
+			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
+			previousPublicAliases = result.accepted && publicAliases;
+			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
+			return { ...result, stats: { ...result.stats, invalidatedModules } };
+		},
+	};
+}
+
+function checkedEmittedBody(code: string): string | undefined {
+	// emitFunction is the first body line, including for exported/async functions.
+	// Its task-context parameter distinguishes it from the preamble FFI helper.
+	// splitLines/appendLines preserve the LF-terminated body exactly.
+	const first = /(?:^|\n)(?=(?:export )?(?:async )?function [^\n(]+\([^\n]*\$ctx = rootTaskContext\(\)\) \{\n)/u.exec(code);
+	const start = first === null ? code.length : first.index + first[0].length;
+	const preamble = code.slice(0, start);
+	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
+	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// that boundary. A new output shape keeps ordinary output, but cannot mint
+	// a receipt on the strength of a later function with a matching header.
+	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
+		if (line === '' || line.startsWith('// record ')
+			|| (line.startsWith('import { ') && line.endsWith(';'))
+			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
+			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
+			|| line === 'let $virunePanicConstructor;'
+			|| line.startsWith('function $viruneExternalizeInteropError($error) { ')) continue;
+		return;
+	}
+	return code.slice(start);
+}
+
+function readBodyPacket(value: unknown, index: number): BodyPacket {
+	const at = `$.bodies[${index}]`;
+	const raw = object(value, at);
+	exactKeys(raw, ['path', 'jsExportsJson', 'nativeExportsJson', 'codeBody', 'reused'], at);
+	const path = text(raw.path, `${at}.path`);
+	const jsExportsJson = string(raw.jsExportsJson, `${at}.jsExportsJson`);
+	const nativeExportsJson = string(raw.nativeExportsJson, `${at}.nativeExportsJson`);
+	for (const [field, encoded] of [['jsExportsJson', jsExportsJson], ['nativeExportsJson', nativeExportsJson]] as const) {
+		const fieldPath = `${at}.${field}`;
+		for (const [i, item] of array(JSON.parse(encoded) as unknown, fieldPath).entries()) {
+			text(item, `${fieldPath}[${i}]`);
+		}
+	}
+	return { path, jsExportsJson, nativeExportsJson, codeBody: string(raw.codeBody, `${at}.codeBody`), reused: boolean(raw.reused, `${at}.reused`) };
+}
+
+function readLoweringParsePacket(
+	value: unknown,
+	sources: ReadonlyMap<string, string>,
+	prior: ReadonlyMap<string, LoweringParsePacket>,
+	index: number,
+): LoweringParsePacket {
+	const at = `$.loweringParses[${index}]`;
+	const raw = object(value, at);
+	exactKeys(raw, ['path', 'text', 'aliasesJson', 'parsedJson'], at);
+	const path = string(raw.path, `${at}.path`);
+	const source = string(raw.text, `${at}.text`);
+	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
+	const aliasesJson = string(raw.aliasesJson, `${at}.aliasesJson`);
+	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
+	const cached = prior.get(path);
+	// The envelope and current source were checked above. Only identical payloads
+	// already validated in this artifact-bound session can skip decoding again.
+	if (cached?.text === source && cached.aliasesJson === aliasesJson && cached.parsedJson === parsedJson) return cached;
+	const aliases = array(JSON.parse(aliasesJson) as unknown, `${at}.aliasesJson`);
+	if (aliases.length % 2 !== 0) throw new SelfhostMvpError(`${at} must contain alias name/target pairs`);
+	for (const [index, alias] of aliases.entries()) string(alias, `${at}.aliasesJson[${index}]`);
+	const parsed = object(JSON.parse(parsedJson) as unknown, `${at}.parsedJson`);
+	exactKeys(parsed, ['parsedModule', 'diagnostics'], `${at}.parsedJson`);
+	if (array(parsed.diagnostics, `${at}.parsedJson.diagnostics`).length !== 0) {
+		throw new SelfhostMvpError(`${at} cannot cache a rejected lowering parse`);
+	}
+	const modulePath = `${at}.parsedJson.parsedModule`;
+	let module = object(parsed.parsedModule, modulePath);
+	// Legacy JSON encodes Optional as value-or-null; self-emitted JSON preserves the tag.
+	if (Object.hasOwn(module, 'tag')) {
+		exactKeys(module, ['tag', 'values'], modulePath);
+		const values = array(module.values, `${modulePath}.values`);
+		if (module.tag !== 'Some' || values.length !== 1) {
+			throw new SelfhostMvpError(`${modulePath} must contain exactly one successful module`);
+		}
+		module = object(values[0], `${modulePath}.values[0]`);
+	}
+	exactKeys(module, ['imports', 'functions'], modulePath);
+	array(module.imports, `${modulePath}.imports`);
+	array(module.functions, `${modulePath}.functions`);
+	return { path, text: source, aliasesJson, parsedJson };
+}
+
+function readCheckedPacket(
+	value: unknown,
+	sources: ReadonlyMap<string, string>,
+	prior: ReadonlyMap<string, CheckedPacket>,
+	index: number,
+): CheckedPacket {
+	const at = `$.checks[${index}]`;
+	const raw = object(value, at);
+	exactKeys(raw, ['path', 'text', 'externalJson', 'checkedJson'], at);
+	const path = string(raw.path, `${at}.path`);
+	const source = string(raw.text, `${at}.text`);
+	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
+	const externalJson = string(raw.externalJson, `${at}.externalJson`);
+	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
+	const cached = prior.get(path);
+	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
+	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
+	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
+	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
+	if (checked.hirModule !== null) object(checked.hirModule, `${at}.checkedJson.hirModule`);
+	array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
+	array(checked.exports, `${at}.checkedJson.exports`);
+	return { path, text: source, externalJson, checkedJson };
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {
@@ -143,6 +520,12 @@ function validateProjectCompilerInput(value: unknown): KernelInputV1 {
 	}
 	if (input.interopManifest.modules.length !== 0) {
 		throw new SelfhostMvpError('Project compiler capability v1 does not accept JavaScript interop yet');
+	}
+	if (input.emit.sourceMap) {
+		throw new SelfhostMvpError('Project compiler capability v1 requires source maps to be disabled');
+	}
+	if (!input.emit.sourcesContent) {
+		throw new SelfhostMvpError('Project compiler capability v1 requires sourcesContent');
 	}
 	return input;
 }
@@ -211,28 +594,39 @@ function validateProjectCompilerResult(
 		.map((item, index) => validateExportedSymbol(item, `$.exportedSymbols[${index}]`));
 	const stats = validateStats(record.stats, '$.stats');
 
-	const inputPaths = new Set(input.sources.map(source => source.path));
+	const sourceLengths = new Map(input.sources.map(source => [source.path, source.text.length]));
 	for (const diagnostic of diagnostics) {
-		assertRequestSource(diagnostic.sourcePath, inputPaths, '$.diagnostics sourcePath', true);
-	}
-	for (const module of emittedModules) {
-		assertRequestSource(module.sourcePath, inputPaths, '$.emittedModules sourcePath');
-	}
-	for (const dependency of dependencies) {
-		assertRequestSource(dependency.modulePath, inputPaths, '$.dependencies modulePath');
-		if (dependency.sourceKind === 'virune' && dependency.resolvedPath !== null) {
-			assertRequestSource(dependency.resolvedPath, inputPaths, '$.dependencies resolvedPath');
+		if (diagnostic.sourcePath === null) continue;
+		const length = assertRequestSource(diagnostic.sourcePath, sourceLengths, '$.diagnostics sourcePath');
+		if (diagnostic.span.end.offset > length) {
+			throw new SelfhostMvpError('Project diagnostic span exceeds its request source');
 		}
 	}
+	for (const module of emittedModules) {
+		assertRequestSource(module.sourcePath, sourceLengths, '$.emittedModules sourcePath');
+	}
+	const resolvedByLocation = new Map<string, string | null>();
+	for (const dependency of dependencies) {
+		assertRequestSource(dependency.modulePath, sourceLengths, '$.dependencies modulePath');
+		if (dependency.sourceKind === 'virune' && dependency.resolvedPath !== null) {
+			assertRequestSource(dependency.resolvedPath, sourceLengths, '$.dependencies resolvedPath');
+		}
+		const location = dependencyLocationKey(dependency);
+		const previousPath = resolvedByLocation.get(location);
+		if (previousPath !== undefined && previousPath !== dependency.resolvedPath) {
+			throw new SelfhostMvpError('$.dependencies disagree on resolvedPath for the same import location');
+		}
+		resolvedByLocation.set(location, dependency.resolvedPath);
+	}
 	for (const symbol of exportedSymbols) {
-		assertRequestSource(symbol.modulePath, inputPaths, '$.exportedSymbols modulePath');
+		assertRequestSource(symbol.modulePath, sourceLengths, '$.exportedSymbols modulePath');
 	}
 
 	assertCanonical(diagnostics, diagnosticKey, '$.diagnostics');
 	assertCanonical(emittedModules, item => item.outputPath, '$.emittedModules');
 	assertCanonical(
 		dependencies,
-		item => `${item.modulePath}\0${item.sourceKind}\0${item.specifier}`,
+		item => `${dependencyLocationKey(item)}\0${Number(item.typeOnly)}\0${Number(item.public)}`,
 		'$.dependencies',
 	);
 	assertCanonical(
@@ -281,16 +675,13 @@ function validateProjectCompilerResult(
 }
 
 function assertRequestSource(
-	value: string | null,
-	inputPaths: ReadonlySet<string>,
+	value: string,
+	sourceLengths: ReadonlyMap<string, number>,
 	path: string,
-	nullable = false,
-): void {
-	if (value === null) {
-		if (nullable) return;
-		throw new SelfhostMvpError(`${path} must identify a request source`);
-	}
-	if (!inputPaths.has(value)) throw new SelfhostMvpError(`${path} must identify a request source`);
+): number {
+	const length = sourceLengths.get(value);
+	if (length === undefined) throw new SelfhostMvpError(`${path} must identify a request source`);
+	return length;
 }
 
 function validateDiagnostic(value: unknown, path: string): ProjectCompilerDiagnosticV1 {
@@ -338,6 +729,10 @@ function validateEmittedModule(value: unknown, path: string): ProjectCompilerEmi
 		code: string(record.code, `${path}.code`),
 		sourceMap: string(record.sourceMap, `${path}.sourceMap`),
 	};
+}
+
+function dependencyLocationKey(dependency: ProjectCompilerDependencyV1): string {
+	return `${dependency.modulePath}\0${dependency.sourceKind}\0${dependency.specifier}`;
 }
 
 function validateDependency(value: unknown, path: string): ProjectCompilerDependencyV1 {

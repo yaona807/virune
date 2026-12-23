@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -155,6 +155,80 @@ test('runner uses the verified artifact and proves the Stage 2/Stage 3 fixed poi
 	}
 });
 
+test('the optional runtime probe binds the actual Stage 3 result and the full build input', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage3-probe-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	await writeSeedManifest(root);
+	const hash = value => createHash('sha256').update(value).digest('hex');
+	const buildInput = structuredClone(input);
+	const stage2 = { ...stageResult(), dependencies: ['helper'] };
+	const stage3 = structuredClone(stage2);
+	const freshResult = stageResult('export function freshProbe() {}\n');
+	const disposed = [];
+	const run = (onMatchedStage3, options) => runFixedSeedBootstrap({
+		repositoryRoot: root, projectPath: root, temporaryRoot: root,
+		seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: 'seed.tgz' }),
+		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {} }),
+		dependencies: {
+			...dependencies(options),
+			materializeBootstrapCompilerCandidate: async () => join(root, 'candidate'),
+			kernelInputFromProjectBuild: () => buildInput,
+			compileWithProjectCompilerBoundary: () => stage2,
+			stageArtifact: (stage, result) => {
+				const serializedPayload = JSON.stringify(result);
+				return { stage, result, serializedPayload, sha256: hash(serializedPayload) };
+			},
+			materializeBootstrapStageCompiler: async artifact => ({
+				openCheckedProjectSession: () => artifact,
+				compiler: { compile: () => artifact.result === stage3 ? freshResult : stage3 },
+				dispose: () => disposed.push(artifact.result),
+			}),
+		},
+		onMatchedStage3,
+	});
+	const control = await run();
+	assert.equal(disposed.length, 1);
+	const observed = [];
+	let detached;
+	const probe = ({ openCheckedProjectSession, compileFresh }, identity) => {
+		const artifact = openCheckedProjectSession();
+		assert.equal(artifact.stage, 'stage2');
+		assert.equal(artifact.result, stage3);
+		assert.equal(compileFresh(buildInput), freshResult);
+		detached = compileFresh;
+		assert.equal(identity.seedArtifactSha256, SEED);
+		assert.equal(identity.seedManifestSha256, control.seed.manifestSha256);
+		assert.equal(identity.inputSha256, hash(JSON.stringify(buildInput)));
+		assert.equal(identity.normalizedSha256, control.stage3.sha256);
+		assert.equal(identity.payloadSha256, hash(JSON.stringify(stage3)));
+		observed.push(identity);
+	};
+	assert.deepEqual(await run(probe), control);
+	assert.throws(() => detached(buildInput), /disposed/u);
+	assert.equal(disposed[1], stage3);
+	assert.equal(disposed[2], stage2);
+	buildInput.emit.sourceMap = true;
+	await run(probe);
+	assert.notEqual(observed[0].inputSha256, observed[1].inputSha256);
+	assert.equal((await run(probe, { fixedPointEqual: false })).status, 'mismatch');
+	const beforeRejection = disposed.length;
+	await assert.rejects(run(async ({ compileFresh }) => {
+		detached = compileFresh;
+		await Promise.resolve();
+		assert.equal(disposed.length, beforeRejection);
+		assert.equal(compileFresh(buildInput), freshResult);
+		throw new Error('probe failed');
+	}), /probe failed/u);
+	assert.deepEqual(disposed.slice(beforeRejection), [stage3, stage2]);
+	assert.throws(() => detached(buildInput), /disposed/u);
+
+	// Dropping a dependency is invisible to the normalized module comparison.
+	stage3.dependencies = [];
+	assert.equal((await run()).status, 'match');
+	await assert.rejects(run(probe), /runtime payloads differ/u);
+	assert.equal(observed.length, 2);
+});
+
 test('Seed transition mismatch is preserved without invalidating a converged fixed point', () => {
 	const stage1 = { sha256: A, artifact: { modules: [{}] } };
 	const stage2 = { sha256: B, artifact: { modules: [{}] } };
@@ -243,6 +317,9 @@ test('CLI parsing is bounded and rejects duplicate options', () => {
 	});
 	assert.throws(() => parseArguments(['--json', '--json']), /Duplicate option/u);
 	assert.throws(() => parseArguments(['--wat']), /Unknown argument/u);
+	assert.equal(parseArguments(['--stage3-witness=.cache/witness.json']).stage3Witness, '.cache/witness.json');
+	assert.throws(() => parseArguments(['--stage3-witness=a', '--stage3-witness=b']), /Duplicate option/u);
+	assert.throws(() => parseArguments(['--stage3-witness=a', '--diagnostic-stage3-witness=b']), /Cannot combine/u);
 });
 
 test('main writes blocked fixed-point evidence and progress before failing', async () => {
@@ -268,6 +345,140 @@ test('main writes blocked fixed-point evidence and progress before failing', asy
 			'seed-verification-start',
 			'bootstrap-complete',
 		]);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test('optional CLI witness binds the exact matched Stage 3 runtime without changing bootstrap evidence', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage3-witness-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	await writeSeedManifest(root);
+	const hash = value => createHash('sha256').update(value).digest('hex');
+	const stage2 = { ...stageResult(), dependencies: ['helper'] };
+	let stage3 = structuredClone(stage2);
+	let failRequiredCleanup = false;
+	const run = (...args) => main(['--output=.cache/report.json', ...args], {
+		repositoryRoot: root,
+		now: () => Date.UTC(2026, 11, 19),
+		seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: 'seed.tgz' }),
+		seedCompilerLoader: async () => ({ module: { buildProject: stage1Build }, dispose() {
+			if (failRequiredCleanup) throw new Error('Seed cleanup failed');
+		} }),
+		dependencies: {
+			...dependencies(),
+			materializeBootstrapCompilerCandidate: async () => join(root, 'candidate'),
+			compileWithProjectCompilerBoundary: () => stage2,
+			stageArtifact: (_stage, result) => {
+				const serializedPayload = JSON.stringify(result);
+				return { serializedPayload, sha256: hash(serializedPayload) };
+			},
+			materializeBootstrapStageCompiler: async () => ({
+				compiler: { compile: () => stage3 }, dispose() {},
+			}),
+		},
+	});
+	const control = await run();
+	const bootstrapPath = join(root, '.cache/report.json');
+	const witnessPath = join(root, '.cache/witness.json');
+	const controlBytes = await readFile(bootstrapPath, 'utf8');
+	const progressPath = join(root, '.cache/report.progress.json');
+	const controlProgress = await readFile(progressPath, 'utf8');
+	await assert.rejects(() => readFile(witnessPath), { code: 'ENOENT' });
+	assert.deepEqual(await run('--stage3-witness=.cache/witness.json'), control);
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	const witnessBytes = await readFile(witnessPath, 'utf8');
+	assert.deepEqual(JSON.parse(witnessBytes), {
+		schemaVersion: 1,
+		claim: 'fixed-seed-matched-stage3-runtime-identity',
+		productionEligible: false,
+		stage3: {
+			seedArtifactSha256: SEED,
+			seedManifestSha256: control.seed.manifestSha256,
+			inputSha256: hash(JSON.stringify(input)),
+			normalizedSha256: control.stage3.sha256,
+			payloadSha256: hash(JSON.stringify(stage3)),
+		},
+	});
+	const diagnosticPath = join(root, '.cache/diagnostic-witness.json');
+	assert.deepEqual(await run('--diagnostic-stage3-witness=.cache/diagnostic-witness.json'), control);
+	assert.equal(await readFile(diagnosticPath, 'utf8'), witnessBytes);
+	assert.equal((await stat(diagnosticPath + '.ready')).isDirectory(), true);
+	await assert.rejects(() => stat(witnessPath + '.ready'), { code: 'ENOENT' });
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	assert.equal(await readFile(progressPath, 'utf8'), controlProgress);
+	// Use distinct but valid JSON bytes so any rewriting is detectable.
+	const previousBootstrap = controlBytes + '\n';
+	const previousProgress = (await readFile(progressPath, 'utf8')) + '\n';
+	await writeFile(bootstrapPath, previousBootstrap, 'utf8');
+	await writeFile(progressPath, previousProgress, 'utf8');
+	await assert.rejects(run('--stage3-witness=.cache/witness.json'), {
+		code: 'EEXIST', message: /Stage 3 witness already exists/u,
+	});
+	assert.equal(await readFile(bootstrapPath, 'utf8'), previousBootstrap);
+	assert.equal(await readFile(progressPath, 'utf8'), previousProgress);
+	assert.equal(await readFile(witnessPath, 'utf8'), witnessBytes);
+	for (const path of ['.cache/report.json', '.cache/report.progress.json']) {
+		await assert.rejects(run('--stage3-witness=' + path), /must not overwrite bootstrap or progress evidence/u);
+	}
+	stage3 = { ...stage3, dependencies: [] };
+	await assert.rejects(run('--stage3-witness=.cache/rejected.json'), /fixed point/u);
+	assert.match(JSON.parse(await readFile(bootstrapPath, 'utf8')).error, /runtime payloads differ/u);
+	await assert.rejects(() => readFile(join(root, '.cache/rejected.json')), { code: 'ENOENT' });
+	const warning = t.mock.method(console, 'error', () => {});
+	assert.deepEqual(await run('--diagnostic-stage3-witness=.cache/rejected.json'), control);
+	assert.equal(await readFile(bootstrapPath, 'utf8'), controlBytes);
+	assert.equal(await readFile(progressPath, 'utf8'), controlProgress);
+	await assert.rejects(() => readFile(join(root, '.cache/rejected.json')), { code: 'ENOENT' });
+	await assert.rejects(() => stat(join(root, '.cache/rejected.json.ready')), { code: 'ENOENT' });
+	assert.match(warning.mock.calls[0].arguments[0], /witness unavailable: .*runtime payloads differ/u);
+
+	stage3 = structuredClone(stage2);
+	failRequiredCleanup = true;
+	await assert.rejects(run('--diagnostic-stage3-witness=.cache/cleanup-failed.json'), /fixed point/u);
+	assert.match(JSON.parse(await readFile(bootstrapPath, 'utf8')).error, /Seed cleanup failed/u);
+	await assert.rejects(() => readFile(join(root, '.cache/cleanup-failed.json')), { code: 'ENOENT' });
+});
+
+test('blocked Stage 2 evidence keeps actionable diagnostics without dumping the full list', async () => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-fixed-seed-stage2-diagnostics-'));
+	try {
+		await writeSeedManifest(root);
+		const diagnostics = [
+			{ severity: 'warning', code: 'W0001', message: 'unrelated warning' },
+			{
+				severity: 'error',
+				code: 'L2014',
+				sourcePath: 'src/project-compiler-contract.virune',
+				span: { start: { line: 1678, column: 6 } },
+				message: 'Type Binding has no field name',
+			},
+			{ severity: 'error', code: 'L2041', message: 'first line\nsecond line' },
+			{ severity: 'error', code: 'L2040', message: 'x'.repeat(1000) },
+			{ severity: 'error', code: 'L9999', message: 'not shown' },
+		];
+		await assert.rejects(() => main(['--output=.cache/report.json'], {
+			repositoryRoot: root,
+			dependencies: {
+				...dependencies(),
+				compileWithProjectCompilerBoundary: () => ({ accepted: false, diagnostics, emittedModules: [] }),
+			},
+			seedVerifier: async () => ({ passed: true, sha256: SEED, artifact: join(root, '.cache/seed.tgz') }),
+			seedCompilerLoader: async () => ({
+				module: { buildProject: async () => stage1Build() },
+				dispose: async () => {},
+			}),
+		}), /fixed point/u);
+		const report = JSON.parse(await readFile(join(root, '.cache/report.json'), 'utf8'));
+		assert.equal(report.status, 'blocked');
+		assert.equal(report.equivalent, false);
+		assert.match(report.error, /Stage 2 project compilation was rejected/u);
+		assert.ok(report.error.includes('L2014 "src/project-compiler-contract.virune":1678:6 "Type Binding has no field name"'));
+		assert.ok(report.error.includes('first line\\nsecond line'));
+		assert.ok(!report.error.includes('\n'));
+		assert.match(report.error, /1 more/u);
+		assert.doesNotMatch(report.error, /W0001|L9999/u);
+		assert.ok(report.error.length < 450);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

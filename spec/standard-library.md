@@ -1,9 +1,9 @@
 # Standard Types and Library Contracts
 
-[English](standard-library.md) | [日本語](standard-library_ja.md)
+[日本語版](standard-library_ja.md)
 
 ## `[stdlib.bytes]` Byte and byte sequences
-`Byte` is a checked newtype integer in `0..255`. `Bytes` is an immutable byte sequence represented by a copied `Uint8Array` at JavaScript boundaries. `MutableBytes` is an explicitly mutable buffer; converting to or from `Bytes` copies storage so immutable values cannot be mutated through aliases.
+`Byte` is a newtype integer checked against the range `0..255`. `Bytes` is an immutable byte sequence. At JavaScript boundaries it is represented by a copied `Uint8Array`. `MutableBytes` is an explicitly mutable buffer. Converting between `MutableBytes` and `Bytes` copies the underlying storage so aliases cannot modify immutable values.
 
 JSON encodes `Bytes` as a base64 string. File and HTTP APIs accept and return binary bodies through `Bytes` and `HttpBody.Bytes`.
 

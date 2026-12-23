@@ -12,6 +12,18 @@ test('List access returns Option', () => {
 	assert.equal(listGet([1], 2).$tag, 'None');
 });
 
+test('equality preserves primitive identity before structural comparison', () => {
+	const values = [null, undefined, true, false, 0, -0, NaN, 1, '1', '', Symbol('a'), Symbol('a'), () => 1, () => 1];
+	for (const left of values) {
+		for (const right of values) {
+			assert.equal(viruneEquals(left, right), Object.is(left, right));
+			assert.equal(viruneEquals([left], [right]), Object.is(left, right));
+		}
+		assert.equal(viruneEquals(left, {}), false);
+		assert.equal(viruneEquals({}, left), false);
+	}
+});
+
 test('deep equality supports records and lists', () => {
 	assert.equal(viruneEquals({ a: [1, 2] }, { a: [1, 2] }), true);
 });
@@ -308,6 +320,30 @@ test('JSON and FFI preserve Bytes, collection semantics, and nominal runtime typ
 	assert.equal(ffi.$type, 'test:Payload');
 });
 
+test('JSON records preserve renamed fields, defaults, and strict diagnostic paths', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/index.js');
+	const descriptor = {
+		kind: 'record' as const,
+		name: 'Payload',
+		fields: {
+			label: { type: { kind: 'string' as const }, jsonName: 'display_name' },
+			count: { type: { kind: 'int' as const }, hasDefault: true, defaultValue: 0 },
+			active: { kind: 'bool' as const },
+		},
+	};
+	const input = { display_name: 'test', active: false, extra: true };
+	const decoded = decodeJsonValue(input, descriptor);
+	assert.equal(decoded.$tag, 'Ok');
+	if (decoded.$tag === 'Ok') {
+		assert.deepEqual(encodeJsonValue(decoded.$values[0], descriptor), Ok('{"display_name":"test","count":0,"active":false}'));
+	}
+	const rejected = decodeJsonValue({ ...input, display_name: 1 }, { ...descriptor, strict: true });
+	assert.equal(rejected.$tag, 'Err');
+	if (rejected.$tag === 'Err') {
+		assert.deepEqual(rejected.$values[0].map(error => error.path), ['$.display_name', '$.extra']);
+	}
+});
+
 test('nominal runtime types remain distinct and hashed collections preserve insertion order', async () => {
 	const { makeRecord, mapEmpty, mapEntries, mapGet, mapSet, viruneEquals: equals } = await import('../src/index.js');
 	const leftType = makeRecord({ value: 1 }, 'test:Left');
@@ -323,6 +359,55 @@ test('nominal runtime types remain distinct and hashed collections preserve inse
 	map = mapSet(map, third, 'third');
 	assert.deepEqual(mapEntries(map).map(([key]) => (key as { id: number }).id), [1, 2, 3]);
 	assert.deepEqual(mapGet(map, makeRecord({ id: 2 }, 'test:Key')), Some('second'));
+});
+
+test('structural hashing ignores shared references in immutable values', async () => {
+	const { ViruneMap, ViruneSet } = await import('../src/collections.js');
+	const { makeRecord, viruneHash } = await import('../src/index.js');
+	const token = () => Object.freeze(makeRecord({ value: 42 }, 'test:Token'));
+	const shared = token();
+	const dag = Object.freeze([shared, shared]);
+	const tree = Object.freeze([token(), token()]);
+	assert.equal(viruneEquals(dag, tree), true);
+	assert.equal(viruneHash(dag), viruneHash(tree));
+
+	const map = new ViruneMap([[dag, 'first']]);
+	assert.equal(map.get(tree), 'first');
+	const middle = Object.freeze([token()]);
+	const replaced = new ViruneMap([[dag, 'first'], [middle, 'middle'], [tree, 'last']]);
+	assert.equal(replaced.size, 2);
+	assert.equal(replaced.get(dag), 'last');
+	assert.equal(replaced.keys().next().value, tree);
+	assert.deepEqual([...replaced.values()], ['last', 'middle']);
+
+	const set = new ViruneSet([dag, middle, tree]);
+	assert.equal(set.size, 2);
+	assert.equal(set.has(dag), true);
+	assert.equal(set.values().next().value, tree);
+});
+
+test('Map and Set construction distinguish hash collisions without reordering duplicates', async () => {
+	const { ViruneMap, ViruneSet } = await import('../src/collections.js');
+	const { makeRecord, viruneHash } = await import('../src/index.js');
+	// These distinct string keys have the same Virune hash.
+	const left = 'costarring';
+	const right = 'liquid';
+	assert.equal(viruneHash(left), viruneHash(right));
+	const map = new ViruneMap([[left, 1], ['middle', 2], [right, 3], [left, 4]]);
+	assert.deepEqual([...map], [[left, 4], ['middle', 2], [right, 3]]);
+	assert.equal(map.get(left), 4);
+	assert.equal(map.get(right), 3);
+	assert.deepEqual([...new ViruneSet([left, 'middle', right, left])], [left, 'middle', right]);
+
+	const first = makeRecord({ id: 1 }, 'test:Key');
+	const last = makeRecord({ id: 1 }, 'test:Key');
+	const other = makeRecord({ id: 1 }, 'test:OtherKey');
+	const structural = new ViruneMap([[first, 1], [other, 2], [last, 3]]);
+	assert.equal(structural.size, 2);
+	assert.equal(structural.keys().next().value, last);
+	assert.equal(structural.get(first), 3);
+	assert.equal(structural.get(other), 2);
+	assert.equal(new ViruneSet([first, other, last]).values().next().value, last);
 });
 
 test('Task.timeout cancels and settles the child before returning', async () => {

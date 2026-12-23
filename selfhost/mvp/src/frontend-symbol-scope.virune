@@ -1,5 +1,4 @@
 //! Canonical lexical scope and symbol arena for the Virune-authored checker.
-
 pub record FrontendScopeDefinition derives Eq, Debug, Json {
 	kind: String
 	ownerNodeId: Int
@@ -107,13 +106,7 @@ fn scopeAt(values: List<SemanticScope>, id: Int) -> SemanticScope {
 	}
 }
 
-fn scopeDiagnostic(
-	code: String,
-	message: String,
-	scopeId: Int?,
-	name: String?,
-	help: String?,
-) -> SemanticScopeDiagnostic {
+fn scopeDiagnostic(code: String, message: String, scopeId: Int?, name: String?, help: String?) -> SemanticScopeDiagnostic {
 	return SemanticScopeDiagnostic {
 		code: code,
 		severity: "error",
@@ -140,50 +133,20 @@ fn buildScopes(values: List<FrontendScopeDefinition>) -> SymbolScopeBuildResult 
 		let requestedParent = optionalInt(value.parentScopeId)
 		let mut parent: Int? = value.parentScopeId
 		if !validScopeKind(value.kind) {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Unknown scope kind " + value.kind,
-				Some(id),
-				None,
-				Some("Use module, function, or block."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Unknown scope kind " + value.kind, Some(id), None, Some("Use module, function, or block.")))
 		}
 		if value.ownerNodeId < 0 {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Scope owner node ID must be non-negative",
-				Some(id),
-				None,
-				Some("Pass the canonical AST node ID that owns this scope."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Scope owner node ID must be non-negative", Some(id), None, Some("Pass the canonical AST node ID that owns this scope.")))
 		}
 		if value.kind == "module" && requestedParent >= 0 {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Module scope cannot have a parent scope",
-				Some(id),
-				None,
-				Some("Use None for a module scope parent."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Module scope cannot have a parent scope", Some(id), None, Some("Use None for a module scope parent.")))
 			parent = None
 		}
 		if value.kind != "module" && requestedParent < 0 {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Nested scope requires a parent scope",
-				Some(id),
-				None,
-				Some("Reference an earlier module, function, or block scope."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Nested scope requires a parent scope", Some(id), None, Some("Reference an earlier module, function, or block scope.")))
 		}
 		if requestedParent >= id {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Parent scope must reference an earlier scope",
-				Some(id),
-				None,
-				Some("Scope parents must form an acyclic arena."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Parent scope must reference an earlier scope", Some(id), None, Some("Scope parents must form an acyclic arena.")))
 			parent = None
 		}
 		scopes = List.append(scopes, SemanticScope {
@@ -194,15 +157,13 @@ fn buildScopes(values: List<FrontendScopeDefinition>) -> SymbolScopeBuildResult 
 		})
 		id = id + 1
 	}
-	return SymbolScopeBuildResult { scopes: scopes, diagnostics: diagnostics }
+	return SymbolScopeBuildResult {
+		scopes: scopes,
+		diagnostics: diagnostics,
+	}
 }
 
-fn symbolInScope(
-	values: List<SemanticSymbol>,
-	scopeId: Int,
-	space: String,
-	name: String,
-) -> Int {
+fn symbolInScope(values: List<SemanticSymbol>, scopeId: Int, space: String, name: String) -> Int {
 	for value in values {
 		if value.scopeId == scopeId && value.space == space && value.name == name {
 			return value.id
@@ -211,13 +172,7 @@ fn symbolInScope(
 	return -1
 }
 
-fn nearestSymbol(
-	values: List<SemanticSymbol>,
-	scopes: List<SemanticScope>,
-	startScopeId: Int,
-	space: String,
-	name: String,
-) -> Int {
+fn nearestSymbol(values: List<SemanticSymbol>, scopes: List<SemanticScope>, startScopeId: Int, space: String, name: String) -> Int {
 	let mut scopeId = startScopeId
 	let mut remaining = List.length(scopes) + 1
 	while scopeId >= 0 && remaining > 0 {
@@ -231,11 +186,7 @@ fn nearestSymbol(
 	return -1
 }
 
-fn buildSymbols(
-	definitions: List<FrontendSymbolDefinition>,
-	scopes: List<SemanticScope>,
-	diagnosticsValue: List<SemanticScopeDiagnostic>,
-) -> SymbolScopeSymbolBuildResult {
+fn buildSymbols(definitions: List<FrontendSymbolDefinition>, scopes: List<SemanticScope>, diagnosticsValue: List<SemanticScopeDiagnostic>) -> SymbolScopeSymbolBuildResult {
 	let mut symbols: List<SemanticSymbol> = []
 	let mut diagnostics = diagnosticsValue
 	for definition in definitions {
@@ -243,51 +194,21 @@ fn buildSymbols(
 		let spaceValid = validSpace(definition.space)
 		let nameValid = String.length(definition.name) > 0
 		if !scopeValid {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Symbol references an unknown scope",
-				Some(definition.scopeId),
-				Some(definition.name),
-				Some("Reference a scope ID from the canonical scope arena."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Symbol references an unknown scope", Some(definition.scopeId), Some(definition.name), Some("Reference a scope ID from the canonical scope arena.")))
 		}
 		if !spaceValid {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Unknown symbol namespace " + definition.space,
-				Some(definition.scopeId),
-				Some(definition.name),
-				Some("Use value, type, or capability."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Unknown symbol namespace " + definition.space, Some(definition.scopeId), Some(definition.name), Some("Use value, type, or capability.")))
 		}
 		if !nameValid {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Symbol name cannot be empty",
-				Some(definition.scopeId),
-				Some(definition.name),
-				Some("Use the canonical declaration or binding name."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Symbol name cannot be empty", Some(definition.scopeId), Some(definition.name), Some("Use the canonical declaration or binding name.")))
 		}
 		if definition.sourceNodeId < 0 {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Symbol source node ID must be non-negative",
-				Some(definition.scopeId),
-				Some(definition.name),
-				Some("Pass the canonical AST node ID that defines the symbol."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Symbol source node ID must be non-negative", Some(definition.scopeId), Some(definition.name), Some("Pass the canonical AST node ID that defines the symbol.")))
 		}
 		if scopeValid && spaceValid && nameValid && definition.sourceNodeId >= 0 {
 			let duplicate = symbolInScope(symbols, definition.scopeId, definition.space, definition.name)
 			if duplicate >= 0 {
-				diagnostics = List.append(diagnostics, scopeDiagnostic(
-					"L1001",
-					"Duplicate symbol " + definition.name + " in the same scope and namespace",
-					Some(definition.scopeId),
-					Some(definition.name),
-					Some("Rename or remove the duplicate binding."),
-				))
+				diagnostics = List.append(diagnostics, scopeDiagnostic("L1001", "Duplicate symbol " + definition.name + " in the same scope and namespace", Some(definition.scopeId), Some(definition.name), Some("Rename or remove the duplicate binding.")))
 			} else {
 				let parentId = optionalInt(scopeAt(scopes, definition.scopeId).parentScopeId)
 				let shadowed = nearestSymbol(symbols, scopes, parentId, definition.space, definition.name)
@@ -302,15 +223,13 @@ fn buildSymbols(
 			}
 		}
 	}
-	return SymbolScopeSymbolBuildResult { symbols: symbols, diagnostics: diagnostics }
+	return SymbolScopeSymbolBuildResult {
+		symbols: symbols,
+		diagnostics: diagnostics,
+	}
 }
 
-fn buildLookups(
-	requests: List<FrontendScopeLookupRequest>,
-	scopes: List<SemanticScope>,
-	symbols: List<SemanticSymbol>,
-	diagnosticsValue: List<SemanticScopeDiagnostic>,
-) -> LookupBuildResult {
+fn buildLookups(requests: List<FrontendScopeLookupRequest>, scopes: List<SemanticScope>, symbols: List<SemanticSymbol>, diagnosticsValue: List<SemanticScopeDiagnostic>) -> LookupBuildResult {
 	let mut lookups: List<SemanticScopeLookupResult> = []
 	let mut diagnostics = diagnosticsValue
 	for request in requests {
@@ -319,23 +238,11 @@ fn buildLookups(
 		let nameValid = String.length(request.name) > 0
 		let mut symbolId = -1
 		if !scopeValid || !spaceValid || !nameValid {
-			diagnostics = List.append(diagnostics, scopeDiagnostic(
-				"L9001",
-				"Invalid symbol lookup request",
-				Some(request.scopeId),
-				Some(request.name),
-				Some("Use a valid scope ID, namespace, and non-empty symbol name."),
-			))
+			diagnostics = List.append(diagnostics, scopeDiagnostic("L9001", "Invalid symbol lookup request", Some(request.scopeId), Some(request.name), Some("Use a valid scope ID, namespace, and non-empty symbol name.")))
 		} else {
 			symbolId = nearestSymbol(symbols, scopes, request.scopeId, request.space, request.name)
 			if symbolId < 0 {
-				diagnostics = List.append(diagnostics, scopeDiagnostic(
-					"L2040",
-					"Unknown symbol " + request.name,
-					Some(request.scopeId),
-					Some(request.name),
-					Some("Declare the symbol in this scope or an enclosing scope."),
-				))
+				diagnostics = List.append(diagnostics, scopeDiagnostic("L2040", "Unknown symbol " + request.name, Some(request.scopeId), Some(request.name), Some("Declare the symbol in this scope or an enclosing scope.")))
 			}
 		}
 		lookups = List.append(lookups, SemanticScopeLookupResult {
@@ -345,7 +252,10 @@ fn buildLookups(
 			symbolId: maybeInt(symbolId),
 		})
 	}
-	return LookupBuildResult { lookups: lookups, diagnostics: diagnostics }
+	return LookupBuildResult {
+		lookups: lookups,
+		diagnostics: diagnostics,
+	}
 }
 
 fn accepted(diagnostics: List<SemanticScopeDiagnostic>) -> Bool {

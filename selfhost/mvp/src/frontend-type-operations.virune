@@ -1,16 +1,5 @@
 //! Pure collection type operations over the canonical self-host semantic arena.
-
-import {
-	FrontendSemanticResult,
-	SemanticDeclaration,
-	SemanticDiagnostic,
-	SemanticInstantiation,
-	SemanticPosition,
-	SemanticSpan,
-	SemanticType,
-	semanticPosition,
-	semanticSpan,
-} from "./frontend-semantic-model.virune"
+import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticPosition, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson } from "./frontend-semantic.virune"
 
 record FrontendTypeRelationRequest derives Eq, Debug, Json {
@@ -181,12 +170,7 @@ fn lookupType(name: String, semantics: FrontendSemanticResult, diagnostics: List
 	if index < 0 {
 		return TypeLookup {
 			id: -1,
-			diagnostics: List.append(diagnostics, operationDiagnostic(
-				"L2040",
-				"Unknown type operation target " + name,
-				fallbackSpan(),
-				Some("Declare a type alias with this name before using it in a type operation request."),
-			)),
+			diagnostics: List.append(diagnostics, operationDiagnostic("L2040", "Unknown type operation target " + name, fallbackSpan(), Some("Declare a type alias with this name before using it in a type operation request."))),
 		}
 	}
 	let declaration = declarationAt(semantics.declarations, index)
@@ -194,15 +178,13 @@ fn lookupType(name: String, semantics: FrontendSemanticResult, diagnostics: List
 	if target < 0 {
 		return TypeLookup {
 			id: -1,
-			diagnostics: List.append(diagnostics, operationDiagnostic(
-				"L2040",
-				"Type operation target " + name + " has no concrete target type",
-				declaration.span,
-				Some("Reference the declaration through a concrete type alias."),
-			)),
+			diagnostics: List.append(diagnostics, operationDiagnostic("L2040", "Type operation target " + name + " has no concrete target type", declaration.span, Some("Reference the declaration through a concrete type alias."))),
 		}
 	}
-	return TypeLookup { id: target, diagnostics: diagnostics }
+	return TypeLookup {
+		id: target,
+		diagnostics: diagnostics,
+	}
 }
 
 fn containsInt(values: List<Int>, expected: Int) -> Bool {
@@ -230,11 +212,7 @@ fn typesEquivalent(leftId: Int, rightId: Int, semantics: FrontendSemanticResult,
 	}
 	let left = typeAt(semantics.types, leftId)
 	let right = typeAt(semantics.types, rightId)
-	if left.id < 0 || right.id < 0
-		|| left.kind != right.kind
-		|| left.name != right.name
-		|| left.declarationId != right.declarationId
-		|| List.length(left.arguments) != List.length(right.arguments) {
+	if left.id < 0 || right.id < 0 || left.kind != right.kind || left.name != right.name || left.declarationId != right.declarationId || List.length(left.arguments) != List.length(right.arguments) {
 		return false
 	}
 	let mut index = 0
@@ -254,7 +232,7 @@ fn underlyingTypeId(typeId: Int, semantics: FrontendSemanticResult, includeNewty
 		return -1
 	}
 	let declaration = declarationAt(semantics.declarations, declarationId)
-	let transparent = declaration.kind == "alias" || (includeNewtype && declaration.kind == "newtype")
+	let transparent = declaration.kind == "alias" || includeNewtype && declaration.kind == "newtype"
 	if !transparent {
 		return -1
 	}
@@ -353,16 +331,14 @@ fn supportsEq(typeId: Int, semantics: FrontendSemanticResult, seen: List<Int>) -
 	let nextSeen = List.append(seen, typeId)
 	let value = typeAt(semantics.types, typeId)
 	if value.kind == "builtin" {
-		if value.name == "Bool" || value.name == "Int" || value.name == "Float"
-			|| value.name == "BigInt" || value.name == "String" || value.name == "Unit" {
+		if value.name == "Bool" || value.name == "Int" || value.name == "Float" || value.name == "BigInt" || value.name == "String" || value.name == "Unit" {
 			return true
 		}
 		if value.name == "List" || value.name == "Set" || value.name == "Option" {
 			return supportsEq(argumentAt(value, 0), semantics, nextSeen)
 		}
 		if value.name == "Map" || value.name == "Result" {
-			return supportsEq(argumentAt(value, 0), semantics, nextSeen)
-				&& supportsEq(argumentAt(value, 1), semantics, nextSeen)
+			return supportsEq(argumentAt(value, 0), semantics, nextSeen) && supportsEq(argumentAt(value, 1), semantics, nextSeen)
 		}
 		return false
 	}
@@ -383,16 +359,14 @@ fn supportsHash(typeId: Int, semantics: FrontendSemanticResult, seen: List<Int>)
 	let nextSeen = List.append(seen, typeId)
 	let value = typeAt(semantics.types, typeId)
 	if value.kind == "builtin" {
-		if value.name == "Bool" || value.name == "Int" || value.name == "BigInt"
-			|| value.name == "String" || value.name == "Unit" {
+		if value.name == "Bool" || value.name == "Int" || value.name == "BigInt" || value.name == "String" || value.name == "Unit" {
 			return true
 		}
 		if value.name == "List" || value.name == "Set" || value.name == "Option" {
 			return supportsHash(argumentAt(value, 0), semantics, nextSeen)
 		}
 		if value.name == "Map" || value.name == "Result" {
-			return supportsHash(argumentAt(value, 0), semantics, nextSeen)
-				&& supportsHash(argumentAt(value, 1), semantics, nextSeen)
+			return supportsHash(argumentAt(value, 0), semantics, nextSeen) && supportsHash(argumentAt(value, 1), semantics, nextSeen)
 		}
 		return false
 	}
@@ -413,9 +387,7 @@ fn supportsJson(typeId: Int, semantics: FrontendSemanticResult, seen: List<Int>)
 	let nextSeen = List.append(seen, typeId)
 	let value = typeAt(semantics.types, typeId)
 	if value.kind == "builtin" {
-		if value.name == "Bool" || value.name == "Int" || value.name == "Float"
-			|| value.name == "String" || value.name == "Unit" || value.name == "Unknown"
-			|| value.name == "JsonError" {
+		if value.name == "Bool" || value.name == "Int" || value.name == "Float" || value.name == "String" || value.name == "Unit" || value.name == "Unknown" || value.name == "JsonError" {
 			return true
 		}
 		if value.name == "List" || value.name == "Set" || value.name == "Option" {
@@ -423,12 +395,10 @@ fn supportsJson(typeId: Int, semantics: FrontendSemanticResult, seen: List<Int>)
 		}
 		if value.name == "Map" {
 			let key = typeAt(semantics.types, argumentAt(value, 0))
-			return key.kind == "builtin" && key.name == "String"
-				&& supportsJson(argumentAt(value, 1), semantics, nextSeen)
+			return key.kind == "builtin" && key.name == "String" && supportsJson(argumentAt(value, 1), semantics, nextSeen)
 		}
 		if value.name == "Result" {
-			return supportsJson(argumentAt(value, 0), semantics, nextSeen)
-				&& supportsJson(argumentAt(value, 1), semantics, nextSeen)
+			return supportsJson(argumentAt(value, 0), semantics, nextSeen) && supportsJson(argumentAt(value, 1), semantics, nextSeen)
 		}
 		return false
 	}
@@ -456,8 +426,7 @@ fn supportsDebug(typeId: Int, semantics: FrontendSemanticResult, seen: List<Int>
 			return supportsDebug(argumentAt(value, 0), semantics, nextSeen)
 		}
 		if value.name == "Map" || value.name == "Result" {
-			return supportsDebug(argumentAt(value, 0), semantics, nextSeen)
-				&& supportsDebug(argumentAt(value, 1), semantics, nextSeen)
+			return supportsDebug(argumentAt(value, 0), semantics, nextSeen) && supportsDebug(argumentAt(value, 1), semantics, nextSeen)
 		}
 		return true
 	}
@@ -495,17 +464,19 @@ fn traitValue(name: String, typeId: Int, semantics: FrontendSemanticResult) -> S
 	let mut itemTypes: List<Int> = []
 	if value.kind == "tuple" {
 		itemTypes = value.arguments
-	} else if value.kind == "builtin" {
-		if value.name == "List" || value.name == "Set" || value.name == "Option" {
-			elementType = argumentAt(value, 0)
-		}
-		if value.name == "Map" {
-			keyType = argumentAt(value, 0)
-			valueType = argumentAt(value, 1)
-		}
-		if value.name == "Result" {
-			valueType = argumentAt(value, 0)
-			errorType = argumentAt(value, 1)
+	} else {
+		if value.kind == "builtin" {
+			if value.name == "List" || value.name == "Set" || value.name == "Option" {
+				elementType = argumentAt(value, 0)
+			}
+			if value.name == "Map" {
+				keyType = argumentAt(value, 0)
+				valueType = argumentAt(value, 1)
+			}
+			if value.name == "Result" {
+				valueType = argumentAt(value, 0)
+				errorType = argumentAt(value, 1)
+			}
 		}
 	}
 	return SemanticTypeTraits {
@@ -545,18 +516,19 @@ fn commonType(ids: List<Int>, semantics: FrontendSemanticResult, diagnostics: Li
 	if List.length(ids) == 0 {
 		return CommonTypeValue {
 			id: -1,
-			diagnostics: List.append(diagnostics, operationDiagnostic(
-				"L2042",
-				"Cannot compute a common type for an empty type list",
-				fallbackSpan(),
-				Some("Provide at least one concrete type alias."),
-			)),
+			diagnostics: List.append(diagnostics, operationDiagnostic("L2042", "Cannot compute a common type for an empty type list", fallbackSpan(), Some("Provide at least one concrete type alias."))),
 		}
 	}
-	let mut current = match List.get(ids, 0) { Some(value) => value, None => -1 }
+	let mut current = match List.get(ids, 0) {
+		Some(value) => value
+		None => -1
+	}
 	let mut index = 1
 	while index < List.length(ids) {
-		let value = match List.get(ids, index) { Some(item) => item, None => -1 }
+		let value = match List.get(ids, index) {
+			Some(item) => item
+			None => -1
+		}
 		if isAssignable(value, current, semantics, 0) {
 			index = index + 1
 			continue
@@ -570,15 +542,13 @@ fn commonType(ids: List<Int>, semantics: FrontendSemanticResult, diagnostics: Li
 		let right = typeAt(semantics.types, value)
 		return CommonTypeValue {
 			id: -1,
-			diagnostics: List.append(diagnostics, operationDiagnostic(
-				"L2042",
-				"Incompatible result types " + left.name + " and " + right.name,
-				left.span,
-				Some("Use compatible branch result types or add an explicit conversion."),
-			)),
+			diagnostics: List.append(diagnostics, operationDiagnostic("L2042", "Incompatible result types " + left.name + " and " + right.name, left.span, Some("Use compatible branch result types or add an explicit conversion."))),
 		}
 	}
-	return CommonTypeValue { id: current, diagnostics: diagnostics }
+	return CommonTypeValue {
+		id: current,
+		diagnostics: diagnostics,
+	}
 }
 
 fn diagnosticsAccepted(values: List<SemanticDiagnostic>) -> Bool {
@@ -615,8 +585,7 @@ fn checkFrontendTypeOperations(request: FrontendTypeOperationsRequest) -> Result
 			target: relation.target,
 			sourceTypeId: maybeInt(sourceLookup.id),
 			targetTypeId: maybeInt(targetLookup.id),
-			assignable: sourceLookup.id >= 0 && targetLookup.id >= 0
-				&& isAssignable(sourceLookup.id, targetLookup.id, semantics, 0),
+			assignable: sourceLookup.id >= 0 && targetLookup.id >= 0 && isAssignable(sourceLookup.id, targetLookup.id, semantics, 0),
 		})
 	}
 	let mut traits: List<SemanticTypeTraits> = []
@@ -638,7 +607,10 @@ fn checkFrontendTypeOperations(request: FrontendTypeOperationsRequest) -> Result
 				ids = List.append(ids, lookup.id)
 			}
 		}
-		let computed = if valid then commonType(ids, semantics, diagnostics) else CommonTypeValue { id: -1, diagnostics: diagnostics }
+		let computed = if valid then commonType(ids, semantics, diagnostics) else CommonTypeValue {
+			id: -1,
+			diagnostics: diagnostics,
+		}
 		diagnostics = computed.diagnostics
 		commonTypes = List.append(commonTypes, SemanticCommonTypeResult {
 			types: commonRequest.types,

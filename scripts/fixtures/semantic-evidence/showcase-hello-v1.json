@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "sourcePath": "examples/hello.virune",
+  "before": {
+    "commit": "24b70b525c2670b5e6bb2a7b352c71d8bd174995",
+    "blob": "90ef46546ca3258c27b8ae48abba74e69da162f0",
+    "source": "pub fn main() -> Unit uses Console {\n\tlet name = \"Virune\"\n\tConsole.print(\"Hello from {name}\")\n\treturn Unit\n}\n",
+    "sourceSha256": "78625e0614714041f9fe1595cdf9fae49bc53b474ecce8bc1003fa2d1f2d7633"
+  },
+  "after": {
+    "commit": "c34bfe3cb92065369dde85ff6724d27c3db0c1e1",
+    "blob": "4efc09a1a1d93f6d4a05606f9f6b1b1e01fa6c30",
+    "source": "pub fn main() -> Unit uses Console {\n\tlet name = \"Virune\"\n\tConsole.print(\"Hello from {name}\")\n}\n",
+    "sourceSha256": "f6f94d5d0995bd32526a183749d1ec5539dc3e6971d8e3c2132fad117c2fcd5a"
+  }
+}

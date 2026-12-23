@@ -76,11 +76,17 @@ function validateProjectDifferentialInput(value: unknown): KernelInputV1 {
 function toKernelDiagnostic(
 	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
 ): KernelDiagnosticV1 {
+	const { span } = diagnostic;
+	// Project uses an exclusive end offset; Legacy uses an inclusive offset
+	// for token-derived unknown identifiers, but an exclusive column.
+	const endOffset = diagnostic.sourcePath !== null && diagnostic.code === 'L1010'
+		&& diagnostic.message.startsWith('Unknown name ') && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
 	return {
 		code: diagnostic.code,
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: diagnostic.span,
+		span: { start: span.start, end: { ...span.end, offset: endOffset } },
 	};
 }

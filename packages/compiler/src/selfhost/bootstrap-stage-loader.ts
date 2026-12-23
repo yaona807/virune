@@ -5,11 +5,15 @@ import { pathToFileURL } from 'node:url';
 import { normalizeKernelPath, type KernelInputV1 } from './contract.js';
 import {
 	compileWithProjectCompilerBoundary,
+	createCheckedProjectSession,
+	createProjectFrontendSession,
 	hasSelfhostProjectCompilerExports,
 	readProjectCompilerCapability,
 	type ProjectCompilerCapabilityV1,
+	type ProjectCompilerResultV1,
 } from './project-compiler-adapter.js';
-import type { SelfhostMvpModule } from './mvp-adapter.js';
+import { createFrontendParseSession, type FrontendParseSession } from './frontend-parse-session.js';
+import type { SelfhostMvpModule, ViruneResultValue } from './mvp-adapter.js';
 import {
 	executeBootstrapStages,
 	type BootstrapStageArtifact,
@@ -22,6 +26,9 @@ export interface MaterializedBootstrapStageCompiler {
 	readonly entryModulePath: string;
 	readonly capability: ProjectCompilerCapabilityV1;
 	readonly compiler: BootstrapStageCompiler;
+	readonly openFrontendParseSession: () => FrontendParseSession;
+	readonly openCheckedProjectSession: () => { readonly compile: (input: unknown) => ProjectCompilerResultV1 };
+	readonly openProjectFrontendSession: () => { readonly compile: (input: unknown) => ProjectCompilerResultV1 };
 	readonly dispose: () => Promise<void>;
 }
 
@@ -47,14 +54,17 @@ export async function materializeBootstrapStageCompiler(
 	temporaryRoot: string,
 ): Promise<MaterializedBootstrapStageCompiler> {
 	verifyBootstrapStageArtifact(artifact);
+	// Use exactly the verified values even while the filesystem work yields.
+	const { sha256: artifactSha256, entryPath } = artifact;
+	const modules = artifact.modules.map(module => ({ ...module }));
 	await mkdir(temporaryRoot, { recursive: true });
 	const root = await mkdtemp(join(temporaryRoot, 'selfhost-stage-'));
 	try {
 		await writeFile(join(root, 'package.json'), '{"type":"module"}\n', 'utf8');
 		const outputPaths = new Set<string>();
-		const entrySourcePath = normalizeKernelPath(artifact.entryPath, '$.entryPath');
+		const entrySourcePath = normalizeKernelPath(entryPath, '$.entryPath');
 		const entryCandidates: string[] = [];
-		for (const [index, module] of artifact.modules.entries()) {
+		for (const [index, module] of modules.entries()) {
 			const sourcePath = normalizeKernelPath(module.sourcePath, `$.modules[${index}].sourcePath`);
 			const outputPath = normalizeKernelPath(module.outputPath, `$.modules[${index}].outputPath`);
 			if (!outputPath.endsWith('.js')) {
@@ -76,7 +86,7 @@ export async function materializeBootstrapStageCompiler(
 		}
 		const entryModulePath = entryCandidates[0]!;
 		const moduleUrl = new URL(pathToFileURL(join(root, entryModulePath)).href);
-		moduleUrl.searchParams.set('stage', `${artifact.sha256}-${Date.now()}-${Math.random()}`);
+		moduleUrl.searchParams.set('stage', `${artifactSha256}-${Date.now()}-${Math.random()}`);
 		const loaded = await import(moduleUrl.href) as unknown;
 		if (loaded === null || typeof loaded !== 'object') {
 			throw new Error('Bootstrap stage compiler candidate must be an ES module object');
@@ -97,12 +107,54 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		let disposed = false;
+		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1, compileProjectCheckedV2, compileProjectCheckedV3 } = loaded as {
+			readonly parseFrontendContract?: (source: string) => ViruneResultValue<string>;
+			readonly compileProjectCheckedV1?: (request: string) => ViruneResultValue<string>;
+			readonly compileProjectCheckedV2?: (request: string) => ViruneResultValue<string>;
+			readonly compileProjectCheckedV3?: (request: string) => ViruneResultValue<string>;
+			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
+		};
+		const assertActive = () => {
+			if (disposed) throw new Error('Materialized Self-host compiler has been disposed');
+		};
+		const openFrontendParseSession = () => {
+			assertActive();
+			if (typeof parseFrontendContract !== 'function') throw new Error('Self-host artifact has no frontend parser export');
+			return createFrontendParseSession(artifactSha256, parseFrontendContract, assertActive);
+		};
 		return {
 			root,
 			entryModulePath,
 			capability,
 			compiler: {
 				compile: input => compileWithProjectCompilerBoundary(candidate, input),
+			},
+			openFrontendParseSession,
+			openCheckedProjectSession: () => {
+				assertActive();
+				if (typeof compileProjectCheckedV3 === 'function') {
+					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV3, {
+						reuseUnchangedResult: true,
+						reuseModuleBodies: true,
+					});
+				}
+				if (typeof compileProjectCheckedV2 === 'function') {
+					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV2, {
+						reuseUnchangedResult: true,
+						reuseLoweringParses: true,
+					});
+				}
+				if (typeof compileProjectCheckedV1 !== 'function') {
+					throw new Error('Self-host artifact has no checked project build export');
+				}
+				return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV1, { reuseUnchangedResult: true });
+			},
+			openProjectFrontendSession: () => {
+				assertActive();
+				if (typeof compileProjectFrontendV1 !== 'function') {
+					throw new Error('Self-host artifact has no prepared frontend build export');
+				}
+				return createProjectFrontendSession(openFrontendParseSession(), compileProjectFrontendV1);
 			},
 			dispose: async () => {
 				if (disposed) return;

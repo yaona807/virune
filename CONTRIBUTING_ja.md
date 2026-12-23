@@ -1,197 +1,314 @@
-# Viruneへのコントリビューション
+# Viruneの開発に参加する
 
-English: [CONTRIBUTING.md](CONTRIBUTING.md)
+[英語版](CONTRIBUTING.md)
 
-Viruneへのコントリビューションありがとうございます。この文書では、Issue、branch、Pull Request、validation、review、Contributorの権利に関するrepository-levelの運用を定義します。
+Viruneへのコントリビューションを歓迎します。このガイドでは、開発環境を準備して変更を実装し、テストしてPull Requestを出すまでの流れを説明します。
 
-## 原則
+## 変更を始める前に
 
-優先順位は、correctness、safety、compatibility、determinism、reproducibility、maintainability、performance、implementation speedの順です。
+プロジェクト内でのやり取りは[行動規範](CODE_OF_CONDUCT_ja.md)に従ってください。
 
-実装やCIを容易にすることだけを理由に、言語semantics、安全境界、test、quality/security/compatibility/reproducibility gate、public API/ABI contractを弱めないでください。unknownまたは未解決の状態は保守的に扱い、根拠なしにsafeまたは成功へ昇格させないでください。
+セキュリティ上の問題は公開Issueへ書かず、[セキュリティポリシー](SECURITY_ja.md)に従って報告してください。
 
-formattingとvalidationについては、repository-ownedの設定、script、CIを正本とします。新しいvalidation pathを追加する前に、既存commandを確認してください。
+誤字修正や小さなバグ修正であれば、Issueを作らずにPull Requestを送っても構いません。
 
-## Security report
+次のように影響が大きい変更は、実装を始める前にIssueで目的と変更範囲を相談してください。
 
-Security vulnerabilityの疑いを、public Issue、Discussion、Pull Request、その他のpublic channelへ公開しないでください。Private vulnerability reportingと、それが利用できない場合のfallback手順は[`SECURITY.md`](SECURITY.md)に従ってください。
+- 大きな機能追加や設計変更
+- 言語の構文や型のルールを変える変更
+- 外部ツールから利用できるCompiler APIの変更
+- RuntimeやJavaScript相互運用との接続方法を変える変更
+- 既存の利用者との互換性に影響する変更
+- CIやリリースの安全性に関わる変更
 
-## Contributorの権利とライセンス
+大きな機能を複数のPull Requestに分ける場合は、全体を追跡するIssueと個別の実装Issueを分けることがあります。
 
-Viruneの現在のproject-owned repository snapshotは[Apache License 2.0](LICENSE)で配布されています。明示的に別の条件を示さない限り、Viruneへ取り込む目的で意図して提出したContributionは、Apache License 2.0のSection 5に沿って、追加の条件を付けずに同Licenseのterms and conditionsの下で提出されるものとします。このguideとLicense本文が矛盾する場合は、License本文を優先します。
+既存のIssueに対する変更であれば、Pull RequestからそのIssueを参照してください。
 
-Contributionを提出する人は、そのContributionを提出するために必要な権利と権限を有していることについて責任を負います。勤務先、他project、private source、その他の第三者から取得したcodeやcontentなど、適用される条件上提出が認められていないmaterialを提出しないでください。
+## 開発環境
 
-Contributionに第三者のcode、data、documentation、生成material、その他のcontentが含まれる、またはそれらから派生している場合、review上重要となるsourceと適用Licenseまたはpermissionを明示してください。必要なcopyright、attribution、license、notice情報を削除しないでください。provenanceまたはlicenseがunknown・未解決のmaterialをproject-ownedのApache-2.0 materialとして扱ってはいけません。merge前に解決できるようIssueまたはPull Requestで明示してください。
+必要なNode.jsのバージョンは、ルート`package.json`の`engines`に記載しています。
 
-Code generationやAI-assisted developmentを利用したこと自体を理由に、特別な申告を必須とはしません。Contributionを提出する人は、使用したtoolにかかわらず、そのcorrectness、safety、provenance、licensing、およびこのrepositoryのreview・validation要件への適合について責任を負います。Toolの出力だけを、そのmaterialが安全に提出できることやProjectのLicenseと互換であることの根拠にしないでください。
+リポジトリを取得したら、以下を実行します。
 
-Viruneのproject attributionは[`NOTICE`](NOTICE)に記録します。Contributorは、自身のoriginal contributionについて保有するcopyrightを引き続き保持します。上記条件でContributionを提出しても、copyright ownershipがProjectへ移転するものではありません。別途reviewされたgovernance上の理由なしに、project-wideのcopyrightまたはattribution noticeを追加・書き換えないでください。
+```bash
+git clone https://github.com/yaona807/virune.git
+cd virune
+npm run bootstrap
+npm run build
+```
 
-Viruneでは現在、Contributor License Agreement（CLA）、Developer Certificate of Origin（DCO）、`Signed-off-by` lineを必須としていません。これらは、将来の具体的要件によって独立に必要性が正当化された場合のみ再検討します。通常のContributionが受理されたことによって、現在これらが要求されているとみなされることはありません。
+`npm run bootstrap`は、ロックファイルに従ってViruneの開発に必要な依存関係をインストールします。
 
-Contributionの受理は、Projectが将来そのContributionを異なる条件でrelicenseできることを表明または保証するものではありません。
+セットアップ後は、次のコマンドでCLIが起動するか確認できます。
 
-## Issue
+```bash
+npm run virune -- --version
+```
 
-Implementation変更は原則としてIssueへ紐付けてください。Tracking Issueとimplementation Issueを区別します。
+コンパイラやランタイムの主要なテストは以下で実行できます。
 
-必要に応じて次を含めます。
+```bash
+npm run test:core
+```
 
-- Background / Problem
-- Goal
-- Scope
-- Acceptance Criteria
-- Non-goals
-- Architecture / invariants
-- Dependencies
-- Compatibility / safety boundaries
+ほかの開発用コマンドやテストは、ルート`package.json`の`scripts`を確認してください。
 
-PRがmergeされたことだけではIssue完了を意味しません。current `main`上でAcceptance Criteriaを満たした時点でIssueをcloseします。Nightly、release、observation period、その他のpost-merge evidenceが必要な場合は、そのevidenceが揃うまでIssueをopenのまま維持してください。
+## リポジトリの構成
 
-PRでは原則として`Refs #...`を使用します。PRのmerge自体ですべてのAcceptance Criteriaを満たす場合だけ`Closes #...`を使用してください。
+主なディレクトリは以下のとおりです。
 
-### Label taxonomy
+| パス | 主な役割 |
+|---|---|
+| `packages/compiler` | Viruneのコードを解析し、型を検査してJavaScriptを生成するコンパイラ |
+| `packages/runtime` | 生成したJavaScriptの実行時に使う処理 |
+| `packages/stdlib` | Viruneから利用できる標準ライブラリ |
+| `packages/formatter` | Viruneコードのフォーマッター |
+| `packages/js-interop` | JavaScript / TypeScriptのライブラリと接続する処理 |
+| `packages/cli` | `virune`コマンド |
+| `packages/language-server` | エディタの補完やエラー表示を提供するLanguage Server |
+| `packages/vscode` | VS Code拡張 |
+| `spec` | Viruneの言語仕様とRuntime ABI |
+| `conformance` | 言語仕様どおりに動くことを確認するテスト |
+| `integration` | 複数のコンポーネントを組み合わせたテスト |
+| `selfhost` | Viruneで実装しているセルフホスト用コンパイラ |
+| `.github` | GitHub Actions、CI、リリースなどの設定 |
+| `scripts` | ビルドや検証に使うスクリプト |
 
-Labelは整理用metadataにすぎません。safety、required CI、merge eligibilityの判断根拠にしてはいけません。
+### コンパイラの流れ
 
-**Type** — 原則1つだけ:
+コンパイラを変更する場合は、対象の処理が次のどの段階にあるかを確認すると、実装を追いやすくなります。
 
-`type:bug`, `type:feature`, `type:refactor`, `type:test`, `type:ci`, `type:docs`, `type:security`, `type:chore`
+大まかな流れは以下です。
 
-**Area** — 必要に応じて0個以上:
+```text
+Viruneのソースコード
+  ↓
+字句解析 / 構文解析
+  ↓
+AST
+  ↓
+名前解決 / 型検査
+  ↓
+HIR / MIR
+  ↓
+JavaScript / Source Map
+```
 
-`area:compiler`, `area:selfhost`, `area:interop`, `area:runtime`, `area:stdlib`, `area:cli`, `area:dx`, `area:release`, `area:governance`
+ASTは、解析したソースコードの構造を表します。
 
-**Priority** — 任意、最大1つ:
+コンパイラはその後、名前や型などを検査し、内部の中間表現であるHIRやMIRへ変換してからJavaScriptを生成します。
 
-`priority:p0`から`priority:p3`
+AST、HIR、MIRなどはコンパイラ内部で使うもので、Stable Compiler APIとして直接公開しません。
 
-**Workflow** — 例外状態だけ:
+## 変更の進め方
 
-`workflow:validation-only`, `workflow:superseded`, `workflow:blocked`
+基本的な流れは以下です。
 
-Backlog Issueはunassignedのままで構いません。現在その作業にaccountableな人をassignしてください。Assigneeはownership metadataであり、concurrency lockではありません。
+1. 関連するIssueやPull Requestを確認する
+2. 最新の`main`から作業ブランチを作る
+3. 実装し、変更した部分に近いテストを実行する
+4. 動作を変更した場合は、必要に応じて回帰テストを追加する
+5. 言語仕様や公開API / ABIに影響する場合は、関連する仕様やスナップショットも更新する
+6. 必要なテストを実行してPull Requestを作成する
 
-## Branch
+CIやレビューで問題が見つかった場合は修正し、影響するテストをもう一度実行してください。
 
-独立した作業はcurrent `main`から開始してください。
+Pull Requestには、関係のない整形、リファクタリング、命名変更をできるだけ混ぜないようにします。
 
-Branch名は目的と、可能ならIssueを識別できる名前を推奨します。例:
+### スタックしたPull Request
 
-- `feat/326-interop-provider-facts`
-- `fix/349-selfhost-propagation`
-- `docs/269-contributor-workflow`
+ある変更が別のPull Requestに依存している場合は、PRをスタックしても構いません。
 
-Stacked PRは例外です。stack depthは1を推奨し、2を超えないでください。
+独立して実装やテストができる変更は、それぞれ`main`から作成してください。
 
-親PRがsquash mergeされた後、history修復が複雑になる場合は、childをcurrent `main`からcleanに再構築することを優先してください。ancestry repairだけのPRを通常運用として作らず、古いbranchやsuperseded branchを現在のものに見せるためだけにforce updateしないでください。
+スタックは親PRと子PRの2段までとします。
+
+親PRがマージされたら、子PRのbaseを`main`へ変更し、必要に応じて最新の`main`を取り込みます。
+
+## テスト
+
+まず変更した部分に近いテストを実行し、その後、変更範囲に応じて確認範囲を広げます。
+
+よく使うコマンドは以下です。
+
+| 変更内容 | 主なコマンド |
+|---|---|
+| TypeScriptの型エラーやビルドを確認したい | `npm run check` |
+| コンパイラやランタイムを変更した | `npm run test:core` |
+| 言語の構文や型のルールを変更した | `npm run spec:check` |
+| 外部向けCompiler APIを変更した | `npm run api:check` |
+| RuntimeやInteropの公開インターフェースを変更した | `npm run abi:check` |
+| リポジトリ全体を広く確認したい | `npm run verify` |
+
+変更内容によっては、このほかのテストも必要です。利用できるコマンドは`package.json`の`scripts`にあります。
+
+バグ修正では、できるだけ修正前に失敗し、修正後に成功する回帰テストを追加してください。
+
+変更内容に応じて、正常に動くケースのほか、不正な入力、境界値、値の欠落や重複、処理の途中で失敗した場合、後始末も確認すべきか検討してください。
+
+同じ入力から毎回同じ結果になる必要がある処理では、実行順序や環境によって結果が変わらないことも確認してください。
+
+テストを通すためだけに特定の入力を特別扱いしたり、安全性や既存のチェックを弱めたりしないでください。
+
+## 影響の大きい変更
+
+ここからは、該当する部分を変更する場合に確認してください。
+
+### 言語仕様
+
+Viruneの構文や型のルールは[言語仕様](spec/README_ja.md)にまとめています。
+
+例えば、以下は言語仕様に関わる変更です。
+
+- 新しい構文を追加する
+- 既存の構文の意味を変える
+- 型検査のルールを変える
+- `Option`や`Result`など、言語として決められている動作を変える
+
+このような変更では、実装とテストだけでなく、関連する仕様も同じPull Requestで更新してください。
+
+仕様と実装、テストの内容が食い違っていることに気付いた場合は、そのまま片方に合わせるのではなく、Issueや既存の仕様を確認して意図を整理してから修正します。
+
+### Compiler API
+
+Viruneのコンパイラは、CLIだけでなく外部のツールから利用するためのAPIも公開しています。これをCompiler APIと呼んでいます。
+
+公開している関数や型は、`packages/compiler/api/stable-api.snapshot.json`にも記録しています。このファイルは、公開APIが意図せず変わっていないかを確認するために使います。
+
+Compiler APIを変更した場合は、以下を実行します。
+
+```bash
+npm run api:check
+```
+
+例えば、公開している関数を削除したり、引数や戻り値の型を変えたりすると、既存のツールが動かなくなる可能性があります。
+
+そのため、`api:check`が失敗したときに、チェックを通すためだけにスナップショットを現在の実装へ合わせることはしません。
+
+公開APIを意図的に変更する必要がある場合は、[互換性方針](COMPATIBILITY_ja.md)を確認し、Issueで変更理由や既存利用者への影響を整理してください。
+
+### Runtime ABI / Interop ABI
+
+Viruneが生成したJavaScriptは、Runtimeの関数を呼び出して動きます。また、JavaScriptのライブラリと値を受け渡す場合にも、決められた形式があります。
+
+このような、コンポーネント同士を接続するためのルールをABIと呼んでいます。
+
+Viruneでは主に、
+
+- 生成コードとRuntimeを接続するRuntime ABI
+- ViruneとJavaScript相互運用を接続するInterop ABI
+
+があります。
+
+これらを変更すると、以前に生成したコードや既存の相互運用コードが動かなくなる可能性があります。
+
+公開ABIに関わる変更では、`packages/public-abi.snapshot.json`と[Runtime ABI v2](spec/runtime-abi_ja.md)を確認してください。
+
+```bash
+npm run abi:check
+```
+
+既存の利用者との互換性に影響する場合は、[互換性方針](COMPATIBILITY_ja.md)も確認します。
+
+### セルフホスティング
+
+Viruneには、Viruneコンパイラ自身をViruneで実装するセルフホスティングの仕組みがあります。
+
+ただし、コンパイラに関わるすべての処理をViruneへ移すわけではありません。
+
+例えば、字句解析、構文解析、型検査のように、入力を受け取って結果を返せる処理はVirune側で実装できます。
+
+一方、以下のような実行環境に依存する処理はJavaScript / TypeScript側で扱います。
+
+- ファイルの読み書き
+- パス解決
+- プロセスや環境変数
+- TypeScript宣言の解析
+- CLIやエディタとの通信
+- パッケージ作成やリリース処理
+
+この境界を崩すとセルフホスティングのためだけに言語や公開APIが複雑になるため、セルフホスティングを実装しやすくすることだけを理由に、Viruneの言語仕様、Compiler API、Runtime ABI、Interop ABI、公開標準ライブラリを変更しないでください。
+
+現在のセルフホスティング実装や検証方法は、`.github/self-hosting/`、`selfhost/`、関連するスクリプトとテストを確認してください。
+
+既存のセルフホスティング用チェックを回避しないでください。
+
+### リリース
+
+通常のコード変更では、この節を意識する必要はありません。
+
+リリース条件や公開処理を変更する場合は、通常のCIに加えてリリース用の検証にも影響します。
+
+関連する設定や処理は以下にあります。
+
+- `.github/stable-release-gate.json`
+- `.github/release/`
+- リリース関連のGitHub Actions
+- リリース関連の検証スクリプト
+
+リリース用のチェックを弱めたり、回避したりしないでください。
+
+また、すでに公開されているリリース成果物を、別の内容で上書きしないでください。
+
+## CI
+
+Pull Requestを作成すると、変更内容に応じてGitHub Actionsが実行されます。
+
+CIの結果が示すのは、実行した時点のコミットに対する成否です。CIの後にコードを変更した場合は、変更後のコミットでも必要なチェックが成功していることを確認してください。
+
+CIが失敗した場合は、まずログを確認します。
+
+コードやテストが原因であれば修正します。
+
+GitHub Actionsやランナーなど、一時的な基盤障害であることが確認できた場合は、同じコミットで再実行して構いません。
+
+原因を確認せず、成功するまで繰り返し再実行することは避けてください。
+
+## 文書を変更する場合
+
+人が継続して管理する文書は、必要以上に増やさない方針です。
+
+新しいMarkdownファイルを作る前に、README、CONTRIBUTING、COMPATIBILITY、`spec/`など既存の文書へ追加できないか確認してください。
+
+特定のIssueやPull Requestでしか使わない説明は、そのIssueやPull Requestに残します。
+
+日本語版と英語版が対になっている文書では、内容やルールを揃えてください。
+
+直訳することより、それぞれの言語で自然に読めることを重視します。
+
+同じ説明を複数の文書へコピーするより、必要に応じて関連する文書へリンクしてください。
 
 ## Pull Request
 
-各PRは1つのlogicalかつreview可能な変更に限定してください。Titleは`feat(interop): ...`、`fix(selfhost): ...`、`test(selfhost): ...`、`ci(selfhost): ...`、`docs(governance): ...`などのConventional Commit形式を推奨します。
+Pull Requestは、できるだけ1つの目的に絞ります。
 
-必要に応じて次を記載してください。
+本文には、変更内容に応じて以下を書いてください。
 
-- Summary / Scope
-- Related issue
-- evidenceが依存する場合のExact base / current head
-- Changed boundaries
-- Non-goals / invariants
-- Validation
-- Compatibility / safety impact
-- Stackまたはsuperseded relationship
+- 何を変更したか
+- 関連するIssue
+- 変更した理由
+- 実行したテスト
+- 互換性や安全性への影響がある場合はその内容
 
-Safety-sensitiveな変更では、変更したものと意図的に変更していないものの両方を明示してください。
+実装途中や、必要なテストがまだ終わっていない場合はDraft Pull Requestを利用してください。
 
-Implementation未完成、dependency待ち、formal validation未完了、validation-only、design review中の場合はDraft PRを使用してください。
+レビューでは、期待した動作になっているか、必要なテストがあるか、既存の互換性を壊していないかを確認します。
 
-Validation-only PRは明示的にその旨を示し、mergeしてはいけません。必要なevidenceを取得した後にcloseしてください。Superseded PRはreplacementを明示し、mergeしてはいけません。
+エラーや途中失敗を適切に扱えているか、関係のない変更やデバッグ用コードが残っていないかも確認してください。
 
-原則としてsquash mergeを使用します。
+修正した場合は、その変更によって影響するテストをもう一度実行します。
 
-## Testとvalidation
+マージ前には、必要なCIが成功していること、未解決のレビューコメントがないこと、意図しない差分が含まれていないことを確認してください。
 
-Behavior変更にはtestが必要です。Bug fixには可能な限りregression testを追加してください。
+Viruneでは原則としてsquash mergeを使用します。
 
-変更内容に応じて、positive/negative、malformed、stale、partial、unknown、boundary、cleanup/rollback、determinism、compatibilityなどのcaseを選択してください。
+関連Issueは、Pull Requestがマージされたことだけでは閉じず、そのIssueで必要としていた内容が`main`へ反映されたことを確認してから閉じます。
 
-Test自体もreviewしてください。Assertionは誤ったimplementationを検出できる強さを持たせ、implementationと同じ誤解をtestへそのまま固定しないでください。
+## ライセンス
 
-既存のrepository-owned commandを優先してください。General verificationや、focused Self-hosting inventory、differential、reconstruction、bootstrap、rollback checkを含む関連commandは`package.json`に定義されています。
+Viruneは[Apache License 2.0](LICENSE)で公開されています。
 
-## CI evidence
+Viruneへ取り込む目的で提出したコードや文章は、別途明示しない限りApache License 2.0の条件で提供されるものとして扱います。
 
-Formal CI evidenceはexact PR head SHAに紐付きます。Headが変更された後に、古いheadの成功を新しいheadのevidenceとして使わないでください。
-
-Merge前に、必要に応じて次を確認します。
-
-- current headのrequired formal checksが成功している
-- required checkが意図せずmissingまたはskipされていない
-- unresolved review threadが0
-- PRにconflictがない
-- Issue/PR固有gateを満たしている
-- final adversarial reviewを通過している
-
-CI failureは原因を分類してから対応します。
-
-- **Repository / implementation failure:** 原因を修正し、新しいheadをvalidateします。同じheadをgreenになるまで盲目的にrerunしないでください。
-- **Infrastructure failure:** repository変更が原因ではないとevidenceで確認できる場合に限り、同じheadをrerunできます。
-
-繰り返し有用なdiagnosticは、temporary validation infrastructureへ依存せず、repository-owned commandまたはworkflowにしてください。
-
-## 敵対的レビュー
-
-Design、implementation、PR readiness、merge判断ではadversarial reviewが必要です。目的はimplementationを擁護することではなく、壊れる経路を見つけることです。
-
-次のcycleを繰り返します。
-
-1. Requirements、Acceptance Criteria、invariantsを再確認する。
-2. Current implementation/diffを敵対的にreviewする。
-3. Actionable findingを列挙する。
-4. Findingが1件でもあれば修正する。
-5. 必要なfocused validationを実行する。
-6. 変更後の状態を最初から再reviewする。
-7. 完全なreview passで新しいactionable findingが0件になるまで続ける。
-
-Actionable findingとは、correctness、safety、specification compliance、compatibility、determinism、reproducibility、failure handling、security boundary、test validity、maintainability、scope integrity、documentation、recoveryを具体的に改善する問題です。
-
-Actionable findingが0件になった後、styleだけのfindingを作り続けないでください。
-
-最低限、次を疑ってください。
-
-- Acceptance Criteriaを狭く解釈していないか
-- happy pathだけで成立していないか
-- malformed、stale、partial、duplicate、out-of-order inputで壊れないか
-- unknownをsafeへ昇格していないか、fail-openになっていないか
-- Language Specification、Compiler API、Runtime ABI、Interop ABI、target compatibilityを壊していないか
-- locale、time、randomness、path、filesystem order、concurrency orderによるnondeterminismがないか
-- testが弱すぎないか、implementationと同じ前提を共有していないか
-- required checkやskip pathを弱めていないか
-- stale CI/evidenceを利用していないか
-- unrelated refactorやtemporary workaroundが混入していないか
-- partial failure後のcleanup、rollback、retryが安全か
-
-Source、test、configuration、workflow、artifact contract、relevant base、relevant specificationのいずれかが変わった場合、0件判定をresetし、最初からreviewしてください。
-
-## Final exact-head review
-
-Adversarial reviewでactionable findingが0件になった後、current exact headでrequired formal CIを実行します。その後、exact head identity、formal CI、final diff、unexpected files、review thread、Acceptance Criteria、evidence、残存TODO/temporary path、superseded relationshipを含むfinal adversarial reviewを実行してください。
-
-Final reviewでactionable issueが1件でも見つかった場合はmergeしません。修正し、新しいheadについてrequired formal CIを再実行し、final reviewを繰り返してください。
-
-Completionにはfinal exact headでactionable finding 0件が必要です。CI greenだけでは十分ではありません。
-
-## Self-hosting guardrail
-
-Self-hostingの都合でViruneのlanguage semanticsやsafety modelを変更してはいけません。現行のcanonical Self-hosting Issue/policyに従ってください。
-
-Self-hostingを容易にすることだけを理由にgrammar/keywordを追加する、unsafe ruleを緩和する、compiler-only language featureを追加する、Self-host専用public stdlib APIを追加する、public API/ABI contractを壊す、quality/reproducibility gateを弱めることは禁止します。
-
-原則として、次の順で解決してください。
-
-1. 既存language featureを使った再設計
-2. internal algorithmの改善
-3. data-only contractの改善
-4. Host側へ責務を残す
-5. 一般利用でも独立して必要性が証明された場合のみ、別language proposalとして扱う
+第三者のコード、文章、画像などを含める場合は、その利用条件と必要な表示を確認してください。

@@ -1,5 +1,4 @@
 //! Deterministic JavaScript FFI boundary semantic validation.
-
 record FrontendFfiTypeNode derives Eq, Debug, Json {
 	id: Int
 	kind: String
@@ -111,14 +110,7 @@ record ExportBuildResult {
 	diagnostics: List<SemanticFfiDiagnostic>
 }
 
-fn ffiDiagnostic(
-	code: String,
-	message: String,
-	entryKind: String,
-	entryId: Int?,
-	typeId: Int?,
-	help: String?,
-) -> SemanticFfiDiagnostic {
+fn ffiDiagnostic(code: String, message: String, entryKind: String, entryId: Int?, typeId: Int?, help: String?) -> SemanticFfiDiagnostic {
 	return SemanticFfiDiagnostic {
 		code: code,
 		severity: "error",
@@ -178,18 +170,7 @@ fn optionalIntOr(value: Int?, fallback: Int) -> Int {
 }
 
 fn validTypeKind(kind: String) -> Bool {
-	return kind == "primitive"
-		|| kind == "function"
-		|| kind == "foreign"
-		|| kind == "typeVariable"
-		|| kind == "list"
-		|| kind == "tuple"
-		|| kind == "option"
-		|| kind == "future"
-		|| kind == "result"
-		|| kind == "map"
-		|| kind == "set"
-		|| kind == "named"
+	return kind == "primitive" || kind == "function" || kind == "foreign" || kind == "typeVariable" || kind == "list" || kind == "tuple" || kind == "option" || kind == "future" || kind == "result" || kind == "map" || kind == "set" || kind == "named"
 }
 
 fn primitiveNameValid(name: String?) -> Bool {
@@ -208,20 +189,12 @@ fn primitiveSafe(name: String?) -> Bool {
 
 fn primitiveKey(name: String?) -> Bool {
 	return match name {
-		Some(value) => value == "Bool"
-			|| value == "Int"
-			|| value == "Float"
-			|| value == "BigInt"
-			|| value == "String"
+		Some(value) => value == "Bool" || value == "Int" || value == "Float" || value == "BigInt" || value == "String"
 		None => false
 	}
 }
 
-fn allChildrenSafe(
-	values: List<FrontendFfiTypeNode>,
-	children: List<Int>,
-	path: List<Int>,
-) -> TypeDecision {
+fn allChildrenSafe(values: List<FrontendFfiTypeNode>, children: List<Int>, path: List<Int>) -> TypeDecision {
 	let mut valid = true
 	for child in children {
 		let decision = classifyType(values, child, path)
@@ -229,26 +202,42 @@ fn allChildrenSafe(
 			valid = false
 		}
 		if !decision.safe {
-			return TypeDecision { safe: false, primitiveKey: false, valid: valid }
+			return TypeDecision {
+				safe: false,
+				primitiveKey: false,
+				valid: valid,
+			}
 		}
 	}
-	return TypeDecision { safe: true, primitiveKey: false, valid: valid }
+	return TypeDecision {
+		safe: true,
+		primitiveKey: false,
+		valid: valid,
+	}
 }
 
-fn classifyType(
-	values: List<FrontendFfiTypeNode>,
-	id: Int,
-	path: List<Int>,
-) -> TypeDecision {
+fn classifyType(values: List<FrontendFfiTypeNode>, id: Int, path: List<Int>) -> TypeDecision {
 	if !validTypeId(values, id) {
-		return TypeDecision { safe: false, primitiveKey: false, valid: false }
+		return TypeDecision {
+			safe: false,
+			primitiveKey: false,
+			valid: false,
+		}
 	}
 	if containsInt(path, id) {
-		return TypeDecision { safe: false, primitiveKey: false, valid: true }
+		return TypeDecision {
+			safe: false,
+			primitiveKey: false,
+			valid: true,
+		}
 	}
 	let value = typeNodeAt(values, id)
 	if value.id != id || !validTypeKind(value.kind) {
-		return TypeDecision { safe: false, primitiveKey: false, valid: false }
+		return TypeDecision {
+			safe: false,
+			primitiveKey: false,
+			valid: false,
+		}
 	}
 	let nextPath = List.append(path, id)
 	if value.kind == "primitive" {
@@ -259,24 +248,44 @@ fn classifyType(
 		}
 	}
 	if value.kind == "function" || value.kind == "foreign" || value.kind == "typeVariable" {
-		return TypeDecision { safe: false, primitiveKey: false, valid: true }
+		return TypeDecision {
+			safe: false,
+			primitiveKey: false,
+			valid: true,
+		}
 	}
 	if value.kind == "list" || value.kind == "option" || value.kind == "future" || value.kind == "set" {
 		if List.length(value.children) != 1 {
-			return TypeDecision { safe: false, primitiveKey: false, valid: false }
+			return TypeDecision {
+				safe: false,
+				primitiveKey: false,
+				valid: false,
+			}
 		}
 		let child = classifyType(values, optionalIntOr(List.get(value.children, 0), -1), nextPath)
 		if value.kind == "set" {
-			return TypeDecision { safe: child.primitiveKey, primitiveKey: false, valid: child.valid }
+			return TypeDecision {
+				safe: child.primitiveKey,
+				primitiveKey: false,
+				valid: child.valid,
+			}
 		}
-		return TypeDecision { safe: child.safe, primitiveKey: false, valid: child.valid }
+		return TypeDecision {
+			safe: child.safe,
+			primitiveKey: false,
+			valid: child.valid,
+		}
 	}
 	if value.kind == "tuple" {
 		return allChildrenSafe(values, value.children, nextPath)
 	}
 	if value.kind == "result" {
 		if List.length(value.children) != 2 {
-			return TypeDecision { safe: false, primitiveKey: false, valid: false }
+			return TypeDecision {
+				safe: false,
+				primitiveKey: false,
+				valid: false,
+			}
 		}
 		return allChildrenSafe(values, value.children, nextPath)
 	}
@@ -284,7 +293,11 @@ fn classifyType(
 		let keyValid = optionalIntValid(values, value.keyId)
 		let valueValid = optionalIntValid(values, value.valueId)
 		if !keyValid || !valueValid {
-			return TypeDecision { safe: false, primitiveKey: false, valid: false }
+			return TypeDecision {
+				safe: false,
+				primitiveKey: false,
+				valid: false,
+			}
 		}
 		let key = classifyType(values, optionalIntOr(value.keyId, -1), nextPath)
 		let item = classifyType(values, optionalIntOr(value.valueId, -1), nextPath)
@@ -296,11 +309,19 @@ fn classifyType(
 	}
 	if value.kind == "named" {
 		if value.openGeneric || !value.shapeKnown {
-			return TypeDecision { safe: false, primitiveKey: false, valid: true }
+			return TypeDecision {
+				safe: false,
+				primitiveKey: false,
+				valid: true,
+			}
 		}
 		return allChildrenSafe(values, value.children, nextPath)
 	}
-	return TypeDecision { safe: false, primitiveKey: false, valid: false }
+	return TypeDecision {
+		safe: false,
+		primitiveKey: false,
+		valid: false,
+	}
 }
 
 fn typeName(value: FrontendFfiTypeNode) -> String {
@@ -317,33 +338,14 @@ fn buildTypes(values: List<FrontendFfiTypeNode>) -> TypeBuildResult {
 	for value in values {
 		let decision = classifyType(values, id, [])
 		if value.id != id {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L9001",
-				"FFI type arena IDs must be contiguous",
-				"type",
-				Some(id),
-				Some(value.id),
-				Some("Use the list index as the canonical type ID."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L9001", "FFI type arena IDs must be contiguous", "type", Some(id), Some(value.id), Some("Use the list index as the canonical type ID.")))
 		}
 		if !validTypeKind(value.kind) {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L9001",
-				"Unknown FFI type kind " + value.kind,
-				"type",
-				Some(id),
-				Some(id),
-				Some("Use a supported canonical FFI type kind."),
-			))
-		} else if !decision.valid {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L9001",
-				"Malformed canonical FFI type " + typeName(value),
-				"type",
-				Some(id),
-				Some(id),
-				Some("Provide valid canonical child references and type metadata."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L9001", "Unknown FFI type kind " + value.kind, "type", Some(id), Some(id), Some("Use a supported canonical FFI type kind.")))
+		} else {
+			if !decision.valid {
+				diagnostics = List.append(diagnostics, ffiDiagnostic("L9001", "Malformed canonical FFI type " + typeName(value), "type", Some(id), Some(id), Some("Provide valid canonical child references and type metadata.")))
+			}
 		}
 		types = List.append(types, SemanticFfiType {
 			id: id,
@@ -355,20 +357,23 @@ fn buildTypes(values: List<FrontendFfiTypeNode>) -> TypeBuildResult {
 		})
 		id = id + 1
 	}
-	return TypeBuildResult { types: types, diagnostics: diagnostics }
+	return TypeBuildResult {
+		types: types,
+		diagnostics: diagnostics,
+	}
 }
 
 fn semanticTypeAt(values: List<SemanticFfiType>, id: Int) -> SemanticFfiType {
 	return match List.get(values, id) {
 		Some(value) => value
 		None => SemanticFfiType {
-			id: -1,
-			kind: "invalid",
-			name: None,
-			safe: false,
-			primitiveKey: false,
-			valid: false,
-		}
+		id: -1,
+		kind: "invalid",
+		name: None,
+		safe: false,
+		primitiveKey: false,
+		valid: false,
+	}
 	}
 }
 
@@ -395,44 +400,20 @@ fn nodeModule(moduleName: String) -> Bool {
 	return String.startsWith(moduleName, "node:")
 }
 
-fn appendUnsafeTypeDiagnostic(
-	diagnosticsValue: List<SemanticFfiDiagnostic>,
-	types: List<SemanticFfiType>,
-	typeId: Int,
-	entryKind: String,
-	entryId: Int,
-	message: String,
-) -> List<SemanticFfiDiagnostic> {
+fn appendUnsafeTypeDiagnostic(diagnosticsValue: List<SemanticFfiDiagnostic>, types: List<SemanticFfiType>, typeId: Int, entryKind: String, entryId: Int, message: String) -> List<SemanticFfiDiagnostic> {
 	let mut diagnostics = diagnosticsValue
 	let value = semanticTypeAt(types, typeId)
 	if value.id < 0 {
-		diagnostics = List.append(diagnostics, ffiDiagnostic(
-			"L9001",
-			"FFI entry references an unknown type",
-			entryKind,
-			Some(entryId),
-			Some(typeId),
-			Some("Reference a type ID from the canonical FFI type arena."),
-		))
-	} else if !value.safe {
-		diagnostics = List.append(diagnostics, ffiDiagnostic(
-			"L4213",
-			message,
-			entryKind,
-			Some(entryId),
-			Some(typeId),
-			Some("Use Unknown and decode explicitly, or wrap the value in a safe Virune type."),
-		))
+		diagnostics = List.append(diagnostics, ffiDiagnostic("L9001", "FFI entry references an unknown type", entryKind, Some(entryId), Some(typeId), Some("Reference a type ID from the canonical FFI type arena.")))
+	} else {
+		if !value.safe {
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L4213", message, entryKind, Some(entryId), Some(typeId), Some("Use Unknown and decode explicitly, or wrap the value in a safe Virune type.")))
+		}
 	}
 	return diagnostics
 }
 
-fn buildExterns(
-	values: List<FrontendFfiExtern>,
-	typeNodes: List<FrontendFfiTypeNode>,
-	types: List<SemanticFfiType>,
-	diagnosticsValue: List<SemanticFfiDiagnostic>,
-) -> ExternBuildResult {
+fn buildExterns(values: List<FrontendFfiExtern>, typeNodes: List<FrontendFfiTypeNode>, types: List<SemanticFfiType>, diagnosticsValue: List<SemanticFfiDiagnostic>) -> ExternBuildResult {
 	let mut functions: List<SemanticFfiExternFunction> = []
 	let mut diagnostics = diagnosticsValue
 	let mut externId = 0
@@ -440,44 +421,16 @@ fn buildExterns(
 	for declaration in values {
 		let inFfi = inFfiDirectory(declaration.sourcePath)
 		if nodeModule(declaration.moduleName) && declaration.platform != "node" {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L4006",
-				"Node.js module " + declaration.moduleName + " is not available for platform " + declaration.platform,
-				"extern",
-				Some(externId),
-				None,
-				Some("Use platform node or select a platform-compatible JavaScript module."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L4006", "Node.js module " + declaration.moduleName + " is not available for platform " + declaration.platform, "extern", Some(externId), None, Some("Use platform node or select a platform-compatible JavaScript module.")))
 		}
 		if declaration.isUnsafe && !declaration.containingModuleUnsafe {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L4007",
-				"unsafe extern requires an unsafe module declaration",
-				"extern",
-				Some(externId),
-				None,
-				Some("Mark the containing module unsafe or use a safe extern boundary."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L4007", "unsafe extern requires an unsafe module declaration", "extern", Some(externId), None, Some("Mark the containing module unsafe or use a safe extern boundary.")))
 		}
 		if declaration.isUnsafe && !inFfi {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L4008",
-				"unsafe extern is allowed only under the source ffi/ directory",
-				"extern",
-				Some(externId),
-				None,
-				Some("Move the declaration under ffi/ or remove unsafe."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L4008", "unsafe extern is allowed only under the source ffi/ directory", "extern", Some(externId), None, Some("Move the declaration under ffi/ or remove unsafe.")))
 		}
 		if declaration.containingModuleUnsafe && !inFfi {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L4009",
-				"unsafe module is allowed only under the source ffi/ directory",
-				"extern",
-				Some(externId),
-				None,
-				Some("Move the module under ffi/ or remove the unsafe module declaration."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L4009", "unsafe module is allowed only under the source ffi/ directory", "extern", Some(externId), None, Some("Move the module under ffi/ or remove the unsafe module declaration.")))
 		}
 		for fnValue in declaration.functions {
 			let before = List.length(diagnostics)
@@ -485,46 +438,20 @@ fn buildExterns(
 			for parameter in fnValue.parameters {
 				if parameter.optional {
 					optionalSeen = true
-				} else if optionalSeen {
-					diagnostics = List.append(diagnostics, ffiDiagnostic(
-						"L2115",
-						"Optional extern parameters must be trailing",
-						"externFunction",
-						Some(functionId),
-						Some(parameter.typeId),
-						Some("Move required parameters before optional parameters."),
-					))
+				} else {
+					if optionalSeen {
+						diagnostics = List.append(diagnostics, ffiDiagnostic("L2115", "Optional extern parameters must be trailing", "externFunction", Some(functionId), Some(parameter.typeId), Some("Move required parameters before optional parameters.")))
+					}
 				}
 				if !declaration.isUnsafe {
-					diagnostics = appendUnsafeTypeDiagnostic(
-						diagnostics,
-						types,
-						parameter.typeId,
-						"externFunction",
-						functionId,
-						"Safe extern parameter " + parameter.name + " cannot be fully validated",
-					)
+					diagnostics = appendUnsafeTypeDiagnostic(diagnostics, types, parameter.typeId, "externFunction", functionId, "Safe extern parameter " + parameter.name + " cannot be fully validated")
 				}
 			}
 			if !declaration.isUnsafe {
 				if !isResultLike(typeNodes, fnValue.returnTypeId) {
-					diagnostics = List.append(diagnostics, ffiDiagnostic(
-						"L4001",
-						"Safe extern function " + fnValue.name + " must return Result",
-						"externFunction",
-						Some(functionId),
-						Some(fnValue.returnTypeId),
-						Some("Return Result<T, E> or Future<Result<T, E>>."),
-					))
+					diagnostics = List.append(diagnostics, ffiDiagnostic("L4001", "Safe extern function " + fnValue.name + " must return Result", "externFunction", Some(functionId), Some(fnValue.returnTypeId), Some("Return Result<T, E> or Future<Result<T, E>>.")))
 				}
-				diagnostics = appendUnsafeTypeDiagnostic(
-					diagnostics,
-					types,
-					fnValue.returnTypeId,
-					"externFunction",
-					functionId,
-					"Safe extern return type cannot be fully validated",
-				)
+				diagnostics = appendUnsafeTypeDiagnostic(diagnostics, types, fnValue.returnTypeId, "externFunction", functionId, "Safe extern return type cannot be fully validated")
 			}
 			functions = List.append(functions, SemanticFfiExternFunction {
 				id: functionId,
@@ -537,77 +464,34 @@ fn buildExterns(
 		}
 		externId = externId + 1
 	}
-	return ExternBuildResult { functions: functions, diagnostics: diagnostics }
+	return ExternBuildResult {
+		functions: functions,
+		diagnostics: diagnostics,
+	}
 }
 
-fn buildExports(
-	values: List<FrontendFfiExport>,
-	types: List<SemanticFfiType>,
-	diagnosticsValue: List<SemanticFfiDiagnostic>,
-) -> ExportBuildResult {
+fn buildExports(values: List<FrontendFfiExport>, types: List<SemanticFfiType>, diagnosticsValue: List<SemanticFfiDiagnostic>) -> ExportBuildResult {
 	let mut exports: List<SemanticFfiExport> = []
 	let mut diagnostics = diagnosticsValue
 	let mut id = 0
 	for value in values {
 		let before = List.length(diagnostics)
 		if value.declarationKind != "function" {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L2052",
-				"@jsExport can be used only on functions",
-				"export",
-				Some(id),
-				None,
-				Some("Move @jsExport to a function declaration."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L2052", "@jsExport can be used only on functions", "export", Some(id), None, Some("Move @jsExport to a function declaration.")))
 		}
 		if !value.isPublic {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L2053",
-				"@jsExport function must be public",
-				"export",
-				Some(id),
-				None,
-				Some("Declare the exported function with pub."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L2053", "@jsExport function must be public", "export", Some(id), None, Some("Declare the exported function with pub.")))
 		}
 		if value.generic {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L2054",
-				"@jsExport does not support generic functions",
-				"export",
-				Some(id),
-				None,
-				Some("Export a non-generic adapter with concrete boundary types."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L2054", "@jsExport does not support generic functions", "export", Some(id), None, Some("Export a non-generic adapter with concrete boundary types.")))
 		}
 		if value.attributeArgumentCount > 0 {
-			diagnostics = List.append(diagnostics, ffiDiagnostic(
-				"L2055",
-				"@jsExport does not accept arguments",
-				"export",
-				Some(id),
-				None,
-				Some("Remove arguments from @jsExport."),
-			))
+			diagnostics = List.append(diagnostics, ffiDiagnostic("L2055", "@jsExport does not accept arguments", "export", Some(id), None, Some("Remove arguments from @jsExport.")))
 		}
 		for typeId in value.parameterTypeIds {
-			diagnostics = appendUnsafeTypeDiagnostic(
-				diagnostics,
-				types,
-				typeId,
-				"export",
-				id,
-				"@jsExport parameter cannot be fully validated",
-			)
+			diagnostics = appendUnsafeTypeDiagnostic(diagnostics, types, typeId, "export", id, "@jsExport parameter cannot be fully validated")
 		}
-		diagnostics = appendUnsafeTypeDiagnostic(
-			diagnostics,
-			types,
-			value.returnTypeId,
-			"export",
-			id,
-			"@jsExport return type cannot be fully validated",
-		)
+		diagnostics = appendUnsafeTypeDiagnostic(diagnostics, types, value.returnTypeId, "export", id, "@jsExport return type cannot be fully validated")
 		exports = List.append(exports, SemanticFfiExport {
 			id: id,
 			name: value.name,
@@ -616,7 +500,10 @@ fn buildExports(
 		})
 		id = id + 1
 	}
-	return ExportBuildResult { exports: exports, diagnostics: diagnostics }
+	return ExportBuildResult {
+		exports: exports,
+		diagnostics: diagnostics,
+	}
 }
 
 fn accepted(values: List<SemanticFfiDiagnostic>) -> Bool {

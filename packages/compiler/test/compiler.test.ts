@@ -147,6 +147,30 @@ fn encodeValue<T>(value: T, encoder: Encoder<T>) -> String {
 	assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
 });
 
+test('a non-generic record literal can contain a recursive optional field', () => {
+	const result = compileSource(source(`record Cell {
+	item: Int,
+	next: Cell?
+}
+
+pub fn main() -> Int => Cell { item: 42, next: Some(Cell { item: 1, next: None }) }.item
+`));
+	assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+	assert.ok(result.output);
+});
+
+test('recursive record literals still diagnose incorrect field types without emitting', () => {
+	const result = compileSource(source(`record Cell {
+	item: Int,
+	next: Cell?
+}
+
+pub fn main() -> Int => Cell { item: 42, next: Some("wrong") }.item
+`));
+	assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error').map(item => item.code), ['L2043']);
+	assert.equal(result.output, undefined);
+});
+
 test('generic record construction accepts explicit type arguments', () => {
 	const result = compileSource(source(`record Encoder<T> {
 	encode: fn(T) -> String

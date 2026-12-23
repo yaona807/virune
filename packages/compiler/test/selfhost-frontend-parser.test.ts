@@ -116,6 +116,165 @@ test('Stage 0 frontend parser emits a canonical flat AST deterministically', asy
 	}
 });
 
+test('frontend parser preserves simple type positions and still parses generic and optional types', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = 'pub fn f(first: Int, second: Option<Int>) -> Int? {\r\n\treturn first\r\n}';
+		const parsed = parse(loaded.module, source);
+		assert.equal(parsed.accepted, true);
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		const firstType = parsed.nodes.find(node => node.kind === 'NamedTypeReference' && node.text === 'Int');
+		const offset = source.indexOf('Int');
+		assert.deepEqual(firstType?.span, {
+			start: { offset, line: 1, column: offset + 1 },
+			end: { offset: offset + 3, line: 1, column: offset + 4 },
+		});
+		assert.ok(parsed.nodes.some(node => node.kind === 'GenericTypeReference' && node.text === 'Option'));
+		assert.ok(parsed.nodes.some(node => node.kind === 'OptionalTypeReference' && node.text === '?'));
+
+		const malformed = parse(loaded.module, 'pub fn f(value: Option<) -> Int {\n\treturn 0\n}');
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.length > 0);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves deeply nested type nodes and missing closers across its token window', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const depth of [1, 10, 11, 12, 13, 30]) {
+			const type = 'Option< '.repeat(depth) + 'Int' + ' >'.repeat(depth);
+			const source = `pub fn f() -> Int {\n\tlet value: ${type} = 0\n\treturn value\n}`;
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, type);
+			assert.deepEqual(parsed.diagnostics, []);
+			const generic = parsed.nodes.filter(node => node.kind === 'GenericTypeReference');
+			assert.equal(generic.length, depth);
+			assert.equal(generic.at(-1)?.span.start.offset, source.indexOf(type));
+			assert.equal(generic.at(-1)?.span.end.offset, source.indexOf(type) + type.length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = 'pub fn f() -> Int {\n\tlet value: ' + 'Option< '.repeat(14) + 'Int\n}';
+		const rejected = parse(loaded.module, malformed);
+		assert.equal(rejected.accepted, false);
+		assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.message.includes('generic arguments')));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves patterns around the transport window and recovers from malformed ranges', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const list = (count: number) => '[' + Array(count).fill('1').join(', ') + ']';
+		const patterns = [list(10), `Some(${list(9)})`, list(11), `Some(${list(10)})`, '1..=5'];
+		const sourceFor = (pattern: string) =>
+			`//! 😀\r\npub fn f(value: Int) -> Int {\r\n\treturn match value {\r\n\t\t${pattern} => 1\r\n\t\t_ => 0\r\n\t}\r\n}`;
+		for (const pattern of patterns) {
+			const source = sourceFor(pattern);
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true, pattern);
+			assert.deepEqual(parsed.diagnostics, []);
+			const arm = parsed.nodes.find(node => node.kind === 'MatchArm');
+			const root = arm === undefined ? undefined : parsed.nodes[arm.children[0]!];
+			assert.equal(root?.kind, pattern.startsWith('Some') ? 'VariantPattern' : pattern.startsWith('[') ? 'ListPattern' : 'RangePattern');
+			const patternOffset = Array.from(source.slice(0, source.indexOf(pattern))).length;
+			assert.equal(root?.span.start.offset, patternOffset);
+			assert.equal(root?.span.end.offset, patternOffset + pattern.length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = parse(loaded.module, sourceFor('1..= nope'));
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.some(diagnostic => diagnostic.message.includes('Expected an integer after ..=')));
+		assert.ok(malformed.nodes.some(node => node.kind === 'WildcardPattern'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves lambda headers on both sides of the transport window', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = (header: string) => `//! 😀\r\npub fn main() -> Int {\r\n  let f = ${header}\r\n  return 42\r\n}\r\n`;
+		for (const count of [1, 6, 7, 8, 24]) {
+			const names = Array.from({ length: count }, (_, index) => `p${index}: Int`).join(', ');
+			const header = `async fn(${names}) -> Int => 42`;
+			const text = source(header);
+			const parsed = parse(loaded.module, text);
+			assert.equal(parsed.accepted, true, JSON.stringify(parsed.diagnostics));
+			const lambda = parsed.nodes.find(node => node.kind === 'LambdaExpression');
+			assert.equal(lambda?.text, 'async fn');
+			const parameters = parsed.nodes[lambda!.children[0]!]!;
+			assert.equal(parameters.kind, 'LambdaParameters');
+			assert.equal(parameters.children.length, count);
+			assert.equal(lambda!.span.start.offset, Array.from(text.slice(0, text.indexOf(header))).length);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const malformed = parse(loaded.module, source('fn(a: Int -> Int => a'));
+		assert.equal(malformed.accepted, false);
+		assert.ok(malformed.diagnostics.some(diagnostic => diagnostic.code === 'L0002'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves documented declarations across bounded token transport', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const count of [2, 14, 15, 16, 35]) {
+			const fields = Array.from({ length: count }, (_, index) => `\tfield${index}: Int`);
+			const source = ['//! 😀', '/// Record docs', 'pub record R {', ...fields, '}', '', 'pub fn tail() -> Int { return 42 }'].join('\r\n');
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true);
+			assert.deepEqual(parsed.diagnostics, []);
+			const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
+			assert.deepEqual(record?.documentation, ['Record docs']);
+			assert.equal(record?.span.start.offset, Array.from(source.slice(0, source.indexOf('pub record'))).length);
+			const body = record?.children.map(id => parsed.nodes[id]).find(node => node?.kind === 'RecordBody');
+			assert.equal(body?.children.length, count);
+			assert.ok(parsed.nodes.some(node => node.text === 'tail'));
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const rejected = parse(loaded.module, '/// Alias docs\ntype Alias = Option<)\npub fn tail() -> Int { return 42 }');
+		assert.equal(rejected.accepted, false);
+		assert.ok(rejected.diagnostics.some(diagnostic => diagnostic.code === 'L0002'));
+		assert.ok(rejected.nodes.some(node => node.text === 'tail'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves node IDs and attribute order across AST chunks', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const statements = Array.from({ length: 70 }, (_, index) => `\tlet value${index} = ${index}`);
+		const fields = Array.from({ length: 140 }, (_, index) => `\tfield${index}: Option<Int>`);
+		const source = [
+			'pub fn before() -> Int {', ...statements, '\treturn 0', '}',
+			'@trace("record")', '@bench', 'pub record R {', ...fields, '}',
+			'pub fn after() -> Int {', '\tlet add = fn(a: Int) -> Int => a + 1', '\treturn add(41)', '}',
+		].join('\n');
+		const parsed = parse(loaded.module, source);
+		assert.equal(parsed.accepted, true);
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
+		assert.deepEqual(record?.children.map(id => parsed.nodes[id]).map(node => [node?.kind, node?.text]), [
+			['Attribute', 'trace'], ['Attribute', 'bench'], ['RecordBody', ''],
+		]);
+		const body = record?.children.map(id => parsed.nodes[id]).find(node => node?.kind === 'RecordBody');
+		assert.equal(body?.children.length, fields.length);
+		assert.ok(parsed.nodes.length > 128 * 4);
+		assert.equal(parsed.nodes[parsed.root]?.kind, 'Module');
+		assert.ok(parsed.nodes.every(node => node.children.every(id => parsed.nodes[id]?.id === id)));
+		assert.ok(parsed.nodes.some(node => node.kind === 'FunctionDeclaration' && node.text === 'after'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser agrees with Legacy acceptance for a semantic-complete source', async () => {
 	const loaded = await loadFrontendParser();
 	try {
@@ -139,6 +298,28 @@ test('frontend parser reports multiple diagnostics and still reaches a following
 		assert.ok(result.diagnostics.some(item => item.message === 'Expected a local binding name'));
 		assert.ok(result.diagnostics.some(item => item.message === 'Expected a declaration'));
 		assert.ok(result.nodes.some(item => item.kind === 'FunctionDeclaration' && item.text === 'valid'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend parser preserves lexical diagnostics and later documentation with CRLF and Unicode', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = '//! 猫🐈\r\n§\r\n/// Keep docs\r\npub fn valid() -> Int => 42';
+		const result = parse(loaded.module, source);
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.diagnostics, [{
+			code: 'L0001',
+			severity: 'error',
+			message: 'Unexpected character §',
+			span: {
+				start: { offset: 8, line: 2, column: 1 },
+				end: { offset: 9, line: 2, column: 2 },
+			},
+		}]);
+		assert.deepEqual(result.nodes[result.root]?.documentation, ['猫🐈']);
+		assert.deepEqual(result.nodes.find(item => item.kind === 'FunctionDeclaration' && item.text === 'valid')?.documentation, ['Keep docs']);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -189,8 +370,11 @@ function parse(module: FrontendParserModule, source: string): ParseResult {
 	return JSON.parse(encoded.$values[0]) as ParseResult;
 }
 
+let frontendParserBuild: ReturnType<typeof buildProject> | undefined;
+
 async function loadFrontendParser(): Promise<{ readonly root: string; readonly module: FrontendParserModule }> {
-	const result = await buildProject(mvpRoot, { write: false });
+	// The inputs are unchanged; each test still writes, checks, and loads its own copy.
+	const result = await (frontendParserBuild ??= buildProject(mvpRoot, { write: false }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 

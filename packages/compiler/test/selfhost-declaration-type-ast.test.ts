@@ -90,6 +90,38 @@ test('detailed declaration parser emits canonical record, enum, and type-referen
 	}
 });
 
+test('type declaration headers allow one optional visibility and recover after invalid modifiers', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const [kind, declaration] of [
+			['RecordDeclaration', 'record Box { value: Int }'],
+			['EnumDeclaration', 'enum Box { Empty }'],
+			['NewtypeDeclaration', 'newtype Box = Int'],
+			['TypeAliasDeclaration', 'type Box = Int'],
+		] as const) {
+			for (const prefix of ['', 'pub ', 'internal ']) {
+				const source = prefix + declaration + '\n';
+				const result = parse(loaded.module, source);
+				assert.equal(result.accepted, true, source);
+				assert.equal(findNode(result, kind, 'Box').children.length, 1);
+			}
+			for (const prefix of ['pub pub', 'internal internal', 'pub internal', 'internal pub', 'async', 'unsafe', 'pub async']) {
+				const source = prefix + ' ' + declaration + '\npub fn after() -> Int => 1\n';
+				const result = parse(loaded.module, source);
+				assert.equal(result.accepted, false, source);
+				const first = source.slice(0, source.indexOf(' '));
+				assert.deepEqual(result.diagnostics.map(d => [d.code, d.message, d.span.start.offset, d.span.end.offset]), [
+					['L0002', 'Unexpected token ' + first, 0, first.length],
+				], source);
+				findNode(result, kind, 'Box');
+				findNode(result, 'FunctionDeclaration', 'after');
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('detailed declaration parser recovers after malformed fields and variants', async () => {
 	const loaded = await loadFrontendParser();
 	try {

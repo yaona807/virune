@@ -20,19 +20,18 @@ test('CLI init, check, build and run form a complete workflow', async () => {
 	};
 	const repositoryManifest = JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8')) as { version: string };
 	const version = repositoryManifest.version;
-	const releaseBase = `https://github.com/yaona807/virune/releases/download/v${version}`;
-	assert.equal(manifest.dependencies['@virune/runtime'], `${releaseBase}/virune-runtime-${version}.tgz`);
-	assert.equal(manifest.dependencies['@virune/stdlib'], `${releaseBase}/virune-stdlib-${version}.tgz`);
-	assert.equal(manifest.devDependencies.virune, `${releaseBase}/virune-${version}.tgz`);
+	assert.equal(manifest.dependencies['@virune/runtime'], version);
+	assert.equal(manifest.dependencies['@virune/stdlib'], version);
+	assert.equal(manifest.devDependencies['@virune/cli'], version);
 	const projectReadme = await readFile(join(root, 'README.md'), 'utf8');
 	assert.match(projectReadme, new RegExp(`Generated with Virune ${version.replaceAll('.', '\\.')}`, 'u'));
 	assert.match(projectReadme, /npm run check/u);
 	assert.match(projectReadme, /npm test/u);
 	assert.match(projectReadme, /npm run start/u);
-	assert.match(projectReadme, /blob\/main\/docs\/application-guide\.md/u);
-	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/docs/language-guide\\.md`, 'u'));
-	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/docs/standard-library\\.md`, 'u'));
-	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/docs/js-interop\\.md`, 'u'));
+	assert.doesNotMatch(projectReadme, /\/docs\//u);
+	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/spec/README\\.md`, 'u'));
+	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/spec/standard-library\\.md`, 'u'));
+	assert.match(projectReadme, new RegExp(`blob/v${version.replaceAll('.', '\\.')}/spec/js-interop\\.md`, 'u'));
 	assert.match((await runCli(['check', root])).stdout, /Checked 1 module/u);
 	assert.match((await runCli(['build', root])).stdout, /Built 1 module/u);
 	assert.match(await readFile(join(root, 'dist/main.js'), 'utf8'), /export function main/u);
@@ -134,4 +133,26 @@ export function optional(value?: string | null): Promise<string | undefined>;
 	assert.match(text, /pub async fn optional\(value: Unknown\?\)/u);
 	const compiled = compileSource({ id: 1, path: output, text }, { emit: false });
 	assert.deepEqual(compiled.diagnostics.filter(item => item.severity === 'error'), []);
+});
+
+test('CLI interop check validates project adapters and fails closed on invalid ABI', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const interopDirectory = join(root, 'src/interop');
+	await mkdir(interopDirectory, { recursive: true });
+	const adapter = join(interopDirectory, 'example.interop.ts');
+	await writeFile(adapter, 'export function normalize(value: string): string {\n\treturn value.trim()\n}\n', 'utf8');
+
+	assert.match((await runCli(['interop', 'check', root])).stdout, /Checked 1 TypeScript interop adapter\(s\)\./u);
+
+	await writeFile(adapter, 'export function generic<T>(value: T): T {\n\treturn value\n}\n', 'utf8');
+	await assert.rejects(
+		runCli(['interop', 'check', root]),
+		error => {
+			const stderr = (error as Error & { stderr?: string }).stderr ?? '';
+			assert.match(stderr, /error\[INTEROP_ADAPTER\]/u);
+			assert.match(stderr, /must not be generic/u);
+			return true;
+		},
+	);
 });

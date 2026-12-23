@@ -117,6 +117,48 @@ test('frontend lexer reports malformed literals and agrees with Legacy on lexica
 	}
 });
 
+test('frontend lexer retains token order and newline context at chunk boundaries', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		for (const count of [127, 128, 129, 383, 384, 385]) {
+			const identifiers = Array.from({ length: count }, (_, i) => `name${i}`);
+			const prefix = identifiers.join(' ');
+			const softSource = prefix + ' +\r\n\r\n 42 // 😀';
+			const soft = lex(loaded.module, softSource);
+			assert.deepEqual(soft.tokens.map(item => item.text), [...identifiers, '+', '42', '']);
+			assert.deepEqual(soft.tokens.at(-2)?.span.start, { offset: prefix.length + 7, line: 3, column: 2 });
+			assert.deepEqual(soft.tokens.at(-1)?.span.start, { offset: [...softSource].length, line: 3, column: 9 });
+			assert.deepEqual(soft.comments.map(item => item.text), ['😀']);
+			assert.deepEqual(soft.diagnostics, []);
+
+			const hard = lex(loaded.module, prefix + '\r\n\r\n $last');
+			assert.deepEqual(hard.tokens.map(item => item.text), [...identifiers, '\n', '\n', 'last', '']);
+			assert.deepEqual(hard.tokens.slice(-4, -2).map(item => item.span.start.offset), [prefix.length, prefix.length + 2]);
+			assert.deepEqual(hard.diagnostics.map(item => item.span.start), [{ offset: prefix.length + 5, line: 3, column: 2 }]);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend lexer reuses lookahead across long soft and hard newline runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const gap = '\r\n'.repeat(512);
+		const source = 'left +' + gap + 'right' + gap + 'tail' + gap + '+ end';
+		const result = lex(loaded.module, source);
+		assert.deepEqual(result.tokens.filter(item => enumTag(item.kind) !== 'NewLine').map(item => item.text),
+			['left', '+', 'right', 'tail', '+', 'end', '']);
+		const breaks = result.tokens.filter(item => enumTag(item.kind) === 'NewLine');
+		assert.equal(breaks.length, 512);
+		assert.deepEqual(breaks[0]?.span.start, { offset: 1035, line: 513, column: 6 });
+		assert.deepEqual(breaks.at(-1)?.span.end, { offset: 2059, line: 1025, column: 1 });
+		assert.deepEqual(result.diagnostics, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 function enumTag(value: ViruneEnum | undefined): string | undefined {
 	return typeof value === 'string' ? value : value?.tag;
 }
