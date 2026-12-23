@@ -1356,6 +1356,12 @@ fn scalarAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAst
 	return None
 }
 
+fn aliasReferenceDiagnostic(projectModule: ProjectLinkModulePayload, value: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	let start = legacyDiagnosticPosition(projectModule.source, value.span.start, false)
+	let end = legacyDiagnosticPosition(projectModule.source, value.span.end, true)
+	return sourceDiagnostic(projectModule.path, parserDiagnostic(value.code, value.message, parserSpan(start, end)))
+}
+
 fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> ProjectCompilerDiagnosticV1? {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1376,7 +1382,6 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 		}
 		// Stable resolves alias targets in module scope, without alias type parameters.
 		let visibleNames = moduleLocalTypeNames(nodes, declarations)
-		let generic = List.length(alias.children) > 1
 		for childId in alias.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "TypeParameters" {
@@ -1389,7 +1394,7 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 				None => false
 			} {
 				return match firstError {
-					Some(error) => if generic && error.code == "L2040" then Some(sourceDiagnostic(projectModule.path, parserDiagnostic(error.code, error.message, parserSpan(legacyDiagnosticPosition(projectModule.source, error.span.start, false), legacyDiagnosticPosition(projectModule.source, error.span.end, true))))) else Some(error)
+					Some(error) => Some(aliasReferenceDiagnostic(projectModule, error))
 					None => None
 				}
 			}
@@ -3720,8 +3725,14 @@ fn projectRecordArity(arities: List<(String, Int)>, name: String) -> Int {
 	return -1
 }
 
-fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, typeNode: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, reference: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	// Legacy attaches the optional marker to the type reference itself.
+	// Keep the wrapper span for its name, but visit type arguments separately.
+	let typeNode = if reference.kind == "OptionalTypeReference" then match List.get(reference.children, 0) {
+		Some(id) => projectAstNodeAt(nodes, id)
+		None => reference
+	} else reference
 	let named = typeNode.kind == "NamedTypeReference" || typeNode.kind == "GenericTypeReference"
 	let mut index = if typeNode.kind == "GenericTypeReference" then 1 else 0
 	while index < List.length(typeNode.children) {
@@ -3741,7 +3752,7 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, t
 	let expected = if builtinArity >= 0 then builtinArity else if actual > 0 then projectRecordArity(recordArities, typeNode.text) else -1
 	if expected >= 0 && actual != expected {
 		let message = typeNode.text + " expects " + Debug.format(expected) + " type arguments, received " + Debug.format(actual)
-		let error = parserDiagnostic("L2041", message, typeNode.span)
+		let error = parserDiagnostic("L2041", message, reference.span)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 	} else {
 		if !isBuiltinDataTypeName(typeNode.text) {
@@ -3749,7 +3760,7 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, t
 				Some(names) => !hasFieldName(names, typeNode.text)
 				None => false
 			} {
-				let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, typeNode.span)
+				let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, reference.span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 			}
 		}
@@ -4144,10 +4155,7 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 				let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None, [])
 				for value in errors {
 					if value.code == "L2041" {
-						let start = legacyDiagnosticPosition(projectModule.source, value.span.start, false)
-						let end = legacyDiagnosticPosition(projectModule.source, value.span.end, true)
-						let error = parserDiagnostic(value.code, value.message, parserSpan(start, end))
-						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+						diagnostics = List.append(diagnostics, aliasReferenceDiagnostic(projectModule, value))
 					}
 				}
 			}
