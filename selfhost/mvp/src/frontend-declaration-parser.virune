@@ -228,7 +228,7 @@ fn parseTypeReference(stateValue: DetailState, tokens: List<FrontendToken>) -> P
 	let primary = parseTypePrimary(stateValue, tokens)
 	let mut state = primary.state
 	let mut rootId = primary.id
-	while rootId >= 0 && isText(state, tokens, "?") {
+	if rootId >= 0 && isText(state, tokens, "?") {
 		state = advance(state)
 		let optional = addNode(state, tokens, "OptionalTypeReference", "?", start, state.index, [rootId], [])
 		state = optional.state
@@ -466,7 +466,11 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 			if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
 				state = consumeExpected(state, tokens, "=", "before an underlying type")
 				let underlying = parseTypeReference(state, tokens)
-				state = consumeDeclarationLine(underlying.state, tokens)
+				state = underlying.state
+				if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
+					state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
+				}
+				state = consumeDeclarationLine(state, tokens)
 				if underlying.id >= 0 {
 					children = List.append(children, underlying.id)
 				}
