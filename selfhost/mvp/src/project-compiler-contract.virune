@@ -673,15 +673,22 @@ fn unavailableTypeName(node: FrontendAstNode, unavailable: List<String>, paramet
 }
 
 fn unavailableTypeUses(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, unavailable: List<String>, parameters: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	return unavailableTypeDiagnostics(projectModule, node, unavailable, parameters, node.span)
+}
+
+fn unavailableTypeDiagnostics(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, unavailable: List<String>, parameters: List<String>, location: ParserSpan) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	if unavailableTypeName(node, unavailable, parameters) {
-		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, node.span.start, false), legacyDiagnosticPosition(projectModule.source, node.span.end, true))
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, location.start, false), legacyDiagnosticPosition(projectModule.source, location.end, true))
 		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2040", "Unknown type " + node.text, span)))
 	}
 	for id in node.children {
 		let child = projectAstNodeAt(projectModule.parse.nodes, id)
 		if node.kind != "GenericTypeReference" || Some(id) != List.get(node.children, 0) {
-			diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, child, unavailable, parameters))
+			// Legacy includes the optional suffix in the immediate named
+			// reference, but not in its nested type arguments.
+			let span = if node.kind == "OptionalTypeReference" then node.span else child.span
+			diagnostics = List.concat(diagnostics, unavailableTypeDiagnostics(projectModule, child, unavailable, parameters, span))
 		}
 	}
 	return diagnostics
@@ -784,6 +791,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut unavailable: List<String> = []
+		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
@@ -819,6 +827,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let internalBinding = hasDirectProjectExport(definitions, owner, imported)
 					// Other value imports are checked by their own signature binder.
 					if !typeOnly && !internalBinding && declaredRecordFieldCount(modules, owner, imported) < 0 {
+						pendingBindings = List.append(pendingBindings, localName)
 						continue
 					}
 					let visible = internalBinding && importerScope != "" && importerScope == projectPackageScope(owner)
@@ -849,24 +858,32 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				break
 			}
 		}
-		if List.isNotEmpty(unavailable) {
-			let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
-			for id in ids {
-				let declaration = projectAstNodeAt(nodes, id)
-				if dataTypeDeclaration(declaration.kind) {
-					localTypes = List.append(localTypes, declaration.text)
-				}
+		// Resolve annotations even when a function never reads its parameters.
+		// Only names bound locally by the linker and the declaration itself are
+		// visible. Collect declarations first so source order is immaterial.
+		let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
+		for id in ids {
+			let declaration = projectAstNodeAt(nodes, id)
+			if dataTypeDeclaration(declaration.kind) {
+				localTypes = List.append(localTypes, declaration.text)
 			}
-			for id in ids {
-				let declaration = projectAstNodeAt(nodes, id)
-				if dataTypeDeclaration(declaration.kind) {
-					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-					diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, declaration, unavailable, parameters))
-				} else {
-					if declaration.kind == "FunctionDeclaration" {
-						let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-						diagnostics = List.concat(diagnostics, unavailableFunctionTypes(projectModule, declaration, unavailable, parameters))
+		}
+		for id in ids {
+			let declaration = projectAstNodeAt(nodes, id)
+			if dataTypeDeclaration(declaration.kind) && List.isNotEmpty(unavailable) {
+				let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+				diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, declaration, unavailable, parameters))
+			}
+			if declaration.kind == "FunctionDeclaration" {
+				let mut missing: List<String> = []
+				for name in functionSignatureTypeUses(nodes, declaration) {
+					if !isBuiltinDataTypeName(name) && !hasFieldName(localTypes, name) && !hasFieldName(pendingBindings, name) {
+						missing = List.append(missing, name)
 					}
+				}
+				if List.isNotEmpty(missing) {
+					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+					diagnostics = List.concat(diagnostics, unavailableFunctionTypes(projectModule, declaration, missing, parameters))
 				}
 			}
 		}

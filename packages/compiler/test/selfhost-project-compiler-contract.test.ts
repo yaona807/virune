@@ -789,6 +789,49 @@ test('new record field facts do not change existing constructor representation',
 	});
 });
 
+test('unused function annotations resolve only names visible at the declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const imported = 'import type { Receipt as Note } from "./model.virune"\n';
+		for (const [header, annotation, valid] of [
+			[imported, 'Note', true],
+			[imported, 'Receipt', false],
+			['', 'Note', false],
+			['// 😀\n', 'List<Missing?>', false],
+			['', 'Result<Int, Missing>', false],
+			['import { f } from "./model.virune"\n', 'f', false],
+			[imported, 'Note', true],
+		] as const) {
+			const text = header + 'fn unused(v: ' + annotation + ') -> Int => 1\npub fn main() -> Int => 7\n';
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: 'pub record Receipt { total: Int }\npub fn f() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = await kernel.compile(project);
+			const checked = projectCompilerResultToKernelOutput(session.compile(project));
+			assert.equal(stable.accepted, valid);
+			assert.equal(fresh.accepted, valid, text);
+			assert.deepEqual(fresh.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(checked.diagnostics, fresh.diagnostics);
+			assert.deepEqual(checked.emittedModules, fresh.emittedModules);
+			if (!valid) {
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), ['L2040']);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('type-only record declarations lower without losing frontend export metadata', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
