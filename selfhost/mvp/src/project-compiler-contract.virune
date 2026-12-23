@@ -4,7 +4,7 @@
 //! project semantic context, minimal lowering pipeline, and deterministic
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
-import { MvpLocalRecordField, checkMvpProjectRecordsJson } from "./checker.virune"
+import { MvpLocalRecordField, checkProjectRecords } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
@@ -2091,7 +2091,8 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 			continue
 		}
 		let nodes = source.parse.nodes
-		if !isReturnedValue(nodes, item.span) {
+		let explicitReturn = isReturnedValue(nodes, item.span)
+		if !explicitReturn && !mismatchedReturn {
 			break
 		}
 		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
@@ -2107,8 +2108,19 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 			}
 			for child in declaration.children {
 				if projectAstNodeAt(nodes, child).kind == "ReturnType" {
-					let header = functionDiagnosticSpan(source.source, nodes, declaration)
-					return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header)), value]
+					let header = declarationDiagnosticSpan(source.source, nodes, declaration)
+					let annotated = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header))
+					if explicitReturn {
+						return [annotated, value]
+					}
+					// An expression body is a direct child of the function. A
+					// nested argument failure must keep its own source span.
+					for bodyId in declaration.children {
+						let body = projectAstNodeAt(nodes, bodyId)
+						if body.span.start.offset == item.span.start.offset && body.span.end.offset == item.span.end.offset {
+							return [annotated]
+						}
+					}
 				}
 			}
 		}
@@ -2919,7 +2931,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkMvpProjectRecordsJson(source.parsedEncoded, externalJson, fields)?
+			None => checkProjectRecords(source.parsedEncoded, externalJson, fields, true)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {

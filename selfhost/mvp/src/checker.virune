@@ -5884,13 +5884,15 @@ pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
-	let raw = Json.parse(externalEncoded)?
-	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, [], false)
+	return checkMvpProjectRecordsJson(encoded, externalEncoded, [])
 }
 
 pub fn checkMvpProjectRecordsJson(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>) -> Result<String, List<JsonError>> {
+	return checkProjectRecords(encoded, externalEncoded, localRecordFields, false)
+}
+
+pub fn checkProjectRecords(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, true)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, projectDiagnostics)
 }

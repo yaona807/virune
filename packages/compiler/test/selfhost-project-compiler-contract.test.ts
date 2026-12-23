@@ -677,6 +677,24 @@ test('a propagated error mismatch is not a return value mismatch', async () => {
 	});
 });
 
+test('expression body mismatches use the annotated declaration span', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const text of [
+			'pub fn main() -> Int => false\n',
+			'fn wrong(n: Int) -> Int => "wrong"\npub fn main() -> Int => 42\n',
+			'fn wrong(left: Int, right: String) -> Int => right\npub fn main() -> Int => 42\n',
+		]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		for (const text of [
