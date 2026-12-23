@@ -323,9 +323,12 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
 		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
 		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
-		if (mode === 'selfhost-checked') Object.assign(reuse, { checkedModules: 0, reusedCheckedModules: 3 });
+		if (mode === 'selfhost-checked') Object.assign(reuse, {
+			checkedModules: 0, reusedCheckedModules: 3, emittedModules: 0, reusedEmittedModules: 3,
+		});
 		const rows = await run(mode, 'switch-entry', initial.input, reuse);
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
+		assert.equal(rows[1].stats.reusedEmittedModules, mode === 'selfhost-checked' ? 3 : 0);
 	}
 });
 
