@@ -4411,6 +4411,79 @@ test('generated JSON conversions preserve record members named __proto__', async
 	});
 });
 
+test('local records derive field types from declared lists and imported nominal annotations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-list-fields', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const model = 'pub record Item { value: Int }\npub enum Mode { Active, Idle }\n';
+		const text = [
+			'import { Mode, Item } from "./model.virune"',
+			'record State { enabled: Bool, mode: Mode, items: List<Item>, pending: List<Job> }',
+			'record Job { id: Int }',
+			'fn count(state: State) -> Int => if state.enabled then List.length(state.items) + List.length(state.pending) else 0',
+			'pub fn main() -> Int => 42',
+			'',
+		].join('\n');
+		for (const [source, code] of [
+			[text, null],
+			[text.replace('enabled: Bool', 'enabled: Int'), 'L2043'],
+			[text, null],
+			[text.replace('state.enabled', 'state.absent'), 'L2014'],
+			[text, null],
+		] as const) {
+			const project = { ...input, entryPath: 'src/main.virune', sources: [
+				{ path: 'src/main.virune', text: source },
+				{ path: 'src/model.virune', text: model },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, code === null, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+			if (code !== null) {
+				assert.ok(stable.diagnostics.some(item => item.code === code), JSON.stringify(stable.diagnostics));
+				assert.ok(fresh.diagnostics.some(item => item.code === code), JSON.stringify(fresh.diagnostics));
+			}
+		}
+
+		// Only the provider changes. The local annotation uses the imported spelling.
+		const consumer = [
+			'import { Item as Payload } from "./model.virune"',
+			'record Envelope { item: Payload }',
+			'fn read(box: Envelope) -> Int => box.item.value',
+			'pub fn main() -> Int => read(Envelope { item: Payload { value: 42 } })',
+			'',
+		].join('\n');
+		const reordered = 'pub enum Mode { Active, Idle }\npub record Item { value: Int }\n';
+		for (const [provider, accepted] of [
+			[model, true], [reordered, true], [reordered.replace('value: Int', 'value: Bool'), false], [model, true],
+		] as const) {
+			const project = { ...input, entryPath: 'src/main.virune', sources: [
+				{ path: 'src/main.virune', text: consumer },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			if (accepted) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
+			}
+		}
+	});
+});
+
 test('preview validates derives for a closed primitive record using explicit Option', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const fixture = (fieldType: string, derives: string, value: string) =>

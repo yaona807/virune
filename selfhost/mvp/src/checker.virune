@@ -545,30 +545,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "MvpLocalRecordField" && fieldName == "declaresEq" {
 		return MvpType.BoolType
 	}
-	if base == "CheckContext" && fieldName == "isAsync" {
-		return MvpType.BoolType
-	}
-	if base == "CheckContext" && fieldName == "localRecordFields" {
-		return typeFromName("List" + "<" + "MvpLocalRecordField" + ">")
-	}
-	if base == "CheckContext" && fieldName == "bindings" {
-		return typeFromName("List" + "<" + "Binding" + ">")
-	}
-	if base == "CheckContext" && fieldName == "loopDepth" {
-		return typeFromName("Int")
-	}
-	if base == "CheckContext" && fieldName == "returnType" {
-		return typeFromName("MvpType")
-	}
-	if base == "CheckContext" && fieldName == "signatures" {
-		return typeFromName("List" + "<" + "Signature" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceExpressions" {
-		return typeFromName("List" + "<" + "MvpExpression" + ">")
-	}
-	if base == "CheckContext" && fieldName == "sourceStatements" {
-		return typeFromName("List" + "<" + "MvpStatement" + ">")
-	}
 	if base == "CheckedArguments" && fieldName == "expressionIds" {
 		return typeFromName("List" + "<" + "Int" + ">")
 	}
