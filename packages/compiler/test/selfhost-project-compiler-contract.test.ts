@@ -4332,6 +4332,9 @@ test('internal record signatures carry declaration identity and record facts thr
 		const derivedModel = eqModel.replaceAll('derives Eq ', 'derives Eq, Hash, Json ');
 		const aliasLexer = lexer.replace('{ Token, makeSpan }', '{ Token as ResultToken, makeSpan }')
 			.replace('-> Token => Token {', '-> ResultToken => ResultToken {');
+		const batchModel = 'pub record Item { value: Int }\npub record Batch { items: List<Item> }\n';
+		const batchLexer = 'import { Batch, Item } from "./model.virune"\ninternal fn read(value: Int) -> Batch => Batch { items: [Item { value: value }] }\n';
+		const batchCaller = caller('', 'return List.length(read(42).items) + 41');
 		const consume = aliasLexer + 'internal fn consume(token: ResultToken) -> Int => token.span.start.offset\n';
 		const pass = caller('', 'return consume(read(42))').replace('{ read }', '{ read, consume }');
 		const impostor = caller('import { Token, makeSpan } from "./other.virune"\n', 'return consume(Token { span: makeSpan(42) })')
@@ -4351,6 +4354,9 @@ test('internal record signatures carry declaration identity and record facts thr
 		});
 		const readDependency = 'internal fn read(value: Int) -> Output => Output { value: value }\n';
 		for (const [project, expected] of [
+			[fixture(batchCaller, batchLexer, batchModel), 42],
+			[fixture(batchCaller, batchLexer, batchModel.replace('value: Int', 'value: Bool')), 'L2043'],
+			[fixture(batchCaller, batchLexer, batchModel), 42],
 			[dependency(readDependency), 42],
 			[dependency(readDependency.replace('internal fn', 'fn')), 'L4004'],
 			[dependency(readDependency), 42],

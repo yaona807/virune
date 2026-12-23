@@ -1069,8 +1069,8 @@ fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer
 	return result + part
 }
 
-fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, importer: String, owner: String) -> MvpType {
-	let name = match value {
+fn nominalTypeName(value: MvpType) -> String {
+	return match value {
 		NamedType(text) => text
 		NamedListType(text) => text
 		NamedOptionalType(text) => text
@@ -1078,6 +1078,10 @@ fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, impo
 		FutureType(text) => text
 		_ => ""
 	}
+}
+
+fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, importer: String, owner: String) -> MvpType {
+	let name = nominalTypeName(value)
 	if name == "" || List.isEmpty(scope) {
 		return value
 	}
@@ -2289,7 +2293,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 		// Do not infer runtime representation. A nested named field must
 		// already have a resolved owner key in the same closed scope.
 		let reference = field.typeReference
-		let rebound = if isIntrinsicRecordField(reference) then reference else typeName(bindImportedRecordType(MvpType.NamedType(reference), scope, importer, owner))
+		let rebound = if isIntrinsicRecordField(reference) then reference else typeName(bindImportedRecordType(typeFromName(reference), scope, importer, owner))
 		// Explicit imports establish the owner even when declaration order
 		// suppresses a runtime tag. Preserve the provider's actual layout.
 		if !isIntrinsicRecordField(rebound) && rebound == reference {
@@ -2374,7 +2378,7 @@ fn selectScopedRecord(values: List<ProjectRecordImport>, candidate: ProjectRecor
 	return List.append(values, candidate)
 }
 
-fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, allowUntagged: Bool) -> Result<List<String>, List<JsonError>> {
+fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> Result<List<String>, List<JsonError>> {
 	let facts = localRecordFieldsForPath(modules, owner, false, false, [], [])?
 	let mut names: List<String> = [name]
 	let mut index = 0
@@ -2390,11 +2394,16 @@ fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<Pro
 				continue
 			}
 			found = true
-			if field.identityLiteral == "" && !allowUntagged {
+			// A runtime tag is not required for a declaration dependency.
+			// Follow the element declaration while preserving the wrapper in field facts.
+			if isIntrinsicRecordField(field.typeReference) {
+				continue
+			}
+			let referenced = nominalTypeName(typeFromName(field.typeReference))
+			if referenced == "" {
 				return Ok(emptyTextList())
 			}
-			let referenced = field.typeReference
-			if !isIntrinsicRecordField(referenced) && !hasFieldName(names, referenced) {
+			if !hasFieldName(names, referenced) {
 				names = List.append(names, referenced)
 			}
 		}
@@ -2439,7 +2448,7 @@ fn selectPackageSignatureRecords(modules: List<ProjectLinkModulePayload>, export
 			if declaration.importer != link.owner || !hasFieldName(names, declaration.localName) || projectPackageScope(declaration.owner) != projectPackageScope(link.owner) {
 				continue
 			}
-			let closure = ownedRecordClosure(modules, exports, declaration.owner, declaration.name, false)?
+			let closure = ownedRecordClosure(modules, exports, declaration.owner, declaration.name)?
 			for name in closure {
 				let key = recordBindingKey(modules, declaration.owner, name)
 				imports = selectRecordDependency(imports, candidates, link.owner, declaration.owner, name, key)
@@ -2453,7 +2462,7 @@ fn selectPackageSignatureRecords(modules: List<ProjectLinkModulePayload>, export
 fn selectPublicReturnRecords(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, candidates: List<ProjectRecordImport>, returns: List<ProjectRecordImport>, existing: List<ProjectRecordImport>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut records = existing
 	for value in returns {
-		let closure = ownedRecordClosure(modules, exports, value.owner, value.name, true)?
+		let closure = ownedRecordClosure(modules, exports, value.owner, value.name)?
 		for name in closure {
 			let key = recordBindingKey(modules, value.owner, name)
 			records = selectRecordDependency(records, candidates, value.importer, value.owner, name, key)
