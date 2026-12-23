@@ -1397,37 +1397,49 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 	return None
 }
 
-// Local alias names retain their declaration visibility only before scalar
-// lowering. Only a bare type declaration is private; public and internal
-// declarations are not private, irrespective of the lowered target.
-fn internalAliasVisibilityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+// Check the declared spelling before lowering erases visibility.
+fn localSignatureVisibilityDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut privateAliases: List<String> = []
+	let mut internalRecords: List<String> = []
+	let mut privateTypes: List<String> = []
 	for id in declarations {
-		let alias = projectAstNodeAt(nodes, id)
-		if alias.kind == "TypeAliasDeclaration" {
-			let start = alias.span.start.offset
-			if String.slice(projectModule.source, start, Some(start + 4)) == "type" {
-				privateAliases = List.append(privateAliases, alias.text)
+		let declaration = projectAstNodeAt(nodes, id)
+		if !dataTypeDeclaration(declaration.kind) || hasDirectProjectExport(exports, projectModule.path, declaration.text) {
+			continue
+		}
+		let start = declaration.span.start.offset
+		if String.slice(projectModule.source, start, Some(start + 8)) == "internal" {
+			if declaration.kind == "RecordDeclaration" {
+				internalRecords = List.append(internalRecords, declaration.text)
 			}
+		} else {
+			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
-	if List.isEmpty(privateAliases) {
+	if List.isEmpty(privateTypes) && List.isEmpty(internalRecords) {
 		return []
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
-		let function = projectAstNodeAt(nodes, id)
-		if !isInternalFunctionDeclaration(nodes, function) {
+		let owner = projectAstNodeAt(nodes, id)
+		let isFunction = owner.kind == "FunctionDeclaration"
+		if !isFunction && owner.kind != "RecordDeclaration" && owner.kind != "EnumDeclaration" && owner.kind != "TypeAliasDeclaration" {
+			continue
+		}
+		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
+		let restricted = if isPublic then internalRecords else privateTypes
+		let internalRecord = owner.kind == "RecordDeclaration" && hasFieldName(internalRecords, owner.text)
+		if List.isEmpty(restricted) || !isPublic && !internalRecord && !isInternalFunctionDeclaration(nodes, owner) {
 			continue
 		}
 		let mut reported: List<String> = []
-		for name in functionSignatureTypeUses(nodes, function) {
-			if hasFieldName(privateAliases, name) && !hasFieldName(reported, name) {
+		let names = if isFunction then functionSignatureTypeUses(nodes, owner) else signatureTypeUses(nodes, owner, declarationTypeParameterNames(nodes, owner))
+		for name in names {
+			if hasFieldName(restricted, name) && !hasFieldName(reported, name) {
 				reported = List.append(reported, name)
-				let span = functionDiagnosticSpan(projectModule.source, nodes, function)
-				let message = "Internal declaration " + function.text + " exposes private type " + name
+				let span = declarationDiagnosticSpan(projectModule.source, nodes, owner)
+				let message = if isPublic then "Public declaration " + owner.text + " exposes internal type " + name else "Internal declaration " + owner.text + " exposes private type " + name
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4010", message, span)))
 			}
 		}
@@ -1802,16 +1814,20 @@ fn differentAliasForSameDeclaration(bindings: List<ImportedScalarAlias>, candida
 	return false
 }
 
-// Stable anchors function diagnostics on the first syntax child, after
-// modifiers and attributes. A nonempty parameter list is its own range.
-fn functionDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan {
+// Stable anchors declaration diagnostics on the first syntax child, after
+// modifiers and attributes. Parameter and member lists use their inner range.
+fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan {
 	for childId in declaration.children {
 		let child = projectAstNodeAt(nodes, childId)
-		if child.kind == "FunctionModifiers" || child.kind == "Attribute" || child.kind == "Parameters" && List.isEmpty(child.children) {
+		let group = child.kind == "Parameters" || child.kind == "RecordBody" || child.kind == "EnumBody"
+		if child.kind == "FunctionModifiers" || child.kind == "Attribute" || group && List.isEmpty(child.children) {
+			continue
+		}
+		if declaration.kind != "FunctionDeclaration" && !group && (declaration.kind != "TypeAliasDeclaration" || child.kind == "TypeParameters") {
 			continue
 		}
 		let mut span = child.span
-		if child.kind == "Parameters" {
+		if group {
 			let first = match List.get(child.children, 0) {
 				Some(index) => index
 				None => childId
@@ -1836,7 +1852,7 @@ fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, bindi
 		for id in projectAstNodeAt(nodes, provider.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind == "FunctionDeclaration" && declaration.text == binding.importedName {
-				return functionDiagnosticSpan(provider.source, nodes, declaration)
+				return declarationDiagnosticSpan(provider.source, nodes, declaration)
 			}
 		}
 	}
@@ -4221,7 +4237,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		let aliasError = moduleAliasDeclarationDiagnostic(projectModule)
 		aliasDiagnostics = match aliasError {
 			Some(value) => List.append(aliasDiagnostics, value)
-			None => List.concat(aliasDiagnostics, internalAliasVisibilityDiagnostics(projectModule))
+			None => List.concat(aliasDiagnostics, localSignatureVisibilityDiagnostics(projectModule, linked.exportedSymbols))
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {

@@ -574,6 +574,72 @@ test('local record literals reject definite String and Bool field type mismatche
 	});
 });
 
+test('internal record fields cannot expose module-private declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [definition, field] of [
+			['record Secret { value: Int }', 'Secret'],
+			['enum Secret { Hidden }', 'List<Secret>'],
+			['type Secret = Int', 'Secret?'],
+		]) {
+			const text = definition + '\ninternal record Item { secret: ' + field + ' }\npub fn main() -> Int => 42\n';
+			const project = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4010'], text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('public signatures cannot expose a package-local record', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const declaration of [
+			'pub fn leak(item: Item) -> Int => item.value',
+			'pub fn leak() -> Item => Item { value: 42 }',
+			'pub fn leak(items: List<Item>) -> Int => List.length(items)',
+			'pub fn leak(item: Item) -> Item => item',
+			'pub record Box { item: Item }',
+			'pub record Box { item: List<Item> }',
+			'pub enum Box { Wrap(Item) }',
+			'pub type Box = Item',
+		]) {
+			const text = 'internal record Item { value: Int }\n' + declaration + '\npub fn main() -> Int => 42\n';
+			const project = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4010'], declaration);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, declaration);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('internal record declarations keep local field checks and stay out of public exports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const path = 'src/main.virune';
+		for (const [field, code] of [['value', null], ['missing', 'L2014']] as const) {
+			const text = 'internal record Item { value: Int }\n'
+				+ 'pub fn main() -> Int {\nlet item = Item { value: 42 }\nreturn item.' + field + '\n}\n';
+			const request = { ...input, entryPath: path, sources: [{ path, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, code === null);
+			assert.deepEqual(candidate.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code));
+			assert.equal(candidate.accepted, stable.accepted);
+			if (code === null) {
+				assert.deepEqual(candidate.exportedSymbols, stable.exportedSymbols);
+				assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(candidate))).returnValue, 42);
+			} else {
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), [code]);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('project resolves primitive local record fields and emits stable nominal records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
