@@ -44,6 +44,16 @@ function fixture() {
 			});
 			const worker = { peakRssKb: 8000, revisions };
 			const legacy = structuredClone(worker);
+			const inputs = benchmarkRevisions(workload).map(item => item.input);
+			for (const [index, row] of revisions.entries()) {
+				const before = inputs[index - 1];
+				const current = inputs[index];
+				if (before?.entryPath !== current.entryPath) continue;
+				const hits = current.sources.filter(source => before.sources.some(
+					old => old.path === source.path && old.text === source.text)).length;
+				row.stats.reusedParsedModules = hits;
+				row.stats.parsedModules = current.sources.length - hits;
+			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
 	};
@@ -116,8 +126,9 @@ test('Self-host entry restarts preserve fresh cache accounting', () => {
 test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
 	const report = fixture();
 	const sample = report.workloads[0].samples[0];
-	const [cold, , , rejected] = sample.legacy.revisions;
+	const [cold, unchanged, , rejected] = sample.legacy.revisions;
 	cold.emittedSourcePaths = cold.emittedSourcePaths.slice(0, 1);
+	unchanged.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.artifactSizeBytes = 73;
 	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
@@ -152,6 +163,34 @@ test('worker rejects substituted or malformed runtime before importing it', asyn
 		}
 	} finally {
 		await rm(temp, { recursive: true, force: true });
+	}
+});
+
+test('candidate rejects balanced parser counters inconsistent with source edits', () => {
+	for (const [revision, hits] of [[1, 1], [2, 2]]) {
+		const report = fixture();
+		const stats = selfhostRows(report)[revision].stats;
+		stats.reusedParsedModules = hits;
+		stats.parsedModules = 2 - hits;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect parser reuse/u);
+	}
+});
+
+test('unchanged products cannot change diagnostics, emitted paths or byte counts', () => {
+	for (const implementation of ['legacy', 'selfhost']) {
+		for (const change of [
+			row => row.artifactSizeBytes++,
+			row => row.diagnosticCount++,
+			row => row.emittedSourcePaths.pop(),
+		]) {
+			const report = fixture();
+			const sample = report.workloads[0].samples[0];
+			const [cold, unchanged] = sample[implementation].revisions;
+			assert.equal(cold.productSha256, unchanged.productSha256);
+			change(unchanged);
+			sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
+			assert.throws(() => validateCandidatePerformanceReport(report, expected), /unchanged revision modified product|inconsistent Self-host output/u);
+		}
 	}
 });
 

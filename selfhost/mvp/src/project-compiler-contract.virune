@@ -989,11 +989,18 @@ fn runtimeImportLine() -> String {
 }
 
 fn splitLines(value: String) -> List<String> {
+	let mut completedLines: List<String> = []
+	// List.append copies its input. Accumulate short batches so a large
+	// generated body does not copy its entire prefix on every newline.
 	let mut lines: List<String> = []
 	let mut current = ""
 	for character in String.codePoints(value) {
 		if character == "\n" {
 			lines = List.append(lines, current)
+			if List.length(lines) == 64 {
+				completedLines = List.concat(completedLines, lines)
+				lines = []
+			}
 			current = ""
 		} else {
 			current = current + character
@@ -1002,7 +1009,7 @@ fn splitLines(value: String) -> List<String> {
 	if current != "" {
 		lines = List.append(lines, current)
 	}
-	return lines
+	return if List.isEmpty(completedLines) then lines else List.concat(completedLines, lines)
 }
 
 fn outputPath(sourcePath: String) -> String {
