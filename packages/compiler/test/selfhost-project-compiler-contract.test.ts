@@ -2078,6 +2078,23 @@ test('invalid contract data and malformed JSON fail closed', async () => {
 	});
 });
 
+test('rejected project diagnostics must fit the source identified by their path', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const project = focusedProjectInput(input);
+		const source = project.sources.find(item => item.path === project.entryPath);
+		assert.ok(source);
+		const invalid = { ...project, sources: project.sources.map(item => item === source ? { ...item, text: '?' } : item) };
+		const result = compileWithProjectCompilerBoundary(module, invalid);
+		assert.equal(result.accepted, false);
+		const diagnostic = result.diagnostics.find(item => item.sourcePath === source.path);
+		assert.ok(diagnostic);
+		const altered = { ...diagnostic, span: { ...diagnostic.span, end: { offset: 2, line: 1, column: 3 } } };
+		assert.throws(() => compileWithProjectCompilerBoundary(compilerReturning(module, {
+			...result, diagnostics: [altered],
+		}), invalid), /diagnostic span exceeds/u);
+	});
+});
+
 test('project result paths cannot escape the request source set', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);
@@ -4052,6 +4069,37 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(useTicket.replace('Ticket as Pass', 'Ticket').replaceAll('Pass', 'Ticket'), packageRecord), 42);
 		await verify(project(useTicket + 'pub fn leak(t: Pass) -> Int => t.value\n', packageRecord), 'L4010');
 		const typeOnly = useTicket.replace('import {', 'import type {');
+		const hiddenProvider = packageRecord.replace('internal ', '');
+		for (const keyword of ['import', 'import type']) {
+			for (const declaration of [
+				'pub type Wrap = Pass', 'pub record Wrap { item: Pass }',
+				'internal record Wrap { item: Pass }', 'pub enum Wrap { Item(Pass) }',
+				'pub record Wrap<Pass> { item: Pass }',
+				'pub type Wrap = Pass<Int>', 'pub type Wrap = List<Pass>',
+				'fn get(t: Pass<Int>) -> Int => t.value',
+				'fn get(t: Pass) -> Int => t.value', 'pub fn get(t: Pass) -> Int => t.value',
+				'fn get(t: Pass) -> Pass => t', 'fn get<Pass>(t: Pass) -> Pass => t',
+				'fn get(t: Pass, other: Int) -> Int => other',
+				'fn get(t: Pass) -> Int => t.value + t.count',
+				'fn get(t: Pass) -> Int => t.value + 1', 'fn get(t: Pass) -> Int => 1 - t.value',
+				'fn get(t: Pass) -> Int => t.value * 3.14',
+			]) {
+				const request = project(`${keyword} { Ticket as Pass } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n`, hiddenProvider);
+				const stable = await compileWithLegacyKernel(request);
+				const result = await verify(request, 'L4004');
+				const actual = projectCompilerResultToKernelOutput(result).diagnostics;
+				assert.deepEqual(actual, stable.diagnostics, declaration);
+				if (declaration.endsWith('=> t.value')) {
+					assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4004', 'L2040', 'L2014']);
+					assert.deepEqual(actual.map(item => item.code), ['L4004', 'L2040', 'L2014']);
+				}
+			}
+			const overlap = project(`${keyword} { Ticket as Pass } from "./helper.virune"\nimport type { Good as Pass } from "./a.virune"\nfn get(t: Pass) -> Int => t.value\npub fn main() -> Int => 42\n`, hiddenProvider);
+			const request = { ...overlap, sources: [{ path: 'src/a.virune', text: 'pub record Good { value: Int }\n' }, ...overlap.sources] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4004']);
+			assert.deepEqual(projectCompilerResultToKernelOutput(await verify(request, 'L4004')).diagnostics, stable.diagnostics);
+		}
 		const invisible = 'import { Ticket as Pass } from "./helper.virune"\npub type Wrap = Pass\npub fn main() -> Int => 42\n';
 		for (const request of [invisible, invisible.replace('import {', 'import type {')]) {
 			await verify(project(request, packageRecord.replace('internal ', '')), 'L4004');
@@ -4552,5 +4600,32 @@ test('preview validates derives for a closed primitive record using explicit Opt
 			assert.equal(valid.accepted, true);
 			assert.deepEqual(valid.diagnostics, []);
 		}
+	});
+});
+
+test('decoding JSON keeps nested member order and does not overwrite the parsed input', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const json = '{"items":[{"constructor":3,"__proto__":4,"label":"ok"}],"flag":{"tag":"Some","values":[1]}}';
+		const text = [
+			'record Item derives Json { constructor: Int, __proto__: Int, label: String }',
+			'record Envelope derives Json { items: List<Item>, flag: Int? }',
+			'@jsExport',
+			'pub fn main() -> Result<String, List<JsonError>> {',
+			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
+			'	let first = Json.decode<Envelope>(raw)?',
+			'	let second = Json.decode<Envelope>(raw)?',
+			'	let a = Json.encode<Envelope>(first)?',
+			'	let b = Json.encode<Envelope>(second)?',
+			'	return Ok(a + b)',
+			'}',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const actual = await executeKernelOutputWithNode(project, preview);
+		assert.equal(actual.panic, null);
+		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: [json + json] });
 	});
 });
