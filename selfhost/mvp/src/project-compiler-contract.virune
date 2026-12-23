@@ -2576,7 +2576,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							// An empty record still carries its declaration visibility.
 							aliasedKeys = List.append(aliasedKeys, key)
 						}
-						if (local != declared || String.contains(declaration.text, " type")) && !hasFieldName(aliasedKeys, key) {
+						if (local != declared || owner != providerPath || String.contains(declaration.text, " public")) && !hasFieldName(aliasedKeys, key) {
 							let fields = scopedRecordFields(modules, owner, declared, key)?
 							if List.isNotEmpty(fields) {
 								aliasedKeys = List.append(aliasedKeys, key)
