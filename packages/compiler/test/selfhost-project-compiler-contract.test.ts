@@ -3396,18 +3396,18 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 		assert.deepEqual(replies[2], []);
 		assert.deepEqual(open().compile(one), compileWithProjectCompilerBoundary(module, one));
 		assert.deepEqual(requests.at(-1), []);
-		let malformed: string | undefined;
+		let corrupt: ((packet: ParsePacket) => void) | undefined;
 		const corrupting = createCheckedProjectSession(
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
 				assert.deepEqual((JSON.parse(request) as { loweringParses: ParsePacket[] }).loweringParses, []);
 				const reply = exports.compileProjectCheckedV2(request);
-				if (malformed === undefined) return reply;
+				if (corrupt === undefined) return reply;
 				const encoded = reply.$values[0];
 				if (reply.$tag !== 'Ok' || typeof encoded !== 'string') throw new Error('checked V2 did not return a reply');
 				const payload = JSON.parse(encoded) as { loweringParses: ParsePacket[] };
 				const first = payload.loweringParses[0];
 				assert.ok(first);
-				first.parsedJson = malformed;
+				corrupt(first);
 				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
 			}, { reuseLoweringParses: true },
 		);
@@ -3419,10 +3419,14 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			{ tag: 'Some', values: [{ imports: [] }] },
 			{ tag: 'Some', values: [{ imports: [], functions: [] }], extra: true },
 		]) {
-			malformed = JSON.stringify({ parsedModule: shape, diagnostics: [] });
+			corrupt = packet => { packet.parsedJson = JSON.stringify({ parsedModule: shape, diagnostics: [] }); };
 			assert.throws(() => corrupting.compile(one), /parsedModule/u);
 		}
-		malformed = undefined;
+		for (const aliases of [['', 'Int'], ['Local', ''], ['Local']]) {
+			corrupt = packet => { packet.aliasesJson = JSON.stringify(aliases); };
+			assert.throws(() => corrupting.compile(one), /aliasesJson|alias name\/target pairs/u);
+		}
+		corrupt = undefined;
 		assert.equal(corrupting.compile(one).accepted, true);
 
 		type Reply = { checks: { path: string; checkedJson: string }[]; loweringParses: ParsePacket[] };
