@@ -607,7 +607,7 @@ function validateProjectCompilerResult(
 		if (emittedPaths.size !== emittedModules.length) {
 			throw new SelfhostMvpError('Duplicate emitted source in accepted project result');
 		}
-		if (emittedPaths.size !== inputPaths.size) {
+		if (emittedPaths.size !== sourceLengths.size) {
 			throw new SelfhostMvpError('Accepted project lacks an emitted module for a request source');
 		}
 	}
