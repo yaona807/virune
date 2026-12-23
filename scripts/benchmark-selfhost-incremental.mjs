@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
@@ -135,6 +136,15 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+// Parser counts have already been checked against exact path and source identity.
+export function validateCheckerReuse(stats, previous, current) {
+	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
+	// A successful request supplies a complete checker snapshot for an identical repeat.
+	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
+		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
+	}
+}
+
 // The Self-host frontend retains only the previous revision in this session.
 // Derive expected hits from inputs independently of the measured counters.
 export function validateParserReuse(stats, previous, input, label) {
@@ -212,6 +222,9 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			} : {}),
 		};
 		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
+			validateCheckerReuse(stats, previous, revisions[index]);
+		}
 		result.push(row);
 	}
 	return result;

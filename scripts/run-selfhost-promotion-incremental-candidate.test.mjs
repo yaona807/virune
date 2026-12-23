@@ -53,6 +53,10 @@ function fixture() {
 					old => old.path === source.path && old.text === source.text)).length;
 				row.stats.reusedParsedModules = hits;
 				row.stats.parsedModules = current.sources.length - hits;
+				if (row.sourceSha256 === revisions[index - 1].sourceSha256) {
+					row.stats.checkedModules = 0;
+					row.stats.reusedCheckedModules = current.sources.length;
+				}
 			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
@@ -194,6 +198,13 @@ test('unchanged products cannot change diagnostics, emitted paths or byte counts
 	}
 });
 
+test('a repeated accepted candidate cannot hide unnecessary checker work', () => {
+	const report = fixture();
+	const [, repeat] = selfhostRows(report);
+	Object.assign(repeat.stats, { checkedModules: 1, reusedCheckedModules: 1 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed checker reuse/u);
+});
+
 test('candidate reader distinguishes full accepted snapshots from partial emission claims', () => {
 	const report = fixture();
 	const [, unchanged] = selfhostRows(report);
@@ -205,4 +216,12 @@ test('candidate reader distinguishes full accepted snapshots from partial emissi
 	unchanged.stats.reusedEmittedModules--;
 	unchanged.stats.emittedModules++;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
+});
+
+test('candidate rejects checker hits exceeding unchanged sources on repair', () => {
+	const report = fixture();
+	const repair = selfhostRows(report).find(row => row.revision === 'signature-repair');
+	assert.equal(repair.stats.reusedParsedModules, 1);
+	Object.assign(repair.stats, { checkedModules: 0, reusedCheckedModules: 2 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /checker hits exceed unchanged sources/u);
 });
