@@ -47,6 +47,7 @@ record ParsedFunction {
 }
 
 record ParsedImport {
+	typeOnly: Bool
 	cursor: Cursor
 	value: MvpImport
 }
@@ -397,6 +398,10 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
+	let typeOnly = tokenAt(current).text == "type"
+	if typeOnly {
+		current = skipNewLines(advance(current))
+	}
 	current = skipNewLines(expectText(current, "{")?)
 	let mut bindings: List<MvpImportBinding> = []
 	while tokenAt(current).text != "}" {
@@ -416,6 +421,10 @@ fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 			bindingEnd = local.span.end
 			current = advance(advance(current))
 		}
+		// Only lower names already resolved by the project declaration scope.
+		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
+			return Err(parseError("Unresolved type-only import " + localName, imported))
+		}
 		bindings = List.append(bindings, MvpImportBinding {
 			importedName: imported.text,
 			localName: localName,
@@ -434,6 +443,7 @@ fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 	let specifier = decodedString(source)?
 	current = consumeLineEnd(advance(current))?
 	return Ok(ParsedImport {
+		typeOnly: typeOnly,
 		cursor: current,
 		value: MvpImport {
 			specifier: specifier,
@@ -1537,7 +1547,9 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
 		if tokenAt(cursor).text == "import" {
 			let parsedImport = parseImport(cursor)?
-			imports = List.append(imports, parsedImport.value)
+			if !parsedImport.typeOnly {
+				imports = List.append(imports, parsedImport.value)
+			}
 			cursor = skipNewLines(parsedImport.cursor)
 			continue
 		}

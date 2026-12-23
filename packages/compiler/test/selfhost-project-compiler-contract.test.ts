@@ -3947,6 +3947,26 @@ test('self-host links scalar internal functions only within their declaring pack
 			return cold;
 		};
 
+		const packageRecord = 'internal record Ticket { value: Int }\n';
+		const useTicket = 'import { Ticket as Pass } from "./helper.virune"\npub fn main() -> Int {\nlet t: Pass = Pass { value: 42 }\nreturn t.value\n}\n';
+		await verify(project(useTicket, packageRecord), 42);
+		await verify(project(useTicket.replace('Ticket as Pass', 'Ticket').replaceAll('Pass', 'Ticket'), packageRecord), 42);
+		await verify(project(useTicket + 'pub fn leak(t: Pass) -> Int => t.value\n', packageRecord), 'L4010');
+		const typeOnly = useTicket.replace('import {', 'import type {');
+		await verify(project(typeOnly, packageRecord), 42);
+		await verify(project(typeOnly.replace('value: 42', ''), packageRecord), 'L2027');
+		await verify(project(typeOnly, packageRecord), 42);
+		const exposure = 'import type { Ticket as Pass } from "./helper.virune"\npub fn leak(t: Pass) -> Int => 42\npub fn main() -> Int => 42\n';
+		await verify(project(exposure, packageRecord), 'L4010');
+		await verify(project(exposure, 'internal record Ticket {}\n'), 'L4010');
+		await verify(project(exposure.replace('pub fn leak', 'fn read'), packageRecord), 42);
+		await verify(project('pub ' + exposure.replace('pub fn leak', 'fn read'), packageRecord), 'L4018');
+		await verify(project(useTicket.replace('./helper.virune', '../node_modules/library/src/helper.virune'),
+			packageRecord, app, 'node_modules/library/src/helper.virune'), 'L4004');
+		await verify(project('pub ' + useTicket, packageRecord), 'L4018');
+		await verify(project(useTicket.replace('return t.value', 'return 42'), packageRecord.replace('value: Int', 'value: String')), 'L2043');
+		await verify(project(useTicket, packageRecord), 42);
+
 		const before = await verify(valid, 42);
 		assert.deepEqual(before.exportedSymbols.map(value => value.name).sort(), ['keep', 'main']);
 		const codeFor = (result: typeof before, path: string) => result.emittedModules.find(value => value.sourcePath === path)?.code ?? '';
