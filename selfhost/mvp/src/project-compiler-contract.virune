@@ -1298,9 +1298,8 @@ fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, decla
 	return None
 }
 
-fn privateAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAstNode) -> FrontendAstNode? {
-	let start = alias.span.start.offset
-	if String.slice(projectModule.source, start, Some(start + 3)) == "pub" || List.length(alias.children) != 1 {
+fn simpleAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAstNode) -> FrontendAstNode? {
+	if List.length(alias.children) != 1 {
 		return None
 	}
 	return match List.get(alias.children, 0) {
@@ -1345,7 +1344,9 @@ fn wrappedPrimitiveAliasTarget(nodes: List<FrontendAstNode>, target: FrontendAst
 	return None
 }
 
-fn privateAliasScalar(projectModule: ProjectLinkModulePayload, declarations: List<Int>, alias: FrontendAstNode) -> String? {
+fn scalarAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAstNode, exports: List<ProjectLinkExport>) -> String? {
+	let declarations = projectAstNodeAt(projectModule.parse.nodes, projectModule.parse.root).children
+	let exported = hasPublicAlias(exports, projectModule.path, alias.text)
 	let mut next: FrontendAstNode? = Some(alias)
 	let mut seen: List<String> = []
 	while match next {
@@ -1356,11 +1357,11 @@ fn privateAliasScalar(projectModule: ProjectLinkModulePayload, declarations: Lis
 			Some(value) => value
 			None => alias
 		}
-		if hasFieldName(seen, current.text) {
+		if hasFieldName(seen, current.text) || hasPublicAlias(exports, projectModule.path, current.text) != exported {
 			return None
 		}
 		seen = List.append(seen, current.text)
-		let target = match privateAliasTarget(projectModule, current) {
+		let target = match simpleAliasTarget(projectModule, current) {
 			Some(value) => value
 			None => current
 		}
@@ -1480,16 +1481,12 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List
 		if alias.kind != "TypeAliasDeclaration" {
 			continue
 		}
-		let wrapped: String? = match privateAliasTarget(projectModule, alias) {
-			Some(value) => wrappedPrimitiveAliasTarget(nodes, value)
-			None => None
-		}
-		let target = if hasPublicAlias(exports, projectModule.path, alias.text) then publicScalarAliasTarget(nodes, alias) else match wrapped {
-			Some(value) => value
-			None => match privateAliasScalar(projectModule, declarations, alias) {
-			Some(value) => value
-			None => ""
-		}
+		let mut target = optionText(scalarAliasTarget(projectModule, alias, exports))
+		if target == "" && !hasPublicAlias(exports, projectModule.path, alias.text) {
+			target = match simpleAliasTarget(projectModule, alias) {
+				Some(value) => optionText(wrappedPrimitiveAliasTarget(nodes, value))
+				None => ""
+			}
 		}
 		if target == "" {
 			return Err(sourceDiagnostic(projectModule.path, parserDiagnostic("SHP3310", "Self-host lowering only supports private aliases of primitive types, optional primitives, or lists and tuples of primitives", alias.span)))
@@ -1785,18 +1782,6 @@ fn hasPublicAliases(exports: List<ProjectLinkExport>) -> Bool {
 	return false
 }
 
-fn publicScalarAliasTarget(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> String {
-	if List.length(declaration.children) != 1 {
-		return ""
-	}
-	let id = match List.get(declaration.children, 0) {
-		Some(value) => value
-		None => -1
-	}
-	let target = projectAstNodeAt(nodes, id)
-	return if target.kind == "NamedTypeReference" && isMvpScalarType(target.text) then target.text else ""
-}
-
 fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAstNode, dependency: ProjectLinkDependency) -> Bool {
 	for id in importNode.children {
 		let child = projectAstNodeAt(nodes, id)
@@ -1807,7 +1792,7 @@ fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAst
 	return false
 }
 
-fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
+fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
 	for moduleValue in modules {
 		if moduleValue.path != owner {
 			continue
@@ -1818,7 +1803,7 @@ fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, owner: Strin
 			Some(value) => Some(ImportedScalarAlias {
 			importer: importer,
 			name: localName,
-			target: publicScalarAliasTarget(nodes, value),
+			target: optionText(scalarAliasTarget(moduleValue, value, exports)),
 			owner: owner,
 			declarationId: value.id,
 			bindingId: bindingId,
@@ -1927,7 +1912,7 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 							}
 							continue
 						}
-						let alias = directPublicScalarAlias(modules, owner, exported.name, projectModule.path, local, binding.id)
+						let alias = directPublicScalarAlias(modules, exports, owner, exported.name, projectModule.path, local, binding.id)
 						let nextBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = match alias {
 							Some(value) => if differentAliasForSameDeclaration(declarationBindings, value) then Err(sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", "Type " + exported.name + " cannot be imported under multiple local names", binding.span))) else Ok(List.append(declarationBindings, value))
 							None => Ok(declarationBindings)
