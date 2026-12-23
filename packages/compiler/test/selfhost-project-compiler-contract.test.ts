@@ -3987,6 +3987,25 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(useTicket.replace('return t.value', 'return 42'), packageRecord.replace('value: Int', 'value: String')), 'L2043');
 		await verify(project(useTicket, packageRecord), 42);
 
+		const throughType = project('import { read } from "./helper.virune"\npub fn main() -> Int => 42\n',
+			'import type { Ticket as Pass } from "./model.virune"\npub fn read(t: Pass) -> Int => 42\n');
+		await verify({ ...throughType, sources: [...throughType.sources, {
+			path: 'src/model.virune', text: 'pub record Ticket { value: Int }\n',
+		}] }, 'L4011');
+		for (const provider of [
+			'pub type Label = String\ninternal record Ticket { value: Label }\n',
+			'internal record Ticket { value: List<List<String>> }\n',
+		]) {
+			const invalid = project(useTicket.replace('return t.value', 'return 42'), provider);
+			const stable = await compileWithLegacyKernel(invalid);
+			assert.equal(stable.diagnostics[0]?.code, 'L2043');
+			const rejected = compileWithProjectCompilerBoundary(module, invalid);
+			assert.deepEqual(product(sessions.get(app)!.compile(invalid)), product(rejected));
+			assert.equal(rejected.accepted, false, provider);
+			assert.deepEqual(rejected.emittedModules, []);
+		}
+		await verify(project(useTicket, packageRecord), 42);
+
 		const before = await verify(valid, 42);
 		assert.deepEqual(before.exportedSymbols.map(value => value.name).sort(), ['keep', 'main']);
 		const codeFor = (result: typeof before, path: string) => result.emittedModules.find(value => value.sourcePath === path)?.code ?? '';
