@@ -6,7 +6,7 @@ import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload,
+	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateParserReuse,
 } from './benchmark-selfhost-incremental.mjs';
 import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
@@ -90,11 +90,14 @@ export function validateCandidatePerformanceReport(report, expected) {
 					exact(row.stats, workKeys, 'work statistics');
 					assert(workKeys.every(key => count(row.stats[key], Math.max(revision.input.sources.length, revisions[i - 1]?.input.sources.length ?? 0))), 'invalid work counters');
 					const key = implementation + '/' + revision.name;
-					const product = [row.productSha256, row.diagnosticCount, row.artifactSizeBytes, row.emittedSourcePaths];
+					const product = productIdentity(row);
 					if (index === 0) baselineProducts.set(key, product);
 					else assert.deepEqual(product, baselineProducts.get(key), 'revision product changed between samples');
 					const entryChanged = i > 0 && revision.input.entryPath !== revisions[i - 1].input.entryPath;
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
+					if (implementation === 'selfhost' && i > 0 && !entryChanged) {
+						validateParserReuse(row.stats, revisions[i - 1].input, revision.input, revision.name);
+					}
 					previous = row;
 				}
 			}
@@ -118,6 +121,10 @@ export function compareCandidateScopes(legacy, selfhost) {
 	});
 }
 
+function productIdentity(row) {
+	return [row.productSha256, row.diagnosticCount, row.artifactSizeBytes, row.emittedSourcePaths];
+}
+
 function validateCacheProgress(row, previous, implementation, sources, entryChanged) {
 	const stats = row.stats;
 	if (implementation === 'selfhost') assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
@@ -128,7 +135,7 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 			&& stats.reusedEmittedModules === 0 && stats.invalidatedModules === 0, error);
 	} else if (row.revision.startsWith('unchanged')) {
 		assert.equal(row.sourceSha256, previous.sourceSha256, 'unchanged revision modified source');
-		assert.equal(row.productSha256, previous.productSha256, 'unchanged revision modified product');
+		assert.deepEqual(productIdentity(row), productIdentity(previous), 'unchanged revision modified product');
 		assert(stats.reusedParsedModules > 0 && stats.reusedCheckedModules > 0, 'no unchanged work was reused');
 	} else if (row.revision === 'implementation-edit') {
 		assert.notEqual(row.productSha256, previous.productSha256, 'body edit did not change the product');
