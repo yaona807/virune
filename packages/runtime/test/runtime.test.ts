@@ -480,18 +480,6 @@ test('FFI decoder rejects getters, cycles, sparse arrays, and class instances', 
 	assert.throws(() => validateFfiValue(new User(), { kind: 'record', name: 'User', fields: { name: { kind: 'string' } } }), /does not match record/);
 });
 
-test('FFI encoder defines __proto__ as a normal own property', () => {
-	const fields = Object.create(null) as Record<string, { readonly kind: 'string' }>;
-	Object.defineProperty(fields, '__proto__', { value: { kind: 'string' as const }, enumerable: true });
-	const value = Object.create(null) as Record<string, unknown>;
-	Object.defineProperty(value, '__proto__', { value: 'safe', enumerable: true });
-	const descriptor = { kind: 'record' as const, name: 'Payload', fields };
-	const encoded = encodeFfiValue(value, descriptor) as Record<string, unknown>;
-	assert.equal(Object.getPrototypeOf(encoded), Object.prototype);
-	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
-	assert.equal(encoded.__proto__, 'safe');
-});
-
 test('JSON encoding keeps own names on records, mapped fields and string maps', async () => {
 	const { encodeJsonValue } = await import('../src/index.js');
 	const text = { kind: 'string' } as const;
@@ -506,4 +494,16 @@ test('JSON encoding keeps own names on records, mapped fields and string maps', 
 	assert.deepEqual(encodeJsonValue(new Map(Object.entries(value)), {
 		kind: 'map', key: text, value: text,
 	}), expected);
+});
+
+test('FFI encoder defines __proto__ as a normal own property', () => {
+	const fields = Object.create(null) as Record<string, { readonly kind: 'string' }>;
+	Object.defineProperty(fields, '__proto__', { value: { kind: 'string' as const }, enumerable: true });
+	const value = Object.create(null) as Record<string, unknown>;
+	Object.defineProperty(value, '__proto__', { value: 'safe', enumerable: true });
+	const descriptor = { kind: 'record' as const, name: 'Payload', fields };
+	const encoded = encodeFfiValue(value, descriptor) as Record<string, unknown>;
+	assert.equal(Object.getPrototypeOf(encoded), Object.prototype);
+	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
+	assert.equal(encoded.__proto__, 'safe');
 });
