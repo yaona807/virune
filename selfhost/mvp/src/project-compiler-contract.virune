@@ -608,18 +608,38 @@ fn isInternalFunctionDeclaration(nodes: List<FrontendAstNode>, declaration: Fron
 	return false
 }
 
-fn hasInternalModifier(source: String, declaration: FrontendAstNode) -> Bool {
-	let start = declaration.span.start.offset
-	return String.slice(source, start, Some(start + 8)) == "internal"
+// Declaration spans use code point offsets. Avoid copying the complete
+// module for each modifier check, including in the common no-modifier case.
+fn modifierCharacters(source: String) -> List<String> {
+	return if String.contains(source, "internal") then String.codePoints(source) else []
+}
+
+fn hasInternalModifier(characters: List<String>, declaration: FrontendAstNode) -> Bool {
+	if List.isEmpty(characters) {
+		return false
+	}
+	let mut index = declaration.span.start.offset
+	for expected in String.codePoints("internal") {
+		let found = match List.get(characters, index) {
+			Some(actual) => actual == expected
+			None => false
+		}
+		if !found {
+			return false
+		}
+		index = index + 1
+	}
+	return true
 }
 
 fn packageDeclarations(modules: List<ProjectLinkModulePayload>) -> List<ProjectLinkExport> {
 	let mut definitions: List<ProjectLinkExport> = []
 	for projectModule in modules {
+		let characters = modifierCharacters(projectModule.source)
 		let nodes = projectModule.parse.nodes
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
-			if isInternalFunctionDeclaration(nodes, declaration) || declaration.kind == "RecordDeclaration" && hasInternalModifier(projectModule.source, declaration) {
+			if isInternalFunctionDeclaration(nodes, declaration) || declaration.kind == "RecordDeclaration" && hasInternalModifier(characters, declaration) {
 				definitions = List.append(definitions, ProjectLinkExport {
 					modulePath: projectModule.path,
 					declarationKind: declaration.kind,
@@ -1419,6 +1439,7 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 
 // Check the declared spelling before lowering erases visibility.
 fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+	let characters = modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut internalRecords: List<String> = []
@@ -1428,7 +1449,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 		if !dataTypeDeclaration(declaration.kind) || hasDirectProjectExport(exports, projectModule.path, declaration.text) {
 			continue
 		}
-		if hasInternalModifier(projectModule.source, declaration) {
+		if hasInternalModifier(characters, declaration) {
 			if declaration.kind == "RecordDeclaration" {
 				internalRecords = List.append(internalRecords, declaration.text)
 			}
