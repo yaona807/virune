@@ -4550,3 +4550,30 @@ test('preview validates derives for a closed primitive record using explicit Opt
 		}
 	});
 });
+
+test('decoding JSON keeps nested member order and does not overwrite the parsed input', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const json = '{"items":[{"constructor":3,"__proto__":4,"label":"ok"}],"flag":{"tag":"Some","values":[1]}}';
+		const text = [
+			'record Item derives Json { constructor: Int, __proto__: Int, label: String }',
+			'record Envelope derives Json { items: List<Item>, flag: Int? }',
+			'@jsExport',
+			'pub fn main() -> Result<String, List<JsonError>> {',
+			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
+			'	let first = Json.decode<Envelope>(raw)?',
+			'	let second = Json.decode<Envelope>(raw)?',
+			'	let a = Json.encode<Envelope>(first)?',
+			'	let b = Json.encode<Envelope>(second)?',
+			'	return Ok(a + b)',
+			'}',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		const actual = await executeKernelOutputWithNode(project, preview);
+		assert.equal(actual.panic, null);
+		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: [json + json] });
+	});
+});
