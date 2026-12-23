@@ -3887,22 +3887,15 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 		Some(value) => value
 		None => []
 	}
-	let range = match clause {
-		Some(value) => value.span
-		None => declaration.span
-	}
-	let span = parserSpan(legacyDiagnosticPosition(projectModule.source, range.start, false), legacyDiagnosticPosition(projectModule.source, range.end, true))
-	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut pending: List<(String, String)> = []
 	let mut seen: List<String> = []
 	for trait in traits {
 		if hasFieldName(seen, trait) {
-			let error = parserDiagnostic("L2060", "Duplicate derive " + trait + " on " + declaration.text, span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2060", "Duplicate derive " + trait + " on " + declaration.text))
 		}
 		seen = List.append(seen, trait)
 		if trait != "Eq" && trait != "Hash" && trait != "Debug" && trait != "Json" {
-			let error = parserDiagnostic("L2003", "Unknown derive " + trait + " on " + declaration.text, span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2003", "Unknown derive " + trait + " on " + declaration.text))
 		}
 	}
 	let eq = hasFieldName(seen, "Eq")
@@ -3910,27 +3903,39 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	if eq {
 		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Eq")
 		if missing != "" {
-			let error = parserDiagnostic("L2061", declaration.text + " cannot derive Eq because " + missing + " does not support derived equality", span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2061", declaration.text + " cannot derive Eq because " + missing + " does not support derived equality"))
 		}
 	}
 	if hash {
 		if !eq {
-			let error = parserDiagnostic("L2092", declaration.text + " must derive Eq before Hash", span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2092", declaration.text + " must derive Eq before Hash"))
 		}
 		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Hash")
 		if missing != "" {
-			let error = parserDiagnostic("L2093", declaration.text + " cannot derive Hash because " + missing + " is not hashable", span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2093", declaration.text + " cannot derive Hash because " + missing + " is not hashable"))
 		}
 	}
 	if hasFieldName(seen, "Json") {
 		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Json")
 		if missing != "" {
-			let error = parserDiagnostic("L2062", declaration.text + " cannot derive Json because " + missing + " is not JSON-compatible", span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			pending = List.append(pending, ("L2062", declaration.text + " cannot derive Json because " + missing + " is not JSON-compatible"))
 		}
+	}
+	// Converting code point offsets to UTF-16 scans the source. Only diagnostics need it.
+	if List.isEmpty(pending) {
+		return []
+	}
+	let range = match clause {
+		Some(value) => value.span
+		None => declaration.span
+	}
+	let span = parserSpan(legacyDiagnosticPosition(projectModule.source, range.start, false), legacyDiagnosticPosition(projectModule.source, range.end, true))
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for item in pending {
+		let error = match item {
+			(code, message) => parserDiagnostic(code, message, span)
+		}
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
 	}
 	return diagnostics
 }
