@@ -4011,6 +4011,39 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(useTicket.replace('Ticket as Pass', 'Ticket').replaceAll('Pass', 'Ticket'), packageRecord), 42);
 		await verify(project(useTicket + 'pub fn leak(t: Pass) -> Int => t.value\n', packageRecord), 'L4010');
 		const typeOnly = useTicket.replace('import {', 'import type {');
+		const hiddenProvider = packageRecord.replace('internal ', '');
+		for (const keyword of ['import', 'import type']) {
+			for (const declaration of [
+				'pub type Wrap = Pass', 'pub record Wrap { item: Pass }',
+				'internal record Wrap { item: Pass }', 'pub enum Wrap { Item(Pass) }',
+				'pub record Wrap<Pass> { item: Pass }',
+				'pub type Wrap = Pass<Int>', 'pub type Wrap = List<Pass>',
+				'fn get(t: Pass<Int>) -> Int => t.value',
+				'fn get(t: Pass) -> Int => t.value', 'pub fn get(t: Pass) -> Int => t.value',
+				'fn get(t: Pass) -> Pass => t', 'fn get<Pass>(t: Pass) -> Pass => t',
+				'fn get(t: Pass, other: Int) -> Int => other',
+				'fn get(t: Pass) -> Int => t.value + t.count',
+				'fn get(t: Pass) -> Int => t.value + 1', 'fn get(t: Pass) -> Int => 1 - t.value',
+				'fn get(t: Pass) -> Int => t.value * 3.14',
+			]) {
+				const request = project(`${keyword} { Ticket as Pass } from "./helper.virune"\n${declaration}\npub fn main() -> Int => 42\n`, hiddenProvider);
+				const stable = await compileWithLegacyKernel(request);
+				const result = await verify(request, 'L4004');
+				// Legacy diagnoses each unavailable function annotation twice. V2 requires unique witnesses.
+				const actual = projectCompilerResultToKernelOutput(result).diagnostics;
+				const unique = [...new Map(stable.diagnostics.map(item => [JSON.stringify(item), item])).values()];
+				assert.deepEqual(actual, unique, declaration);
+				if (declaration.endsWith('=> t.value')) {
+					assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4004', 'L2040', 'L2040', 'L2014']);
+					assert.deepEqual(actual.map(item => item.code), ['L4004', 'L2040', 'L2014']);
+				}
+			}
+			const overlap = project(`${keyword} { Ticket as Pass } from "./helper.virune"\nimport type { Good as Pass } from "./a.virune"\nfn get(t: Pass) -> Int => t.value\npub fn main() -> Int => 42\n`, hiddenProvider);
+			const request = { ...overlap, sources: [{ path: 'src/a.virune', text: 'pub record Good { value: Int }\n' }, ...overlap.sources] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L4004']);
+			assert.deepEqual(projectCompilerResultToKernelOutput(await verify(request, 'L4004')).diagnostics, stable.diagnostics);
+		}
 		const invisible = 'import { Ticket as Pass } from "./helper.virune"\npub type Wrap = Pass\npub fn main() -> Int => 42\n';
 		for (const request of [invisible, invisible.replace('import {', 'import type {')]) {
 			await verify(project(request, packageRecord.replace('internal ', '')), 'L4004');
