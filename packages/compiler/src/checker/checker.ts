@@ -20,7 +20,7 @@ import type {
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
 import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
-import { TypeArena, type Type } from '../types/types.js';
+import { formatType, TypeArena, type Type } from '../types/types.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { TypeOperations } from './type-operations.js';
@@ -125,6 +125,7 @@ export class TypeChecker {
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
+	readonly #signatureDisplayNames = new Map<string, string>();
 	readonly #signatureDependencyNodeIds: ReadonlySet<number> | undefined;
 	readonly #signatureTypeBindings: ReadonlyMap<number, string> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
@@ -275,6 +276,12 @@ export class TypeChecker {
 			}
 			const typeId = this.arena.add({ kind: 'named', name: typeDeclaration.name, definitionId: typeDeclaration.definitionId ?? `${this.#moduleId}#${typeDeclaration.name}`, declarationKind, arguments: [] });
 			this.#namedTypes.set(typeDeclaration.name, typeId);
+			// Hidden dependencies carry the original module#declaration identity.
+			// Explicit imports keep their local spelling, including aliases.
+			if (this.#signatureDependencyNodeIds?.has(typeDeclaration.id) && typeDeclaration.definitionId !== undefined) {
+				const id = typeDeclaration.definitionId;
+				this.#signatureDisplayNames.set(typeDeclaration.name, id.slice(id.lastIndexOf('#') + 1));
+			}
 			const symbol = this.#factory.create(typeDeclaration.name, 'type', typeId, typeDeclaration.span, { declaration: typeDeclaration, public: typeDeclaration.public, typeOnly: this.#typeOnlyNodeIds.has(typeDeclaration.id) });
 			typeDeclaration.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol);
 			if (!this.globalScope.define(symbol)) this.diagnostics.error('L1002', `Name ${typeDeclaration.name} is already defined`, typeDeclaration.span);
@@ -2389,7 +2396,7 @@ export class TypeChecker {
 	}
 
 	private requireBool(typeId: TypeId, span: SourceSpan): void { if (!this.arena.equals(typeId, this.arena.bool)) this.typeMismatch(typeId, this.arena.bool, span); }
-	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${this.arena.display(actual)} cannot be used as ${this.arena.display(expected)}`, span); }
+	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${formatType(this.arena, actual, this.#signatureDisplayNames)} cannot be used as ${formatType(this.arena, expected, this.#signatureDisplayNames)}`, span); }
 
 	private unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void { this.#types.unify(pattern, actual, substitutions); }
 	private substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId { return this.#types.substitute(typeId, substitutions); }
