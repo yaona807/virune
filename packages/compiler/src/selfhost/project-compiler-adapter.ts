@@ -534,7 +534,10 @@ function validateStatement(value: unknown, layouts: StatementLayouts, index: num
 
 // checkFunction preserves these fields in order. The expression and statement
 // arenas can differ after checking and are not declaration identity.
-function functionDeclarations(module: Record<string, unknown>, at: string, layouts: StatementLayouts): string {
+function functionDeclarations(
+	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
+	publicNames?: string[],
+): string {
 	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
 		const path = `${at}.functions[${index}]`;
 		const fn = object(value, path);
@@ -558,7 +561,10 @@ function functionDeclarations(module: Record<string, unknown>, at: string, layou
 			exactKeys(parameter, ['name', 'valueType', 'span'], location);
 			return [text(parameter.name, location), object(parameter.valueType, location), validateSpan(parameter.span, location)];
 		});
-		return [text(fn.name, path), boolean(fn.isPublic, path), boolean(fn.isAsync, path),
+		const name = text(fn.name, path);
+		const isPublic = boolean(fn.isPublic, path);
+		if (isPublic) publicNames?.push(name);
+		return [name, isPublic, boolean(fn.isAsync, path),
 			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
 	}));
 }
@@ -600,10 +606,11 @@ function readCheckedPacket(
 	const diagnostics = array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
 	const modulePath = `${at}.checkedJson.hirModule`;
 	let signature: string | undefined;
+	const publicNames: string[] = [];
 	if (diagnostics.length === 0) {
 		const module = successfulModule(checked.hirModule, modulePath);
 		exactKeys(module, ['functions'], modulePath);
-		signature = functionDeclarations(module, modulePath, checkedStatements);
+		signature = functionDeclarations(module, modulePath, checkedStatements, publicNames);
 	} else if (accepted) {
 		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
 	} else if (checked.hirModule !== null) {
@@ -613,7 +620,22 @@ function readCheckedPacket(
 			throw new SelfhostMvpError(`${modulePath} must be absent for a failed check`);
 		}
 	}
-	array(checked.exports, `${at}.checkedJson.exports`);
+	// sourceExports walks public functions in source order. Failed checks
+	// may still report exports but have no successful HIR to compare.
+	const exportPath = `${at}.checkedJson.exports`;
+	const exported = array(checked.exports, exportPath);
+	if (signature !== undefined && exported.length !== publicNames.length) {
+		throw new SelfhostMvpError(`${exportPath} does not cover public function declarations`);
+	}
+	for (const [i, value] of exported.entries()) {
+		const location = `${exportPath}[${i}]`;
+		const item = object(value, location);
+		exactKeys(item, ['name', 'declarationKind'], location);
+		const name = text(item.name, location);
+		if (item.declarationKind !== 'FunctionDeclaration' || (signature !== undefined && name !== publicNames[i])) {
+			throw new SelfhostMvpError(`${location} contradicts public function declarations`);
+		}
+	}
 	return { path, text: source, externalJson, checkedJson, [declarations]: signature };
 }
 

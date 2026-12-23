@@ -3430,6 +3430,24 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 				}
 			}
 		}
+		// A new source has no prior receipt. Its exports must still agree
+		// with the ordered public function declarations in its checked HIR.
+		for (const corrupt of ['missing', 'duplicate', 'renamed', 'kind', 'extra', 'malformed']) {
+			mutate = reply => {
+				const packet = reply.checks.find(item => item.path === helperPath);
+				assert.ok(packet);
+				const checked = JSON.parse(packet.checkedJson);
+				assert.equal(checked.exports.length, 1);
+				if (corrupt === 'missing') checked.exports.pop();
+				if (corrupt === 'duplicate') checked.exports.push(checked.exports[0]);
+				if (corrupt === 'renamed') checked.exports[0].name = 'stale';
+				if (corrupt === 'kind') checked.exports[0].declarationKind = 'RecordDeclaration';
+				if (corrupt === 'extra') checked.exports[0].unexpected = true;
+				if (corrupt === 'malformed') checked.exports[0] = null;
+				packet.checkedJson = JSON.stringify(checked);
+			};
+			assert.throws(() => warm.compile(two), /exports/u, corrupt);
+		}
 		// Mutate the edited helper, where the previous receipt cannot prove the result.
 		for (const corrupt of ['missing', 'renamed', 'async', 'malformed', 'wrong-parameters', 'wrong-result']) {
 			mutate = reply => {
