@@ -355,7 +355,10 @@ test('contradictory parser packets fail closed without replacing the previous re
 	const session = createFrontendParseSession('a'.repeat(64), source => {
 		calls.push(source);
 		const node = source === 'bad packet' ? { ...root, children: [0] } : root;
-		const nodes = source === 'accepted recovery' ? [
+		const nodes = source === 'nested module' ? [
+			root,
+			{ ...root, id: 1, children: [0] },
+		] : source === 'accepted recovery' ? [
 			{ ...root, kind: 'FunctionTypeReference', children: [-1] },
 			{ ...root, id: 1, children: [0] },
 		] : [node];
@@ -370,6 +373,11 @@ test('contradictory parser packets fail closed without replacing the previous re
 	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'accepted recovery' }])), /Malformed Self-host frontend AST node/u);
 	assert.deepEqual(session.parseRevision(input()).modules, previous.modules);
 	assert.equal(calls.length, 4);
+	assert.throws(() => session.parseRevision(input([entry, { ...helper, text: 'nested module' }])), /Malformed Self-host frontend AST node/u);
+	const repeated = session.parseRevision(input());
+	assert.deepEqual(repeated.modules, previous.modules);
+	assert.equal(repeated.reusedParsedModules, 2);
+	assert.equal(calls.length, 5);
 });
 
 test('empty diagnostic codes or messages cannot replace cached frontend packets', () => {
