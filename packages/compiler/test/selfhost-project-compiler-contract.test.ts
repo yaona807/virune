@@ -1944,6 +1944,39 @@ test('unsorted direct project request fails closed before source parsing', async
 	});
 });
 
+test('prepared and checked kernels cannot claim Host-owned invalidations', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectFrontendV1: Parameters<typeof createProjectFrontendSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const project = focusedProjectInput(input);
+		const open = () => createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined);
+		const forged = (encoded: string) => {
+			const result = JSON.parse(encoded);
+			assert.equal(result.stats.invalidatedModules, 0);
+			result.stats.invalidatedModules = 1;
+			return JSON.stringify(result);
+		};
+		const frontend = createProjectFrontendSession(open(), request => {
+			const reply = exports.compileProjectFrontendV1(request);
+			assert.equal(reply.$tag, 'Ok');
+			return { $tag: 'Ok', $values: [forged(reply.$values[0] as string)] };
+		});
+		const checked = createCheckedProjectSession(open(), request => {
+			const reply = exports.compileProjectCheckedV1(request);
+			assert.equal(reply.$tag, 'Ok');
+			const payload = JSON.parse(reply.$values[0] as string);
+			payload.resultJson = forged(payload.resultJson);
+			return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
+		});
+		for (const session of [frontend, checked]) {
+			assert.throws(() => session.compile(project), /reuse statistics contradict the Host session/u);
+		}
+	});
+});
+
 test('unsupported project emit profiles fail before entering the host compiler or parser', async () => {
 	await withGeneratedCompiler((module, input) => {
 		if (!hasSelfhostProjectCompilerExports(module)) assert.fail('generated compiler is missing the Project boundary');

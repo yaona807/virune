@@ -178,6 +178,8 @@ function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSessio
 function validateFrontendCounts(frontend: ReturnType<typeof prepareFrontend>, result: ProjectCompilerResultV1) {
 	if (result.stats.parsedModules !== frontend.parsedModules
 		|| result.stats.reusedParsedModules !== frontend.packets.length - frontend.parsedModules
+		// Only the Host can compare prior receipts and count invalidations.
+		|| result.stats.invalidatedModules !== 0
 		|| result.stats.reusedEmittedModules !== 0) {
 		throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
 	}
