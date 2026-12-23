@@ -135,6 +135,14 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+// The Self-host frontend retains only the previous revision in this session.
+// Derive expected hits from inputs independently of the measured counters.
+export function validateParserReuse(stats, previous, input, label) {
+	const prior = new Map(previous.sources.map(source => [source.path, source.text]));
+	const hits = input.sources.filter(source => prior.get(source.path) === source.text).length;
+	assert.equal(stats.reusedParsedModules, hits, `${label}: incorrect parser reuse`);
+}
+
 function validateSelfhostWork(stats, sourceCount, accepted, label) {
 	const checked = stats.checkedModules + stats.reusedCheckedModules;
 	const emitted = stats.emittedModules + stats.reusedEmittedModules;
@@ -185,6 +193,9 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		} else if (name === 'unchanged' || name === 'unchanged-alternate' || name === 'implementation-edit') {
 			assert(stats.reusedParsedModules > 0, `${mode}/${name}: no parser work was reused`);
 			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
+		}
+		if (mode !== 'legacy' && previous && !restarted && name !== 'cold') {
+			validateParserReuse(stats, previous.input, input, name);
 		}
 		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
 		if (mode !== 'legacy') {
