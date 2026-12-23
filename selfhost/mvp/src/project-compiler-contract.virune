@@ -608,9 +608,9 @@ fn isInternalFunctionDeclaration(nodes: List<FrontendAstNode>, declaration: Fron
 	return false
 }
 
-fn isPackageRecord(source: String, declaration: FrontendAstNode) -> Bool {
+fn hasInternalModifier(source: String, declaration: FrontendAstNode) -> Bool {
 	let start = declaration.span.start.offset
-	return declaration.kind == "RecordDeclaration" && String.slice(source, start, Some(start + 8)) == "internal"
+	return String.slice(source, start, Some(start + 8)) == "internal"
 }
 
 fn packageDeclarations(modules: List<ProjectLinkModulePayload>) -> List<ProjectLinkExport> {
@@ -619,7 +619,7 @@ fn packageDeclarations(modules: List<ProjectLinkModulePayload>) -> List<ProjectL
 		let nodes = projectModule.parse.nodes
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
-			if isInternalFunctionDeclaration(nodes, declaration) || isPackageRecord(projectModule.source, declaration) {
+			if isInternalFunctionDeclaration(nodes, declaration) || declaration.kind == "RecordDeclaration" && hasInternalModifier(projectModule.source, declaration) {
 				definitions = List.append(definitions, ProjectLinkExport {
 					modulePath: projectModule.path,
 					declarationKind: declaration.kind,
@@ -1395,17 +1395,18 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut internalRecords: List<String> = []
-	let mut privateAliases: List<String> = []
+	let mut privateTypes: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if isPackageRecord(projectModule.source, declaration) {
-			internalRecords = List.append(internalRecords, declaration.text)
+		if !dataTypeDeclaration(declaration.kind) || hasDirectProjectExport(exports, projectModule.path, declaration.text) {
+			continue
 		}
-		if declaration.kind == "TypeAliasDeclaration" {
-			let start = declaration.span.start.offset
-			if String.slice(projectModule.source, start, Some(start + 4)) == "type" {
-				privateAliases = List.append(privateAliases, declaration.text)
+		if hasInternalModifier(projectModule.source, declaration) {
+			if declaration.kind == "RecordDeclaration" {
+				internalRecords = List.append(internalRecords, declaration.text)
 			}
+		} else {
+			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
 	for binding in scope {
@@ -1413,7 +1414,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			internalRecords = List.append(internalRecords, binding.localName)
 		}
 	}
-	if List.isEmpty(privateAliases) && List.isEmpty(internalRecords) {
+	if List.isEmpty(privateTypes) && List.isEmpty(internalRecords) {
 		return []
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
@@ -1424,8 +1425,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			continue
 		}
 		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
-		let restricted = if isPublic then internalRecords else privateAliases
-		if List.isEmpty(restricted) || !isPublic && !isInternalFunctionDeclaration(nodes, owner) {
+		let restricted = if isPublic then internalRecords else privateTypes
+		let internalRecord = owner.kind == "RecordDeclaration" && hasFieldName(internalRecords, owner.text)
+		if List.isEmpty(restricted) || !isPublic && !internalRecord && !isInternalFunctionDeclaration(nodes, owner) {
 			continue
 		}
 		let mut reported: List<String> = []
