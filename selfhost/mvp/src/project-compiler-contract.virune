@@ -631,15 +631,6 @@ fn packageDeclarations(modules: List<ProjectLinkModulePayload>) -> List<ProjectL
 	return definitions
 }
 
-fn importedPackageName(definitions: List<ProjectLinkExport>, owner: String, binding: String) -> String {
-	for definition in definitions {
-		if definition.modulePath == owner && (binding == definition.name || String.startsWith(binding, definition.name + " as ")) {
-			return definition.name
-		}
-	}
-	return ""
-}
-
 // The Legacy import item covers the provider identifier, excluding "as Local".
 fn importedNameSpan(source: String, position: ParserPosition, name: String) -> ParserSpan {
 	let width = String.length(name)
@@ -647,7 +638,7 @@ fn importedNameSpan(source: String, position: ParserPosition, name: String) -> P
 	return parserSpan(legacyDiagnosticPosition(source, position, false), legacyDiagnosticPosition(source, after, true))
 }
 
-fn typeImportName(binding: String) -> String {
+fn providerBindingName(binding: String) -> String {
 	let mut end = 0
 	while end < String.length(binding) && String.slice(binding, end, Some(end + 1)) != " " {
 		end = end + 1
@@ -667,9 +658,6 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				continue
 			}
 			let typeOnly = String.contains(declaration.text, " type")
-			if !typeOnly && List.isEmpty(definitions) {
-				continue
-			}
 			for dependency in dependencies {
 				if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
 					continue
@@ -680,13 +668,18 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					if binding.kind != "ImportItem" {
 						continue
 					}
-					let packageName = importedPackageName(definitions, owner, binding.text)
-					// Type-only bindings have no runtime import to diagnose missing exports.
-					if packageName == "" && (!typeOnly || importedPackageName(exports, owner, binding.text) != "" || owner == "") {
+					// Visibility must be checked before alias lowering can hide a
+					// missing binding, for both ordinary and type-only imports.
+					let imported = providerBindingName(binding.text)
+					if owner == "" || hasDirectProjectExport(exports, owner, imported) {
 						continue
 					}
-					let imported = if packageName == "" then typeImportName(binding.text) else packageName
-					let visible = packageName != "" && importerScope != "" && importerScope == projectPackageScope(owner)
+					let internalBinding = hasDirectProjectExport(definitions, owner, imported)
+					// Other value imports are checked by their own signature binder.
+					if !typeOnly && !internalBinding && declaredRecordFieldCount(modules, owner, imported) < 0 {
+						continue
+					}
+					let visible = internalBinding && importerScope != "" && importerScope == projectPackageScope(owner)
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
 						let span = importedNameSpan(projectModule.source, binding.span.start, imported)
@@ -2372,23 +2365,28 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLink
 	return Ok(fields)
 }
 
-// Missing field facts prove an empty shape only for an empty declaration.
-fn hasPackageRecordShape(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, fields: List<MvpLocalRecordField>) -> Bool {
-	for field in fields {
-		if field.recordName == binding.key {
-			return true
-		}
-	}
+fn declaredRecordFieldCount(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> Int {
 	for provider in modules {
-		if provider.path == binding.owner {
+		if provider.path == owner {
 			let nodes = provider.parse.nodes
-			return match localRecordBody(nodes, projectAstNodeAt(nodes, provider.parse.root).children, binding.name) {
-				Some(body) => List.isEmpty(projectAstNodeAt(nodes, body).children)
-				None => false
+			return match localRecordBody(nodes, projectAstNodeAt(nodes, provider.parse.root).children, name) {
+				Some(body) => List.length(projectAstNodeAt(nodes, body).children)
+				None => -1
 			}
 		}
 	}
-	return false
+	return -1
+}
+
+// Missing field facts prove an empty shape only for an empty declaration.
+fn hasPackageRecordShape(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, fields: List<MvpLocalRecordField>) -> Bool {
+	let mut count = 0
+	for field in fields {
+		if field.recordName == binding.key {
+			count = count + 1
+		}
+	}
+	return count == declaredRecordFieldCount(modules, binding.owner, binding.name)
 }
 
 fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>) -> Result<String, List<JsonError>> {
