@@ -93,8 +93,7 @@ fn zeroSpan() -> MvpSpan {
 	return span(position, position)
 }
 
-fn diagnosticTypeName(value: MvpType) -> String {
-	let name = typeName(value)
+fn nominalDiagnosticName(name: String) -> String {
 	// Module-local check identities are not user-facing type names.
 	if String.startsWith(name, "$ProjectRecord$") {
 		let mut offset = String.length("$ProjectRecord$")
@@ -110,11 +109,33 @@ fn diagnosticTypeName(value: MvpType) -> String {
 			return String.slice(name, start, Some(String.length(name) - 1))
 		}
 	}
+	if String.startsWith(name, "$ProjectEnum$") {
+		let mut offset = 0
+		let mut start = String.length("$ProjectEnum$")
+		for character in String.codePoints(name) {
+			if character == "#" {
+				start = offset + 1
+			}
+			offset = offset + 1
+		}
+		return String.slice(name, start, None)
+	}
+	return name
+}
+
+fn diagnosticTypeName(value: MvpType) -> String {
 	if match value {
 		TupleType(_) => false
 		_ => true
 	} {
-		return typeName(value)
+		return match value {
+			NamedType(name) => nominalDiagnosticName(name)
+			NamedListType(name) => "List<" + nominalDiagnosticName(name) + ">"
+			NamedOptionalType(name) => nominalDiagnosticName(name) + "?"
+			NamedListOptionalType(name) => "List<" + nominalDiagnosticName(name) + ">?"
+			FutureType(name) => "Future<" + nominalDiagnosticName(name) + ">"
+			_ => typeName(value)
+		}
 	}
 	let mut names: List<String> = []
 	for element in tupleElementTypes(value) {

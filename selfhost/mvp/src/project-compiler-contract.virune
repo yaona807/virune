@@ -374,6 +374,9 @@ fn utf16CharacterWidth(character: String) -> Int {
 }
 
 fn mvpDiagnostic(path: String, value: MvpDiagnostic) -> ProjectCompilerDiagnosticV1 {
+	// The checker measures expressions with an exclusive end. Legacy token spans
+	// retain the last token offset while the column remains exclusive.
+	let endOffset = if value.code == "L2043" && value.span.end.offset > value.span.start.offset then value.span.end.offset - 1 else value.span.end.offset
 	return ProjectCompilerDiagnosticV1 {
 		code: value.code,
 		severity: "error",
@@ -386,7 +389,7 @@ fn mvpDiagnostic(path: String, value: MvpDiagnostic) -> ProjectCompilerDiagnosti
 				column: value.span.start.column,
 			},
 			end: ParserPosition {
-				offset: value.span.end.offset,
+				offset: endOffset,
 				line: value.span.end.line,
 				column: value.span.end.column,
 			},
