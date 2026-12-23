@@ -36,7 +36,7 @@ function fixture() {
 					emittedSourcePaths: accepted ? input.sources.map(({ path }) => path).sort() : [],
 					stats: {
 						parsedModules: input.sources.length - reusable, reusedParsedModules: reusable,
-						checkedModules: name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
+						checkedModules: accepted ? input.sources.length - reusable : name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
 						emittedModules: accepted ? input.sources.length : 0, reusedEmittedModules: 0,
 						invalidatedModules: name.endsWith('signature-break') ? 2 : 0,
 					},
@@ -137,7 +137,8 @@ test('candidate rejects checker hits without matching input or prior checked wor
 		Object.assign(malformed.stats, { checkedModules: missing === 'source' ? 2 : 0, reusedCheckedModules: 0 });
 		const hits = missing === 'source' ? 2 : 1;
 		Object.assign(repaired.stats, { checkedModules: 2 - hits, reusedCheckedModules: hits, parsedModules: 1, reusedParsedModules: 1 });
-		assert.throws(() => validateCandidatePerformanceReport(report, expected), /unsupported checker reuse/u);
+		const reason = missing === 'source' ? /checker hits exceed unchanged sources/u : /checker hits exceed prior checked work/u;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), reason);
 	}
 });
 

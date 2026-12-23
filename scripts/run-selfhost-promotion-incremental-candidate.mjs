@@ -97,7 +97,7 @@ export function validateCandidatePerformanceReport(report, expected) {
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					if (implementation === 'selfhost' && i > 0 && !entryChanged) {
 						validateParserReuse(row.stats, revisions[i - 1].input, revision.input, revision.name);
-						validateCheckerReuse(row.stats, revisions[i - 1], revision);
+						validateCheckerReuse(row.stats, revisions[i - 1], revision, previous.stats);
 					}
 					if (implementation === 'selfhost') {
 						validateFinalEmissionReuse(row, previous, revision.input.sources.length, 'selfhost-checked');
@@ -147,13 +147,6 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 		if (implementation === 'selfhost') assert(stats.reusedCheckedModules > 0 && stats.reusedEmittedModules === 0, 'missing checker reuse or false final-emission reuse');
 	} else if (row.revision.endsWith('signature-break') && implementation === 'selfhost') {
 		assert(stats.checkedModules >= 2 && stats.invalidatedModules >= 2, 'signature edit did not invalidate provider and importer work');
-	}
-	if (implementation === 'selfhost' && previous && !entryChanged) {
-		// Only the preceding revision can supply checked packets. Each hit
-		// requires identical source and a previously checked module.
-		const available = previous.stats.checkedModules + previous.stats.reusedCheckedModules;
-		assert(stats.reusedCheckedModules <= available && stats.reusedCheckedModules <= stats.reusedParsedModules,
-			'unsupported checker reuse');
 	}
 }
 

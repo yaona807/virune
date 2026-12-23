@@ -137,8 +137,11 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 }
 
 // Parser counts have already been checked against exact path and source identity.
-export function validateCheckerReuse(stats, previous, current) {
+export function validateCheckerReuse(stats, previous, current, priorStats) {
 	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
+	// Only the immediately preceding revision can supply checker packets.
+	const available = priorStats.checkedModules + priorStats.reusedCheckedModules;
+	assert(stats.reusedCheckedModules <= available, `${current.name}: checker hits exceed prior checked work`);
 	// A successful request supplies a complete checker snapshot for an identical repeat.
 	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
 		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
@@ -223,7 +226,7 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		};
 		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
 		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
-			validateCheckerReuse(stats, previous, revisions[index]);
+			validateCheckerReuse(stats, previous, revisions[index], result.at(-1).stats);
 		}
 		result.push(row);
 	}
