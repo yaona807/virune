@@ -12,6 +12,18 @@ test('List access returns Option', () => {
 	assert.equal(listGet([1], 2).$tag, 'None');
 });
 
+test('equality preserves primitive identity before structural comparison', () => {
+	const values = [null, undefined, true, false, 0, -0, NaN, 1, '1', '', Symbol('a'), Symbol('a'), () => 1, () => 1];
+	for (const left of values) {
+		for (const right of values) {
+			assert.equal(viruneEquals(left, right), Object.is(left, right));
+			assert.equal(viruneEquals([left], [right]), Object.is(left, right));
+		}
+		assert.equal(viruneEquals(left, {}), false);
+		assert.equal(viruneEquals({}, left), false);
+	}
+});
+
 test('deep equality supports records and lists', () => {
 	assert.equal(viruneEquals({ a: [1, 2] }, { a: [1, 2] }), true);
 });
