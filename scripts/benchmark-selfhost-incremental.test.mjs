@@ -323,6 +323,7 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
 		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
 		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
+		if (mode === 'selfhost-checked') Object.assign(reuse, { checkedModules: 0, reusedCheckedModules: 3 });
 		const rows = await run(mode, 'switch-entry', initial.input, reuse);
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
 	}
@@ -346,4 +347,58 @@ test('Self-host parser counts reject missed hits and reuse of edited text', asyn
 			}), /incorrect parser reuse/u);
 		}
 	}
+});
+
+test('identical accepted inputs require every available checker hit even after repair', async () => {
+	const product = { accepted: true };
+	for (const name of ['unchanged', 'unchanged-after-repair', 'repeat']) {
+		let cold = true;
+		const partial = { ...counts, parsedModules: 0, reusedParsedModules: 2,
+			checkedModules: 1, reusedCheckedModules: 1 };
+		await assert.rejects(measureRevisions({
+			mode: 'selfhost-checked', revisions: [base, { ...base, name }],
+			incremental: async () => {
+				const stats = cold ? counts : partial;
+				cold = false;
+				return { product, stats };
+			},
+			fresh: async () => ({ product, stats: counts }),
+		}), /missed checker reuse/u);
+	}
+});
+
+test('Self-host final emission hits require the exact prior accepted snapshot', async () => {
+	const [cold, unchanged, edit] = benchmarkRevisions();
+	const hit = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 0,
+		reusedCheckedModules: 2, emittedModules: 0, reusedEmittedModules: 2 };
+	const run = (input, overrides = {}, mode = 'selfhost-checked', changedOutput = false) => {
+		const revisions = [cold, { ...unchanged, name: 'next', input }];
+		let index = 0;
+		const product = () => ({ accepted: true, output: changedOutput && index > 1 ? 'changed' : 'same' });
+		return measureRevisions({
+			mode, revisions,
+			incremental: async () => {
+				const stats = index++ === 0 ? counts : { ...hit, ...overrides };
+				return { product: product(), stats };
+			},
+			fresh: async () => ({ product: product(), stats: counts }),
+		});
+	};
+	await run(unchanged.input);
+	await assert.rejects(run(edit.input, { parsedModules: 1, reusedParsedModules: 1 }), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, { emittedModules: 1, reusedEmittedModules: 1 }), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, { checkedModules: 2, reusedCheckedModules: 0 }, 'selfhost-parse-only'), /unproven final emission reuse/u);
+	await assert.rejects(run(unchanged.input, {}, 'selfhost-checked', true), /unproven final emission reuse/u);
+});
+
+test('an edited source cannot claim a checker hit even with matching fresh output', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const falseHits = { ...counts, parsedModules: 1, reusedParsedModules: 1,
+		checkedModules: 0, reusedCheckedModules: 2 };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : falseHits }),
+		fresh: async () => ({ product, stats: counts }),
+	}), /checker hits exceed unchanged sources/u);
 });

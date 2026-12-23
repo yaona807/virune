@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
@@ -135,6 +136,15 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+// Parser counts have already been checked against exact path and source identity.
+export function validateCheckerReuse(stats, previous, current) {
+	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
+	// A successful request supplies a complete checker snapshot for an identical repeat.
+	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
+		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
+	}
+}
+
 // The Self-host frontend retains only the previous revision in this session.
 // Derive expected hits from inputs independently of the measured counters.
 export function validateParserReuse(stats, previous, input, label) {
@@ -202,7 +212,7 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			validateSelfhostWork(baseline.stats, input.sources.length, accepted, freshLabel);
 			validateSelfhostWork(stats, input.sources.length, accepted, `${mode}/${name}`);
 		}
-		result.push({
+		const row = {
 			revision: name, sourceSha256: digest(input), productSha256: digest(measured.product),
 			accepted: measured.product.accepted, diagnosticCount: measured.product.diagnostics?.length ?? 0,
 			stats, milliseconds,
@@ -210,9 +220,27 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 				freshProductSha256: digest(baseline.product),
 				...measureEmittedArtifact(measured.product, mode, input.emit.sourceMap),
 			} : {}),
-		});
+		};
+		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
+			validateCheckerReuse(stats, previous, revisions[index]);
+		}
+		result.push(row);
 	}
 	return result;
+}
+
+export function validateFinalEmissionReuse(row, prior, size, mode) {
+	const { stats } = row;
+	if (stats.reusedEmittedModules === 0) return;
+	// The checked Host currently reuses final output only by replaying
+	// the entire previous accepted result. Body receipts are not final output.
+	assert(mode === 'selfhost-checked' && row.accepted && prior?.accepted
+		&& prior.sourceSha256 === row.sourceSha256 && prior.productSha256 === row.productSha256
+		&& stats.reusedEmittedModules === size && stats.emittedModules === 0
+		&& stats.reusedParsedModules === size && stats.parsedModules === 0
+		&& stats.reusedCheckedModules === size && stats.checkedModules === 0
+		&& stats.invalidatedModules === 0, `${mode}/${row.revision}: unproven final emission reuse`);
 }
 
 function measureEmittedArtifact(product, mode, includeSourceMap) {
