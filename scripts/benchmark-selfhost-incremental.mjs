@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
@@ -135,6 +136,13 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+// A successful request supplies a complete checker snapshot for an identical repeat.
+export function validateRepeatedChecks(stats, previous, current) {
+	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
+		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
+	}
+}
+
 // The Self-host frontend retains only the previous revision in this session.
 // Derive expected hits from inputs independently of the measured counters.
 export function validateParserReuse(stats, previous, input, label) {
@@ -196,6 +204,7 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		}
 		if (mode !== 'legacy' && previous && !restarted && name !== 'cold') {
 			validateParserReuse(stats, previous.input, input, name);
+			if (mode === 'selfhost-checked') validateRepeatedChecks(stats, previous, revisions[index]);
 		}
 		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
 		if (mode !== 'legacy') {

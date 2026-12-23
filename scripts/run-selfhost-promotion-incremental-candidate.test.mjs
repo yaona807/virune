@@ -53,6 +53,10 @@ function fixture() {
 					old => old.path === source.path && old.text === source.text)).length;
 				row.stats.reusedParsedModules = hits;
 				row.stats.parsedModules = current.sources.length - hits;
+				if (row.sourceSha256 === revisions[index - 1].sourceSha256) {
+					row.stats.checkedModules = 0;
+					row.stats.reusedCheckedModules = current.sources.length;
+				}
 			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
@@ -192,4 +196,11 @@ test('unchanged products cannot change diagnostics, emitted paths or byte counts
 			assert.throws(() => validateCandidatePerformanceReport(report, expected), /unchanged revision modified product|inconsistent Self-host output/u);
 		}
 	}
+});
+
+test('a repeated accepted candidate cannot hide unnecessary checker work', () => {
+	const report = fixture();
+	const [, repeat] = selfhostRows(report);
+	Object.assign(repeat.stats, { checkedModules: 1, reusedCheckedModules: 1 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed checker reuse/u);
 });

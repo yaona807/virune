@@ -323,6 +323,7 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
 		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
 		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
+		if (mode === 'selfhost-checked') Object.assign(reuse, { checkedModules: 0, reusedCheckedModules: 3 });
 		const rows = await run(mode, 'switch-entry', initial.input, reuse);
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
 	}
@@ -345,5 +346,23 @@ test('Self-host parser counts reject missed hits and reuse of edited text', asyn
 				fresh: async () => ({ product, stats: counts }),
 			}), /incorrect parser reuse/u);
 		}
+	}
+});
+
+test('identical accepted inputs require every available checker hit even after repair', async () => {
+	const product = { accepted: true };
+	for (const name of ['unchanged', 'unchanged-after-repair', 'repeat']) {
+		let cold = true;
+		const partial = { ...counts, parsedModules: 0, reusedParsedModules: 2,
+			checkedModules: 1, reusedCheckedModules: 1 };
+		await assert.rejects(measureRevisions({
+			mode: 'selfhost-checked', revisions: [base, { ...base, name }],
+			incremental: async () => {
+				const stats = cold ? counts : partial;
+				cold = false;
+				return { product, stats };
+			},
+			fresh: async () => ({ product, stats: counts }),
+		}), /missed checker reuse/u);
 	}
 });
