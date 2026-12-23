@@ -394,9 +394,12 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 }
 
-fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
+	if typeOnly {
+		current = skipNewLines(advance(current))
+	}
 	current = skipNewLines(expectText(current, "{")?)
 	let mut bindings: List<MvpImportBinding> = []
 	while tokenAt(current).text != "}" {
@@ -415,6 +418,10 @@ fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 			localName = local.text
 			bindingEnd = local.span.end
 			current = advance(advance(current))
+		}
+		// Only lower names already resolved by the project declaration scope.
+		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
+			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
 		bindings = List.append(bindings, MvpImportBinding {
 			importedName: imported.text,
@@ -460,16 +467,18 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 	})
 }
 
-// Limit Result to shapes whose leaves are fully resolved by the model.
-// A nominal payload cannot cross a module boundary by spelling alone.
-fn supportedInternalValue(value: MvpType) -> Bool {
-	let name = typeName(value)
-	if !String.startsWith(name, "Result<") {
-		return isMvpScalarType(name)
+fn supportedInternalType(value: MvpType) -> Bool {
+	// Only admit Result payloads fully resolved by the model. Nominal
+	// declarations cannot cross a module boundary by spelling alone.
+	if String.startsWith(typeName(value), "Result<") {
+		return match boundaryDescriptor(value) {
+			Some(_) => true
+			None => false
+		}
 	}
-	return match boundaryDescriptor(value) {
-		Some(_) => true
-		None => false
+	return match value {
+		NamedType(name) => String.startsWith(name, "$ProjectRecord$")
+		_ => isMvpScalarType(typeName(value))
 	}
 }
 
@@ -508,16 +517,12 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar or closed Result values and resolved record returns"
-		let scopedReturn = match parsedReturn.value {
-			NamedType(name) => String.startsWith(name, "$ProjectRecord$")
-			_ => false
-		}
-		if isAsync || !supportedInternalValue(parsedReturn.value) && !scopedReturn {
+		let message = "Self-host lowering only supports synchronous internal functions with scalar, closed Result or resolved record parameters and returns"
+		if isAsync || !supportedInternalType(parsedReturn.value) {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
 		for parameter in parameters {
-			if !supportedInternalValue(parameter.valueType) {
+			if !supportedInternalType(parameter.valueType) {
 				return Err(errorDiagnostic("SHP3312", message, parameter.span))
 			}
 		}
@@ -1549,8 +1554,11 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
 		if tokenAt(cursor).text == "import" {
-			let parsedImport = parseImport(cursor)?
-			imports = List.append(imports, parsedImport.value)
+			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
+			let parsedImport = parseImport(cursor, typeOnly)?
+			if !typeOnly {
+				imports = List.append(imports, parsedImport.value)
+			}
 			cursor = skipNewLines(parsedImport.cursor)
 			continue
 		}
