@@ -2491,8 +2491,8 @@ fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, 
 fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> List<MvpLocalRecordField> {
 	let mut visibleName = ""
 	for binding in scope {
-		if binding.importer == importer && binding.key == key && binding.localName == name {
-			visibleName = name
+		if binding.importer == importer && binding.key == key && binding.localName != "" {
+			visibleName = binding.localName
 			break
 		}
 	}
