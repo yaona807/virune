@@ -6019,3 +6019,33 @@ test('strict module bindings keep source property keys while escaping local name
 		}
 	});
 });
+
+test('project strings interpolate paths and keep escaped braces and template punctuation literal', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [pattern, expected] of [
+			['Hello, {name}', 'Hello, 世界'],
+			['{{name}} {{{name}}}', '{name} {{name}}'],
+			['😀 {name}{user.name}', '😀 世界Jo'],
+			['{user..name} {1name} {name + 1}', '{user..name} {1name} {name + 1}'],
+			['a ` {name} / <tag> \\', 'a ` 世界 / <tag> \\'],
+			['{name} ${a + 1} ${{name}}', '世界 ${a + 1} ${name}'],
+		] as const) {
+			const text = [
+				'record Person { name: String }',
+				'fn greet(name: String, user: Person) -> String => ' + JSON.stringify(pattern),
+				'pub fn main() -> String => greet("世界", Person { name: "Jo" })',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const candidate = await kernel.compile(project);
+			assert.equal(legacy.accepted, true, pattern);
+			assert.equal(candidate.accepted, true, pattern);
+			const stable = await executeKernelOutputWithNode(project, legacy);
+			assert.equal(stable.returnValue, expected, pattern);
+			assert.deepEqual(await executeKernelOutputWithNode(project, candidate), stable, pattern);
+		}
+	});
+});
