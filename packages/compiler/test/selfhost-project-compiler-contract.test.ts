@@ -4972,6 +4972,33 @@ test('function-only imports keep nominal leaves in wrapped parameters and result
 				}
 			}
 		}
+		// Empty records have no field facts. Closed generic applications must
+		// be resolved as a whole even below another structural constructor.
+		for (const [declaration, type, value] of [
+			['record Item {}', 'Item', 'Item {}'],
+			['record Item<T> { value: T }', 'Item<Int>', 'Item<Int> { value: 1 }'],
+		] as const) {
+			const pair = `(${type}, Int)`;
+			const provider = `pub ${declaration}\npub fn make() -> ${pair} => (${value}, 1)\npub fn read(p: ${pair}) -> Int => 42\n`;
+			for (const [names, body, accepted] of [
+				['make', `let pair: ${pair} = make()\nreturn 42`, false],
+				['read', `return read((${value}, 1))`, false],
+				['make, read', 'return read(make())', true],
+			] as const) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: provider },
+					{ path: entryPath, text: `import { ${names} } from "./helper.virune"\n${declaration}\npub fn main() -> Int {\n${body}\n}\n` },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				assert.equal(stable.accepted, accepted);
+				assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+				if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
 	});
 });
 
