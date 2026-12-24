@@ -90,6 +90,31 @@ test('detailed declaration parser emits canonical record, enum, and type-referen
 	}
 });
 
+test('enum derives retain the declared traits, source ranges and body', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = 'pub enum Mode<T> derives Eq, Debug, Json { Ready, Value(T) }\n';
+		const result = parse(loaded.module, source);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const children = findNode(result, 'EnumDeclaration', 'Mode').children.map(id => result.nodes[id]!);
+		assert.deepEqual(children.map(child => child.kind), ['TypeParameters', 'Derives', 'EnumBody']);
+		const traits = children[1]!.children.map(id => result.nodes[id]!);
+		assert.deepEqual(traits.map(trait => trait.text), ['Eq', 'Debug', 'Json']);
+		for (const trait of traits) {
+			assert.equal(trait.kind, 'DeriveTrait');
+			assert.equal(source.slice(trait.span.start.offset, trait.span.end.offset), trait.text);
+		}
+		assert.equal(findNode(result, 'EnumVariant', 'Value').children.length, 1);
+		for (const invalid of ['Eq Debug', 'Eq,', ', Json']) {
+			const bad = parse(loaded.module, source.replace('Eq, Debug, Json', invalid));
+			assert.equal(bad.accepted, false);
+			assert.ok(bad.diagnostics.length > 0);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('type declaration headers allow one optional visibility and recover after invalid modifiers', async () => {
 	const loaded = await loadFrontendParser();
 	try {
