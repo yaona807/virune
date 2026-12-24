@@ -787,6 +787,78 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('a propagated error mismatch is not a return value mismatch', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = 'fn wrong(value: Result<Result<Int, String>, Bool>) -> Result<Int, String> {\nreturn value?\n}\npub fn main() -> Int => 42\n';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(project);
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+		assert.deepEqual(preview.diagnostics, stable.diagnostics);
+	});
+});
+
+test('expression body mismatches use the annotated declaration span', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const text of [
+			'pub fn main() -> Int => false\n',
+			'fn wrong(n: Int) -> Int => "wrong"\npub fn main() -> Int => 42\n',
+			'fn wrong(left: Int, right: String) -> Int => right\npub fn main() -> Int => 42\n',
+		]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('failed arguments retain independent return diagnostics from resolved signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const name of ['remote', 'local']) {
+			for (const block of [false, true]) {
+				for (const result of ['Int', 'String']) {
+					const body = block ? '{\n return ' + name + '(1)\n}' : '=> ' + name + '(1)';
+					const text = 'import { remote } from "./domain.virune"\nfn local(s: String) -> String => s\n'
+						+ 'pub fn main() -> ' + result + ' ' + body + '\n';
+					const project = { ...input, entryPath, sources: [
+						{ path: 'src/domain.virune', text: 'pub fn remote(s: String) -> String => s\n' },
+						{ path: entryPath, text },
+					] };
+					const stable = await compileWithLegacyKernel(project);
+					const preview = await kernel.compile(project);
+					assert.equal(stable.diagnostics.length, result === 'String' ? 1 : block ? 3 : 2);
+					assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+					assert.deepEqual(preview.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		for (const text of [
+			'pub fn main() -> Int {\nreturn false\n}\n',
+			'fn wrong(left: Bool, right: Bool) -> Int {\nreturn left\n}\npub fn main() -> Int => 42\n',
+			'fn wrong(a: Bool) -> Int {\nif a {\nreturn false\n}\nreturn 42\n}\npub fn main() -> Int => 42\n',
+		]) {
+			const entryPath = 'src/main.virune';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('project checks declared record fields independently of imports and declaration order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -5317,6 +5389,37 @@ test('decoding JSON keeps nested member order and does not overwrite the parsed 
 	});
 });
 
+test('recursive optional fields preserve declared element types and untagged representation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const next of ['Node?', 'Option<Node>']) {
+			for (const payload of ['leaf', '42']) {
+				const text = [
+					'record Node { value: Int, next: ' + next + ' }',
+					'pub fn main() -> Int {',
+					'let leaf = Node { value: 42, next: None }',
+					'let root = Node { value: 0, next: Some(' + payload + ') }',
+					'return match root.next { Some(child) => child.value, None => 0 }',
+					'}', '',
+				].join('\n');
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(project);
+				const preview = await createSelfhostProjectKernel(module).compile(project);
+				assert.equal(stable.accepted, payload === 'leaf', JSON.stringify(stable.diagnostics));
+				assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+				if (stable.accepted) {
+					assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
+					assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
+					assert.doesNotMatch(preview.emittedModules[0]!.code, /project:.*#Node/u);
+				} else {
+					assert.equal(preview.diagnostics[0]?.code, stable.diagnostics[0]?.code);
+					assert.deepEqual(preview.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('project requests keep canonical path order across fresh and checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
@@ -5743,6 +5846,89 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 				assert.equal(result.diagnostics[0]?.code, code);
 				assert.equal(result.diagnostics[0]?.message, stable.diagnostics[0]?.message);
 				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('local bindings honor the same predeclared values as project declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [text, codes] of [
+			['fn f() -> Int {\n let String = 3\n return 1\n}\n', ['L1007']],
+			['fn f(List: Int) -> Int => 1\n', ['L1006']],
+			['fn f() -> Int {\n for Debug in [1] {\n let n = 0\n }\n return 1\n}\n', ['L1008']],
+			['fn f() -> Int {\n return match 1 {\n panic => 1\n }\n}\n', ['L1011']],
+			['fn f(Bool: Int) -> Int => Bool\n', []],
+		] as const) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, project));
+			for (const result of [stable, candidate]) {
+				assert.equal(result.accepted, codes.length === 0, text);
+				assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), codes, text);
+				if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('optional record fields preserve nominal elements without depending on declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const leaf = 'record Leaf { value: Int }\nrecord Other { value: Int }\n';
+		for (const annotation of ['Leaf?', 'Option<Leaf>']) {
+			const wrapper = 'record Envelope { item: ' + annotation + ' }\n';
+			for (const declarations of [leaf + wrapper, wrapper + leaf]) {
+				for (const [item, field, expected] of [
+					['Some(Leaf { value: 42 })', 'value', 42],
+					['None', 'value', 0],
+					['Some(Other { value: 42 })', 'value', undefined],
+					['None', 'absent', undefined],
+				] as const) {
+					const text = declarations
+						+ 'fn read(box: Envelope) -> Int => match box.item { Some(x) => x.' + field + ', None => 0 }\n'
+						+ 'pub fn main() -> Int => read(Envelope { item: ' + item + ' })\n';
+					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(project);
+					const candidate = compileWithProjectCompilerBoundary(module, project);
+					assert.equal(stable.accepted, expected !== undefined);
+					assert.equal(candidate.accepted, stable.accepted, JSON.stringify(candidate.diagnostics));
+					assert.deepEqual(candidate.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+					if (expected === undefined) {
+						assert.deepEqual(candidate.emittedModules, []);
+					} else {
+						assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
+						assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, expected);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('strict module bindings keep source property keys while escaping local names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
+			const text = [
+				'record Item { ' + name + ': Int }',
+				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
+				'fn unwrap(x: Int?) -> Int => match x { Some(' + name + ') => ' + name + ', None => 0 }',
+				'pub fn main() -> Int {',
+				' let mut ' + name + ' = 41',
+				' ' + name + ' = ' + name + ' + 1',
+				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await kernel.compile(request)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, name);
+				assert.equal(execution.returnValue, 42, name);
 			}
 		}
 	});
