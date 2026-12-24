@@ -5734,3 +5734,63 @@ test('optional values preserve Future elements and callable return types through
 		}
 	});
 });
+
+test('local Debug and enum coverage follow declaration edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-declarations', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const cases: [string, string][] = [];
+		for (const type of ['Item', 'Item?', 'List<Item>']) {
+			for (const traits of ['derives Debug', '', 'derives Debug']) {
+				cases.push([
+					'record Item ' + traits + ' { name: String }\nfn show(x: ' + type + ') -> String => Debug.format(x)',
+					traits ? '' : 'L2063',
+				]);
+			}
+		}
+		for (const variants of ['Open, Closed', 'Open, Pending, Closed', 'Open, Closed']) {
+			for (const arm of ['Closed', '_']) {
+				cases.push([
+					'enum State { ' + variants + ' }\nfn code(x: State) -> Int {\n return match x {\n Open => 0\n ' + arm + ' => 1\n }\n}',
+					arm !== '_' && variants.includes('Pending') ? 'L3004' : '',
+				]);
+			}
+		}
+		for (const [variants, pattern, code] of [
+			['Open, Closed', 'Open', ''],
+			['Open(Int), Closed', 'Open', 'L2032'],
+			['Open(Int), Closed', 'Open(value)', ''],
+			['Open(Int), Closed', 'Open(_, _)', 'L2032'],
+			['Open, Closed', 'UnknownState', 'L2031'],
+			['Open, Closed', 'Open => 2\n Open', 'L3002'],
+			['Open, Closed', 'Open', ''],
+		] as const) {
+			cases.push([
+				'enum State { ' + variants + ' }\nfn code(x: State) -> Int {\n return match x {\n ' + pattern + ' => 0\n _ => 1\n }\n}',
+				code,
+			]);
+		}
+		for (const [source, code] of cases) {
+			const text = source + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const result = session.compile(request);
+			assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, code === '', text);
+			assert.equal(result.accepted, stable.accepted, text);
+			if (!stable.accepted) {
+				assert.equal(result.diagnostics[0]?.code, code);
+				assert.equal(result.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
