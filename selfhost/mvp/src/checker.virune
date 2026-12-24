@@ -4716,6 +4716,18 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 
 fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
+	// An unapplied constructor can use an already validated specialization
+	// of the same declaration. Never infer from an unrelated use in scope.
+	if node.kind == "record" {
+		let applied = typeName(expectedType)
+		if String.contains(applied, "<") && namedBaseTypeName(applied) == node.text {
+			for field in context.localRecordFields {
+				if field.recordName == applied && field.fieldName != "" {
+					return checkRecord(node, applied, context, expressions)
+				}
+			}
+		}
+	}
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
 		return checkExpectedVariant(node, expectedType, context, expressions)
@@ -5348,7 +5360,7 @@ fn localRecordIdentity(name: String, fields: List<MvpLocalRecordField>) -> Strin
 	return ""
 }
 
-fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let mut expressionIds: List<Int> = []
 	let mut arena = expressions
 	let mut index = 0
@@ -5358,16 +5370,16 @@ fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		if source.kind != "recordField" {
 			return Err(errorDiagnostic("L9001", "Record construction contains a non-field child", source.span))
 		}
-		let checked = checkExpectedRecordField(source, node.text, context, arena)?
+		let checked = checkExpectedRecordField(source, recordName, context, arena)?
 		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
 	}
-	let valueType = MvpType.NamedType(node.text)
-	let identity = localRecordIdentity(node.text, context.localRecordFields)
+	let valueType = MvpType.NamedType(recordName)
+	let identity = localRecordIdentity(recordName, context.localRecordFields)
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: if identity == "" then "record" else "projectRecord",
-		text: if identity == "" then node.text else identity,
+		text: if identity == "" then recordName else identity,
 		valueType: valueType,
 		children: expressionIds,
 		span: node.span,
@@ -5472,7 +5484,7 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 		return checkRecordField(node, context, expressions)
 	}
 	if node.kind == "record" {
-		return checkRecord(node, context, expressions)
+		return checkRecord(node, node.text, context, expressions)
 	}
 	return Err(errorDiagnostic("L9001", "Unknown MVP expression kind " + node.kind, node.span))
 }
