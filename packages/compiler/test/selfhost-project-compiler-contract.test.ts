@@ -4925,6 +4925,56 @@ test('explicit generic record applications check substituted fields on every rev
 	});
 });
 
+test('function-only imports keep nominal leaves in wrapped parameters and results without introducing a name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('function-only-bindings', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [type, literal] of [
+			['(Item, Int)', '(VALUE, 1)'],
+			['(Int, (Item, Int))', '(2, (VALUE, 1))'],
+			['List<(Item, Int)>', '[(VALUE, 1)]'],
+			['List<Item>', '[VALUE]'],
+			['Item', 'VALUE'],
+		] as const) {
+			const record = 'pub record Item { value: Int }';
+			const read = `pub fn read(p: ${type}) -> Int => 42`;
+			const make = `pub fn make() -> ${type} => ${literal.replace('VALUE', 'Item { value: 42 }')}`;
+			for (const [imports, local, call] of [
+				['read', 'record Item { value: String }', literal.replace('VALUE', 'Item { value: "x" }')],
+				['read, make', '', 'make()'],
+				['read, make as first', 'record Item { value: Int }', literal.replace('VALUE', 'Item { value: 42 }')],
+				['read, make', '', 'make()'],
+			]) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: [record, read, make, ''].join('\n') },
+					{ path: entryPath, text: `import { ${imports} } from "./helper.virune"\n${local}\npub fn main() -> Int => read(${call})\n` },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				assert.equal(stable.accepted, local === '');
+				assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+				if (stable.accepted) {
+					assert.deepEqual(fresh.diagnostics, []);
+					assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh))).returnValue, 42);
+				} else {
+					assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', entryPath]]);
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('function-only public imports keep the provider record identity without binding its name', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
