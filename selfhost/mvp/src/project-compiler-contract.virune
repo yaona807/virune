@@ -901,6 +901,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
+						if !visible {
+							diagnostics = List.concat(diagnostics, importedReceiverDiagnostics(projectModule, localName, false))
+						}
 						let span = importedNameSpan(projectModule.source, binding.span.start, imported)
 						let message = if visible then "Public import cannot re-export internal declaration " + imported else "Module " + dependency.specifier + " does not export " + imported
 						let code = if visible then "L4018" else "L4004"
