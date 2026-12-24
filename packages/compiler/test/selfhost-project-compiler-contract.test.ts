@@ -5148,3 +5148,23 @@ test('optional List elements retain provider identity and a separate lookup Opti
 		}
 	});
 });
+
+test('simple statements require a line end before the closing brace of a loop', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const statement of ['return 42', 'let y = i', 'break', 'continue', 'x = i']) {
+			for (const end of [' ', '\n', '\r\n']) {
+				const text = '//! 😀\n' + 'pub fn main() -> Int {\n let mut x = 0\n for i in [1] {\n '
+					+ statement + end + '}\n return x\n}\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const preview = await kernel.compile(request);
+				assert.equal(stable.accepted, end !== ' ', text);
+				assert.equal(preview.accepted, stable.accepted, text);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});

@@ -321,16 +321,18 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else projectParameterCloserDiagnostic(source.text, value)
+		} else projectUnexpectedTokenDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
 }
 
-fn projectParameterCloserDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
-	if value.code != "L0002" || value.message != "Expected ) to end parameters" && value.message != "Expected , or ) after a parameter" || end.offset <= start.offset || end.line != start.line {
+	let missingItem = String.startsWith(value.message, "Expected another item before ")
+	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
+	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
 	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
@@ -341,7 +343,7 @@ fn projectParameterCloserDiagnostic(text: String, value: ParserDiagnostic) -> Pa
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: "Expected RParen, received " + actual,
+		message: if missingCloser then "Expected RParen, received " + actual else value.message,
 		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
