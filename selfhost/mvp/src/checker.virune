@@ -152,6 +152,23 @@ fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	if actual == expected || actual == MvpType.ErrorType || expected == MvpType.ErrorType {
 		return true
 	}
+	// Compare wrappers structurally without erasing nominal leaf identities.
+	return match listElementType(actual) {
+		Some(left) => match listElementType(expected) {
+		Some(right) => typesCompatible(left, right)
+		None => false
+	}
+		None => match checkerOptionalElementType(actual) {
+		Some(left) => match checkerOptionalElementType(expected) {
+		Some(right) => typesCompatible(left, right)
+		None => false
+	}
+		None => namedTypesCompatible(actual, expected)
+	}
+	}
+}
+
+fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	let actualName = match actual {
 		NamedType(name) => name
 		_ => ""
@@ -3762,14 +3779,18 @@ fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpTy
 		NamedListOptionalType(text) => text
 		_ => ""
 	}
+	let end = String.length(name) - 1
+	let optionalElement = end > 0 && String.slice(name, end, None) == "?"
+	let base = if optionalElement then String.slice(name, 0, Some(end)) else name
 	if name != "" {
 		for field in fields {
-			if field.visibleName == name {
+			if field.visibleName == base {
+				let rebound = if optionalElement then field.recordName + "?" else field.recordName
 				return match value {
-					NamedType(_) => MvpType.NamedType(field.recordName)
-					NamedListType(_) => MvpType.NamedListType(field.recordName)
-					NamedOptionalType(_) => MvpType.NamedOptionalType(field.recordName)
-					NamedListOptionalType(_) => MvpType.NamedListOptionalType(field.recordName)
+					NamedType(_) => MvpType.NamedType(rebound)
+					NamedListType(_) => MvpType.NamedListType(rebound)
+					NamedOptionalType(_) => MvpType.NamedOptionalType(rebound)
+					NamedListOptionalType(_) => MvpType.NamedListOptionalType(rebound)
 					_ => value
 				}
 			}
@@ -4637,45 +4658,25 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 	}, expectedType))
 }
 
-fn checkExpectedList(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	let elementTypeValue = listElementType(expectedType)
-	if match elementTypeValue {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2043", "List literal requires a List expected type, received " + typeName(expectedType), node.span))
-	}
-	let elementType = match elementTypeValue {
-		Some(value) => value
-		None => MvpType.ErrorType
-	}
-	let mut expressionIds: List<Int> = []
-	let mut arena = expressions
-	let mut index = 0
-	while index < List.length(node.children) {
-		let sourceId = childAt(node, index)?
-		let checked = checkExpectedExpression(sourceId, elementType, context, arena)?
-		expressionIds = List.append(expressionIds, checked.expressionId)
-		arena = checked.expressions
-		index = index + 1
-	}
-	return Ok(addHir(arena, MvpHirExpression {
-		kind: "list",
-		text: node.text,
-		valueType: expectedType,
-		children: expressionIds,
-		span: node.span,
-	}, expectedType))
-}
-
 fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
 		return checkExpectedVariant(node, expectedType, context, expressions)
 	}
-	if node.kind == "list" {
-		return checkExpectedList(node, expectedType, context, expressions)
+	// Only empty lists inherit the expected type. Infer nonempty lists
+	// before assignment so unresolved constructor arguments stay visible.
+	if node.kind == "list" && List.isEmpty(node.children) {
+		return match listElementType(expectedType) {
+			Some(_) => Ok(addHir(expressions, MvpHirExpression {
+			kind: "list",
+			text: node.text,
+			valueType: expectedType,
+			children: [],
+			span: node.span,
+		}, expectedType))
+			None => Err(errorDiagnostic("L2043", "List literal requires a List expected type, received " + typeName(expectedType), node.span))
+		}
 	}
 	if node.kind == "if" {
 		return checkExpectedConditional(node, expectedType, context, expressions)
@@ -4897,13 +4898,15 @@ fn equalityDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> 
 			return field.typeReference
 		}
 	}
-	return diagnosticTypeName(value)
+	return match optionalElementType(value) {
+		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
+		None => diagnosticTypeName(value)
+	}
 }
 
 fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
-	if !String.startsWith(name, "$ProjectRecord$") {
-		return false
-	}
+	// Local declarations and imported identities use the same trait facts.
+	// An unresolved provider key still cannot prove equality.
 	let mut witnessed = false
 	for field in fields {
 		if field.recordName == name {
@@ -4913,27 +4916,26 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 			}
 		}
 	}
-	return !witnessed
+	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
 fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
-	if match value {
+	// Both Option<T> and T? must consult the same declaration for Eq.
+	return match listElementType(value) {
+		Some(element) => lacksEquality(element, fields)
+		None => match checkerOptionalElementType(value) {
+		Some(inner) => lacksEquality(inner, fields)
+		None => match value {
 		FutureType(_) => true
+		NamedType(name) => scopedRecordLacksEquality(name, fields)
+		TupleType(shape) => tupleLacksEquality(shape, fields)
 		_ => false
-	} {
-		return true
 	}
-	let shape = match value {
-		NamedType(name) => name
-		NamedOptionalType(name) => name
-		NamedListType(name) => name
-		NamedListOptionalType(name) => name
-		TupleType(name) => name
-		_ => ""
 	}
-	if !String.startsWith(shape, "$Tuple<") {
-		return scopedRecordLacksEquality(shape, fields)
 	}
+}
+
+fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>) -> Bool {
 	for element in tupleElementTypes(MvpType.TupleType(shape)) {
 		if lacksEquality(element, fields) {
 			return true
