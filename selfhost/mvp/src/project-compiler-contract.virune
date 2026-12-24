@@ -1557,17 +1557,26 @@ fn aliasDeclarationByName(nodes: List<FrontendAstNode>, declarations: List<Int>,
 	return None
 }
 
+fn scalarComponents(nodes: List<FrontendAstNode>, target: FrontendAstNode, start: Int) -> String? {
+	let mut elements: List<String> = []
+	let mut index = start
+	while index < List.length(target.children) {
+		let element = projectAstNodeAt(nodes, match List.get(target.children, index) {
+			Some(id) => id
+			None => -1
+		})
+		if element.kind != "NamedTypeReference" || !List.isEmpty(element.children) || !isMvpScalarType(element.text) {
+			return None
+		}
+		elements = List.append(elements, element.text)
+		index = index + 1
+	}
+	return Some(String.join(elements, ","))
+}
+
 fn wrappedPrimitiveAliasTarget(nodes: List<FrontendAstNode>, target: FrontendAstNode) -> String? {
 	if target.kind == "TupleTypeReference" && List.length(target.children) >= 2 {
-		let mut elements: List<String> = []
-		for id in target.children {
-			let element = projectAstNodeAt(nodes, id)
-			if element.kind != "NamedTypeReference" || !isMvpScalarType(element.text) {
-				return None
-			}
-			elements = List.append(elements, element.text)
-		}
-		return Some("$Tuple<" + String.join(elements, ",") + ">")
+		return Some("$Tuple<" + scalarComponents(nodes, target, 0)? + ">")
 	}
 	let generic = target.kind == "GenericTypeReference" && (target.text == "Option" || target.text == "List")
 	let elementIndex = if generic then 1 else 0
@@ -2362,6 +2371,19 @@ record ProjectRecordImport {
 }
 
 fn isIntrinsicRecordField(reference: String) -> Bool {
+	if String.startsWith(reference, "$Tuple<") || String.startsWith(reference, "Result<") {
+		let mut index = 0
+		while true {
+			let element = optionText(genericArgument(reference, index))
+			if element == "" {
+				return index >= 2
+			}
+			if !isMvpScalarType(element) {
+				return false
+			}
+			index = index + 1
+		}
+	}
 	if isMvpScalarType(reference) {
 		return true
 	}
@@ -3977,6 +3999,14 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 		}
 		let knownRecord = List.isEmpty(value.children) && hasFieldName(knownRecords, name)
 		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord then name else ""
+	}
+	// Composite checking facts do not participate in the representation pass.
+	if allowCompositeFields && value.kind == "TupleTypeReference" {
+		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
+	}
+	if allowCompositeFields && value.kind == "GenericTypeReference" && value.text == "Result" && List.length(value.children) == 3 {
+		let argumentsText = optionText(scalarComponents(nodes, value, 1))
+		return if argumentsText == "" then "" else "Result<" + argumentsText + ">"
 	}
 	let explicitOption = allowExplicitOption && value.kind == "GenericTypeReference" && value.text == "Option" && List.length(value.children) == 2
 	if allowOptional && (value.kind == "OptionalTypeReference" || explicitOption) {

@@ -5507,6 +5507,45 @@ test('decoding JSON keeps nested member order and does not overwrite the parsed 
 	});
 });
 
+test('Result and tuple fields carry expected component types through imports and edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('composite-fields', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [type, good, bad, recovered] of [
+			['Result<Int, String>', 'Ok(2)', 'Ok("bad")', 'Err("recovered")'],
+			['Result<String, Int>', 'Err(2)', 'Err("bad")', 'Ok("recovered")'],
+			['(Int, String)', '(1, "x")', '("x", 1)', '(2, "y")'],
+		] as const) {
+			for (const imported of [false, true]) {
+				const declaration = `record Packet { value: ${type} }\n`;
+				for (const value of [good, bad, recovered]) {
+					const header = imported ? 'import { Packet } from "./helper.virune"\n' : declaration;
+					const request = { ...input, entryPath, sources: [
+						{ path: 'src/helper.virune', text: imported ? 'pub ' + declaration : '' },
+						{ path: entryPath, text: header + `pub fn main() -> Int {\n let p = Packet { value: ${value} }\n return 42\n}\n` },
+					] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const checked = session.compile(request);
+					assert.equal(stable.accepted, value !== bad);
+					assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+					assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+					assert.deepEqual(fresh.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+					if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
+					else assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh))).returnValue, 42);
+				}
+			}
+		}
+	});
+});
+
 test('recursive optional fields preserve declared element types and untagged representation', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
