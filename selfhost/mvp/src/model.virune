@@ -216,6 +216,7 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
 		TupleType(shape) => Some(MvpType.NamedListType(shape))
+		NamedListOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		OptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		_ => None
@@ -249,6 +250,10 @@ pub fn optionalType(elementType: MvpType) -> MvpType? {
 		NamedType(name) => Some(MvpType.NamedOptionalType(name))
 		TupleType(shape) => Some(MvpType.NamedOptionalType(shape))
 		NamedListType(name) => Some(MvpType.NamedListOptionalType(name))
+		// Wrapping an Option adds a layer, including for a list lookup.
+		OptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
+		NamedOptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
+		NamedListOptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
 		_ => None
 	}
 }
@@ -385,21 +390,9 @@ pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
 	if String.length(compact) > 1 && String.slice(compact, String.length(compact) - 1, None) == "?" {
 		let wrapped = typeFromName(String.slice(compact, 0, Some(String.length(compact) - 1)))
-		return match wrapped {
-			BoolType => MvpType.OptionalType(MvpOptionalElementType.BoolOptionalElement)
-			IntType => MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
-			FloatType => MvpType.OptionalType(MvpOptionalElementType.FloatOptionalElement)
-			StringType => MvpType.OptionalType(MvpOptionalElementType.StringOptionalElement)
-			UnitType => MvpType.OptionalType(MvpOptionalElementType.UnitOptionalElement)
-			ListType(BoolElement) => MvpType.OptionalType(MvpOptionalElementType.BoolListOptionalElement)
-			ListType(IntElement) => MvpType.OptionalType(MvpOptionalElementType.IntListOptionalElement)
-			ListType(FloatElement) => MvpType.OptionalType(MvpOptionalElementType.FloatListOptionalElement)
-			ListType(StringElement) => MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement)
-			ListType(UnitElement) => MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement)
-			NamedType(name) => MvpType.NamedOptionalType(name)
-			TupleType(shape) => MvpType.NamedOptionalType(shape)
-			NamedListType(name) => MvpType.NamedListOptionalType(name)
-			_ => MvpType.ErrorType
+		return match optionalType(wrapped) {
+			Some(valueType) => valueType
+			None => MvpType.ErrorType
 		}
 	}
 	if compact == "Bool" {

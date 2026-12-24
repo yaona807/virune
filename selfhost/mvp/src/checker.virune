@@ -4016,14 +4016,6 @@ fn checkedBuiltinCall(node: MvpExpression, valueType: MvpType, childIds: List<In
 	}, valueType)
 }
 
-fn listLookupType(elementType: MvpType) -> MvpType? {
-	// A lookup of an optional element adds a distinct outer Option.
-	return match optionalElementType(elementType) {
-		Some(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
-		None => optionalType(elementType)
-	}
-}
-
 fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 2 {
 		return Err(errorDiagnostic("L2012", "List.get expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
@@ -4043,7 +4035,7 @@ fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: Lis
 		None => MvpType.ErrorType
 	}
 	let checkedIndex = checkExpectedExpression(indexSourceId, MvpType.IntType, context, checkedList.expressions)?
-	let resultValue = listLookupType(elementType)
+	let resultValue = optionalType(elementType)
 	let resultType = match resultValue {
 		Some(value) => value
 		None => MvpType.ErrorType
@@ -4155,7 +4147,7 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	let resultValue = listLookupType(elementType)
+	let resultValue = optionalType(elementType)
 	let resultType = match resultValue {
 		Some(value) => value
 		None => MvpType.ErrorType

@@ -5172,3 +5172,41 @@ test('simple statements require a line end before the closing brace of a loop', 
 		}
 	});
 });
+
+test('inferred lists retain nested Option and optional nominal list elements', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [items, expression, type] of [
+			['List<Int?> = [Some(1)]', 'List.get(items, 0)', 'Option<Option<Int>>'],
+			['List<Item> = [Item { value: 1 }]', 'Some(items)', 'Option<List<Item>>'],
+		]) {
+			for (const annotation of ['', ': List<' + type + '>']) {
+				for (const result of [type, 'String']) {
+					const text = [
+						'record Item { value: Int }',
+						'fn probe() -> ' + result + ' {',
+						' let items: ' + items,
+						' let results' + annotation + ' = [' + expression + ']',
+						' return match List.get(results, 0) {',
+						'  Some(value) => value',
+						'  None => panic("empty")',
+						' }',
+						'}',
+						'pub fn main() -> Int => 42',
+						'',
+					].join('\n');
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const candidate = await kernel.compile(request);
+					assert.equal(stable.accepted, result === type, text);
+					assert.equal(candidate.accepted, stable.accepted, text);
+					if (!candidate.accepted) {
+						assert.equal(candidate.diagnostics[0]?.code, 'L2043');
+						assert.deepEqual(candidate.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
