@@ -3266,7 +3266,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			Err(value) => [value]
 		}
 		if !List.isEmpty(importErrors) {
-			return Ok(rejectedLowering(importErrors))
+			return Ok(rejectedLowering(List.concat(diagnostics, importErrors)))
 		}
 		let mut importedTypes: List<String> = []
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(recordScope) {
@@ -3293,13 +3293,18 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// does not bind its spelling in the consumer.
 				let hiddenErrors = hiddenRecordDependencyDiagnostics(frontendModule, bindings, exports, recordScope)
 				if List.isNotEmpty(hiddenErrors) {
-					return Ok(rejectedLowering(hiddenErrors))
+					return Ok(rejectedLowering(List.concat(diagnostics, hiddenErrors)))
 				}
 				// The constructor can stay unchanged when the imported record's fields change.
 				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
-				if List.isNotEmpty(errors) {
-					return Ok(rejectedLowering(errors))
+				// A field value mismatch preserves the declared record shape.
+				// Structural errors still prevent checking subsequent uses.
+				for item in errors {
+					if item.code != "L2043" {
+						return Ok(rejectedLowering(List.concat(diagnostics, errors)))
+					}
 				}
+				diagnostics = List.concat(diagnostics, errors)
 				// Imports defer local record validation until binding names are known.
 				// Do not guess the local arity for a name also bound by an import.
 				let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
@@ -3328,7 +3333,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// for a local-only failure. Only mixed failing scopes need disambiguation.
 				if List.isNotEmpty(importedArities) {
 					if List.isEmpty(locals) || List.isNotEmpty(moduleAnnotationDiagnostics(frontendModule, importedArities)) {
-						return Ok(rejectedLowering(arityErrors))
+						return Ok(rejectedLowering(List.concat(diagnostics, arityErrors)))
 					}
 				}
 				diagnostics = List.concat(diagnostics, arityErrors)
