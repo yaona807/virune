@@ -5125,6 +5125,54 @@ test('preview resolves Some and None in primitive explicit Option fields without
 	});
 });
 
+test('JSON type arguments retain imported record identity through aliases and list wrappers', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('json-type-arguments', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const model = 'pub record Packet derives Json { value: Int }\n';
+		const entryPath = 'src/main.virune';
+		for (const [type, argument, accepted] of [
+			['Left', 'Left { value: 42 }', true],
+			['Left', 'Right { value: 42 }', false],
+			['List<Left>', '[Left { value: 42 }]', true],
+			['List<Left>', '[Right { value: 42 }]', false],
+			['Left', 'Left { value: 42 }', true],
+		] as const) {
+			const text = [
+				'import { Packet as Left } from "./a.virune"',
+				'import { Packet as Right } from "./b.virune"',
+				'pub fn main() -> Int => match Json.encode<' + type + '>(' + argument + ') { Ok(_) => 42, Err(_) => 0 }',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/a.virune', text: model },
+				{ path: 'src/b.virune', text: model },
+				{ path: entryPath, text },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			if (accepted) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+				assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
+			} else {
+				assert.deepEqual(fresh.emittedModules, []);
+				assert.ok(fresh.diagnostics.some(item => item.code === 'L2043'));
+			}
+		}
+	});
+});
+
 test('generated JSON conversions preserve record members named __proto__', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
