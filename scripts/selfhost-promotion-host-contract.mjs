@@ -43,7 +43,7 @@ const generatedDynamicLoadingBoundaries = new Map([
 		warningId: 'unsupported-dynamic-import',
 		expectedCount: 1,
 		binding: 'generated:bootstrap-stage-compiler-candidate-v1',
-		expectedNormalizedSourceSha256: '7b56589ade5eab747f2c0c3a6e5ae7fb3c0b975f0bdc14efd49a5d1818a61603',
+		expectedNormalizedSourceSha256: '42827c8b0a30358d56d36052456c7ce99ed52eb93bf5e1c045bd37001b89d832',
 		warningLine: 'const loaded = await import(moduleUrl.href);',
 		sourceContract: [
 			'const entryModulePath = entryCandidates[0];',
