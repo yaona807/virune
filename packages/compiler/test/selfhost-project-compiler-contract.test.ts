@@ -4812,6 +4812,90 @@ test('internal record signatures carry declaration identity and record facts thr
 	});
 });
 
+test('only record declarations supply constructors through local and imported names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('alias-constructor', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = 'pub record Token { value: Int }\npub type Part = Token\n';
+		for (const [header, name, valid] of [
+			[model, 'Token', true],
+			[model, 'Part', false],
+			['import { Part as Local } from "./model.virune"\n', 'Local', false],
+			['import { Token as Local } from "./model.virune"\n', 'Local', true],
+			[model, 'Token', true],
+		] as const) {
+			const text = header + 'pub fn main() -> Int {\nlet item = ' + name + ' { value: 42 }\nreturn item.value\n}\n';
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				...(header === model ? [] : [{ path: 'src/model.virune', text: model }]),
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats: _fresh, ...fresh } = cold;
+			const { stats: _cached, ...cached } = session.compile(project);
+			assert.deepEqual(cached, fresh);
+			assert.equal(stable.accepted, valid, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, valid, name + JSON.stringify(fresh.diagnostics));
+			if (valid) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, 42);
+			} else {
+				assert.equal(stable.diagnostics[0]?.code, 'L2024');
+				assert.equal(fresh.diagnostics[0]?.code, 'L2024');
+				assert.equal(fresh.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('public record aliases preserve the declaring module across return target edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('public-alias-return', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const target of ['Token', 'Label', 'Token']) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'import { make } from "./model.virune"\npub fn main() -> Int => make().value\n' },
+				{ path: 'src/model.virune', text: [
+					'pub record Token { value: Int }',
+					'pub record Label { value: String }',
+					'pub type Part = ' + target,
+					'pub fn make() -> Part => ' + (target === 'Token' ? 'Token { value: 42 }' : 'Label { value: "x" }'),
+					'',
+				].join('\n') },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats: _freshStats, ...preview } = cold;
+			const { stats: _warmStats, ...warm } = session.compile(project);
+			assert.deepEqual(warm, preview);
+			assert.equal(stable.accepted, target === 'Token', JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+			if (stable.accepted) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(cold))).returnValue, 42);
+			} else {
+				assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('direct generic record imports specialize at the use site with provider identity', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
