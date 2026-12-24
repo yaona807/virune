@@ -119,10 +119,20 @@ pub fn safeName(name: String) -> String {
 	return name
 }
 
+// Keep source keys and export names intact when escaping local bindings.
+fn localBindingName(name: String) -> String {
+	for reserved in ["arguments", "eval", "implements", "interface", "package", "private", "protected", "public", "enum"] {
+		if name == reserved {
+			return "$v_" + name
+		}
+	}
+	return safeName(name)
+}
+
 fn parameterNames(parameters: List<MvpParameter>) -> List<String> {
 	let mut values: List<String> = []
 	for parameter in parameters {
-		values = List.append(values, safeName(parameter.name))
+		values = List.append(values, localBindingName(parameter.name))
 	}
 	return values
 }
@@ -167,16 +177,21 @@ fn emitJsonParse(valueCode: String) -> String {
 	return "((text) => { try { return ({$tag: \"Ok\", $values: [JSON.parse(text)]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"valid JSON\", actual: \"invalid JSON\", message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
+// Assignment to __proto__ on a normal object would invoke the inherited setter.
+fn emitJsonRecordConversion() -> String {
+	return "const output = {}; for (const key of Object.keys(value)) { const field = convert(value[key]); if (key === \"__proto__\") Object.defineProperty(output, key, {value: field, enumerable: true, writable: true, configurable: true}); else output[key] = field; } return output;"
+}
+
 fn emitJsonDecode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.tag === \"string\" && Array.isArray(value.values)) return ({$tag: value.tag, $values: value.values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; return ({$tag: \"Ok\", $values: [convert(input)]}); })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.tag === \"string\" && Array.isArray(value.values)) return ({$tag: value.tag, $values: value.values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; return ({$tag: \"Ok\", $values: [convert(input)]}); })(" + valueCode + ")"
 }
 
 fn emitJsonEncode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"JSON-serializable value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"JSON-serializable value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
 fn emitProjectCompilerResultJsonEncode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (value.$tag === \"None\" && Array.isArray(value.$values)) return null; if (value.$tag === \"Some\" && Array.isArray(value.$values) && value.$values.length === 1) return convert(value.$values[0]); if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"ProjectCompilerResultV1 JSON value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (value.$tag === \"None\" && Array.isArray(value.$values)) return null; if (value.$tag === \"Some\" && Array.isArray(value.$values) && value.$values.length === 1) return convert(value.$values[0]); if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"ProjectCompilerResultV1 JSON value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
 fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
@@ -428,7 +443,7 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpHirExpression>, depth: Int) -> String {
 	let pattern = expressionAt(expressions, patternId)
 	if pattern.kind == "patternBinding" {
-		return indentation(depth) + "const " + safeName(pattern.text) + " = " + valueCode + ";\n"
+		return indentation(depth) + "const " + localBindingName(pattern.text) + " = " + valueCode + ";\n"
 	}
 	if pattern.kind != "patternVariant" && pattern.kind != "patternTuple" {
 		return ""
@@ -496,7 +511,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return emittedFunctionName(context, expression.text)
 	}
 	if expression.kind == "local" {
-		return safeName(expression.text)
+		return localBindingName(expression.text)
 	}
 	if expression.kind == "variant" {
 		return emitVariant(expression, context)
@@ -514,7 +529,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return emitCall(expression, context)
 	}
 	if expression.kind == "boundCall" {
-		return safeName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+		return localBindingName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
 	}
 	if expression.kind == "tuple" {
 		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
@@ -569,9 +584,9 @@ fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: E
 	let statement = statementAt(statements, statementId)
 	let prefix = indentation(depth)
 	return match statement {
-		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + safeName(name) + " = " + emitExpression(expressionId, context) + ";\n"
-		HirAssign(name, _, expressionId, _) => prefix + safeName(name) + " = " + emitExpression(expressionId, context) + ";\n"
-		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + safeName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirAssign(name, _, expressionId, _) => prefix + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + localBindingName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
 		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
 		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(consequentStatementIds, statements, context, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, context, depth + 1) + prefix + "}\n")
 		HirBreak(_) => prefix + "break;\n"

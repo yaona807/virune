@@ -278,15 +278,31 @@ fn parseNamedType(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	})
 }
 
-fn parseTupleType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
-	let first = parseType(skipNewLines(advance(cursor)))?
-	let mut elements: List<MvpType> = [first.value]
-	let mut current = skipNewLines(first.cursor)
-	while tokenAt(current).text == "," {
-		current = skipNewLines(advance(current))
-		let element = parseType(current)?
-		elements = List.append(elements, element.value)
-		current = skipNewLines(element.cursor)
+fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagnostic> {
+	let mut elements: List<MvpType> = []
+	let mut current = skipNewLines(expectText(cursor, "(")?)
+	if tokenAt(current).text != ")" {
+		while true {
+			let element = parseType(current)?
+			elements = List.append(elements, element.value)
+			current = skipNewLines(element.cursor)
+			if tokenAt(current).text != "," {
+				break
+			}
+			current = skipNewLines(advance(current))
+		}
+	}
+	if callable {
+		let afterClose = expectText(current, ")")?
+		let result = parseType(skipNewLines(expectText(afterClose, "->")?))?
+		let mut names: List<String> = []
+		for element in elements {
+			names = List.append(names, typeName(element))
+		}
+		return Ok(ParsedType {
+			cursor: result.cursor,
+			value: MvpType.NamedType("fn(" + String.join(names, ",") + ")->" + typeName(result.value)),
+		})
 	}
 	if List.length(elements) < 2 {
 		return Err(parseError("MVP tuple type requires at least two elements", tokenAt(current)))
@@ -329,6 +345,9 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
 				return MvpType.TupleType(alias.target)
 			}
+			if String.startsWith(alias.target, "$LocalRecord$") {
+				return MvpType.NamedType(String.slice(alias.target, String.length("$LocalRecord$"), None))
+			}
 			return mvpScalarType(alias.target)
 		}
 	}
@@ -338,7 +357,10 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
-		return parseTupleType(cursor)
+		return parseTypeGroup(cursor, false)
+	}
+	if token.text == "fn" {
+		return parseTypeGroup(advance(cursor), true)
 	}
 	if token.text == "List" {
 		let afterOpen = expectText(advance(cursor), "<")?
@@ -374,9 +396,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
-		value: MvpType.NamedType(named.text),
+		value: if applied == MvpType.ErrorType then MvpType.NamedType(named.text) else applied,
 	})
 }
 
@@ -394,9 +417,12 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 }
 
-fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
+	if typeOnly {
+		current = skipNewLines(advance(current))
+	}
 	current = skipNewLines(expectText(current, "{")?)
 	let mut bindings: List<MvpImportBinding> = []
 	while tokenAt(current).text != "}" {
@@ -415,6 +441,10 @@ fn parseImport(cursor: Cursor) -> Result<ParsedImport, MvpDiagnostic> {
 			localName = local.text
 			bindingEnd = local.span.end
 			current = advance(advance(current))
+		}
+		// Only lower names already resolved by the project declaration scope.
+		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
+			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
 		bindings = List.append(bindings, MvpImportBinding {
 			importedName: imported.text,
@@ -460,6 +490,13 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 	})
 }
 
+fn supportedInternalType(value: MvpType) -> Bool {
+	return match value {
+		NamedType(name) => String.startsWith(name, "$ProjectRecord$")
+		_ => isMvpScalarType(typeName(value))
+	}
+}
+
 fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let startCursor = skipNewLines(cursor)
 	let startToken = tokenAt(startCursor)
@@ -495,16 +532,12 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar parameters and scalar or resolved record returns"
-		let scopedReturn = match parsedReturn.value {
-			NamedType(name) => String.startsWith(name, "$ProjectRecord$")
-			_ => false
-		}
-		if isAsync || !isMvpScalarType(typeName(parsedReturn.value)) && !scopedReturn {
+		let message = "Self-host lowering only supports synchronous internal functions with scalar or resolved record parameters and returns"
+		if isAsync || !supportedInternalType(parsedReturn.value) {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
 		for parameter in parameters {
-			if !isMvpScalarType(typeName(parameter.valueType)) {
+			if !supportedInternalType(parameter.valueType) {
 				return Err(errorDiagnostic("SHP3312", message, parameter.span))
 			}
 		}
@@ -958,7 +991,12 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
-				typeText = typeText + token.text
+				// Type applications must use the same declaration keys as annotations.
+				let spelling = if token.kind == MvpTokenKind.Identifier then match localAliasType(current.aliases, token.text) {
+					NamedType(name) => name
+					_ => token.text
+				} else token.text
+				typeText = typeText + spelling
 				scan = advance(scan)
 			}
 			if !valid || tokenAt(advance(scan)).text != "(" {
@@ -1427,6 +1465,15 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
+		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
+			let applied = match parseNamedType(cursor) {
+				Ok(value) => value
+				Err(_) => name
+			}
+			if looksLikeRecordLiteral(applied.cursor) {
+				return parseRecordLiteral(applied, expressions)
+			}
+		}
 		if looksLikeRecordLiteral(afterName) {
 			return parseRecordLiteral(name, expressions)
 		}
@@ -1535,9 +1582,17 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut imports: List<MvpImport> = []
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
+		// Public type bindings have already been resolved by the project linker.
+		// They have no value import in the lowered module.
+		if tokenAt(cursor).text == "pub" && tokenAt(advance(cursor)).text == "import" && tokenAt(skipNewLines(advance(advance(cursor)))).text == "type" {
+			cursor = advance(cursor)
+		}
 		if tokenAt(cursor).text == "import" {
-			let parsedImport = parseImport(cursor)?
-			imports = List.append(imports, parsedImport.value)
+			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
+			let parsedImport = parseImport(cursor, typeOnly)?
+			if !typeOnly {
+				imports = List.append(imports, parsedImport.value)
+			}
 			cursor = skipNewLines(parsedImport.cursor)
 			continue
 		}
