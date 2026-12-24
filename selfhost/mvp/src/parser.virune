@@ -345,6 +345,9 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
 				return MvpType.TupleType(alias.target)
 			}
+			if String.startsWith(alias.target, "$LocalRecord$") {
+				return MvpType.NamedType(String.slice(alias.target, String.length("$LocalRecord$"), None))
+			}
 			return mvpScalarType(alias.target)
 		}
 	}
