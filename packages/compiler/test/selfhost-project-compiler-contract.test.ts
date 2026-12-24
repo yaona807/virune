@@ -4185,11 +4185,11 @@ test('equality follows the local declaration through wrappers and derives edits'
 			api.compileProjectCheckedV3, { reuseModuleBodies: true },
 		);
 		const entryPath = 'src/main.virune';
-		for (const declaration of ['record Item $ { name: String }', 'record Item $ {}', 'enum Item $ { A, B }']) {
+		for (const [kind, body] of [['record', '{ name: String }'], ['record', '{}'], ['enum', '{ A, B }']]) {
 			for (const type of ['Item', 'Item?', 'List<Item>']) {
 				for (const traits of ['derives Eq', '', 'derives Eq']) {
 					const text = [
-						declaration.replace('$', traits),
+						kind + ' Item ' + traits + ' ' + body,
 						'fn same(a: ' + type + ', b: ' + type + ') -> Bool => a == b',
 						'pub fn main() -> Int => 42',
 						'',
