@@ -1,4 +1,5 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
+import { isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
@@ -4260,9 +4261,9 @@ fn missingDebug(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bo
 	return match element {
 		Some(inner) => missingDebug(inner, declarations)
 		None => match declarationFor(value, declarations) {
-			Some(declaration) => !declaration.declaresDebug
-			None => false
-		}
+		Some(declaration) => !declaration.declaresDebug
+		None => false
+	}
 	}
 }
 
@@ -5058,7 +5059,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		return Ok(checkedPatternNode(node, patternType, [], context.bindings, expressions))
 	}
 	if node.kind == "patternBinding" {
-		if standardConstructorName(node.text) != "" {
+		if isGlobalBuiltinValueName(node.text) {
 			return Err(errorDiagnostic("L1011", "Pattern name " + node.text + " shadows an existing name", node.span))
 		}
 		if match findBinding(context.bindings, node.text) {
@@ -5523,7 +5524,7 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 }
 
 fn canBindLocal(name: String, bindings: List<Binding>) -> Bool {
-	return standardConstructorName(name) == "" && (match findBinding(bindings, name) {
+	return !isGlobalBuiltinValueName(name) && (match findBinding(bindings, name) {
 		Some(_) => false
 		None => true
 	})
@@ -5675,7 +5676,7 @@ fn sourceExpressionErrors(context: CheckContext, id: Int) -> Result<MvpExpressio
 }
 
 fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	if standardConstructorName(name) != "" || (match findBinding(context.bindings, name) {
+	if isGlobalBuiltinValueName(name) || (match findBinding(context.bindings, name) {
 		Some(_) => true
 		None => false
 	}) {
@@ -5839,7 +5840,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 fn parameterBindings(parameters: List<MvpParameter>) -> Result<List<Binding>, MvpDiagnostic> {
 	let mut bindings: List<Binding> = []
 	for parameter in parameters {
-		if standardConstructorName(parameter.name) != "" {
+		if isGlobalBuiltinValueName(parameter.name) {
 			return Err(errorDiagnostic("L1006", "Parameter " + parameter.name + " shadows an existing name", parameter.span))
 		}
 		if match findBinding(bindings, parameter.name) {

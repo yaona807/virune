@@ -8,7 +8,8 @@ import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectRecords } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
-import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
+import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
+import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
@@ -1385,17 +1386,6 @@ fn hasCheckedPacket(oldChecks: List<ProjectCheckPacketV1>, source: ParsedMvpProj
 	return None
 }
 
-fn isBuiltinValueName(name: String) -> Bool {
-	// Keep the value-only bindings in sync with the stable checker's global namespace.
-	let valueOnly = ["expect", "panic", "Some", "Ok", "Err", "None", "Json", "Console", "Debug", "Task", "Queue", "Stack", "File", "Path", "Process", "Http", "Fetch", "Timer", "Storage", "Dom", "Crypto", "Url"]
-	for builtin in valueOnly {
-		if builtin == name {
-			return true
-		}
-	}
-	return false
-}
-
 fn importItemBindsName(item: String, name: String) -> Bool {
 	if item == name {
 		return true
@@ -2404,8 +2394,7 @@ fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, 
 	return localRecordFieldsForPath(modules, owner, false, false, [], [])
 }
 
-fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let fields = scopedProviderFields(modules, owner, name, key, importer, scope)?
+fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> List<MvpLocalRecordField> {
 	let mut visibleName = ""
 	for binding in scope {
 		if binding.importer == importer && binding.key == key && binding.localName == name {
@@ -2426,7 +2415,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 		// suppresses a runtime tag. Preserve the provider's actual layout.
 		if !isIntrinsicRecordField(rebound) && rebound == reference {
 			let empty: List<MvpLocalRecordField> = []
-			return Ok(empty)
+			return empty
 		}
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
@@ -2437,12 +2426,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, owner: St
 			declaresEq: field.declaresEq,
 		})
 	}
-	return Ok(selected)
-}
-
-fn scopedRecordFields(modules: List<ProjectLinkModulePayload>, owner: String, name: String, key: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
-	let noScope: List<ProjectRecordImport> = []
-	return scopedRecordFieldsInModule(modules, owner, name, key, "", noScope)
+	return selected
 }
 
 fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> String {
@@ -2763,6 +2747,11 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
 	let mut returnDependencies: List<ProjectRecordImport> = []
+	// The provider facts are independent of the importer and binding name.
+	// Keep only the latest owner, scoped to this immutable module list.
+	let mut provider = ""
+	let mut providerFields: List<MvpLocalRecordField> = []
+	let noScope: List<ProjectRecordImport> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut candidates: List<ProjectRecordImport> = []
@@ -2830,7 +2819,11 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 						}
 						// An unused same-name import does not depend on the provider layout.
 						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, local)) {
-							let fields = scopedRecordFields(modules, owner, declared, key)?
+							if provider != owner {
+								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [])?
+								provider = owner
+							}
+							let fields = scopedRecordFieldsInModule(providerFields, owner, declared, key, "", noScope)
 							if List.isNotEmpty(fields) {
 								boundKeys = List.append(boundKeys, key)
 							}
@@ -2912,9 +2905,23 @@ fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModul
 fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
+	let mut provider = ""
+	let mut providerFields: List<MvpLocalRecordField> = []
 	for binding in scope {
 		if binding.importer == path && !hasFieldName(seen, binding.key) {
-			let selected = scopedRecordFieldsInModule(modules, binding.owner, binding.name, binding.key, path, scope)?
+			// Generic specializations depend on the consuming AST and the
+			// application. Never store them as provider-wide declarations.
+			let mut raw = providerFields
+			if String.contains(binding.name, "<") {
+				raw = scopedProviderFields(modules, binding.owner, binding.name, binding.key, path, scope)?
+			} else {
+				if provider != binding.owner {
+					providerFields = localRecordFieldsForPath(modules, binding.owner, false, false, [], [])?
+					provider = binding.owner
+					raw = providerFields
+				}
+			}
+			let selected = scopedRecordFieldsInModule(raw, binding.owner, binding.name, binding.key, path, scope)
 			let facts = if List.isEmpty(selected) then emptyRecordFacts(binding, modules) else selected
 			fields = List.concat(fields, facts)
 			seen = List.append(seen, binding.key)
@@ -3020,7 +3027,10 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 				if body.kind == "EnumBody" {
 					for item in body.children {
 						let variant = projectAstNodeAt(nodes, item)
-						variants = List.append(variants, MvpDeclaredVariant { name: variant.text, arity: List.length(variant.children) })
+						variants = List.append(variants, MvpDeclaredVariant {
+							name: variant.text,
+							arity: List.length(variant.children),
+						})
 					}
 				}
 			}
@@ -3973,7 +3983,7 @@ fn localRecordParameterCount(nodes: List<FrontendAstNode>, declarations: List<In
 	return 0
 }
 
-fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>) -> String {
+fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowCompositeFields: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>) -> String {
 	let value = projectAstNodeAt(nodes, typeId)
 	if value.kind == "NamedTypeReference" {
 		let name = value.text
@@ -3992,13 +4002,15 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 	let explicitOption = allowExplicitOption && value.kind == "GenericTypeReference" && value.text == "Option" && List.length(value.children) == 2
 	if allowOptional && (value.kind == "OptionalTypeReference" || explicitOption) {
 		let argument = if explicitOption then 1 else 0
+		let noRecords: List<String> = []
+		let elementRecords = if allowCompositeFields then knownRecords else noRecords
 		let inner = match List.get(value.children, argument) {
-			Some(id) => supportedLocalFieldType(nodes, id, false, [], false, false, aliases)
+			Some(id) => supportedLocalFieldType(nodes, id, false, elementRecords, false, false, aliases)
 			None => ""
 		}
 		return if inner == "" then "" else inner + "?"
 	}
-	if allowLists && value.kind == "GenericTypeReference" && value.text == "List" {
+	if allowCompositeFields && value.kind == "GenericTypeReference" && value.text == "List" {
 		let primitive = optionText(wrappedPrimitiveAliasTarget(nodes, value))
 		if primitive != "" || List.length(value.children) != 2 {
 			return primitive
@@ -4481,7 +4493,7 @@ fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: L
 			return fieldType
 		}
 		if isMvpScalarType(leaf) || leaf == "BigInt" {
-			if (leaf == "Float" && trait != "Json") || (leaf == "BigInt" && trait == "Json") {
+			if leaf == "Float" && trait != "Json" || leaf == "BigInt" && trait == "Json" {
 				return fieldType
 			}
 			continue
@@ -4807,12 +4819,6 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 		}
 	}
 	return diagnostics
-}
-
-fn isGlobalBuiltinValueName(name: String) -> Bool {
-	// Some named types also have a binding in the Stable value namespace.
-	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
-	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || hasFieldName(namedValueBindings, name)
 }
 
 fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> List<String> {
