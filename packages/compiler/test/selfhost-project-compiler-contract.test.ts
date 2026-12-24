@@ -3675,10 +3675,18 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
 		};
 		const requests: ParsePacket[][] = [];
+		const offeredChecks: string[][] = [];
 		const replies: ParsePacket[][] = [];
 		const open = () => createCheckedProjectSession(
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
-				const payload = JSON.parse(request) as { schema: string; loweringParses: ParsePacket[] };
+				const payload = JSON.parse(request) as {
+					schema: string; loweringParses: ParsePacket[];
+					checks: { path: string; text: string }[];
+					frontend: { request: { sources: { path: string; text: string }[] } };
+				};
+				const current = new Map(payload.frontend.request.sources.map(source => [source.path, source.text]));
+				for (const check of payload.checks) assert.equal(check.text, current.get(check.path), check.path);
+				offeredChecks.push(payload.checks.map(check => check.path));
 				assert.equal(payload.schema, 'virune.selfhost.project-checked.v2');
 				requests.push(payload.loweringParses);
 				const result = exports.compileProjectCheckedV2(request);
@@ -3702,6 +3710,8 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			assert.deepEqual(actual, fresh);
 			assert.ok(actualStats.parsedModules <= freshStats.parsedModules);
 		}
+		assert.deepEqual(offeredChecks[1], [entryPath]);
+		assert.deepEqual(offeredChecks[4], []);
 		assert.deepEqual(requests.map(packets => packets.map(p => p.path)), [[], [entryPath], [entryPath], [], [], []]);
 		assert.deepEqual(replies[0]?.map(p => [p.path, JSON.parse(p.aliasesJson)]), [[helperPath, ['Local', 'Int']], [entryPath, []]]);
 		assert.deepEqual(replies[2], []);
@@ -5168,6 +5178,40 @@ test('simple statements require a line end before the closing brace of a loop', 
 				assert.equal(preview.accepted, stable.accepted, text);
 				assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
 				if (!stable.accepted) assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('public signatures reject less visible local types before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [data, annotation] of [
+			['record Token<T> { value: T }', 'Token<Int>'],
+			['enum Token { Red }', 'Token'],
+			['type Token = Int', 'Token'],
+		] as const) {
+			for (const modifier of ['', 'internal ']) {
+				for (const owner of [
+					'type Alias = ' + annotation,
+					'record Holder { value: ' + annotation + ' }',
+					'enum Holder { Wrap(' + annotation + ') }',
+					'fn take(x: ' + annotation + ') -> Int => 42',
+				]) {
+					const text = '//! 🎲\r\n' + modifier + data + '\npub ' + owner + '\npub fn main() -> Int => 42\n';
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const candidate = await kernel.compile(request);
+					assert.deepEqual(stable.diagnostics.map(diagnostic => diagnostic.code), ['L4010'], text);
+					assert.equal(candidate.accepted, false, text);
+					// Preview alias diagnostics sort by source position, which may
+					// precede the referenced type within the same declaration.
+					const expected = data.startsWith('type ') ? ['L4010', 'SHP3310'] : ['L4010'];
+					assert.deepEqual(candidate.diagnostics.map(issue => issue.code).sort(), expected, text);
+					assert.deepEqual(candidate.diagnostics.filter(issue => issue.code === 'L4010'), stable.diagnostics, text);
+					assert.deepEqual(candidate.emittedModules, []);
+				}
 			}
 		}
 	});
