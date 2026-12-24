@@ -374,9 +374,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
-		value: MvpType.NamedType(named.text),
+		value: if applied == MvpType.ErrorType then MvpType.NamedType(named.text) else applied,
 	})
 }
 
@@ -1439,6 +1440,15 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
+		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
+			let applied = match parseNamedType(cursor) {
+				Ok(value) => value
+				Err(_) => name
+			}
+			if looksLikeRecordLiteral(applied.cursor) {
+				return parseRecordLiteral(applied, expressions)
+			}
+		}
 		if looksLikeRecordLiteral(afterName) {
 			return parseRecordLiteral(name, expressions)
 		}
@@ -1547,6 +1557,11 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut imports: List<MvpImport> = []
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
+		// Public type bindings have already been resolved by the project linker.
+		// They have no value import in the lowered module.
+		if tokenAt(cursor).text == "pub" && tokenAt(advance(cursor)).text == "import" && tokenAt(skipNewLines(advance(advance(cursor)))).text == "type" {
+			cursor = advance(cursor)
+		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
 			let parsedImport = parseImport(cursor, typeOnly)?

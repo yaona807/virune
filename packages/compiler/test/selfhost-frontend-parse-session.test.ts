@@ -11,8 +11,8 @@ import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
 import { projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 
-const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int { return 1 }\n' };
-const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int { return 2 }\n' };
+const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int { return 1\n}\n' };
+const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int { return 2\n}\n' };
 
 function input(sources: readonly KernelSourceV1[] = [entry, helper]): KernelInputV1 {
 	return {
@@ -137,7 +137,7 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
-		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value() }\n' };
+		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value()\n}\n' };
 		// Warm one artifact before opening a checked session on the replacement.
 		// Identical source paths and contents must not transfer any receipts.
 		const requestBeforeSwap = input([linkedEntry, helper]);
@@ -159,9 +159,9 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();
-		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x }\n' };
+		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x\n}\n' };
 		const signatureEntry = { ...linkedEntry, text: linkedEntry.text.replace('value()', 'value(7)') };
-		const extra = { path: 'src/extra.virune', text: 'pub fn extra() -> Int { return 11 }\n' };
+		const extra = { path: 'src/extra.virune', text: 'pub fn extra() -> Int { return 11\n}\n' };
 		const revisions = [
 			{ sources: [linkedEntry, helper], parsed: 2, reused: 0, accepted: true },
 			{ sources: [helper, linkedEntry], parsed: 0, reused: 2, accepted: true },
