@@ -5816,3 +5816,39 @@ test('local bindings honor the same predeclared values as project declarations',
 		}
 	});
 });
+
+test('in-process V3 replies retain serialized checks, revision ownership and fail-closed validation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const emitted = compileWithProjectCompilerBoundary(module, input);
+		assert.equal(emitted.accepted, true);
+		const stage = await materializeBootstrapStageCompiler(stageArtifact('stage2', emitted), temporaryRoot);
+		try {
+			const compiler = module as GeneratedCompiler & {
+				parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+				compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			};
+			const open = () => createFrontendParseSession('reply-v3', compiler.parseFrontendContract, () => undefined);
+			const options = { reuseModuleBodies: true, reuseUnchangedResult: true };
+			const serialized = createCheckedProjectSession(open(), compiler.compileProjectCheckedV3, options);
+			const unexpected = (): never => { throw new Error('unexpected JSON retry'); };
+			const direct = stage.openCheckedProjectSession();
+			const entryPath = 'src/main.virune';
+			for (const value of ['1', '1', '2', 'false', '2', '1']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: `pub fn helper() -> Int => ${value}\n` },
+					{ path: entryPath, text: 'import { helper } from "./helper.virune"\npub fn main() -> Int => helper()\n' },
+				] };
+				const expected = serialized.compile(request);
+				assert.equal(expected.accepted, value !== 'false');
+				assert.deepEqual(direct.compile(request), expected);
+			}
+			const broken = createCheckedProjectSession(open(), unexpected, {
+				...options,
+				checkedProjectReplyV3: () => ({ $tag: 'Ok', $values: [{ resultJson: '{}' }] }),
+			});
+			assert.throws(() => broken.compile(input), /keys must be exactly/);
+		} finally {
+			await stage.dispose();
+		}
+	});
+});

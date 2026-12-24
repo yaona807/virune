@@ -64,6 +64,7 @@ export async function materializeBootstrapStageCompiler(
 		const outputPaths = new Set<string>();
 		const entrySourcePath = normalizeKernelPath(entryPath, '$.entryPath');
 		const entryCandidates: string[] = [];
+		const contractModules: string[] = [];
 		for (const [index, module] of modules.entries()) {
 			const sourcePath = normalizeKernelPath(module.sourcePath, `$.modules[${index}].sourcePath`);
 			const outputPath = normalizeKernelPath(module.outputPath, `$.modules[${index}].outputPath`);
@@ -75,6 +76,7 @@ export async function materializeBootstrapStageCompiler(
 			}
 			outputPaths.add(outputPath);
 			if (sourcePath === entrySourcePath) entryCandidates.push(outputPath);
+			if (sourcePath === 'src/project-compiler-contract.virune') contractModules.push(outputPath);
 			const destination = join(root, outputPath);
 			await mkdir(dirname(destination), { recursive: true });
 			await writeFile(destination, module.code, 'utf8');
@@ -114,6 +116,17 @@ export async function materializeBootstrapStageCompiler(
 			readonly compileProjectCheckedV3?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
 		};
+		// Only resolve the checked transport inside this verified artifact. Older
+		// stages can expose V3 solely through their serialized entry point.
+		let checkedProjectReplyV3: ((request: string) => ViruneResultValue<unknown>) | undefined;
+		if (typeof compileProjectCheckedV3 === 'function' && contractModules.length === 1) {
+			const contract = await import(pathToFileURL(join(root, contractModules[0]!)).href) as {
+				readonly compileProjectCheckedFrontendV3?: (request: string) => ViruneResultValue<unknown>;
+			};
+			if (typeof contract.compileProjectCheckedFrontendV3 === 'function') {
+				checkedProjectReplyV3 = contract.compileProjectCheckedFrontendV3;
+			}
+		}
 		const assertActive = () => {
 			if (disposed) throw new Error('Materialized Self-host compiler has been disposed');
 		};
@@ -136,6 +149,7 @@ export async function materializeBootstrapStageCompiler(
 					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV3, {
 						reuseUnchangedResult: true,
 						reuseModuleBodies: true,
+						...(checkedProjectReplyV3 ? { checkedProjectReplyV3 } : {}),
 					});
 				}
 				if (typeof compileProjectCheckedV2 === 'function') {

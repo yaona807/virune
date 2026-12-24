@@ -234,6 +234,7 @@ export function createCheckedProjectSession(
 		readonly reuseUnchangedResult?: boolean;
 		readonly reuseLoweringParses?: boolean;
 		readonly reuseModuleBodies?: boolean;
+		readonly checkedProjectReplyV3?: (request: string) => ViruneResultValue<unknown>;
 	} = {},
 ) {
 	const bodiesEnabled = options.reuseModuleBodies === true;
@@ -288,8 +289,12 @@ export function createCheckedProjectSession(
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
-			const encoded = unwrapResult(compileChecked(JSON.stringify(request)), 'Virune checked project build failed');
-			const reply = object(JSON.parse(encoded) as unknown, '$');
+			const encodedRequest = JSON.stringify(request);
+			const failure = 'Virune checked project build failed';
+			// Only the outer envelope changes. Validate every field on both paths.
+			const reply = object(bodiesEnabled && options.checkedProjectReplyV3 !== undefined
+				? unwrapResult(options.checkedProjectReplyV3(encodedRequest), failure)
+				: JSON.parse(unwrapResult(compileChecked(encodedRequest), failure)) as unknown, '$');
 			exactKeys(reply, [
 				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
 			], '$');
