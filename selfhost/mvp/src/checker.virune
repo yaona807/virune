@@ -5785,9 +5785,43 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 	}
 }
 
+// checkIndex short-circuits on a failed target. Walk the failing path
+// in its original lexical scope and check only the skipped operands.
+fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic) -> List<MvpDiagnostic> {
+	return match sourceExpressionAt(context, id) {
+		Ok(node) => recoverIndexChildren(node, context, failure)
+		Err(_) => [failure]
+	}
+}
+
+fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: MvpDiagnostic) -> List<MvpDiagnostic> {
+	let mut first = true
+	for childId in node.children {
+		let contains = match sourceExpressionAt(context, childId) {
+			Ok(child) => child.span.start.offset <= failure.span.start.offset && failure.span.end.offset <= child.span.end.offset
+			Err(_) => false
+		}
+		if contains {
+			let errors = recoverIndexOperands(childId, context, failure)
+			if node.kind == "index" && first {
+				return match List.get(node.children, 1) {
+					Some(operand) => match checkExpression(operand, context, []) {
+					Ok(_) => errors
+					Err(other) => List.concat(errors, recoverIndexOperands(operand, context, other))
+				}
+					None => errors
+				}
+			}
+			return errors
+		}
+		first = false
+	}
+	return [failure]
+}
+
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
-	return match statement {
+	let checked = match statement {
 		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
 		AssignValue(name, expressionId, valueSpan) => statementDiagnostics(checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
@@ -5796,6 +5830,25 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
+	}
+	if !context.projectDiagnostics {
+		return checked
+	}
+	let root = match statement {
+		LetValue(_, _, _, id, _) => id
+		AssignValue(_, id, _) => id
+		ForValue(_, id, _, _) => id
+		WhileValue(id, _, _) => id
+		IfValue(id, _, _, _) => id
+		ReturnValue(id, _) => id
+		_ => -1
+	}
+	return match checked {
+		Ok(value) => Ok(value)
+		Err(errors) => match List.get(errors, 0) {
+		Some(error) => if root >= 0 && List.length(errors) == 1 then Err(recoverIndexOperands(root, context, error)) else Err(errors)
+		None => Err(errors)
+	}
 	}
 }
 
