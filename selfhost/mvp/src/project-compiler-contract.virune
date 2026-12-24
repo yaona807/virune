@@ -320,15 +320,22 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else projectParameterArrowDiagnostic(source.text, value)
+		} else projectUnexpectedTokenDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
 }
 
-fn projectParameterArrowDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
+	if value.code == "L0002" && String.startsWith(value.message, "Expected another item before ") && start.offset < end.offset {
+		// Frontend token spans are half-open. Project diagnostics include the final UTF-16 unit.
+		let first = legacyDiagnosticPosition(text, start, false)
+		let limit = legacyDiagnosticPosition(text, end, false)
+		let last = parserPosition(limit.offset - 1, limit.line, limit.column - 1)
+		return parserDiagnostic(value.code, value.message, parserSpan(first, last))
+	}
 	if value.code != "L0002" || value.message != "Expected ) to end parameters" || end.offset != start.offset + 2 || String.slice(text, start.offset, Some(end.offset)) != "->" {
 		return value
 	}

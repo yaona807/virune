@@ -271,8 +271,12 @@ fn consumeLineEnd(stateValue: CoreState, tokens: List<FrontendToken>, context: S
 	if currentKind(state, tokens) == FrontendTokenKind.NewLine {
 		return skipNewLines(state, tokens)
 	}
-	if atEnd(state, tokens) || isText(state, tokens, "}") || isText(state, tokens, "else") {
+	if atEnd(state, tokens) {
 		return state
+	}
+	if isText(state, tokens, "}") || isText(state, tokens, "else") {
+		// Leave the delimiter for the enclosing block after reporting the missing newline.
+		return addDiagnosticAt(state, tokens, "L0002", "Expected another item before " + currentText(state, tokens), state.index)
 	}
 	state = addDiagnosticAt(state, tokens, "L0002", "Expected a line end after " + context, state.index)
 	return synchronizeLine(state, tokens)
