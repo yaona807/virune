@@ -137,7 +137,9 @@ function projectCompilerRequest(input: KernelInputV1) {
 		languageVersion: input.languageVersion,
 		platform: input.platform,
 		entryPath: input.entryPath,
-		sources: input.sources.map(source => ({ path: source.path, text: source.text })),
+		// Kernel input uses locale order, but the project boundary compares paths with <.
+		sources: input.sources.map(source => ({ path: source.path, text: source.text }))
+			.sort((left, right) => compareText(left.path, right.path)),
 		emit: input.emit,
 	};
 }
@@ -280,7 +282,9 @@ export function createCheckedProjectSession(
 				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
 					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
 				frontend,
-				checks: previous,
+				// Keep the complete prior map for invalidation accounting. The kernel
+				// can only reuse a check for identical source at the same path.
+				checks: previous.filter(packet => sources.get(packet.path) === packet.text),
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
@@ -592,18 +596,22 @@ function validateProjectCompilerResult(
 		.map((item, index) => validateExportedSymbol(item, `$.exportedSymbols[${index}]`));
 	const stats = validateStats(record.stats, '$.stats');
 
-	const inputPaths = new Set(input.sources.map(source => source.path));
+	const sourceLengths = new Map(input.sources.map(source => [source.path, source.text.length]));
 	for (const diagnostic of diagnostics) {
-		assertRequestSource(diagnostic.sourcePath, inputPaths, '$.diagnostics sourcePath', true);
+		if (diagnostic.sourcePath === null) continue;
+		const length = assertRequestSource(diagnostic.sourcePath, sourceLengths, '$.diagnostics sourcePath');
+		if (diagnostic.span.end.offset > length) {
+			throw new SelfhostMvpError('Project diagnostic span exceeds its request source');
+		}
 	}
 	for (const module of emittedModules) {
-		assertRequestSource(module.sourcePath, inputPaths, '$.emittedModules sourcePath');
+		assertRequestSource(module.sourcePath, sourceLengths, '$.emittedModules sourcePath');
 	}
 	const resolvedByLocation = new Map<string, string | null>();
 	for (const dependency of dependencies) {
-		assertRequestSource(dependency.modulePath, inputPaths, '$.dependencies modulePath');
+		assertRequestSource(dependency.modulePath, sourceLengths, '$.dependencies modulePath');
 		if (dependency.sourceKind === 'virune' && dependency.resolvedPath !== null) {
-			assertRequestSource(dependency.resolvedPath, inputPaths, '$.dependencies resolvedPath');
+			assertRequestSource(dependency.resolvedPath, sourceLengths, '$.dependencies resolvedPath');
 		}
 		const location = dependencyLocationKey(dependency);
 		const previousPath = resolvedByLocation.get(location);
@@ -613,7 +621,7 @@ function validateProjectCompilerResult(
 		resolvedByLocation.set(location, dependency.resolvedPath);
 	}
 	for (const symbol of exportedSymbols) {
-		assertRequestSource(symbol.modulePath, inputPaths, '$.exportedSymbols modulePath');
+		assertRequestSource(symbol.modulePath, sourceLengths, '$.exportedSymbols modulePath');
 	}
 
 	assertCanonical(diagnostics, diagnosticKey, '$.diagnostics');
@@ -669,16 +677,13 @@ function validateProjectCompilerResult(
 }
 
 function assertRequestSource(
-	value: string | null,
-	inputPaths: ReadonlySet<string>,
+	value: string,
+	sourceLengths: ReadonlyMap<string, number>,
 	path: string,
-	nullable = false,
-): void {
-	if (value === null) {
-		if (nullable) return;
-		throw new SelfhostMvpError(`${path} must identify a request source`);
-	}
-	if (!inputPaths.has(value)) throw new SelfhostMvpError(`${path} must identify a request source`);
+): number {
+	const length = sourceLengths.get(value);
+	if (length === undefined) throw new SelfhostMvpError(`${path} must identify a request source`);
+	return length;
 }
 
 function validateDiagnostic(value: unknown, path: string): ProjectCompilerDiagnosticV1 {

@@ -1,4 +1,5 @@
 //! Canonical data-type semantic registration and type-reference resolution.
+import { builtinGenericTypeArity } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
@@ -311,16 +312,6 @@ fn replaceDeclaration(state: SemanticState, replacement: SemanticDeclaration) ->
 	return withDeclarations(state, values)
 }
 
-pub fn builtinGenericTypeArity(name: String) -> Int {
-	if name == "List" || name == "Set" || name == "Option" || name == "Stream" {
-		return 1
-	}
-	if name == "Map" || name == "Result" || name == "Validation" {
-		return 2
-	}
-	return -1
-}
-
 fn builtinArity(name: String) -> Int {
 	let generic = builtinGenericTypeArity(name)
 	if generic >= 0 {
@@ -388,10 +379,22 @@ fn resolveChildren(node: FrontendAstNode, startIndex: Int, parsed: FrontendParse
 			Some(value) => value
 			None => -1
 		}
+		index = index + 1
+		if node.kind == "FunctionTypeReference" {
+			let child = nodeAt(parsed.nodes, childId)
+			if child.kind == "UsesClause" {
+				continue
+			}
+			if child.kind == "TypeList" {
+				let parameters = resolveChildren(child, 0, parsed, declaration, state)
+				state = parameters.state
+				ids = List.concat(ids, parameters.ids)
+				continue
+			}
+		}
 		let resolved = resolveType(childId, parsed, declaration, state)
 		state = resolved.state
 		ids = List.append(ids, resolved.id)
-		index = index + 1
 	}
 	return ResolvedTypes {
 		state: state,
