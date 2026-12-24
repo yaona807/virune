@@ -4975,6 +4975,7 @@ test('function-only imports keep nominal leaves in wrapped parameters and result
 		// Empty records have no field facts. Closed generic applications must
 		// be resolved as a whole even below another structural constructor.
 		for (const [declaration, type, value] of [
+			['record Item<T> {}', 'Item<Int>', 'Item<Int> {}'],
 			['record Item {}', 'Item', 'Item {}'],
 			['record Item<T> { value: T }', 'Item<Int>', 'Item<Int> { value: 1 }'],
 		] as const) {

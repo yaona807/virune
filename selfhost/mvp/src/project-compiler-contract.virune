@@ -2900,7 +2900,7 @@ fn declaredRecordFieldCount(modules: List<ProjectLinkModulePayload>, owner: Stri
 	for provider in modules {
 		if provider.path == owner {
 			let nodes = provider.parse.nodes
-			return match localRecordBody(nodes, projectAstNodeAt(nodes, provider.parse.root).children, name) {
+			return match localRecordBody(nodes, projectAstNodeAt(nodes, provider.parse.root).children, recordConstructorName(name)) {
 				Some(body) => List.length(projectAstNodeAt(nodes, body).children)
 				None => -1
 			}
