@@ -6451,6 +6451,58 @@ test('local initializer mismatches retain the Legacy call span after Unicode tex
 	});
 });
 
+test('inserting an unrelated earlier path preserves nominal checker identities', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('stable-record-owner', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const provider = { path: 'src/model.virune', text: 'pub record Node { value: Int }\npub fn make() -> Node => Node { value: 42 }\n' };
+		const entry = { path: entryPath, text: 'import { make } from "./model.virune"\npub fn main() -> Int => make().value\n' };
+		const unrelated = { path: 'src/a.virune', text: 'pub fn unrelated() -> Int => 17\n' };
+		for (const [sources, hits] of [
+			[[entry, provider], 0],
+			[[unrelated, entry, provider], 2],
+			[[entry, provider], 2],
+		] as const) {
+			const project = { ...input, entryPath, sources };
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
+			assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+			assert.equal(warm.stats.reusedParsedModules, hits);
+			assert.equal(warm.stats.reusedCheckedModules, hits);
+			assert.equal(warm.stats.checkedModules, sources.length - hits);
+		}
+		// A type delimiter and its encoded spelling must still identify different owners.
+		const text = provider.text.replace('Node { value: Int }', 'Node derives Eq { value: Int }');
+		const comparison = {
+			...input, entryPath, sources: [
+				{ path: 'src/a<b.virune', text },
+				{ path: 'src/a%2%b.virune', text },
+				{ path: entryPath, text: 'import { make } from "./a<b.virune"\nimport { make as other } from "./a%2%b.virune"\npub fn main() -> Bool => make() == other()\n' },
+			],
+		};
+		const stable = await compileWithLegacyKernel(comparison);
+		const fresh = compileWithProjectCompilerBoundary(module, comparison);
+		const warm = session.compile(comparison);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.equal(stable.diagnostics[0]?.code, 'L2043', JSON.stringify(stable.diagnostics));
+		assert.equal(fresh.diagnostics[0]?.code, 'L2043', JSON.stringify(fresh.diagnostics));
+		// Compare source spellings even on Legacy builds that expose private import IDs.
+		const declared = stable.diagnostics[0]!.message.replace(/\$import_[a-f0-9]+_Node\b/gu, 'Node');
+		assert.equal(declared, 'Node cannot be used as Node');
+		assert.equal(fresh.diagnostics[0]?.message, declared);
+		assert.deepEqual(fresh.emittedModules, []);
+	});
+});
+
 test('imported tuple parameters and results bind renamed record elements in the provider scope', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
