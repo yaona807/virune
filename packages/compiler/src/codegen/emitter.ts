@@ -645,7 +645,7 @@ export class JavaScriptEmitter {
 		let result = '`'; let cursor = 0;
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
-			const path = match[1]!.replace(/^[A-Za-z_][A-Za-z0-9_]*/u, localBindingName);
+			const path = match[1]!.split('.').map((name, index) => index === 0 ? localBindingName(name) : safeName(name)).join('.');
 			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
 		result += `${escapeTemplate(value.slice(cursor).replaceAll('{{', '{').replaceAll('}}', '}'))}\``;

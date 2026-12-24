@@ -6520,3 +6520,22 @@ test('interpolation escapes strict bindings only at the root of each path', asyn
 		}
 	});
 });
+
+test('interpolation uses emitted properties at every depth of a record path', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Label { class: String }',
+			'record Person { default: Label, eval: String }',
+			'fn greet(arguments: Person, eval: String) -> String => "{arguments.default.class} {arguments.eval} {eval}"',
+			'pub fn main() -> String => greet(Person { default: Label { class: "A" }, eval: "Jo" }, "Lee")',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 'A Jo Lee');
+		}
+	});
+});
