@@ -11,7 +11,7 @@ import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -1083,6 +1083,14 @@ fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer
 		if binding.importer == importer && binding.owner == owner && (binding.name == name || application && compactTypeName(binding.name) == canonical) {
 			return binding.key
 		}
+	}
+	if String.startsWith(name, "fn(") {
+		let mut parameters: List<String> = []
+		for parameter in functionParameterNames(name) {
+			parameters = List.append(parameters, importedTypeSpelling(parameter, scope, importer, owner))
+		}
+		let result = importedTypeSpelling(functionReturnName(name), scope, importer, owner)
+		return "fn(" + String.join(parameters, ",") + ")->" + result
 	}
 	let end = String.length(name) - 1
 	if end > 0 && String.slice(name, end, None) == "?" {
@@ -2487,6 +2495,28 @@ fn referenceSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> Str
 			None => ""
 		}
 		return if inner == "" then "" else inner + "?"
+	}
+	if node.kind == "FunctionTypeReference" && node.text == "fn" && List.length(node.children) == 2 {
+		let parameters = projectAstNodeAt(nodes, match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		})
+		let result = referenceSpelling(nodes, projectAstNodeAt(nodes, match List.get(node.children, 1) {
+			Some(value) => value
+			None => -1
+		}))
+		if parameters.kind != "TypeList" || result == "" {
+			return ""
+		}
+		let mut names: List<String> = []
+		for id in parameters.children {
+			let parameter = referenceSpelling(nodes, projectAstNodeAt(nodes, id))
+			if parameter == "" {
+				return ""
+			}
+			names = List.append(names, parameter)
+		}
+		return "fn(" + String.join(names, ",") + ")->" + result
 	}
 	let tuple = node.kind == "TupleTypeReference"
 	if !tuple && node.kind != "GenericTypeReference" || List.length(node.children) < 2 {

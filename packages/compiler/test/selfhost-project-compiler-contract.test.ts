@@ -4925,6 +4925,53 @@ test('explicit generic record applications check substituted fields on every rev
 	});
 });
 
+test('nested callable and list parameters retain their types and execute like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [text, expected] of [
+			['fn double(x: Int) -> Int => x + x\nfn apply(f: fn(Int) -> Int) -> Int => f(21)\nfn chain(f: fn(fn(Int) -> Int) -> Int) -> Int => f(double)\npub fn main() -> Int => chain(apply)', 42],
+			['fn get() -> Int => 42\nfn apply(f: fn() -> Int) -> Int => f()\npub fn main() -> Int => apply(get)', 42],
+			['fn apply(f: fn(Int) -> Int) -> Int => f("bad")\npub fn main() -> Int => 42', null],
+			['fn size(x: List<List<Int>>) -> Int => List.length(x)\npub fn main() -> Int => size([[1], [2]])', 2],
+			['fn size(x: List<List<Int>>) -> Int => List.length(x)\npub fn main() -> Int => size([["bad"]])', null],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(stable.accepted, expected !== null);
+			assert.equal(result.accepted, stable.accepted, JSON.stringify(result.diagnostics));
+			assert.deepEqual(result.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+			if (expected === null) assert.deepEqual(result.emittedModules, []);
+			else {
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.returnValue, expected);
+				assert.deepEqual(execution, await executeKernelOutputWithNode(request, stable));
+			}
+		}
+	});
+});
+
+test('callback parameter and result types resolve in the declaring module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of ['fn(Item) -> Int', 'fn(Int) -> Item', 'fn(fn(Item) -> Int) -> Int', 'fn(Result<Item, String>) -> Int']) {
+			for (const same of [true, false, true]) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: `pub record Item { x: Int }\npub fn read(f: ${type}) -> Int => 42\n` },
+					{ path: entryPath, text: `import { read${same ? ', Item' : ''} } from "./helper.virune"\n${same ? '' : 'record Item { x: Int }\n'}fn use(f: ${type}) -> Int => read(f)\npub fn main() -> Int => 42\n` },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const result = await kernel.compile(request);
+				assert.equal(stable.accepted, same);
+				assert.equal(result.accepted, same, JSON.stringify(result.diagnostics));
+				assert.deepEqual(result.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+			}
+		}
+	});
+});
+
 test('function-only imports keep nominal leaves in wrapped parameters and results without introducing a name', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -4991,6 +5038,8 @@ test('function-only imports keep nominal leaves in wrapped parameters and result
 		// be resolved as a whole even below another structural constructor.
 		for (const [declaration, type, value] of [
 			['record Item<T> {}', 'Item<Int>', 'Item<Int> {}'],
+			['record Item<T> {}', 'Item<List<List<Int>>>', 'Item<List<List<Int>>> {}'],
+			['record Item<T> {}', 'Item<fn(Int) -> String>', 'Item<fn(Int) -> String> {}'],
 			['record Item<T> {}', 'Item<Option<Int>>', 'Item<Option<Int>> {}'],
 			['record Item<T> {}', 'Item<List<Option<Int>>>', 'Item<List<Option<Int>>> {}'],
 			['record Item<T> {}', 'Item<Result<List<String>, Option<Int>>>', 'Item<Result<List<String>, Option<Int>>> {}'],
