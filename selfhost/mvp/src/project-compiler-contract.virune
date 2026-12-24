@@ -1181,10 +1181,6 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					}
 					}
 					let parameters = projectParameterTypes(function.parameters)
-					// Legacy cannot resolve the internal tuple constructor in imported public signatures.
-					if usesTupleSignature(parameters, function.returnType) {
-						return Err(unavailableSignatureType(projectModule, importValue, "$Tuple"))
-					}
 					let mut internalSignatureProven = false
 					if packageAccess && !function.isPublic {
 						internalSignatureProven = internalSignatureTypeInScope(function.returnType, records, projectModule.path)
@@ -1227,18 +1223,6 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 		}
 	}
 	return Ok(signatures)
-}
-
-fn usesTupleSignature(parameters: List<MvpType>, returnType: MvpType) -> Bool {
-	if String.contains(typeName(returnType), "$Tuple<") {
-		return true
-	}
-	for parameter in parameters {
-		if String.contains(typeName(parameter), "$Tuple<") {
-			return true
-		}
-	}
-	return false
 }
 
 fn compileMvpSource(checkedJson: String, jsExports: List<String>, nativeExports: List<String>) -> Result<MvpCompilation, List<JsonError>> {

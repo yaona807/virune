@@ -2223,10 +2223,28 @@ test('public function signature type closure traverses enum payloads and record 
 	});
 });
 
-test('imported signatures containing tuples remain rejected like the stable compiler', async () => {
+test('imported tuple signatures resolve their structural elements like the stable compiler', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, code] of [
+			['record Secret { value: Int }', 'L4010'],
+			['import { Item as Secret } from "./other.virune"', 'L4011'],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/other.virune', text: 'pub record Item { value: Int }\n' },
+				{ path: 'src/helper.virune', text: `${declaration}\npub fn helper(p: (String, (Secret, Int))) -> Int => 0\n` },
+				{ path: entryPath, text: 'import { helper } from "./helper.virune"\npub fn main() -> Int => 42\n' },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(legacy.accepted, false);
+			assert.equal(legacy.diagnostics[0]?.code, code);
+			assert.ok(legacy.diagnostics[0]?.message.includes('Secret'));
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.diagnostics, legacy.diagnostics);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
 		const cases = [
 			{ helper: 'pub fn helper() -> (Int, Int) {\n return (40, 2)\n}\n', call: 'let pair = helper()\n return 42' },
 			{ helper: 'pub fn helper() -> List<(Int, Int)> {\n return [(40, 2)]\n}\n', call: 'let pairs = helper()\n return 42' },
@@ -2239,13 +2257,10 @@ test('imported signatures containing tuples remain rejected like the stable comp
 			] };
 			const legacy = await compileWithLegacyKernel(request);
 			const candidate = await kernel.compile(request);
-			assert.equal(legacy.accepted, false);
-			assert.equal(legacy.diagnostics[0]?.code, 'L4011');
-			assert.equal(candidate.accepted, false);
-			assert.equal(candidate.diagnostics[0]?.code, 'L4011');
-			assert.equal(candidate.diagnostics[0]?.message, legacy.diagnostics[0]?.message);
-			assert.equal(candidate.diagnostics[0]?.sourcePath, entryPath);
-			assert.deepEqual(candidate.emittedModules, []);
+			assert.equal(legacy.accepted, true);
+			assert.equal(candidate.accepted, true, JSON.stringify(candidate.diagnostics));
+			assert.deepEqual(candidate.diagnostics, legacy.diagnostics);
+			assert.deepEqual(candidate.emittedModules, legacy.emittedModules);
 		}
 	});
 });
