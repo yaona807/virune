@@ -2595,6 +2595,12 @@ fn selectPublicSignatureRecords(modules: List<ProjectLinkModulePayload>, exports
 	let mut records = existing
 	for value in dependencies {
 		let closure = ownedRecordClosure(modules, exports, value.owner, value.name)?
+		// The exported declaration establishes identity even if its field
+		// graph cannot be represented. Do not invent a source-level alias.
+		if List.isEmpty(closure) {
+			records = selectScopedRecord(records, value)
+			continue
+		}
 		for name in closure {
 			let key = recordBindingKey(modules, value.owner, name)
 			records = selectRecordDependency(records, candidates, value.importer, value.owner, name, key)
