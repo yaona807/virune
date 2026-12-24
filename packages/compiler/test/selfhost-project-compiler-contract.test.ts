@@ -4128,6 +4128,16 @@ test('scoped scalar record providers validate derives before checking their cons
 				assert.deepEqual(cold.emittedModules, []);
 			}
 		}
+		// A single UTF-16 range must be shared by all errors on the clause.
+		const multiple = fixture(' derives Hash, Hash', call);
+		const prefixed = { ...multiple, sources: multiple.sources.map(source =>
+			source.path === providerPath ? { ...source, text: '// 🐦\n' + source.text } : source) };
+		const rejected = compileWithProjectCompilerBoundary(module, prefixed);
+		const legacy = await compileWithLegacyKernel(prefixed);
+		assert.deepEqual(rejected.diagnostics.map(d => d.code), ['L2060', 'L2092']);
+		assert.deepEqual(projectCompilerResultToKernelOutput(rejected).diagnostics, legacy.diagnostics);
+		assert.deepEqual(session.compile(prefixed).diagnostics, rejected.diagnostics);
+		assert.deepEqual(rejected.emittedModules, []);
 	});
 });
 
