@@ -247,6 +247,7 @@ pub fn optionalType(elementType: MvpType) -> MvpType? {
 		ListType(FloatElement) => Some(MvpType.OptionalType(MvpOptionalElementType.FloatListOptionalElement))
 		ListType(StringElement) => Some(MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement))
 		ListType(UnitElement) => Some(MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement))
+		FutureType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
 		NamedType(name) => Some(MvpType.NamedOptionalType(name))
 		TupleType(shape) => Some(MvpType.NamedOptionalType(shape))
 		NamedListType(name) => Some(MvpType.NamedListOptionalType(name))
@@ -301,7 +302,7 @@ pub fn typeName(value: MvpType) -> String {
 		OptionalType(elementType) => optionalElementTypeName(elementType) + "?"
 		NamedType(name) => name
 		NamedListType(name) => "List<" + name + ">"
-		NamedOptionalType(name) => name + "?"
+		NamedOptionalType(name) => if String.startsWith(name, "fn(") then "(" + name + ")?" else name + "?"
 		NamedListOptionalType(name) => "List<" + name + ">?"
 		FutureType(name) => "Future<" + name + ">"
 		TupleType(shape) => shape
@@ -388,6 +389,14 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 
 pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
+	// Parentheses distinguish an optional callable from an optional return.
+	if String.startsWith(compact, "(fn(") && String.slice(compact, String.length(compact) - 1, None) == ")" {
+		return typeFromName(String.slice(compact, 1, Some(String.length(compact) - 1)))
+	}
+	// The suffix of a signature belongs to its return type.
+	if String.startsWith(compact, "fn(") && String.contains(compact, ")->") {
+		return MvpType.NamedType(value)
+	}
 	if String.length(compact) > 1 && String.slice(compact, String.length(compact) - 1, None) == "?" {
 		let wrapped = typeFromName(String.slice(compact, 0, Some(String.length(compact) - 1)))
 		return match optionalType(wrapped) {

@@ -5471,3 +5471,58 @@ test('inferred lists retain nested Option and optional nominal list elements', a
 		}
 	});
 });
+
+test('optional values preserve Future elements and callable return types through inference', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [setup, expression, expected] of [
+			['let pending = Some(load())\n let values = [pending]', [
+				'match List.get(values, 0) {',
+				'  Some(value) => match value {',
+				'   Some(task) => await task',
+				'   None => panic("absent")',
+				'  }',
+				'  None => panic("empty")',
+				' }',
+			].join('\n'), 'Int'],
+			['let wrapped = Some(read)', [
+				'match wrapped {',
+				'  Some(callback) => callback()',
+				'  None => panic("absent")',
+				' }',
+			].join('\n'), 'Int?'],
+			['let wrapped = [Some(read)]', [
+				'match List.get(wrapped, 0) {',
+				'  Some(value) => match value {',
+				'   Some(callback) => callback()',
+				'   None => panic("absent")',
+				'  }',
+				'  None => panic("empty")',
+				' }',
+			].join('\n'), 'Int?'],
+		]) {
+			for (const result of [expected, 'String']) {
+				const text = [
+					'async fn load() -> Int => 1',
+					'fn read() -> Int? => Some(1)',
+					'async fn probe() -> ' + result + ' {',
+					' ' + setup,
+					' return ' + expression,
+					'}',
+					'pub fn main() -> Int => 42',
+					'',
+				].join('\n');
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const candidate = await kernel.compile(request);
+				assert.equal(stable.accepted, result === expected, text);
+				assert.equal(candidate.accepted, stable.accepted, text);
+				if (!candidate.accepted) {
+					assert.equal(candidate.diagnostics[0]?.code, stable.diagnostics[0]?.code, text);
+					assert.deepEqual(candidate.emittedModules, []);
+				}
+			}
+		}
+	});
+});
