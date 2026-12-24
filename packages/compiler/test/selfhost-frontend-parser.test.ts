@@ -226,7 +226,11 @@ test('frontend parser preserves documented declarations across bounded token tra
 		for (const count of [2, 14, 15, 16, 35]) {
 			const fields = Array.from({ length: count }, (_, index) => `\tfield${index}: Int`);
 			const source = ['//! 😀', '/// Record docs', 'pub record R {', ...fields, '}', '', 'pub fn tail() -> Int { return 42 }'].join('\r\n');
-			const parsed = parse(loaded.module, source);
+			const missingEnd = parse(loaded.module, source);
+			assert.equal(missingEnd.accepted, false);
+			assert.deepEqual(missingEnd.diagnostics.map(item => item.code), ['L0002']);
+			assert.ok(missingEnd.nodes.some(node => node.text === 'tail'));
+			const parsed = parse(loaded.module, source.replace('return 42 }', 'return 42\r\n}'));
 			assert.equal(parsed.accepted, true);
 			assert.deepEqual(parsed.diagnostics, []);
 			const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
