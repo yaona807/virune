@@ -5419,12 +5419,14 @@ test('decoding JSON keeps nested member order and does not overwrite the parsed 
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		const json = '{"items":[{"constructor":3,"__proto__":4,"label":"ok"}],"flag":{"tag":"Some","values":[1]}}';
+		// Escape the fixture as a Virune string before JSON quoting it (spec/lexical_ja.md).
+		const literal = json.replaceAll('{', '{{').replaceAll('}', '}}');
 		const text = [
 			'record Item derives Json { constructor: Int, __proto__: Int, label: String }',
 			'record Envelope derives Json { items: List<Item>, flag: Int? }',
 			'@jsExport',
 			'pub fn main() -> Result<String, List<JsonError>> {',
-			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
+			'	let raw = Json.parse(' + JSON.stringify(literal) + ')?',
 			'	let first = Json.decode<Envelope>(raw)?',
 			'	let second = Json.decode<Envelope>(raw)?',
 			'	let a = Json.encode<Envelope>(first)?',
