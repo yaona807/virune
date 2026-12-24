@@ -4346,16 +4346,30 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 			}
 			for memberId in body.children {
 				let member = projectAstNodeAt(nodes, memberId)
+				let mut openPayload = false
 				for annotationId in member.children {
 					let annotation = projectAstNodeAt(nodes, annotationId)
 					for issue in projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords) {
 						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
+					}
+					if member.kind == "EnumVariant" && containsOpenCallback(nodes, annotation) {
+						openPayload = true
 					}
 					if member.kind == "RecordField" && containsOpenCallback(nodes, annotation) {
 						let message = "uses * callbacks are non-escaping and cannot be stored in record fields"
 						let span = parserSpan(legacyDiagnosticPosition(projectModule.source, annotation.span.start, false), legacyDiagnosticPosition(projectModule.source, annotation.span.end, true))
 						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span)))
 					}
+				}
+				if openPayload {
+					let message = "uses * callbacks are non-escaping and cannot be stored in enum payloads"
+					// Stable anchors the variant diagnostic at its first payload type.
+					let span = match List.get(member.children, 0) {
+						Some(firstPayloadId) => projectAstNodeAt(nodes, firstPayloadId).span
+						None => member.span
+					}
+					let error = sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span))
+					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
 				}
 			}
 		}

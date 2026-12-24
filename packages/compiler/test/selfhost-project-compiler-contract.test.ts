@@ -310,6 +310,10 @@ test('function types check effect names even in unused declarations', async () =
 			'record Container { callback: fn() -> Int uses Console }',
 			'record Container { callback: fn() -> Int uses * }',
 			'record Container { callback: List<fn() -> Int uses *> }',
+			'enum Container { Wrap(fn() -> Int uses *) }',
+			'enum Container { Wrap(Int, List<fn() -> Int uses *>) }',
+			'enum Container { Wrap(List<fn() -> Int uses *>, List<fn() -> Int uses *>) }',
+			'enum Container { Wrap(fn() -> Int uses Console) }',
 		]) {
 			const text = '//! 🎲\r\n' + declaration + '\npub fn main() -> Int => 42\n';
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
