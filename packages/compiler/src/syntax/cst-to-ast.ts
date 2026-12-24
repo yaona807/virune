@@ -334,7 +334,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		return { id: this.id(), kind: 'ListPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes<A.Pattern>(nodes(ctx, 'pattern')), ...(rest === undefined ? {} : { rest }) };
 	}
 	public tuplePattern(ctx: Ctx): A.TuplePattern { return { id: this.id(), kind: 'TuplePattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes(nodes(ctx, 'pattern')) }; }
-	public variantPattern(ctx: Ctx): A.VariantPattern { return { id: this.id(), kind: 'VariantPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'pattern')) }; }
+	public variantPattern(ctx: Ctx): A.VariantPattern { return { id: this.id(), kind: 'VariantPattern', span: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'pattern')) }; }
 	public recordPattern(ctx: Ctx): A.RecordPattern { return { id: this.id(), kind: 'RecordPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), fields: this.visitNodes(nodes(ctx, 'recordPatternField')), rest: firstToken(ctx, 'Spread') !== undefined }; }
 	public recordPatternField(ctx: Ctx): A.RecordPatternField { const name = tokenText(ctx, 'Identifier'); const patternNode = firstNode(ctx, 'pattern'); return { name, pattern: patternNode === undefined ? { id: this.id(), kind: 'BindingPattern', span: tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')), name } : this.visitNode(patternNode), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 	public lambdaExpression(ctx: Ctx): A.LambdaExpression {
