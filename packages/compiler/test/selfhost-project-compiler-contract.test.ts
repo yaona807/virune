@@ -5027,3 +5027,37 @@ test('simple statements require a line end before the closing brace of a loop', 
 		}
 	});
 });
+
+test('optional record fields preserve nominal elements without depending on declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const leaf = 'record Leaf { value: Int }\nrecord Other { value: Int }\n';
+		for (const annotation of ['Leaf?', 'Option<Leaf>']) {
+			const wrapper = 'record Envelope { item: ' + annotation + ' }\n';
+			for (const declarations of [leaf + wrapper, wrapper + leaf]) {
+				for (const [item, field, expected] of [
+					['Some(Leaf { value: 42 })', 'value', 42],
+					['None', 'value', 0],
+					['Some(Other { value: 42 })', 'value', undefined],
+					['None', 'absent', undefined],
+				] as const) {
+					const text = declarations
+						+ 'fn read(box: Envelope) -> Int => match box.item { Some(x) => x.' + field + ', None => 0 }\n'
+						+ 'pub fn main() -> Int => read(Envelope { item: ' + item + ' })\n';
+					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(project);
+					const candidate = compileWithProjectCompilerBoundary(module, project);
+					assert.equal(stable.accepted, expected !== undefined);
+					assert.equal(candidate.accepted, stable.accepted, JSON.stringify(candidate.diagnostics));
+					assert.deepEqual(candidate.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+					if (expected === undefined) {
+						assert.deepEqual(candidate.emittedModules, []);
+					} else {
+						assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
+						assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, expected);
+					}
+				}
+			}
+		}
+	});
+});
