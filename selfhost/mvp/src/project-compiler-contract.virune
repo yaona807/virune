@@ -330,7 +330,7 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 fn projectParameterCloserDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
-	if value.code != "L0002" || (value.message != "Expected ) to end parameters" && value.message != "Expected , or ) after a parameter") || end.offset <= start.offset || end.line != start.line {
+	if value.code != "L0002" || value.message != "Expected ) to end parameters" && value.message != "Expected , or ) after a parameter" || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
 	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
