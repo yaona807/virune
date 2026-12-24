@@ -150,6 +150,28 @@ test('legacy adapter compiles a canonical multi-module project without changing 
 	assert.equal('compileWithLegacyKernel' in stableCompilerApi, false);
 });
 
+test('legacy output uses the project boundary ordinal order for paths and exports', async () => {
+	const output = await compileWithLegacyKernel(kernelInput({
+		entryPath: 'src/main.virune',
+		sources: [
+			{ path: 'src/%.virune', text: 'pub fn first() -> Int => 20\n' },
+			{ path: 'src/$.virune', text: 'pub fn second() -> Int => 22\n' },
+			{ path: 'src/main.virune', text: [
+				'import { first } from "./%.virune"',
+				'import { second } from "./$.virune"',
+				'pub record Token { value: Int }',
+				'pub fn main() -> Int => first() + second()',
+				'',
+			].join('\n') },
+		],
+	}));
+	assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+	assert.deepEqual(output.exportedSymbols.filter(s => s.modulePath === 'src/main.virune').map(s => s.name), ['Token', 'main']);
+	assert.deepEqual(output.emittedModules.map(m => m.sourcePath), ['src/$.virune', 'src/%.virune', 'src/main.virune']);
+	assert.deepEqual(output.dependencies.map(d => d.specifier), ['./$.virune', './%.virune']);
+	assert.deepEqual(roundTripKernelOutput(output), output);
+});
+
 test('legacy adapter refuses to silently ignore a non-empty Interop Manifest', async () => {
 	await assert.rejects(
 		compileWithLegacyKernel(kernelInput({
@@ -157,4 +179,20 @@ test('legacy adapter refuses to silently ignore a non-empty Interop Manifest', a
 		})),
 		/non-empty Interop Manifest execution is deferred/u,
 	);
+});
+
+test('legacy adapter orders nested field errors by full span before message text', async () => {
+	const text = 'pub fn main() -> Int => missing.value.count\n';
+	const output = await compileWithLegacyKernel(kernelInput({
+		entryPath: 'src/main.virune',
+		sources: [{ path: 'src/main.virune', text }],
+	}));
+	const fields = output.diagnostics.filter(item => item.code === 'L2014');
+	assert.deepEqual(fields.map(item => item.message), [
+		'Type <invalid> has no field value',
+		'Type <invalid> has no field count',
+	]);
+	assert.ok(fields[0] && fields[1]);
+	assert.ok(fields[0].span.start.offset === fields[1].span.start.offset);
+	assert.ok(fields[0].span.end.offset < fields[1].span.end.offset);
 });
