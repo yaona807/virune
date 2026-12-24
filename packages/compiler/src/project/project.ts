@@ -954,7 +954,9 @@ function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
 			addReference(reference.functionType.result, typeParameters);
 			return;
 		}
-		if (!typeParameters.has(reference.name)) result.add(reference.name);
+		// The parser uses $Tuple for structural syntax. Only its elements
+		// can name declarations in the owning module.
+		if (reference.name !== '$Tuple' && !typeParameters.has(reference.name)) result.add(reference.name);
 		for (const argument of reference.arguments) addReference(argument, typeParameters);
 	};
 	if (declaration.kind === 'FunctionDeclaration') {
