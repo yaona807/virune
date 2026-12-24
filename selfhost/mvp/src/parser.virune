@@ -1548,6 +1548,11 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut imports: List<MvpImport> = []
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
+		// Public type bindings have already been resolved by the project linker.
+		// They have no value import in the lowered module.
+		if tokenAt(cursor).text == "pub" && tokenAt(advance(cursor)).text == "import" && tokenAt(skipNewLines(advance(advance(cursor)))).text == "type" {
+			cursor = advance(cursor)
+		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
 			let parsedImport = parseImport(cursor, typeOnly)?
