@@ -1104,7 +1104,12 @@ fn nominalTypeName(value: MvpType) -> String {
 }
 
 fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, importer: String, owner: String) -> MvpType {
-	let name = nominalTypeName(value)
+	// A tuple is structural, but its leaves can name provider records.
+	// Keep the complete shape out of nominal declaration lookup.
+	let name = match value {
+		TupleType(shape) => shape
+		_ => nominalTypeName(value)
+	}
 	if name == "" || List.isEmpty(scope) {
 		return value
 	}
@@ -1118,6 +1123,7 @@ fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, impo
 		NamedOptionalType(_) => MvpType.NamedOptionalType(rebound)
 		NamedListOptionalType(_) => MvpType.NamedListOptionalType(rebound)
 		FutureType(_) => MvpType.FutureType(rebound)
+		TupleType(_) => MvpType.TupleType(rebound)
 		_ => value
 	}
 }

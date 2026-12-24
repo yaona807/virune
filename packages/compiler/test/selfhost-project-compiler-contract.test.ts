@@ -5831,3 +5831,43 @@ test('local bindings honor the same predeclared values as project declarations',
 		}
 	});
 });
+
+test('imported tuple parameters and results bind renamed record elements in the provider scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('tuple-bindings', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [shape, value] of [
+			['(Item, Int)', '(VALUE, 1)'],
+			['(String, (Item, Int))', '("x", (VALUE, 1))'],
+			['List<(Item, Int)>', '[(VALUE, 1)]'],
+		] as const) {
+			for (const name of ['Local', 'Item', 'Local']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: `pub record Item { value: Int }\npub fn pass(p: ${shape}) -> ${shape} => p\npub fn read(p: ${shape}) -> Int => 42\n` },
+					{ path: entryPath, text: `import { Item as Local, pass, read } from "./helper.virune"\nrecord Item { value: Int }\npub fn main() -> Int => read(pass(${value.replace('VALUE', name + ' { value: 41 }')}))\n` },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+				assert.equal(stable.accepted, name === 'Local');
+				assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+				if (stable.accepted) {
+					assert.deepEqual(fresh.diagnostics, []);
+					assert.equal((await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh))).returnValue, 42);
+				} else {
+					assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', entryPath]]);
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
