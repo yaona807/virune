@@ -160,19 +160,36 @@ fn typeMismatch(actual: MvpType, expected: MvpType, valueSpan: MvpSpan) -> MvpDi
 	return errorDiagnostic("L2043", diagnosticTypeName(actual) + " cannot be used as " + diagnosticTypeName(expected), valueSpan)
 }
 
+fn isNeverType(value: MvpType) -> Bool {
+	return match value {
+		NamedType(name) => name == "Never"
+		_ => false
+	}
+}
+
+// A diverging expression contributes no value. A container of Never
+// is still a concrete, invariant type.
 fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
+	return isNeverType(actual) || sameValueType(actual, expected)
+}
+
+fn canJoinTypes(left: MvpType, right: MvpType) -> Bool {
+	return isNeverType(left) || typesCompatible(right, left)
+}
+
+fn sameValueType(actual: MvpType, expected: MvpType) -> Bool {
 	if actual == expected || actual == MvpType.ErrorType || expected == MvpType.ErrorType {
 		return true
 	}
 	// Compare wrappers structurally without erasing nominal leaf identities.
 	return match listElementType(actual) {
 		Some(left) => match listElementType(expected) {
-		Some(right) => typesCompatible(left, right)
+		Some(right) => sameValueType(left, right)
 		None => false
 	}
 		None => match checkerOptionalElementType(actual) {
 		Some(left) => match checkerOptionalElementType(expected) {
-		Some(right) => typesCompatible(left, right)
+		Some(right) => sameValueType(left, right)
 		None => false
 	}
 		None => namedTypesCompatible(actual, expected)
@@ -193,7 +210,7 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 }
 
 fn preferredType(left: MvpType, right: MvpType) -> MvpType {
-	if left == MvpType.ErrorType {
+	if left == MvpType.ErrorType || isNeverType(left) {
 		return right
 	}
 	return left
@@ -4284,7 +4301,7 @@ fn checkPanicCall(node: MvpExpression, context: CheckContext, expressions: List<
 	}
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.ErrorType, [checked.expressionId], checked.expressions))
+	return Ok(checkedBuiltinCall(node, MvpType.NamedType("Never"), [checked.expressionId], checked.expressions))
 }
 
 fn qualifiedVariantType(segments: List<String>) -> MvpType? {
@@ -4939,7 +4956,7 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	}
 	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
 	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
-	if !typesCompatible(alternate.valueType, consequent.valueType) {
+	if !canJoinTypes(consequent.valueType, alternate.valueType) {
 		let source = sourceExpressionAt(context, alternateSourceId)?
 		return Err(typeMismatch(alternate.valueType, consequent.valueType, source.span))
 	}
@@ -5176,7 +5193,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		let checkedArm = checkMatchArm(armSourceId, checkedTarget.valueType, context, arena)?
 		resultType = match resultType {
 			None => Some(checkedArm.valueType)
-			Some(existing) => if typesCompatible(existing, checkedArm.valueType) then Some(preferredType(existing, checkedArm.valueType)) else None
+			Some(existing) => if canJoinTypes(existing, checkedArm.valueType) then Some(preferredType(existing, checkedArm.valueType)) else None
 		}
 		if match resultType {
 			Some(_) => false
@@ -5216,7 +5233,7 @@ fn checkList(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	while index < List.length(node.children) {
 		let sourceId = childAt(node, index)?
 		let checked = checkExpression(sourceId, context, arena)?
-		if !typesCompatible(checked.valueType, elementType) {
+		if !canJoinTypes(elementType, checked.valueType) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, elementType, source.span))
 		}
@@ -5224,22 +5241,6 @@ fn checkList(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
-	}
-	// panic contributes no concrete element to a mixed list. If every
-	// checked item is a panic, Legacy infers List<Never>, which is invariant.
-	// Other uses of ErrorType are not evidence of divergence.
-	if elementType == MvpType.ErrorType {
-		let mut diverges = true
-		for sourceId in node.children {
-			let source = sourceExpressionAt(context, sourceId)?
-			if source.kind != "call" || source.text != "panic" {
-				diverges = false
-				break
-			}
-		}
-		if diverges {
-			elementType = MvpType.NamedType("Never")
-		}
 	}
 	let valueType = match listType(elementType) {
 		Some(value) => value

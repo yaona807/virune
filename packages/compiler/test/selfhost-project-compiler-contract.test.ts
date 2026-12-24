@@ -4598,6 +4598,15 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(listCaller, listProvider + mixed), 2);
 		await verify(project(listCaller, listProvider + mixed.replace(', 42]', ', "wrong"]')), 'L2043');
 		await verify(project(listCaller, listProvider + mixed), 2);
+		for (const divergent of [
+			'if true then panic("one") else panic("two")',
+			'match true { true => panic("one"), false => panic("two") }',
+		]) {
+			const list = (items: string) => 'fn values() -> List<Int> => [' + items + ']\n';
+			await verify(project(listCaller, listProvider + list(divergent)), 'L2043');
+			await verify(project(listCaller, listProvider + list(divergent + ', 1')), 2);
+			await verify(project(listCaller, listProvider + list('1, ' + divergent)), 2);
+		}
 		const optionProvider = 'internal fn answer(value: Int?) -> Int? => value\n';
 		const optionCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some(42)) { Some(x) => x, None => 0 }\n';
 		await verify(project(optionCaller, optionProvider), 42);
