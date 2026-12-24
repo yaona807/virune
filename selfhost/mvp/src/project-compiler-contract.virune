@@ -4,6 +4,7 @@
 //! project semantic context, minimal lowering pipeline, and deterministic
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
+import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, checkMvpProjectApplicationsJson } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
@@ -329,23 +330,21 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
-	if value.code == "L0002" && String.startsWith(value.message, "Expected another item before ") && start.offset < end.offset {
-		// Frontend token spans are half-open. Project diagnostics include the final UTF-16 unit.
-		let first = legacyDiagnosticPosition(text, start, false)
-		let limit = legacyDiagnosticPosition(text, end, false)
-		let last = parserPosition(limit.offset - 1, limit.line, limit.column - 1)
-		return parserDiagnostic(value.code, value.message, parserSpan(first, last))
-	}
-	if value.code != "L0002" || value.message != "Expected ) to end parameters" || end.offset != start.offset + 2 || String.slice(text, start.offset, Some(end.offset)) != "->" {
+	let missingItem = String.startsWith(value.message, "Expected another item before ")
+	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
+	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
-	let arrowStart = legacyDiagnosticPosition(text, start, false)
-	let arrowEnd = parserPosition(arrowStart.offset + 1, arrowStart.line, arrowStart.column + 1)
+	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
+	// use the final UTF-16 unit for both the offset and column.
+	let actual = String.slice(text, start.offset, Some(end.offset))
+	let first = legacyDiagnosticPosition(text, start, false)
+	let last = legacyDiagnosticPosition(text, end, true)
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: "Expected RParen, received ->",
-		span: parserSpan(arrowStart, arrowEnd),
+		message: if missingCloser then "Expected RParen, received " + actual else value.message,
+		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
 
@@ -680,15 +679,22 @@ fn unavailableTypeName(node: FrontendAstNode, unavailable: List<String>, paramet
 }
 
 fn unavailableTypeUses(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, unavailable: List<String>, parameters: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	return unavailableTypeDiagnostics(projectModule, node, unavailable, parameters, node.span)
+}
+
+fn unavailableTypeDiagnostics(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, unavailable: List<String>, parameters: List<String>, location: ParserSpan) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	if unavailableTypeName(node, unavailable, parameters) {
-		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, node.span.start, false), legacyDiagnosticPosition(projectModule.source, node.span.end, true))
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, location.start, false), legacyDiagnosticPosition(projectModule.source, location.end, true))
 		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2040", "Unknown type " + node.text, span)))
 	}
 	for id in node.children {
 		let child = projectAstNodeAt(projectModule.parse.nodes, id)
 		if node.kind != "GenericTypeReference" || Some(id) != List.get(node.children, 0) {
-			diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, child, unavailable, parameters))
+			// Legacy includes the optional suffix in the immediate named
+			// reference, but not in its nested type arguments.
+			let span = if node.kind == "OptionalTypeReference" then node.span else child.span
+			diagnostics = List.concat(diagnostics, unavailableTypeDiagnostics(projectModule, child, unavailable, parameters, span))
 		}
 	}
 	return diagnostics
@@ -790,7 +796,8 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
-		let mut unavailable: List<String> = []
+		let mut hasImports = false
+		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
@@ -798,6 +805,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			if declaration.kind != "ImportDeclaration" || !String.startsWith(declaration.text, "virune") {
 				continue
 			}
+			hasImports = true
 			let typeOnly = String.contains(declaration.text, " type")
 			for dependency in dependencies {
 				if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
@@ -826,6 +834,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let internalBinding = hasDirectProjectExport(definitions, owner, imported)
 					// Other value imports are checked by their own signature binder.
 					if !typeOnly && !internalBinding && declaredRecordFieldCount(modules, owner, imported) < 0 {
+						pendingBindings = List.append(pendingBindings, localName)
 						continue
 					}
 					let visible = internalBinding && importerScope != "" && importerScope == projectPackageScope(owner)
@@ -834,9 +843,6 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
-						if !visible {
-							unavailable = List.append(unavailable, localName)
-						}
 						let span = importedNameSpan(projectModule.source, binding.span.start, imported)
 						let message = if visible then "Public import cannot re-export internal declaration " + imported else "Module " + dependency.specifier + " does not export " + imported
 						let code = if visible then "L4018" else "L4004"
@@ -856,24 +862,33 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				break
 			}
 		}
-		if List.isNotEmpty(unavailable) {
-			let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
-			for id in ids {
-				let declaration = projectAstNodeAt(nodes, id)
-				if dataTypeDeclaration(declaration.kind) {
-					localTypes = List.append(localTypes, declaration.text)
-				}
+		// Resolve annotations even when a function never reads its parameters.
+		// Only names bound locally by the linker and the declaration itself are
+		// visible. Collect declarations first so source order is immaterial.
+		let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
+		for id in ids {
+			let declaration = projectAstNodeAt(nodes, id)
+			if dataTypeDeclaration(declaration.kind) {
+				localTypes = List.append(localTypes, declaration.text)
 			}
-			for id in ids {
-				let declaration = projectAstNodeAt(nodes, id)
-				if dataTypeDeclaration(declaration.kind) {
-					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-					diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, declaration, unavailable, parameters))
-				} else {
-					if declaration.kind == "FunctionDeclaration" {
-						let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-						diagnostics = List.concat(diagnostics, unavailableFunctionTypes(projectModule, declaration, unavailable, parameters))
+		}
+		for id in ids {
+			let declaration = projectAstNodeAt(nodes, id)
+			let function = declaration.kind == "FunctionDeclaration"
+			// Module-local validation defers names once imports are present.
+			// Resolve those annotations against the same bindings as signatures.
+			if function || hasImports && dataTypeDeclaration(declaration.kind) {
+				let mut missing: List<String> = []
+				let typeUses = if function then functionSignatureTypeUses(nodes, declaration) else signatureTypeUses(nodes, declaration, declarationTypeParameterNames(nodes, declaration))
+				for name in typeUses {
+					if !isBuiltinDataTypeName(name) && !hasFieldName(localTypes, name) && !hasFieldName(pendingBindings, name) {
+						missing = List.append(missing, name)
 					}
+				}
+				if List.isNotEmpty(missing) {
+					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
+					diagnostics = List.concat(diagnostics, errors)
 				}
 			}
 		}
@@ -1655,7 +1670,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	let characters = modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut internalRecords: List<String> = []
+	let mut internalTypes: List<String> = []
 	let mut privateTypes: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -1663,21 +1678,21 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			continue
 		}
 		if hasInternalModifier(characters, declaration) {
-			if declaration.kind == "RecordDeclaration" {
-				internalRecords = List.append(internalRecords, declaration.text)
-			}
+			internalTypes = List.append(internalTypes, declaration.text)
 		} else {
 			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
 	for binding in scope {
 		if binding.importer == projectModule.path && binding.localName != "" && hasRecordDeclaration(records, binding.owner, binding.name) {
-			internalRecords = List.append(internalRecords, binding.localName)
+			internalTypes = List.append(internalTypes, binding.localName)
 		}
 	}
-	if List.isEmpty(privateTypes) && List.isEmpty(internalRecords) {
+	if List.isEmpty(privateTypes) && List.isEmpty(internalTypes) {
 		return []
 	}
+	let nonPublic = List.concat(privateTypes, internalTypes)
+	let mut exposesAlias = false
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let owner = projectAstNodeAt(nodes, id)
@@ -1686,9 +1701,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			continue
 		}
 		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
-		let restricted = if isPublic then internalRecords else privateTypes
-		let internalRecord = owner.kind == "RecordDeclaration" && hasFieldName(internalRecords, owner.text)
-		if List.isEmpty(restricted) || !isPublic && !internalRecord && !isInternalFunctionDeclaration(nodes, owner) {
+		let restricted = if isPublic then nonPublic else privateTypes
+		let internalType = !isFunction && hasInternalModifier(characters, owner)
+		if List.isEmpty(restricted) || !isPublic && !internalType && !isInternalFunctionDeclaration(nodes, owner) {
 			continue
 		}
 		let mut reported: List<String> = []
@@ -1697,9 +1712,25 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			if hasFieldName(restricted, name) && !hasFieldName(reported, name) {
 				reported = List.append(reported, name)
 				let span = declarationDiagnosticSpan(projectModule.source, nodes, owner)
-				let message = if isPublic then "Public declaration " + owner.text + " exposes internal type " + name else "Internal declaration " + owner.text + " exposes private type " + name
+				if isPublic && !exposesAlias {
+					exposesAlias = match aliasDeclarationByName(nodes, declarations, name) {
+						Some(_) => true
+						None => false
+					}
+				}
+				let visibility = if isPublic then "Public" else "Internal"
+				let exposed = if hasFieldName(privateTypes, name) then "private" else "internal"
+				let message = visibility + " declaration " + owner.text + " exposes " + exposed + " type " + name
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4010", message, span)))
 			}
+		}
+	}
+	// Preserve the preview's alias support diagnostic when both the
+	// language visibility rule and the lowering boundary reject the alias.
+	if exposesAlias {
+		diagnostics = match moduleLocalTypeAliases(projectModule, exports) {
+			Err(issue) => List.append(diagnostics, issue)
+			Ok(_) => diagnostics
 		}
 	}
 	return diagnostics
@@ -3681,6 +3712,30 @@ fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 	}
 }
 
+fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let nodes = projectModule.parse.nodes
+	for node in nodes {
+		if node.kind != "FunctionTypeReference" {
+			continue
+		}
+		for childId in node.children {
+			let clause = projectAstNodeAt(nodes, childId)
+			if clause.kind == "UsesClause" {
+				for effectId in clause.children {
+					let effect = projectAstNodeAt(nodes, effectId).text
+					if effect != "*" && !knownEffect(effect) {
+						let message = "Unknown effect " + effect + "; Virune supports only built-in effects"
+						let span = parserSpan(legacyDiagnosticPosition(projectModule.source, node.span.start, false), legacyDiagnosticPosition(projectModule.source, node.span.end, true))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2085", message, span)))
+					}
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
@@ -4477,6 +4532,18 @@ fn recordAritiesNotShadowedBy(arities: List<(String, Int)>, parameters: List<Str
 	return visible
 }
 
+fn containsOpenCallback(nodes: List<FrontendAstNode>, annotation: FrontendAstNode) -> Bool {
+	if annotation.kind == "EffectName" {
+		return annotation.text == "*"
+	}
+	for childId in annotation.children {
+		if containsOpenCallback(nodes, projectAstNodeAt(nodes, childId)) {
+			return true
+		}
+	}
+	return false
+}
+
 fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -4503,11 +4570,30 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 			}
 			for memberId in body.children {
 				let member = projectAstNodeAt(nodes, memberId)
+				let mut openPayload = false
 				for annotationId in member.children {
 					let annotation = projectAstNodeAt(nodes, annotationId)
 					for issue in projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords) {
 						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
 					}
+					if member.kind == "EnumVariant" && containsOpenCallback(nodes, annotation) {
+						openPayload = true
+					}
+					if member.kind == "RecordField" && containsOpenCallback(nodes, annotation) {
+						let message = "uses * callbacks are non-escaping and cannot be stored in record fields"
+						let span = parserSpan(legacyDiagnosticPosition(projectModule.source, annotation.span.start, false), legacyDiagnosticPosition(projectModule.source, annotation.span.end, true))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span)))
+					}
+				}
+				if openPayload {
+					let message = "uses * callbacks are non-escaping and cannot be stored in enum payloads"
+					// Stable anchors the variant diagnostic at its first payload type.
+					let span = match List.get(member.children, 0) {
+						Some(firstPayloadId) => projectAstNodeAt(nodes, firstPayloadId).span
+						None => member.span
+					}
+					let error = sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span))
+					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
 				}
 			}
 		}
@@ -4857,6 +4943,9 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	for projectModule in parsed.modules {
 		for value in moduleDuplicateTypeDiagnostics(projectModule, aliasImports, recordScope) {
+			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
+		for value in functionTypeEffectDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		for value in moduleAttributeDiagnostics(projectModule) {
