@@ -421,3 +421,30 @@ test('an edited source cannot claim a checker hit even with matching fresh outpu
 		fresh: async () => ({ product, stats: counts }),
 	}), /checker hits exceed unchanged sources/u);
 });
+
+test('a repaired source cannot reuse checker work absent from the prior revision', async () => {
+	const [broken, repaired] = benchmarkRevisions('recovery').slice(2, 4);
+	const failed = { product: { accepted: false }, stats: { ...counts, checkedModules: 0, emittedModules: 0 } };
+	const product = { accepted: true };
+	const falseHit = { ...counts, parsedModules: 1, reusedParsedModules: 1,
+		checkedModules: 1, reusedCheckedModules: 1 };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [broken, repaired],
+		incremental: async input => input === broken.input ? failed : { product, stats: falseHit },
+		fresh: async input => input === broken.input ? failed : { product, stats: counts },
+	}), /checker hits exceed prior checked work/u);
+});
+
+test('a checked edit must account for the changed path as invalidated', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const run = invalidatedModules => measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : {
+			...counts, parsedModules: 1, reusedParsedModules: 1, checkedModules: 1, reusedCheckedModules: 1, invalidatedModules,
+		} }),
+		fresh: async () => ({ product, stats: counts }),
+	});
+	await run(1);
+	for (const count of [0, 2]) await assert.rejects(run(count), /inconsistent checker invalidations/u);
+});
