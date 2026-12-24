@@ -93,6 +93,7 @@ pub enum MvpStatement derives Json {
 	IfValue(Int, List<Int>, List<Int>, MvpSpan)
 	BreakValue(MvpSpan)
 	ContinueValue(MvpSpan)
+	DiscardValue(Int, MvpSpan)
 	ReturnValue(Int, MvpSpan)
 }
 
@@ -137,6 +138,7 @@ pub enum MvpHirStatement derives Json {
 	HirIf(Int, List<Int>, List<Int>, MvpSpan)
 	HirBreak(MvpSpan)
 	HirContinue(MvpSpan)
+	HirDiscard(Int, MvpSpan)
 	HirReturn(Int, MvpSpan)
 }
 
