@@ -282,19 +282,7 @@ fn parseTypeParameters(stateValue: DetailState, tokens: List<FrontendToken>) -> 
 	return addNode(state, tokens, "TypeParameters", "", start, state.index, children, [])
 }
 
-fn skipDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> DetailState {
-	let mut state = stateValue
-	if !isText(state, tokens, "derives") {
-		return state
-	}
-	state = advance(state)
-	while !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine && !isText(state, tokens, "{") {
-		state = advance(state)
-	}
-	return state
-}
-
-fn parseRecordDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
+fn parseDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
 	let start = stateValue.index
 	let mut state = advance(stateValue)
 	let mut traits: List<Int> = []
@@ -460,18 +448,17 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 		state = parameters.state
 		children = List.append(children, parameters.id)
 	}
+	if (kind == "RecordDeclaration" || kind == "EnumDeclaration") && isText(state, tokens, "derives") {
+		let traitList = parseDerives(state, tokens)
+		state = traitList.state
+		children = List.append(children, traitList.id)
+	}
 	if kind == "RecordDeclaration" {
-		if isText(state, tokens, "derives") {
-			let traitList = parseRecordDerives(state, tokens)
-			state = traitList.state
-			children = List.append(children, traitList.id)
-		}
 		let body = parseRecordBody(state, tokens)
 		state = skipNewLines(body.state, tokens)
 		children = List.append(children, body.id)
 	} else {
 		if kind == "EnumDeclaration" {
-			state = skipDerives(state, tokens)
 			let body = parseEnumBody(state, tokens)
 			state = skipNewLines(body.state, tokens)
 			children = List.append(children, body.id)
