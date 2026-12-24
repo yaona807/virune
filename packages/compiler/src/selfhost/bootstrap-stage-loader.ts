@@ -57,6 +57,15 @@ export async function materializeBootstrapStageCompiler(
 	// Use exactly the verified values even while the filesystem work yields.
 	const { sha256: artifactSha256, entryPath } = artifact;
 	const modules = artifact.modules.map(module => ({ ...module }));
+	// Resolve the private typed reply only from an unambiguous runtime
+	// dependency of the compiler entry. Snapshot the evidence before any await.
+	const providers = new Set(artifact.exportedSymbols.filter(symbol =>
+		symbol.name === 'compileProjectCheckedFrontendV3' && symbol.declarationKind === 'FunctionDeclaration'
+	).map(symbol => symbol.modulePath));
+	const contracts = new Set(artifact.dependencies.filter(edge =>
+		edge.modulePath === entryPath && edge.sourceKind === 'virune' && !edge.typeOnly
+		&& edge.resolvedPath !== null && providers.has(edge.resolvedPath)
+	).map(edge => edge.resolvedPath));
 	await mkdir(temporaryRoot, { recursive: true });
 	const root = await mkdtemp(join(temporaryRoot, 'selfhost-stage-'));
 	try {
@@ -76,7 +85,7 @@ export async function materializeBootstrapStageCompiler(
 			}
 			outputPaths.add(outputPath);
 			if (sourcePath === entrySourcePath) entryCandidates.push(outputPath);
-			if (sourcePath === 'src/project-compiler-contract.virune') contractModules.push(outputPath);
+			if (contracts.size === 1 && contracts.has(sourcePath)) contractModules.push(outputPath);
 			const destination = join(root, outputPath);
 			await mkdir(dirname(destination), { recursive: true });
 			await writeFile(destination, module.code, 'utf8');

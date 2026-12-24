@@ -221,3 +221,36 @@ test('rejects candidates without the complete project compiler boundary', async 
 	);
 	await rm(root, { recursive: true, force: true });
 });
+
+test('checked V3 transport is scoped to a verified runtime dependency and never retries invalid replies', async () => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage-transport-'));
+	const point = { offset: 0, line: 1, column: 1 };
+	const parse = JSON.stringify({
+		accepted: true, root: 0, diagnostics: [],
+		nodes: [{ id: 0, kind: 'Module', text: '', span: { start: point, end: point }, children: [], documentation: [] }],
+	});
+	const entry = compilerModuleSource(result('')) + [
+		`export const parseFrontendContract = () => ({ $tag: 'Ok', $values: [${JSON.stringify(parse)}] });`,
+		"export const compileProjectCheckedV3 = () => { throw new Error('serialized transport'); };",
+	].join('\n');
+	const provider = 'src/packets.virune';
+	for (const typeOnly of [true, false]) {
+		const candidate = artifact(entry);
+		const stage = await materializeBootstrapStageCompiler(withArtifactIntegrity({
+			...candidate,
+			dependencies: [{ modulePath: input.entryPath, sourceKind: 'virune', specifier: './packets.virune', resolvedPath: provider, typeOnly, public: false }],
+			exportedSymbols: [{ modulePath: provider, name: 'compileProjectCheckedFrontendV3', declarationKind: 'FunctionDeclaration' }],
+			modules: [...candidate.modules, {
+				sourcePath: provider, outputPath: 'dist/packets.js', sourceMap: '',
+				code: typeOnly ? "throw new Error('unreferenced module');" :
+					"export const compileProjectCheckedFrontendV3 = () => ({ $tag: 'Ok', $values: [{}] });",
+			}],
+		}), root);
+		try {
+			assert.throws(() => stage.openCheckedProjectSession().compile(input), typeOnly ? /serialized transport/ : /keys must be exactly/);
+		} finally {
+			await stage.dispose();
+		}
+	}
+	await rm(root, { recursive: true, force: true });
+});
