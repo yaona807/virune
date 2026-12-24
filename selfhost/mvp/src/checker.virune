@@ -4261,9 +4261,9 @@ fn missingDebug(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bo
 	return match element {
 		Some(inner) => missingDebug(inner, declarations)
 		None => match declarationFor(value, declarations) {
-			Some(declaration) => !declaration.declaresDebug
-			None => false
-		}
+		Some(declaration) => !declaration.declaresDebug
+		None => false
+	}
 	}
 }
 

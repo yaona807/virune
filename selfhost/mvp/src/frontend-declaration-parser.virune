@@ -180,7 +180,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		state = advance(state)
 		if !isText(state, tokens, "(") {
 			state = addDiagnostic(state, tokens, "Expected ( in a function type")
-			return ParsedDetail { state: state, id: -1 }
+			return ParsedDetail {
+				state: state,
+				id: -1,
+			}
 		}
 	}
 	if isText(state, tokens, "(") {
