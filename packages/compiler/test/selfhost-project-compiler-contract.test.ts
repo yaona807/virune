@@ -727,6 +727,41 @@ test('internal record declarations keep local field checks and stay out of publi
 	});
 });
 
+test('field lookup respects local declarations with no fields across edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-declarations', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [name, member, type] of [['EmitContext', 'isAsync', 'Bool'], ['TypeLookup', 'id', 'Int'], ['Other', 'id', 'Int']]) {
+			const valid = 'record ' + name + ' { ' + member + ': ' + type + ' }';
+			for (const declaration of [valid, 'record ' + name + ' {}', 'enum ' + name + ' { Empty }', valid]) {
+				const text = declaration + '\nfn read(value: ' + name + ') -> ' + type + ' => value.' + member + '\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.accepted, declaration === valid, text);
+				assert.equal(fresh.accepted, stable.accepted, text);
+				for (const result of [session.compile(request), session.compile(request)]) {
+					assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+				}
+				if (!stable.accepted) {
+					assert.deepEqual(fresh.emittedModules, []);
+					assert.equal(fresh.diagnostics.length, 1);
+					assert.equal(fresh.diagnostics[0]?.code, 'L2014');
+					assert.equal(fresh.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+				}
+			}
+		}
+	});
+});
+
 test('project resolves primitive local record fields and emits stable nominal records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
@@ -4133,6 +4168,44 @@ test('separate import bindings of one record share the declared type and depende
 				if (stableCode === 'L4012') {
 					const duplicate = stable.diagnostics.find(diagnostic => diagnostic.code === stableCode);
 					assert.equal(cold.diagnostics[0]?.span.start.offset, duplicate?.span.start.offset);
+				}
+			}
+		}
+	});
+});
+
+test('equality follows the local declaration through wrappers and derives edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-traits', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [kind, body] of [['record', '{ name: String }'], ['record', '{}'], ['enum', '{ A, B }']]) {
+			for (const type of ['Item', 'Item?', 'List<Item>']) {
+				for (const traits of ['derives Eq', '', 'derives Eq']) {
+					const text = [
+						kind + ' Item ' + traits + ' ' + body,
+						'fn same(a: ' + type + ', b: ' + type + ') -> Bool => a == b',
+						'pub fn main() -> Int => 42',
+						'',
+					].join('\n');
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const result = session.compile(request);
+					assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+					assert.equal(stable.accepted, traits !== '', text);
+					assert.equal(result.accepted, stable.accepted, text);
+					if (!stable.accepted) {
+						assert.equal(result.diagnostics[0]?.code, 'L2049');
+						assert.equal(result.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+						assert.deepEqual(result.emittedModules, []);
+					}
 				}
 			}
 		}
