@@ -4898,13 +4898,15 @@ fn equalityDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> 
 			return field.typeReference
 		}
 	}
-	return diagnosticTypeName(value)
+	return match optionalElementType(value) {
+		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
+		None => diagnosticTypeName(value)
+	}
 }
 
 fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
-	if !String.startsWith(name, "$ProjectRecord$") {
-		return false
-	}
+	// Local declarations and imported identities use the same trait facts.
+	// An unresolved provider key still cannot prove equality.
 	let mut witnessed = false
 	for field in fields {
 		if field.recordName == name {
@@ -4914,7 +4916,7 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 			}
 		}
 	}
-	return !witnessed
+	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
 fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
