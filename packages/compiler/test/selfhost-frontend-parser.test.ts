@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { buildProject } from '../src/project/project.js';
+import { buildProject, parseSource } from '../src/project/project.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import type { KernelInputV1 } from '../src/selfhost/contract.js';
 
@@ -226,7 +226,11 @@ test('frontend parser preserves documented declarations across bounded token tra
 		for (const count of [2, 14, 15, 16, 35]) {
 			const fields = Array.from({ length: count }, (_, index) => `\tfield${index}: Int`);
 			const source = ['//! 😀', '/// Record docs', 'pub record R {', ...fields, '}', '', 'pub fn tail() -> Int { return 42 }'].join('\r\n');
-			const parsed = parse(loaded.module, source);
+			const missingEnd = parse(loaded.module, source);
+			assert.equal(missingEnd.accepted, false);
+			assert.deepEqual(missingEnd.diagnostics.map(item => item.code), ['L0002']);
+			assert.ok(missingEnd.nodes.some(node => node.text === 'tail'));
+			const parsed = parse(loaded.module, source.replace('return 42 }', 'return 42\r\n}'));
 			assert.equal(parsed.accepted, true);
 			assert.deepEqual(parsed.diagnostics, []);
 			const record = parsed.nodes.find(node => node.kind === 'RecordDeclaration' && node.text === 'R');
@@ -393,3 +397,33 @@ async function loadFrontendParser(): Promise<{ readonly root: string; readonly m
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as FrontendParserModule };
 }
+
+test('frontend contextual aggregates require values and retain their postfix boundary', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const [expression, accepted] of [
+			['{}', true],
+			['{ value: 42 }.value', true],
+			['{ type: 1,\n nested: { ok: true }, }', true],
+			['Box <Int> { value: 1 }.value', true],
+			['{ value }', false],
+			['{ value: }', false],
+			['{ value: 1', false],
+		] as const) {
+			const source = 'pub fn f() -> Int => ' + expression + '\n';
+			const stable = parseSource({ id: 1, path: 'src/main.virune', text: source });
+			assert.equal(stable.diagnostics.length === 0, accepted, JSON.stringify(stable.diagnostics));
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, accepted, expression + JSON.stringify(parsed.diagnostics));
+			if (accepted) {
+				const aggregate = parsed.nodes.filter(node => node.kind === 'ContextualAggregateExpression').at(-1);
+				assert.ok(aggregate);
+				assert.equal(aggregate.span.start.offset, source.indexOf('{'));
+				assert.equal(aggregate.span.end.offset, source.lastIndexOf('}') + 1);
+				assert.equal(parsed.nodes.some(node => node.kind === 'RecordExpression'), false);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
