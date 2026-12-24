@@ -924,6 +924,33 @@ fn parsePostfix(stateValue: CoreState, tokens: List<FrontendToken>, start: Int, 
 	let mut valueId = valueIdValue
 	let mut done = false
 	while !done && !expressionStop(state, tokens, false) {
+		if isText(state, tokens, "[") {
+			state = skipNewLines(advance(state), tokens)
+			if isText(state, tokens, "]") {
+				state = advance(addDiagnosticAt(state, tokens, "L0002", "Expected an index before ]", state.index))
+				break
+			}
+			let indexValue = parseExpression(state, tokens, 1, false)
+			state = skipNewLines(indexValue.state, tokens)
+			if !isText(state, tokens, "]") {
+				state = addDiagnosticAt(state, tokens, "L0002", "Expected ] after an index expression", state.index)
+				if isText(state, tokens, ",") {
+					state = synchronizeAggregateItem(advance(state), tokens, "]")
+					if isText(state, tokens, "]") {
+						state = advance(state)
+					}
+				}
+				break
+			}
+			state = advance(state)
+			if indexValue.id < 0 {
+				break
+			}
+			let indexed = addNode(state, tokens, "IndexExpression", "[]", start, state.index, [valueId, indexValue.id], [])
+			state = indexed.state
+			valueId = indexed.id
+			continue
+		}
 		if typeArgumentsFollowedBy(state, tokens, "(") {
 			let typeArguments = consumeBalanced(state, tokens, "<", ">", "TypeArguments")
 			state = typeArguments.state

@@ -6469,3 +6469,52 @@ test('strict module bindings keep source property keys while escaping local name
 		}
 	});
 });
+
+test('project indexing requires a proven facet for each suffix, including nested index operands', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['x[0]', 'x["s"]', 'x[0][0]', 'x[x[0]]', 'x[y]', 'x[y][z]', 'x[y[z]]', 'y[z]', 'y[0]', 'x[]', 'x[0,1]', 'x[\n0\n]', 'List.length(x)']) {
+			const text = `//! 🐦日本語\nfn read(x: List<Int>) -> Int => ${expression}\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(stable.accepted, expression === 'List.length(x)', expression);
+			assert.equal(candidate.accepted, stable.accepted, expression);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			if (!stable.accepted) {
+				const expected = expression === 'x[]' || expression === 'x[0,1]' ? ['L0002']
+					: expression === 'x[y]' ? ['L2121', 'L1010']
+					: expression === 'x[y][z]' ? ['L2121', 'L2121', 'L1010', 'L1010']
+					: expression === 'x[y[z]]' ? ['L2121', 'L1010', 'L2121', 'L1010']
+					: expression === 'y[z]' ? ['L1010', 'L2121', 'L1010']
+					: expression === 'y[0]' ? ['L1010', 'L2121']
+					: Array(expression.split('[').length - 1).fill('L2121');
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), expected);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('index recovery keeps bindings from the selected match arm and its enclosing arms', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['y[i]', 'y[i][z]', 'x[y][i]', 'y[i[z]]', 'y[missing]', 'match x { Some(j) => y[i][j][z], None => 0 }']) {
+			const text = [
+				'fn read(x: Int?) -> Int => match x { Some(i) => ' + expression + ', None => 0 }',
+				'pub fn main() -> Int => 42',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = await kernel.compile(project);
+			assert.equal(stable.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.message === 'Unknown name y'));
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});

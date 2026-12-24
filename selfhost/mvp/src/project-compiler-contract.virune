@@ -333,7 +333,9 @@ fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> Pa
 	let end = value.span.end
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
-	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
+	let missingIndex = value.message == "Expected an index before ]"
+	let missingBracket = value.message == "Expected ] after an index expression"
+	if value.code != "L0002" || !missingItem && !missingCloser && !missingIndex && !missingBracket || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
 	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
@@ -344,7 +346,7 @@ fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> Pa
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: if missingCloser then "Expected RParen, received " + actual else value.message,
+		message: if missingCloser then "Expected RParen, received " + actual else if missingIndex then "Unexpected token " + actual else if missingBracket then "Expected RBracket, received " + actual else value.message,
 		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
@@ -3439,6 +3441,15 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			// Unknown names retain an exclusive end until the project
+			// differential adapter converts it to the Legacy token span.
+			if value.code == "L2121" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ") {
+				let location = mvpDiagnostic(source.path, value).span
+				let start = legacyDiagnosticPosition(source.text, location.start, false)
+				let end = legacyDiagnosticPosition(source.text, location.end, value.code == "L2121")
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+				continue
+			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
 				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
