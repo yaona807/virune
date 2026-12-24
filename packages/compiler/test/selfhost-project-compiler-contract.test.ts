@@ -5196,6 +5196,7 @@ for (const [label, model, source, accepted] of [
 	['empty Eq', 'pub record Marker<T> derives Eq {}', 'import { Marker } from "./model.virune"\npub fn main() -> Bool => Marker<Int> {} == Marker<Int> {}', true],
 	['empty without Eq', 'pub record Marker<T> {}', 'import { Marker } from "./model.virune"\npub fn main() -> Bool => Marker<Int> {} == Marker<Int> {}', false],
 	['internal annotation', 'internal record Box<T> { value: T }', 'import { Box } from "./model.virune"\npub fn main() -> Int {\nlet x: Box<Int> = Box<Int> { value: 42 }\nreturn x.value\n}', true],
+	['awaited imported fields', 'pub record Duo<A, B> { left: A, right: B }', 'import { Duo } from "./model.virune"\nasync fn make() -> Duo<Int, String> => Duo<Int, String> { left: 42, right: "ok" }\npub async fn main() -> Int {\nlet x = await make()\nreturn x.left\n}', true],
 	['awaited fields', '', 'pub record Duo<A, B> { left: A, right: B }\nasync fn make() -> Duo<Int, String> => Duo<Int, String> { left: 42, right: "ok" }\npub async fn main() -> Int {\nlet x = await make()\nreturn x.left\n}', true],
 ] as const) {
 	test('applied record identity retains ' + label, async () => {

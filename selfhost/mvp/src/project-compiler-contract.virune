@@ -2362,7 +2362,7 @@ fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name
 	let mut slot = 0
 	for projectModule in modules {
 		if projectModule.path == owner {
-			return "$ProjectRecord$" + Debug.format(slot) + "$" + name + "$"
+			return "$ProjectRecord$" + Debug.format(slot) + "$" + compactTypeName(name) + "$"
 		}
 		slot = slot + 1
 	}
