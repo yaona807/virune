@@ -37,10 +37,15 @@ pub record MvpLocalRecordField {
 	declaresEq: Bool
 }
 
+pub record MvpDeclaredVariant {
+	name: String
+	arity: Int
+}
+
 pub record MvpNominalDeclaration {
 	name: String
 	declaresDebug: Bool
-	variants: List<String>
+	variants: List<MvpDeclaredVariant>
 }
 
 record CheckContext {
@@ -4618,7 +4623,7 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 		Some(_) => true
 		None => false
 	}
-	let variants: List<String> = match declarationFor(targetType, context.declarations) {
+	let variants: List<MvpDeclaredVariant> = match declarationFor(targetType, context.declarations) {
 		Some(declaration) => declaration.variants
 		None => []
 	}
@@ -4626,6 +4631,7 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 		return Ok(Unit)
 	}
 	let mut covered: List<String> = []
+	let mut wildcard = false
 	let mut coversSome = false
 	let mut coversNone = false
 	let mut index = 1
@@ -4633,10 +4639,30 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 		let arm = sourceExpressionAt(context, childAt(node, index)?)?
 		let pattern = sourceExpressionAt(context, childAt(arm, 0)?)?
 		if pattern.kind == "patternWildcard" || pattern.kind == "patternBinding" {
-			return Ok(Unit)
+			wildcard = true
 		}
 		if pattern.kind == "patternVariant" {
 			if List.isNotEmpty(variants) {
+				let mut arity = -1
+				for variant in variants {
+					if variant.name == pattern.text {
+						arity = variant.arity
+						break
+					}
+				}
+				if arity < 0 {
+					return Err(errorDiagnostic("L2031", "Variant " + pattern.text + " does not belong to " + diagnosticTypeName(targetType), pattern.span))
+				}
+				if arity != List.length(pattern.children) {
+					return Err(errorDiagnostic("L2032", "Variant " + pattern.text + " expects " + Debug.format(arity) + " patterns", pattern.span))
+				}
+				if arity == 0 {
+					for previous in covered {
+						if previous == pattern.text {
+							return Err(errorDiagnostic("L3002", "Unreachable duplicate pattern " + pattern.text + "()", pattern.span))
+						}
+					}
+				}
 				covered = List.append(covered, pattern.text)
 			}
 			coversSome = coversSome || pattern.text == "Some"
@@ -4645,19 +4671,23 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 		index = index + 1
 	}
 	let target = sourceExpressionAt(context, targetSourceId)?
+	if wildcard {
+		return Ok(Unit)
+	}
 	if requiresWildcard {
 		return Err(errorDiagnostic("L3005", "Int and String matches require a wildcard arm", target.span))
 	}
 	for variant in variants {
+		let variantName = variant.name
 		let mut found = false
 		for name in covered {
-			if name == variant || name == typeName(targetType) + "." + variant {
+			if name == variantName {
 				found = true
 				break
 			}
 		}
 		if !found {
-			return Err(errorDiagnostic("L3004", "Non-exhaustive match: missing " + variant, target.span))
+			return Err(errorDiagnostic("L3004", "Non-exhaustive match: missing " + variantName, target.span))
 		}
 	}
 	if isOption && (!coversSome || !coversNone) {

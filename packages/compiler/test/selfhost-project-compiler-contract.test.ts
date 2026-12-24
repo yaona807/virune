@@ -5691,6 +5691,20 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 				]);
 			}
 		}
+		for (const [variants, pattern, code] of [
+			['Open, Closed', 'Open', ''],
+			['Open(Int), Closed', 'Open', 'L2032'],
+			['Open(Int), Closed', 'Open(value)', ''],
+			['Open(Int), Closed', 'Open(_, _)', 'L2032'],
+			['Open, Closed', 'UnknownState', 'L2031'],
+			['Open, Closed', 'Open => 2\n Open', 'L3002'],
+			['Open, Closed', 'Open', ''],
+		] as const) {
+			cases.push([
+				'enum State { ' + variants + ' }\nfn code(x: State) -> Int {\n return match x {\n ' + pattern + ' => 0\n _ => 1\n }\n}',
+				code,
+			]);
+		}
 		for (const [source, code] of cases) {
 			const text = source + '\npub fn main() -> Int => 42\n';
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
