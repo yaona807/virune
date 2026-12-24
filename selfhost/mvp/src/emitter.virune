@@ -258,6 +258,9 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 
 fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 	let values = emitArguments(expression.children, context)
+	if context.projectRuntimeVariants && expression.text == "panic" {
+		return "panic(" + textAt(values, 0) + ")"
+	}
 	let builtin = emitBuiltinCall(expression.text, values)
 	if match builtin {
 		Some(_) => true
