@@ -3010,7 +3010,10 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 				if body.kind == "EnumBody" {
 					for item in body.children {
 						let variant = projectAstNodeAt(nodes, item)
-						variants = List.append(variants, MvpDeclaredVariant { name: variant.text, arity: List.length(variant.children) })
+						variants = List.append(variants, MvpDeclaredVariant {
+							name: variant.text,
+							arity: List.length(variant.children),
+						})
 					}
 				}
 			}
@@ -4453,7 +4456,7 @@ fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: L
 			return fieldType
 		}
 		if isMvpScalarType(leaf) || leaf == "BigInt" {
-			if (leaf == "Float" && trait != "Json") || (leaf == "BigInt" && trait == "Json") {
+			if leaf == "Float" && trait != "Json" || leaf == "BigInt" && trait == "Json" {
 				return fieldType
 			}
 			continue
