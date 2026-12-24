@@ -685,7 +685,7 @@ interface ImportModel {
 	readonly signatureOnly: ReadonlySet<number>;
 	readonly typeOnlyNodeIds: ReadonlySet<number>;
 	readonly signatureDependencyNodeIds: ReadonlySet<number>;
-	readonly signatureTypeBindings: ReadonlyMap<number, string>;
+	readonly signatureTypeBindings: ReadonlyMap<number, string | null>;
 	readonly importedDeclarations: readonly A.Declaration[];
 	readonly emissionImports: readonly A.ImportDeclaration[];
 	readonly runtimeDependencies: readonly string[];
@@ -712,7 +712,7 @@ function buildImportModel(
 	const signatureOnly = new Set<number>();
 	const typeOnlyNodeIds = new Set<number>();
 	const signatureDependencyNodeIds = new Set<number>();
-	const signatureTypeBindings = new Map<number, string>();
+	const signatureTypeBindings = new Map<number, string | null>();
 	const importedDeclarations: A.Declaration[] = [];
 	const emissionImports: A.ImportDeclaration[] = [];
 	const runtimeDependencyPaths: string[] = [];
@@ -767,12 +767,15 @@ function buildImportModel(
 				for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
 			}
 
+			const rename = new Map<string, string | null>();
 			const requiredTypes = collectTypeClosure(group.module, roots, name => {
+				// A failed lookup in the owner must not fall back to the caller's scope.
+				rename.set(name, null);
 				diagnostics.error('L4011', `Public signature refers to imported or unavailable type ${name}; re-exported signature types are not supported in Virune 1.0`, importDeclaration.span);
 			});
-			const rename = new Map<string, string>();
+			const hasUnavailable = rename.size > 0;
 			for (const name of requiredTypes.keys()) rename.set(name, explicitAliases.get(name) ?? hiddenImportName(root, originPath, name));
-			const cloneReference = typeReferenceCloner(rename, next);
+			const cloneReference = typeReferenceCloner(rename, next, hasUnavailable ? signatureTypeBindings : undefined);
 			const cloneReferencesFor = (declaration: A.Declaration): TypeReferenceCloner => {
 				// The group shares a rename map, not a type-parameter scope.
 				// Match the checker: alias targets resolve in module scope.
@@ -958,7 +961,9 @@ function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
 			addReference(reference.functionType.result, typeParameters);
 			return;
 		}
-		if (!typeParameters.has(reference.name)) result.add(reference.name);
+		// The parser uses $Tuple for structural syntax. Only its elements
+		// can name declarations in the owning module.
+		if (reference.name !== '$Tuple' && !typeParameters.has(reference.name)) result.add(reference.name);
 		for (const argument of reference.arguments) addReference(argument, typeParameters);
 	};
 	if (declaration.kind === 'FunctionDeclaration') {
@@ -1039,9 +1044,9 @@ function cloneTypeSignature(
 type TypeReferenceCloner = (reference: A.TypeReferenceNode) => A.TypeReferenceNode;
 
 function typeReferenceCloner(
-	rename: ReadonlyMap<string, string>,
+	rename: ReadonlyMap<string, string | null>,
 	next: () => number,
-	bindings?: Map<number, string>,
+	bindings?: Map<number, string | null>,
 	parameters?: ReadonlySet<string>,
 ): TypeReferenceCloner {
 	const clone: TypeReferenceCloner = reference => {
