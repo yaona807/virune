@@ -4607,6 +4607,12 @@ test('self-host links scalar internal functions only within their declaring pack
 			await verify(project(listCaller, listProvider + list(divergent + ', 1')), 2);
 			await verify(project(listCaller, listProvider + list('1, ' + divergent)), 2);
 		}
+		const expression = (body: string) => project(listCaller, listProvider + 'fn unused() -> Int => ' + body + '\n');
+		await verify(expression('List.length(panic("never"))'), 2);
+		await verify(expression('if panic("never") then 1 else 0'), 'L2043');
+		await verify(expression('if panic("never") < 1 then 1 else 0'), 'L2015');
+		await verify(expression('if panic("never") == 1 then 1 else 0'), 'L2043');
+		await verify(expression('panic("never") + 1'), 'L2043');
 		const optionProvider = 'internal fn answer(value: Int?) -> Int? => value\n';
 		const optionCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Some(42)) { Some(x) => x, None => 0 }\n';
 		await verify(project(optionCaller, optionProvider), 42);

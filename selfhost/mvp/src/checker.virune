@@ -4097,19 +4097,20 @@ fn checkListAppendCall(node: MvpExpression, context: CheckContext, expressions: 
 	return Ok(checkedBuiltinCall(node, checkedList.valueType, [checkedList.expressionId, checkedValue.expressionId], checkedValue.expressions))
 }
 
-fn checkListLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkListPropertyCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
+		return Err(errorDiagnostic("L2012", node.text + " expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
+	if !isNeverType(checked.valueType) && (match listElementType(checked.valueType) {
 		Some(_) => false
 		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.length requires a List, received " + typeName(checked.valueType), node.span))
+	}) {
+		return Err(errorDiagnostic("L2021", node.text + " requires a List, received " + typeName(checked.valueType), node.span))
 	}
-	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
+	let propertyType = if node.text == "List.length" then MvpType.IntType else MvpType.BoolType
+	return Ok(checkedBuiltinCall(node, propertyType, [checked.expressionId], checked.expressions))
 }
 
 fn checkListConcatCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4127,36 +4128,6 @@ fn checkListConcatCall(node: MvpExpression, context: CheckContext, expressions: 
 	}
 	let checkedRight = checkExpectedExpression(rightSourceId, checkedLeft.valueType, context, checkedLeft.expressions)?
 	return Ok(checkedBuiltinCall(node, checkedLeft.valueType, [checkedLeft.expressionId, checkedRight.expressionId], checkedRight.expressions))
-}
-
-fn checkListIsNotEmptyCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.isNotEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.isNotEmpty requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checked.expressionId], checked.expressions))
-}
-
-fn checkListIsEmptyCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.isEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.isEmpty requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checked.expressionId], checked.expressions))
 }
 
 fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4375,17 +4346,11 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "List.append" {
 		return checkListAppendCall(node, context, expressions)
 	}
-	if node.text == "List.length" {
-		return checkListLengthCall(node, context, expressions)
+	if node.text == "List.length" || node.text == "List.isEmpty" || node.text == "List.isNotEmpty" {
+		return checkListPropertyCall(node, context, expressions)
 	}
 	if node.text == "List.concat" {
 		return checkListConcatCall(node, context, expressions)
-	}
-	if node.text == "List.isEmpty" {
-		return checkListIsEmptyCall(node, context, expressions)
-	}
-	if node.text == "List.isNotEmpty" {
-		return checkListIsNotEmptyCall(node, context, expressions)
 	}
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
@@ -4619,7 +4584,7 @@ fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context:
 	let consequentSourceId = childAt(node, 1)?
 	let alternateSourceId = childAt(node, 2)?
 	let condition = checkExpression(conditionSourceId, context, expressions)?
-	if !typesCompatible(condition.valueType, MvpType.BoolType) {
+	if !sameValueType(condition.valueType, MvpType.BoolType) {
 		let source = sourceExpressionAt(context, conditionSourceId)?
 		return Err(typeMismatch(condition.valueType, MvpType.BoolType, source.span))
 	}
@@ -4865,7 +4830,7 @@ fn checkUnary(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
 	if node.text == "!" {
-		if !typesCompatible(checked.valueType, MvpType.BoolType) {
+		if !sameValueType(checked.valueType, MvpType.BoolType) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, MvpType.BoolType, source.span))
 		}
@@ -4905,18 +4870,18 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	let left = checkExpression(leftSourceId, context, expressions)?
 	let right = checkExpression(rightSourceId, context, left.expressions)?
 	if node.text == "&&" || node.text == "||" {
-		if !typesCompatible(left.valueType, MvpType.BoolType) {
+		if !sameValueType(left.valueType, MvpType.BoolType) {
 			let source = sourceExpressionAt(context, leftSourceId)?
 			return Err(typeMismatch(left.valueType, MvpType.BoolType, source.span))
 		}
-		if !typesCompatible(right.valueType, MvpType.BoolType) {
+		if !sameValueType(right.valueType, MvpType.BoolType) {
 			let source = sourceExpressionAt(context, rightSourceId)?
 			return Err(typeMismatch(right.valueType, MvpType.BoolType, source.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
 	if node.text == "==" || node.text == "!=" {
-		if !typesCompatible(left.valueType, right.valueType) {
+		if !sameValueType(left.valueType, right.valueType) {
 			let source = sourceExpressionAt(context, rightSourceId)?
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
@@ -4927,12 +4892,12 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	}
 	let operandType = preferredType(left.valueType, right.valueType)
 	if node.text == "<" || node.text == "<=" || node.text == ">" || node.text == ">=" {
-		if !typesCompatible(left.valueType, right.valueType) || operandType != MvpType.ErrorType && !isOrdered(operandType) {
+		if !sameValueType(left.valueType, right.valueType) || operandType != MvpType.ErrorType && !isOrdered(operandType) {
 			return Err(errorDiagnostic("L2015", "Comparison requires operands of the same ordered type", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
-	if !typesCompatible(left.valueType, right.valueType) {
+	if !sameValueType(left.valueType, right.valueType) {
 		let source = sourceExpressionAt(context, rightSourceId)?
 		return Err(typeMismatch(right.valueType, left.valueType, source.span))
 	}
@@ -4950,7 +4915,7 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	let consequentSourceId = childAt(node, 1)?
 	let alternateSourceId = childAt(node, 2)?
 	let condition = checkExpression(conditionSourceId, context, expressions)?
-	if !typesCompatible(condition.valueType, MvpType.BoolType) {
+	if !sameValueType(condition.valueType, MvpType.BoolType) {
 		let source = sourceExpressionAt(context, conditionSourceId)?
 		return Err(typeMismatch(condition.valueType, MvpType.BoolType, source.span))
 	}
@@ -5732,7 +5697,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 
 fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let checkedCondition = expressionErrors(checkExpression(sourceConditionId, context, expressions))?
-	if !typesCompatible(checkedCondition.valueType, MvpType.BoolType) {
+	if !sameValueType(checkedCondition.valueType, MvpType.BoolType) {
 		let source = sourceExpressionErrors(context, sourceConditionId)?
 		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
@@ -5753,7 +5718,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 
 fn checkIf(sourceConditionId: Int, consequentStatementIds: List<Int>, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let checkedCondition = expressionErrors(checkExpression(sourceConditionId, context, expressions))?
-	if !typesCompatible(checkedCondition.valueType, MvpType.BoolType) {
+	if !sameValueType(checkedCondition.valueType, MvpType.BoolType) {
 		let source = sourceExpressionErrors(context, sourceConditionId)?
 		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
