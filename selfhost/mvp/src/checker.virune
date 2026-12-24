@@ -3545,7 +3545,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "ContinueValue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "ReturnValue" {
+		if variantName == "ReturnValue" || variantName == "DiscardValue" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -3634,7 +3634,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "HirContinue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "HirReturn" {
+		if variantName == "HirReturn" || variantName == "HirDiscard" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -5847,6 +5847,10 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
+		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
+		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
+		Err(diagnostic) => Err([diagnostic])
+	}
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}
 }
