@@ -3532,33 +3532,54 @@ fn compareDiagnostic(left: ProjectCompilerDiagnosticV1, right: ProjectCompilerDi
 	return compareNotes(left.notes, right.notes)
 }
 
-fn insertDiagnostic(values: List<ProjectCompilerDiagnosticV1>, value: ProjectCompilerDiagnosticV1) -> List<ProjectCompilerDiagnosticV1> {
-	let mut result: List<ProjectCompilerDiagnosticV1> = []
-	let mut inserted = false
-	let mut duplicate = false
-	for current in values {
-		let comparison = compareDiagnostic(value, current)
-		if comparison == 0 {
-			duplicate = true
-		}
-		if !inserted && !duplicate && comparison < 0 {
-			result = List.append(result, value)
-			inserted = true
-		}
-		result = List.append(result, current)
+fn diagnosticAt(values: List<ProjectCompilerDiagnosticV1>, index: Int) -> ProjectCompilerDiagnosticV1 {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Missing diagnostic inside a nonempty range")
 	}
-	if !inserted && !duplicate {
-		result = List.append(result, value)
+}
+
+// Each half is sorted and unique. Keep the first representative on ties.
+// Ordered runs can be joined without rebuilding every prefix via List.append.
+fn sortedDiagnostics(values: List<ProjectCompilerDiagnosticV1>, start: Int, end: Int) -> List<ProjectCompilerDiagnosticV1> {
+	if start + 1 == end {
+		return [diagnosticAt(values, start)]
+	}
+	let middle = start + (end - start) / 2
+	let left = sortedDiagnostics(values, start, middle)
+	let right = sortedDiagnostics(values, middle, end)
+	if compareDiagnostic(diagnosticAt(left, List.length(left) - 1), diagnosticAt(right, 0)) < 0 {
+		return List.concat(left, right)
+	}
+	let mut result: List<ProjectCompilerDiagnosticV1> = []
+	let mut index = 0
+	for item in left {
+		while index < List.length(right) {
+			let other = diagnosticAt(right, index)
+			let comparison = compareDiagnostic(item, other)
+			if comparison < 0 {
+				break
+			}
+			index = index + 1
+			if comparison == 0 {
+				break
+			}
+			result = List.append(result, other)
+		}
+		result = List.append(result, item)
+	}
+	while index < List.length(right) {
+		result = List.append(result, diagnosticAt(right, index))
+		index = index + 1
 	}
 	return result
 }
 
 fn canonicalDiagnostics(values: List<ProjectCompilerDiagnosticV1>) -> List<ProjectCompilerDiagnosticV1> {
-	let mut result: List<ProjectCompilerDiagnosticV1> = []
-	for value in values {
-		result = insertDiagnostic(result, value)
+	if List.length(values) < 2 {
+		return values
 	}
-	return result
+	return sortedDiagnostics(values, 0, List.length(values))
 }
 
 fn encodeResult(request: ProjectCompilerRequestV1, accepted: Bool, diagnostics: List<ProjectCompilerDiagnosticV1>, emittedModules: List<ProjectCompilerEmittedModuleV1>, dependencies: List<ProjectCompilerDependencyV1>, exportedSymbols: List<ProjectCompilerExportedSymbolV1>, counts: ProjectParseCounts, checkedModules: Int, reusedCheckedModules: Int) -> Result<String, List<JsonError>> {
