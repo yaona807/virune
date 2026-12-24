@@ -1734,7 +1734,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	// Preserve the preview's alias support diagnostic when both the
 	// language visibility rule and the lowering boundary reject the alias.
 	if exposesAlias {
-		diagnostics = match moduleLocalTypeAliases(projectModule, exports) {
+		diagnostics = match moduleLocalTypeAliases(scope, projectModule, exports) {
 			Err(issue) => List.append(diagnostics, issue)
 			Ok(_) => diagnostics
 		}
