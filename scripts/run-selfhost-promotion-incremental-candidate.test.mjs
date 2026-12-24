@@ -36,7 +36,7 @@ function fixture() {
 					emittedSourcePaths: accepted ? input.sources.map(({ path }) => path).sort() : [],
 					stats: {
 						parsedModules: input.sources.length - reusable, reusedParsedModules: reusable,
-						checkedModules: name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
+						checkedModules: accepted ? input.sources.length - reusable : name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
 						emittedModules: accepted ? input.sources.length : 0, reusedEmittedModules: 0,
 						invalidatedModules: name.endsWith('signature-break') ? 2 : 0,
 					},
@@ -135,12 +135,30 @@ test('retains incomparable partial and unequal-output rows and forbids relabelin
 	unchanged.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.artifactSizeBytes = 73;
+	// Legacy can emit just the reachable subset, including on rejection.
+	cold.stats.emittedModules = 1;
+	unchanged.stats.emittedModules = 0;
+	unchanged.stats.reusedEmittedModules = 1;
+	rejected.stats.emittedModules = 1;
 	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
 	assert.deepEqual(sample.comparison[0], { revision: 'cold', comparable: false, reason: 'different-emitted-scope' });
 	assert.deepEqual(sample.comparison[3], { revision: 'signature-break', comparable: false, reason: 'different-emitted-scope' });
 	assert.equal(validateCandidatePerformanceReport(report, expected), report);
 	sample.comparison[3].comparable = true;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect comparison scope/u);
+});
+
+test('Legacy emitted work must account for the actual output paths, including partial failures', () => {
+	for (const [index, key, delta] of [
+		[0, 'emittedModules', -1],
+		[1, 'reusedEmittedModules', 1],
+		[3, 'emittedModules', 1],
+	]) {
+		const report = fixture();
+		const row = report.workloads[0].samples[0].legacy.revisions[index];
+		row.stats[key] += delta;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /inconsistent Legacy emission coverage/u);
+	}
 });
 
 test('worker rejects substituted or malformed runtime before importing it', async () => {
@@ -195,6 +213,22 @@ test('unchanged products cannot change diagnostics, emitted paths or byte counts
 			sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
 			assert.throws(() => validateCandidatePerformanceReport(report, expected), /unchanged revision modified product|inconsistent Self-host output/u);
 		}
+	}
+});
+
+test('candidate reader reconciles Self-host work and output with each revision', () => {
+	for (const [index, mutate, message] of [
+		[0, row => row.stats.checkedModules--, /inconsistent checker coverage/u],
+		[1, row => row.stats.reusedCheckedModules++, /invalid work counters/u],
+		[1, row => row.stats.checkedModules++, /inconsistent checker coverage/u],
+		[2, row => row.stats.emittedModules--, /inconsistent emission coverage/u],
+		[2, row => row.emittedSourcePaths.pop(), /inconsistent Self-host output/u],
+		[3, row => row.stats.emittedModules++, /inconsistent emission coverage/u],
+		[3, row => row.emittedSourcePaths.push(selfhostRows(fixture())[0].emittedSourcePaths[0]), /inconsistent Self-host output/u],
+	]) {
+		const report = fixture();
+		mutate(selfhostRows(report)[index]);
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), message);
 	}
 });
 
