@@ -1773,9 +1773,11 @@ test('explicit same-name imports retain declaration fields across provider chang
 				assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
 			} else {
 				assert.equal(fresh.diagnostics[0]?.code, stable.diagnostics[0]?.code);
-				// Literal validation rejects before the checker. A variable requires full checking.
-				assert.equal(warm.stats.checkedModules, index === 1 ? 0 : 2);
-				assert.equal(warm.stats.reusedCheckedModules, index === 1 ? 0 : 1);
+				// Both revisions check the provider and its consumer. Only the
+				// unrelated module can be reused after the field changes.
+				assert.equal(warm.stats.checkedModules, 2);
+				assert.equal(warm.stats.reusedCheckedModules, 1);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
 				assert.deepEqual(warm.emittedModules, []);
 			}
 		}
@@ -6395,6 +6397,51 @@ test('local bindings honor the same predeclared values as project declarations',
 	});
 });
 
+test('imported record edits report both initializer and return diagnostics at Legacy spans', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = { ...input, entryPath, sources: [
+			{ path: entryPath, text: 'import { Ticket as Pass } from "./helper.virune"\npub fn main() -> Int {\nlet t: Pass = Pass { value: 42 }\nreturn t.value\n}\n' },
+			{ path: 'src/helper.virune', text: 'pub record Ticket { value: String }\n' },
+		] };
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const valid = { ...request, sources: request.sources.map(source => ({
+			...source, text: source.text.replace('value: String', 'value: Int'),
+		})) };
+		for (const project of [valid, request, valid]) {
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const checked = session.compile(project);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+			assert.equal(fresh.accepted, project === valid, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual(stable.diagnostics.map(item => item.code), project === valid ? [] : ['L2043', 'L2043', 'L2043']);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
+			if (project === request) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('local initializer mismatches retain the Legacy call span after Unicode text', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const prefix of ['', '// 🚀\n']) {
+			const text = prefix + 'fn read() -> Bool => false\npub fn main() -> Int {\nlet n: Int = read()\nreturn 42\n}\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('imported tuple parameters and results bind renamed record elements in the provider scope', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -6525,6 +6572,70 @@ test('strict module bindings keep source property keys while escaping local name
 				assert.equal(execution.panic, null, name);
 				assert.equal(execution.returnValue, 42, name);
 			}
+		}
+	});
+});
+
+test('optional assignment is directional and leaves list and Result parameters invariant', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		for (const [text, accepted] of [
+			['pub fn main() -> Int? => 42', true],
+			['pub fn main() -> Int? => if true then 42 else None', true],
+			['pub fn main() -> Option<Int> => 42', true],
+			['fn read(x: Int?) -> Int? => x\npub fn main() -> Int? => read(42)', true],
+			['record Box { value: Int? }\npub fn main() -> Int? => Box { value: 42 }.value', true],
+			['pub fn main() -> Int? {\n let mut value: Int? = None\n value = 42\n return value\n}', true],
+			['pub fn main() -> Int? => match true { true => 42, false => 0 }', true],
+			['pub fn main() -> Int? => match true { true => 42, false => Some(0) }', true],
+			['pub fn main() -> Option<Int> => match true { true => Some(42), false => 0 }', true],
+			['fn read(x: Int?) -> Int => x\npub fn main() -> Int => 42', false],
+			['pub fn main() -> String? => 42', false],
+			['pub fn main() -> List<Int?> => [42]', false],
+			['pub fn main() -> Result<Int?, String> => Ok(42)', false],
+			['pub fn main() -> Result<Int?, String> => Ok(if true then 42 else 0)', false],
+			['pub fn main() -> Result<Int, String?> => Err("bad")', false],
+			['pub fn main() -> Result<Int?, String> => Ok(Some(42))', true],
+			['pub fn main() -> Int? => 42', true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, accepted, text);
+			const { stats: _fresh, ...fresh } = await kernel.compile(request);
+			const checked = projectCompilerResultToKernelOutput(session.compile(request));
+			const { stats: _cached, ...cached } = checked;
+			assert.deepEqual(cached, fresh, text);
+			assert.equal(checked.accepted, accepted, text);
+			if (accepted) {
+				assert.deepEqual(await executeKernelOutputWithNode(request, checked), await executeKernelOutputWithNode(request, stable), text);
+			} else {
+				assert.deepEqual(checked.emittedModules, []);
+				assert.deepEqual(checked.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code), text);
+			}
+		}
+		// A generic argument cannot borrow a concrete type from the enclosing result.
+		for (const text of [
+			'pub fn main() -> Option<Option<Int>> => Some(None)',
+			'pub fn main() -> Result<Int?, String> => Ok(if true then None else None)',
+			'pub fn main() -> Result<Int, String?> => Err(None)',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			assert.equal((await compileWithLegacyKernel(request)).accepted, false, text);
+			const { stats: _fresh, ...fresh } = await kernel.compile(request);
+			const { stats: _cached, ...cached } = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(cached, fresh, text);
+			assert.equal(cached.accepted, false, text);
+			assert.deepEqual(cached.emittedModules, []);
+			assert.ok(cached.diagnostics.length > 0);
 		}
 	});
 });
