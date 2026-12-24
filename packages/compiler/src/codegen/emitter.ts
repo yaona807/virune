@@ -20,6 +20,10 @@ const nativeChildrenProperty = '$viruneChildren';
 
 // Strict-mode binding restrictions do not apply to record keys or exports.
 const strictBindings = new Set(['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
+function localBindingName(name: string): string {
+	return strictBindings.has(name) ? `$v_${name}` : safeName(name);
+}
+
 
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
@@ -45,7 +49,7 @@ export class JavaScriptEmitter {
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
 			const local = symbol.kind === 'parameter' || (symbol.kind === 'variable' && !symbol.public);
-			this.#symbolNames.set(id, local && strictBindings.has(symbol.name) ? `$v_${symbol.name}` : safeName(symbol.name));
+			this.#symbolNames.set(id, local ? localBindingName(symbol.name) : safeName(symbol.name));
 		}
 	}
 
@@ -641,7 +645,8 @@ export class JavaScriptEmitter {
 		let result = '`'; let cursor = 0;
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
-			result += `\${${match[1]}}`; cursor = (match.index ?? 0) + match[0].length;
+			const path = match[1]!.replace(/^[A-Za-z_][A-Za-z0-9_]*/u, localBindingName);
+			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
 		result += `${escapeTemplate(value.slice(cursor).replaceAll('{{', '{').replaceAll('}}', '}'))}\``;
 		return result;

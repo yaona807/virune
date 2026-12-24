@@ -6271,6 +6271,7 @@ test('project strings interpolate paths and keep escaped braces and template pun
 		const entryPath = 'src/main.virune';
 		for (const [pattern, expected] of [
 			['Hello, {name}', 'Hello, 世界'],
+			['one\r{name}\r\ntwo', 'one\r世界\r\ntwo'],
 			['{{name}} {{{name}}}', '{name} {{name}}'],
 			['😀 {name}{user.name}', '😀 世界Jo'],
 			['{user..name} {1name} {name + 1}', '{user..name} {1name} {name + 1}'],
@@ -6291,6 +6292,24 @@ test('project strings interpolate paths and keep escaped braces and template pun
 			const stable = await executeKernelOutputWithNode(project, legacy);
 			assert.equal(stable.returnValue, expected, pattern);
 			assert.deepEqual(await executeKernelOutputWithNode(project, candidate), stable, pattern);
+		}
+	});
+});
+
+test('interpolation escapes strict bindings only at the root of each path', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Person { eval: String }',
+			'fn greet(arguments: Person, eval: String) -> String => "{arguments.eval} {eval}"',
+			'pub fn main() -> String => greet(Person { eval: "Jo" }, "Lee")',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 'Jo Lee');
 		}
 	});
 });
