@@ -218,6 +218,8 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
 		TupleType(shape) => Some(MvpType.NamedListType(shape))
+		ListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		NamedListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedListOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		OptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
@@ -329,6 +331,60 @@ pub fn compactTypeName(value: String) -> String {
 		}
 	}
 	return result
+}
+
+pub fn functionParameterNames(value: String) -> List<String> {
+	let mut values: List<String> = []
+	let mut current = ""
+	let mut depth = 0
+	let mut index = 3
+	while index < String.length(value) {
+		let character = String.slice(value, index, Some(index + 1))
+		if character == ")" && depth == 0 {
+			if String.length(current) > 0 {
+				values = List.append(values, compactTypeName(current))
+			}
+			return values
+		}
+		if character == "<" || character == "(" {
+			depth = depth + 1
+			current = current + character
+		} else {
+			if character == ")" || character == ">" && String.slice(value, index - 1, Some(index)) != "-" {
+				depth = depth - 1
+				current = current + character
+			} else {
+				if character == "," && depth == 0 {
+					values = List.append(values, compactTypeName(current))
+					current = ""
+				} else {
+					current = current + character
+				}
+			}
+		}
+		index = index + 1
+	}
+	return values
+}
+
+pub fn functionReturnName(value: String) -> String {
+	let marker = ")->"
+	let mut index = 3
+	let mut depth = 0
+	while index + String.length(marker) <= String.length(value) {
+		if depth == 0 && String.slice(value, index, Some(index + String.length(marker))) == marker {
+			return compactTypeName(String.slice(value, index + String.length(marker), None))
+		}
+		let character = String.slice(value, index, Some(index + 1))
+		if character == "(" {
+			depth = depth + 1
+		}
+		if character == ")" {
+			depth = depth - 1
+		}
+		index = index + 1
+	}
+	return "<error>"
 }
 
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
