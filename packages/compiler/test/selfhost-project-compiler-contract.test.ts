@@ -4972,10 +4972,30 @@ test('function-only imports keep nominal leaves in wrapped parameters and result
 				}
 			}
 		}
+		// Pass a value parameter rather than constructing a record: a
+		// constructor error must not conceal a missing signature binding.
+		for (const argument of ['Option<Int>', 'List<Option<Int>>', 'Result<List<Int>, String>', 'Key']) {
+			const type = `Item<${argument}>`;
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: `pub record Key {}\npub record Item<T> {}\npub fn read(p: (${type}, Int)) -> Int => 42\n` },
+				{ path: entryPath, text: `import { read } from "./helper.virune"\nrecord Key {}\nrecord Item<T> {}\nfn use(p: ${type}) -> Int => read((p, 1))\npub fn main() -> Int => 42\n` },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2043']);
+			assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2043']);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.deepEqual(fresh.emittedModules, []);
+		}
 		// Empty records have no field facts. Closed generic applications must
 		// be resolved as a whole even below another structural constructor.
 		for (const [declaration, type, value] of [
 			['record Item<T> {}', 'Item<Int>', 'Item<Int> {}'],
+			['record Item<T> {}', 'Item<Option<Int>>', 'Item<Option<Int>> {}'],
+			['record Item<T> {}', 'Item<List<Option<Int>>>', 'Item<List<Option<Int>>> {}'],
+			['record Item<T> {}', 'Item<Result<List<String>, Option<Int>>>', 'Item<Result<List<String>, Option<Int>>> {}'],
+			['record Item<T> {}', 'Item<Option<(Int, Int)>>', 'Item<Option<(Int, Int)>> {}'],
+			['record Item<T> {}', 'Item<List<Int?>>', 'Item<List<Int?>> {}'],
 			['record Item { value: Option<Int> }', 'Item', 'Item { value: Some(1) }'],
 			['record Item { value: (Int, Int) }', 'Item', 'Item { value: (1, 2) }'],
 			['record Item {}', 'Item', 'Item {}'],

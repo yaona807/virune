@@ -970,7 +970,7 @@ fn collectSignatureUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typ
 	let mut names: List<String> = []
 	if (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference") && !hasFieldName(typeParameters, node.text) {
 		if applications && node.kind == "GenericTypeReference" {
-			let applied = appliedRecordName(nodes, node)
+			let applied = referenceSpelling(nodes, node)
 			if applied != "" {
 				names = List.append(names, applied)
 			}
@@ -2475,12 +2475,28 @@ fn recordBindingKey(modules: List<ProjectLinkModulePayload>, owner: String, name
 	return ""
 }
 
-fn appliedRecordName(nodes: List<FrontendAstNode>, application: FrontendAstNode) -> String {
+// Identity follows the parsed type tree, independently of whether
+// the field checker can represent each component of a layout.
+fn referenceSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> String {
+	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
+		return node.text
+	}
+	if node.kind == "OptionalTypeReference" && List.length(node.children) == 1 {
+		let inner = match List.get(node.children, 0) {
+			Some(id) => referenceSpelling(nodes, projectAstNodeAt(nodes, id))
+			None => ""
+		}
+		return if inner == "" then "" else inner + "?"
+	}
+	let tuple = node.kind == "TupleTypeReference"
+	if !tuple && node.kind != "GenericTypeReference" || List.length(node.children) < 2 {
+		return ""
+	}
 	let mut args: List<String> = []
-	let mut index = 1
-	while index < List.length(application.children) {
-		let argument = match List.get(application.children, index) {
-			Some(id) => supportedLocalFieldType(nodes, id, true, [], true, false, [])
+	let mut index = if tuple then 0 else 1
+	while index < List.length(node.children) {
+		let argument = match List.get(node.children, index) {
+			Some(id) => referenceSpelling(nodes, projectAstNodeAt(nodes, id))
 			None => ""
 		}
 		if argument == "" {
@@ -2489,7 +2505,7 @@ fn appliedRecordName(nodes: List<FrontendAstNode>, application: FrontendAstNode)
 		args = List.append(args, argument)
 		index = index + 1
 	}
-	return application.text + "<" + String.join(args, ", ") + ">"
+	return if tuple then "$Tuple<" + compactTypeName(String.join(args, ",")) + ">" else node.text + "<" + String.join(args, ", ") + ">"
 }
 
 fn recordConstructorName(name: String) -> String {
@@ -2654,7 +2670,7 @@ fn selectAppliedImports(modules: List<ProjectLinkModulePayload>, nodes: List<Fro
 			if application.text != binding.localName {
 				continue
 			}
-			let applied = appliedRecordName(nodes, application)
+			let applied = referenceSpelling(nodes, application)
 			if applied == "" {
 				continue
 			}
@@ -2993,7 +3009,7 @@ fn emptyRecordApplications(modules: List<ProjectLinkModulePayload>, path: String
 			if provider.path == path {
 				for node in nodes {
 					if node.kind == "GenericTypeReference" && node.text == declaration.text && List.length(node.children) == count + 1 {
-						let name = appliedRecordName(nodes, node)
+						let name = referenceSpelling(nodes, node)
 						if name != "" && !hasFieldName(applications, name) {
 							applications = List.append(applications, name)
 						}
@@ -4130,7 +4146,7 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 		if application.kind != "GenericTypeReference" || application.text != spelling || List.length(application.children) != List.length(parameters) + 1 {
 			continue
 		}
-		let applied = appliedRecordName(applicationNodes, application)
+		let applied = referenceSpelling(applicationNodes, application)
 		let name = if applied == "" then "" else declaration.text + String.slice(applied, String.length(spelling), None)
 		if name == "" || hasFieldName(seen, name) {
 			continue
@@ -4143,11 +4159,17 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 				Some(id) => supportedLocalFieldType(applicationNodes, id, true, [], true, false, [])
 				None => ""
 			}
+			if target == "" {
+				break
+			}
 			bindings = List.append(bindings, MvpLocalTypeAlias {
 				name: parameter,
 				target: target,
 			})
 			index = index + 1
+		}
+		if List.length(bindings) != List.length(parameters) {
+			continue
 		}
 		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, declaresEq, [], true, true, bindings))
 	}
