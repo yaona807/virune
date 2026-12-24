@@ -216,6 +216,8 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
 		TupleType(shape) => Some(MvpType.NamedListType(shape))
+		ListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		NamedListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedListOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		OptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
