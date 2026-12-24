@@ -530,3 +530,16 @@ test('incremental re-export checks invalidate downstream enum uses when only typ
 		}
 	});
 });
+
+test('Virune named imports use the emitted name at each forwarding edge', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub fn value() -> Int => 42\npub record Token { value: Int }\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import { value as class, Token as default } from "./model.virune"\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { class, default as Item } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { class as answer, Item } from "./public.virune"\n@jsExport\npub fn run() -> Int => Item { value: answer() }.value\n');
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(loaded.run(), 42);
+	});
+});
