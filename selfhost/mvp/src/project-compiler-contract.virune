@@ -1002,7 +1002,7 @@ fn collectFunctionSignatureUses(nodes: List<FrontendAstNode>, function: Frontend
 }
 
 fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
-	let mut pending = functionSignatureTypeUses(nodes, function)
+	let mut pending = if function.kind == "TypeAliasDeclaration" then [function.text] else functionSignatureTypeUses(nodes, function)
 	// Each nominal declaration is visited at most once. Its own type parameters
 	// hide module bindings, even when reached through a generic instantiation.
 	let mut visited: List<Int> = []
@@ -1018,7 +1018,7 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 		}
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration" || declaration.text != name {
+			if !dataTypeDeclaration(declaration.kind) || declaration.text != name {
 				continue
 			}
 			let mut seen = false
@@ -1033,7 +1033,7 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 				let shadowed = declarationTypeParameterNames(nodes, declaration)
 				for childId in declaration.children {
 					let child = projectAstNodeAt(nodes, childId)
-					if child.kind == "RecordBody" || child.kind == "EnumBody" {
+					if declaration.kind == "TypeAliasDeclaration" || child.kind == "RecordBody" || child.kind == "EnumBody" {
 						pending = List.concat(pending, signatureTypeUses(nodes, child, shadowed))
 					}
 				}
@@ -1056,7 +1056,7 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 		let declarations = projectAstNodeAt(nodes, target.parse.root).children
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind == "FunctionDeclaration" && declaration.text == name {
+			if (declaration.kind == "FunctionDeclaration" || declaration.kind == "TypeAliasDeclaration") && declaration.text == name {
 				return signatureNominalClosure(nodes, declarations, declaration, imported)
 			}
 		}
@@ -1250,6 +1250,12 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						let span = importedNameSpan(projectModule.text, parserPosition(first.offset, first.line, first.column), binding.importedName)
 						let message = "Module " + importValue.specifier + " does not export " + binding.importedName
 						return Err(sourceDiagnostic(projectModule.path, parserDiagnostic("L4004", message, span)))
+					}
+					if hasPublicAlias(exports, targetPath, binding.importedName) {
+						let exposed = exposedImportedType(frontendModules, targetPath, binding.importedName, imported)
+						if exposed != "" {
+							return Err(unavailableSignatureType(projectModule, importValue, exposed))
+						}
 					}
 				}
 			}
@@ -1744,7 +1750,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	// Preserve the preview's alias support diagnostic when both the
 	// language visibility rule and the lowering boundary reject the alias.
 	if exposesAlias {
-		diagnostics = match moduleLocalTypeAliases(projectModule, exports) {
+		diagnostics = match moduleLocalTypeAliases(scope, projectModule, exports) {
 			Err(issue) => List.append(diagnostics, issue)
 			Ok(_) => diagnostics
 		}
@@ -1752,7 +1758,39 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	return diagnostics
 }
 
-fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+// An explicit record binding already identifies the declaring module.
+// Signature-only dependencies cannot introduce an alias target.
+fn moduleAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAstNode, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>) -> String {
+	let local = publicLocalAliasTarget(projectModule, alias, exports)
+	if local != "" || List.length(alias.children) != 1 {
+		return local
+	}
+	let target = match List.get(alias.children, 0) {
+		Some(id) => projectAstNodeAt(projectModule.parse.nodes, id)
+		None => alias
+	}
+	if target.kind == "NamedTypeReference" && List.isEmpty(target.children) {
+		// Private aliases can name private records in their own module.
+		// Keep the public signature closure restricted to exported types.
+		if !hasPublicAlias(exports, projectModule.path, alias.text) {
+			let nodes = projectModule.parse.nodes
+			for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind == "RecordDeclaration" && declaration.text == target.text && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
+					return "$LocalRecord$" + target.text
+				}
+			}
+		}
+		for binding in scope {
+			if binding.importer == projectModule.path && binding.importId >= 0 && binding.localName == target.text {
+				return binding.key
+			}
+		}
+	}
+	return ""
+}
+
+fn moduleLocalTypeAliases(scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut aliases: List<MvpLocalTypeAlias> = []
@@ -1762,7 +1800,7 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List
 			continue
 		}
 		let exported = hasPublicAlias(exports, projectModule.path, alias.text)
-		let mut target = if exported then publicLocalAliasTarget(projectModule, alias, exports) else optionText(scalarAliasTarget(projectModule, alias, exports))
+		let mut target = moduleAliasTarget(projectModule, alias, exports, scope)
 		if target == "" && !exported {
 			target = match simpleAliasTarget(projectModule, alias) {
 				Some(value) => optionText(wrappedPrimitiveAliasTarget(nodes, value))
@@ -1783,10 +1821,10 @@ fn moduleLocalTypeAliases(projectModule: ProjectLinkModulePayload, exports: List
 	}
 }
 
-fn localTypeAliasesForPath(modules: List<ProjectLinkModulePayload>, path: String, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
+fn localTypeAliasesForPath(scope: List<ProjectRecordImport>, modules: List<ProjectLinkModulePayload>, path: String, exports: List<ProjectLinkExport>) -> Result<List<MvpLocalTypeAlias>, ProjectCompilerDiagnosticV1> {
 	for projectModule in modules {
 		if projectModule.path == path {
-			return moduleLocalTypeAliases(projectModule, exports)
+			return moduleLocalTypeAliases(scope, projectModule, exports)
 		}
 	}
 	return Err(loweringDiagnostic(path, "SHP3301", "Missing frontend module for alias resolution"))
@@ -3174,7 +3212,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	}
 	let publicAliases = hasPublicAliases(exports)
 	for source in sources {
-		let aliasResult = localTypeAliasesForPath(frontendModules, source.path, exports)
+		let aliasResult = localTypeAliasesForPath(recordScope, frontendModules, source.path, exports)
 		if match aliasResult {
 			Ok(_) => false
 			Err(_) => true
