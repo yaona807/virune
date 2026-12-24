@@ -5116,3 +5116,33 @@ test('simple statements require a line end before the closing brace of a loop', 
 		}
 	});
 });
+
+test('public signatures reject less visible local types before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [data, annotation] of [
+			['record Token<T> { value: T }', 'Token<Int>'],
+			['enum Token { Red }', 'Token'],
+			['type Token = Int', 'Token'],
+		] as const) {
+			for (const modifier of ['', 'internal ']) {
+				for (const owner of [
+					'type Alias = ' + annotation,
+					'record Holder { value: ' + annotation + ' }',
+					'enum Holder { Wrap(' + annotation + ') }',
+					'fn take(x: ' + annotation + ') -> Int => 42',
+				]) {
+					const text = '//! 🎲\r\n' + modifier + data + '\npub ' + owner + '\npub fn main() -> Int => 42\n';
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const candidate = await kernel.compile(request);
+					assert.deepEqual(stable.diagnostics.map(diagnostic => diagnostic.code), ['L4010'], text);
+					assert.equal(candidate.accepted, false, text);
+					assert.deepEqual(candidate.diagnostics, stable.diagnostics, text);
+					assert.deepEqual(candidate.emittedModules, []);
+				}
+			}
+		}
+	});
+});

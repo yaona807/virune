@@ -1670,7 +1670,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	let characters = modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut internalRecords: List<String> = []
+	let mut internalTypes: List<String> = []
 	let mut privateTypes: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -1678,21 +1678,20 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			continue
 		}
 		if hasInternalModifier(characters, declaration) {
-			if declaration.kind == "RecordDeclaration" {
-				internalRecords = List.append(internalRecords, declaration.text)
-			}
+			internalTypes = List.append(internalTypes, declaration.text)
 		} else {
 			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
 	for binding in scope {
 		if binding.importer == projectModule.path && binding.localName != "" && hasRecordDeclaration(records, binding.owner, binding.name) {
-			internalRecords = List.append(internalRecords, binding.localName)
+			internalTypes = List.append(internalTypes, binding.localName)
 		}
 	}
-	if List.isEmpty(privateTypes) && List.isEmpty(internalRecords) {
+	if List.isEmpty(privateTypes) && List.isEmpty(internalTypes) {
 		return []
 	}
+	let nonPublic = List.concat(privateTypes, internalTypes)
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let owner = projectAstNodeAt(nodes, id)
@@ -1701,9 +1700,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			continue
 		}
 		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
-		let restricted = if isPublic then internalRecords else privateTypes
-		let internalRecord = owner.kind == "RecordDeclaration" && hasFieldName(internalRecords, owner.text)
-		if List.isEmpty(restricted) || !isPublic && !internalRecord && !isInternalFunctionDeclaration(nodes, owner) {
+		let restricted = if isPublic then nonPublic else privateTypes
+		let internalType = !isFunction && hasInternalModifier(characters, owner)
+		if List.isEmpty(restricted) || !isPublic && !internalType && !isInternalFunctionDeclaration(nodes, owner) {
 			continue
 		}
 		let mut reported: List<String> = []
@@ -1712,7 +1711,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			if hasFieldName(restricted, name) && !hasFieldName(reported, name) {
 				reported = List.append(reported, name)
 				let span = declarationDiagnosticSpan(projectModule.source, nodes, owner)
-				let message = if isPublic then "Public declaration " + owner.text + " exposes internal type " + name else "Internal declaration " + owner.text + " exposes private type " + name
+				let visibility = if isPublic then "Public" else "Internal"
+				let exposed = if hasFieldName(privateTypes, name) then "private" else "internal"
+				let message = visibility + " declaration " + owner.text + " exposes " + exposed + " type " + name
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4010", message, span)))
 			}
 		}
