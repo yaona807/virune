@@ -2069,7 +2069,7 @@ fn publicLocalAliasTarget(provider: ProjectLinkModulePayload, declaration: Front
 	}
 	let nodes = provider.parse.nodes
 	let declarations = projectAstNodeAt(nodes, provider.parse.root).children
-	return if localRecordHasTypeParameters(nodes, declarations, target.text) then "" else target.text
+	return if localRecordParameterCount(nodes, declarations, target.text) > 0 then "" else target.text
 }
 
 fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAstNode, dependency: ProjectLinkDependency) -> Bool {
