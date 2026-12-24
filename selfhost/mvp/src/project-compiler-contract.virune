@@ -122,6 +122,7 @@ pub record ProjectCheckedReplyV3 derives Json {
 }
 
 record ProjectSessionCache {
+	deltaReply: Bool
 	checkEnabled: Bool
 	parseEnabled: Bool
 	bodyEnabled: Bool
@@ -3253,10 +3254,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliasesWithRecords, importedAliases)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
-		if match priorParse {
+		let parseHit = match priorParse {
 			Some(_) => true
 			None => false
-		} {
+		}
+		if parseHit {
 			loweringHits = List.append(loweringHits, source.path)
 		}
 		let parsedEncoded = match priorParse {
@@ -3282,7 +3284,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					path: source.path,
 					text: source.text,
 					aliasesJson: aliasesJson,
-					parsedJson: parsedEncoded,
+					parsedJson: if cache.deltaReply && parseHit then "" else parsedEncoded,
 				})
 			}
 			parsedSources = appendParsedMvpProjectSource(parsedSources, source, parsedEncoded, parsed.parsedModule)
@@ -3415,7 +3417,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				path: source.path,
 				text: source.text,
 				externalJson: checkKey,
-				checkedJson: checkedJson,
+				checkedJson: if cache.deltaReply && reused then "" else checkedJson,
 			})
 		}
 		let jsExports = projectJsExports(frontendModules, source)
@@ -3818,6 +3820,7 @@ pub fn compileProjectCheckedFrontend(encoded: String) -> Result<ProjectCheckedRe
 
 fn sessionCacheV1(enabled: Bool, checks: List<ProjectCheckPacketV1>) -> ProjectSessionCache {
 	return ProjectSessionCache {
+		deltaReply: false,
 		checkEnabled: enabled,
 		parseEnabled: false,
 		bodyEnabled: false,
@@ -3838,6 +3841,7 @@ pub fn compileProjectCheckedFrontendV2(encoded: String) -> Result<ProjectChecked
 		})
 	}
 	let reply = compilePreparedFrontend(build.frontend, ProjectSessionCache {
+		deltaReply: false,
 		checkEnabled: true,
 		parseEnabled: true,
 		bodyEnabled: false,
@@ -3853,9 +3857,21 @@ pub fn compileProjectCheckedFrontendV2(encoded: String) -> Result<ProjectChecked
 }
 
 pub fn compileProjectCheckedFrontendV3(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	return compileCheckedFrontendVersion(encoded, false)
+}
+
+// V4 keeps the V3 envelope but reserves an empty checkedJson or parsedJson
+// for a reference to the corresponding validated request packet. A full
+// JSON document is never empty. Source, path and key remain explicit.
+pub fn compileProjectCheckedFrontendV4(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	return compileCheckedFrontendVersion(encoded, true)
+}
+
+fn compileCheckedFrontendVersion(encoded: String, deltaReply: Bool) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	let schema = if deltaReply then "virune.selfhost.project-checked.v4" else "virune.selfhost.project-checked.v3"
 	let raw = Json.parse(encoded)?
 	let build = Json.decode<ProjectCheckedFrontendBuildV3>(raw)?
-	if build.schema != "virune.selfhost.project-checked.v3" || !validCheckPacketOrder(build.checks) || !validLoweringParseOrder(build.loweringParses) {
+	if build.schema != schema || !validCheckPacketOrder(build.checks) || !validLoweringParseOrder(build.loweringParses) {
 		return checkedReply(rejectedFrontendBuild(build.frontend.request)?, [])
 	}
 	let mut previousPath = ""
@@ -3866,6 +3882,7 @@ pub fn compileProjectCheckedFrontendV3(encoded: String) -> Result<ProjectChecked
 		previousPath = body.path
 	}
 	return compilePreparedFrontend(build.frontend, ProjectSessionCache {
+		deltaReply: deltaReply,
 		checkEnabled: true,
 		parseEnabled: true,
 		bodyEnabled: true,
