@@ -4877,3 +4877,50 @@ test('a named record import keeps function return fields across provider edits a
 		}
 	});
 });
+
+test('internal parameter identity follows public type-only record re-exports across revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('type-reexport', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		const model = 'pub record Token { value: Int }\n';
+		for (const change of ['alias', 'other', 'alias', 'unrenamed', 'chain', 'private', 'internal', 'local', 'cycle', 'alias']) {
+			const chain = change === 'chain' || change === 'cycle';
+			const target = change === 'other' ? 'other' : change === 'cycle' ? 'second' : 'model';
+			const binding = change === 'unrenamed' ? 'Token' : 'Token as Shared';
+			const exposed = change === 'unrenamed' || chain ? 'Token' : 'Shared';
+			const entryPath = 'src/main.virune';
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/bridge.virune', text: `${change === 'local' ? '' : 'pub '}import type { ${binding} } from "./${target}.virune"\n` },
+				{ path: 'src/lexer.virune', text: 'import { Token } from "./model.virune"\ninternal fn scan() -> Token => Token { value: 42 }\n' },
+				{ path: entryPath, text: 'import { scan } from "./lexer.virune"\nimport { read } from "./parser.virune"\npub fn main() -> Int => read(scan())\n' },
+				{ path: 'src/model.virune', text: change === 'private' ? model.slice(4) : change === 'internal' ? model.replace('pub ', 'internal ') : model },
+				...(change === 'other' ? [{ path: 'src/other.virune', text: model }] : []),
+				{ path: 'src/parser.virune', text: `import type { ${exposed} as Input } from "./${chain ? 'second' : 'bridge'}.virune"\ninternal fn read(t: Input) -> Int => t.value\n` },
+				...(chain ? [{ path: 'src/second.virune', text: 'pub import type { Shared as Token } from "./bridge.virune"\n' }] : []),
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, change);
+			assert.equal(legacy.accepted, ['alias', 'chain', 'unrenamed'].includes(change));
+			assert.equal(warm.accepted, legacy.accepted, change);
+			if (!legacy.accepted) {
+				assert.deepEqual(warm.emittedModules, []);
+				if (change === 'other') assert.deepEqual(warm.diagnostics.map(d => d.code), ['L2043']);
+				if (change === 'internal') assert.ok(warm.diagnostics.some(d => d.code === 'L4018'));
+				continue;
+			}
+			assert.deepEqual(warm.dependencies, legacy.dependencies);
+			assert.deepEqual(warm.exportedSymbols, legacy.exportedSymbols);
+			const output = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
+			assert.deepEqual(output, await executeKernelOutputWithNode(request, legacy));
+			assert.equal(output.returnValue, 42);
+		}
+	});
+});
