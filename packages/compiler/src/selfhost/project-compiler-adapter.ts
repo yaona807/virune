@@ -1,3 +1,4 @@
+import { safeName } from '../codegen/helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
@@ -390,7 +391,7 @@ export function createCheckedProjectSession(
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}
-					const emittedBody = checkedEmittedBody(emittedCode);
+					const emittedBody = checkedEmittedBody(emittedCode, body.path);
 					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
 						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
 					}
@@ -408,7 +409,7 @@ export function createCheckedProjectSession(
 	};
 }
 
-function checkedEmittedBody(code: string): string | undefined {
+function checkedEmittedBody(code: string, path: string): string | undefined {
 	// emitFunction is the first body line, including for exported/async functions.
 	// Its task-context parameter distinguishes it from the preamble FFI helper.
 	// splitLines/appendLines preserve the LF-terminated body exactly.
@@ -416,11 +417,21 @@ function checkedEmittedBody(code: string): string | undefined {
 	const start = first === null ? code.length : first.index + first[0].length;
 	const preamble = code.slice(0, start);
 	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
-	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// Only the known modulePreamble and record declaration shapes may precede
 	// that boundary. A new output shape keeps ordinary output, but cannot mint
 	// a receipt on the strength of a later function with a matching header.
+	let expectedRecordExport: string | undefined;
 	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
-		if (line === '' || line.startsWith('// record ')
+		const expected = expectedRecordExport;
+		expectedRecordExport = undefined;
+		if (line.startsWith('// record ')) {
+			const name = line.slice('// record '.length);
+			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) return;
+			const identity = JSON.stringify(`project:${path}#${name}`);
+			expectedRecordExport = `export const ${safeName(name)} = Object.freeze({ name: ${JSON.stringify(name)}, typeId: ${identity} });`;
+			continue;
+		}
+		if (line === '' || line === expected
 			|| (line.startsWith('import { ') && line.endsWith(';'))
 			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
 			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
