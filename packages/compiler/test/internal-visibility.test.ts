@@ -384,6 +384,63 @@ test('explicit enum imports retain their constructor visibility', async () => {
 	});
 });
 
+test('imported public return annotations cannot bind to a consumer record of the same name', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n');
+		const lexer = join(root, 'src/lexer.virune');
+		const source = 'import { Token as Lexeme } from "./model.virune"\n'
+			+ 'pub fn scan() -> Lexeme => Lexeme { value: 42 }\n';
+		const binding = 'import { scan } from "./lexer.virune"';
+		for (const local of ['', 'record Lexeme { value: Bool }\n']) {
+			await writeFile(join(root, 'src/main.virune'), binding + '\n' + local + 'pub fn main() -> Int => scan().value\n');
+			for (const visible of [true, false, true]) {
+				await writeFile(lexer, visible ? source : source.replace('pub fn', 'internal fn'));
+				const fresh = await buildProject(root, { write: false });
+				const warm = await builder.build(root, { write: false });
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+				assert.deepEqual(warm.modules.map(item => item.output?.code), fresh.modules.map(item => item.output?.code));
+				assert.deepEqual([...errorCodes(fresh)].sort(), visible ? ['L2014', 'L4011'] : []);
+				if (visible) {
+					const item = fresh.diagnostics.find(d => d.code === 'L4011')!;
+					assert.match(item.message, /Lexeme/);
+					assert.equal(item.span.start.offset, binding.indexOf('scan'));
+					assert.equal(binding.slice(item.span.start.offset, item.span.end.offset + 1), 'scan');
+				}
+			}
+		}
+	});
+});
+
+test('unavailable alias targets stay in the declaring module across imports and repair', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const compare = async () => {
+			const fresh = await buildProject(root, { write: false });
+			const warm = await builder.build(root, { write: false });
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.modules.map(item => item.output?.code), fresh.modules.map(item => item.output?.code));
+			return fresh;
+		};
+		const model = join(root, 'src/model.virune');
+		const source = 'pub type ResultId = Base\npub type Base = Missing\n';
+		for (const local of ['', 'record Missing { value: Bool }\n']) {
+			await writeFile(join(root, 'src/main.virune'), 'import type { ResultId as Id } from "./model.virune"\n'
+				+ local + 'fn value() -> Id => 42\npub fn main() -> Int => 42\n');
+			await writeFile(model, source);
+			const rejected = await compare();
+			assert.deepEqual([...errorCodes(rejected)].sort(), ['L2040', 'L4011']);
+			const unknown = rejected.diagnostics.find(item => item.code === 'L2040')!;
+			assert.equal(unknown.span.start.offset, source.indexOf('Missing'));
+			await writeFile(model, source.replace('Missing', 'Int'));
+			const repaired = await compare();
+			assert.deepEqual(errorCodes(repaired), []);
+		}
+	});
+});
+
 test('rejected imports diagnose each unavailable function annotation once', async () => {
 	await withProject(async root => {
 		await writeFile(join(root, 'src/model.virune'), 'record Ticket { value: Int }\n');
@@ -399,5 +456,90 @@ test('rejected imports diagnose each unavailable function annotation once', asyn
 				[...text.matchAll(/Pass/gu)].slice(1).map(item => item.index));
 			assert.deepEqual([...errorCodes(result)].sort(), ['L2014', 'L2040', 'L2040', 'L2040', 'L4004']);
 		}
+	});
+});
+
+test('tuple signatures resolve their elements in the declaring module', async () => {
+	for (const visibility of ['pub', 'internal']) {
+		await withProject(async root => {
+			await writeFile(join(root, 'src/helper.virune'), [
+				visibility + ' record Item { value: Int }',
+				visibility + ' fn pair(n: Int) -> (String, (Item, Int)) => ("x", (Item { value: n }, 1))',
+				visibility + ' fn read(p: (String, (Item, Int))) -> Int {\n return match p { (_, (item, n)) => item.value + n }\n}',
+			].join('\n') + '\n');
+			await writeFile(join(root, 'src/main.virune'), [
+				'import { pair, read } from "./helper.virune"',
+				'record Item { value: String }',
+				'@jsExport',
+				'pub fn run() -> Int => read(pair(41))',
+			].join('\n') + '\n');
+			const result = await buildProject(root, { write: true });
+			assert.deepEqual(errorCodes(result), [], JSON.stringify(result.diagnostics));
+			const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+			assert.equal(loaded.run(), 42);
+		});
+	}
+});
+
+test('tuple signatures still reject an unavailable element and exposure of a private type', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/helper.virune'), [
+			'record Secret { value: Int }',
+			'pub fn read(p: (String, (Secret, Int))) -> Int => 0',
+			'internal fn hidden(p: (String, Missing)) -> Int => 0',
+		].join('\n') + '\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { read, hidden } from "./helper.virune"\n');
+		const result = await buildProject(root, { write: false });
+		assert.ok(result.diagnostics.some(d => d.code === 'L4010' && d.message.includes('Secret')));
+		assert.ok(result.diagnostics.some(d => d.code === 'L4011' && d.message.includes('Missing')));
+		assert.equal(result.diagnostics.some(d => d.message.includes('$Tuple')), false);
+	});
+});
+
+test('type-only re-exports preserve record identity without inventing runtime bindings', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\npub enum Kind { Ready }\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import type { Token as Shared, Kind } from "./model.virune"\npub fn answer() -> Int => 42\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { Shared as Input, Kind, answer } from "./bridge.virune"\n');
+		const entry = join(root, 'src/main.virune');
+		await writeFile(entry, 'import { Input, answer } from "./public.virune"\n@jsExport\npub fn run() -> Int => Input { value: answer() }.value\n');
+		const build = await buildProject(root, { write: true });
+		assert.deepEqual(build.diagnostics.filter(item => item.severity === 'error'), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(loaded.run(), 42);
+		await writeFile(entry, 'import { Kind } from "./public.virune"\npub fn run() -> Kind => Kind.Ready\n');
+		const invalid = await buildProject(root, { write: false });
+		assert.ok(invalid.diagnostics.some(item => item.code === 'L1012'), JSON.stringify(invalid.diagnostics));
+	});
+});
+
+test('incremental re-export checks invalidate downstream enum uses when only type visibility changes', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Kind { Ready }\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { Kind } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { Kind } from "./public.virune"\npub fn run() -> Kind => Kind.Ready\n');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const typeOnly of [false, true, true, false, false]) {
+			await writeFile(join(root, 'src/bridge.virune'), `pub import ${typeOnly ? 'type ' : ''}{ Kind } from "./model.virune"\n`);
+			const fresh = await buildProject(root, { write: false });
+			const checked = await builder.build(root, { write: false });
+			assert.deepEqual(errorCodes(fresh), typeOnly ? ['L1012'] : []);
+			assert.deepEqual(checked.diagnostics, fresh.diagnostics);
+			assert.deepEqual(checked.modules.map(m => [m.outputPath, m.output]), fresh.modules.map(m => [m.outputPath, m.output]));
+		}
+	});
+});
+
+test('Virune named imports use the emitted name at each forwarding edge', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub fn value() -> Int => 42\npub record Token { value: Int }\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import { value as class, Token as default } from "./model.virune"\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { class, default as Item } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { class as answer, Item } from "./public.virune"\n@jsExport\npub fn run() -> Int => Item { value: answer() }.value\n');
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(loaded.run(), 42);
 	});
 });
