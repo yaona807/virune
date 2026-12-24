@@ -495,3 +495,38 @@ test('tuple signatures still reject an unavailable element and exposure of a pri
 		assert.equal(result.diagnostics.some(d => d.message.includes('$Tuple')), false);
 	});
 });
+
+test('type-only re-exports preserve record identity without inventing runtime bindings', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\npub enum Kind { Ready }\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import type { Token as Shared, Kind } from "./model.virune"\npub fn answer() -> Int => 42\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { Shared as Input, Kind, answer } from "./bridge.virune"\n');
+		const entry = join(root, 'src/main.virune');
+		await writeFile(entry, 'import { Input, answer } from "./public.virune"\n@jsExport\npub fn run() -> Int => Input { value: answer() }.value\n');
+		const build = await buildProject(root, { write: true });
+		assert.deepEqual(build.diagnostics.filter(item => item.severity === 'error'), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(loaded.run(), 42);
+		await writeFile(entry, 'import { Kind } from "./public.virune"\npub fn run() -> Kind => Kind.Ready\n');
+		const invalid = await buildProject(root, { write: false });
+		assert.ok(invalid.diagnostics.some(item => item.code === 'L1012'), JSON.stringify(invalid.diagnostics));
+	});
+});
+
+test('incremental re-export checks invalidate downstream enum uses when only type visibility changes', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Kind { Ready }\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { Kind } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { Kind } from "./public.virune"\npub fn run() -> Kind => Kind.Ready\n');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const typeOnly of [false, true, true, false, false]) {
+			await writeFile(join(root, 'src/bridge.virune'), `pub import ${typeOnly ? 'type ' : ''}{ Kind } from "./model.virune"\n`);
+			const fresh = await buildProject(root, { write: false });
+			const checked = await builder.build(root, { write: false });
+			assert.deepEqual(errorCodes(fresh), typeOnly ? ['L1012'] : []);
+			assert.deepEqual(checked.diagnostics, fresh.diagnostics);
+			assert.deepEqual(checked.modules.map(m => [m.outputPath, m.output]), fresh.modules.map(m => [m.outputPath, m.output]));
+		}
+	});
+});
