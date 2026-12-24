@@ -445,6 +445,19 @@ pub fn typeFromName(value: String) -> MvpType {
 			}
 		}
 	}
+	// Restore the same argument separators as parseNamedType after decoding
+	// a compact wrapper such as Future, including nested applications.
+	// Provider keys are opaque identities, never user-facing type syntax.
+	if !String.startsWith(compact, "$ProjectRecord$") && String.contains(compact, "<") && String.contains(compact, ",") {
+		let mut name = ""
+		for character in String.codePoints(compact) {
+			name = name + character
+			if character == "," {
+				name = name + " "
+			}
+		}
+		return MvpType.NamedType(name)
+	}
 	return MvpType.NamedType(compact)
 }
 
