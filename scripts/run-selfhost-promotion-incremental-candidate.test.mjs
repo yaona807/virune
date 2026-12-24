@@ -271,6 +271,37 @@ test('candidate reader distinguishes full accepted snapshots from partial emissi
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
 });
 
+test('repeated samples can vary in time and RSS but must perform the same work', () => {
+	const report = fixture();
+	report.samplesPerImplementation = 2;
+	const identity = { ...expected, samples: 2 };
+	for (const workload of report.workloads) {
+		const repeat = structuredClone(workload.samples[0]);
+		repeat.index = 1;
+		for (const worker of [repeat.legacy, repeat.selfhost]) {
+			worker.peakRssKb += 100;
+			for (const row of worker.revisions) row.milliseconds += 0.25;
+		}
+		workload.samples.push(repeat);
+	}
+	const chain = report.workloads.find(item => item.workload === 'chain');
+	for (const implementation of ['legacy', 'selfhost']) {
+		const [first, second] = chain.samples.map(sample =>
+			sample[implementation].revisions.find(row => row.revision === 'implementation-edit').stats);
+		for (const stats of [first, second]) {
+			stats.checkedModules = 1;
+			stats.reusedCheckedModules = 2;
+			if (implementation === 'selfhost') stats.invalidatedModules = 1;
+		}
+		assert.equal(validateCandidatePerformanceReport(report, identity), report);
+		second.checkedModules++;
+		second.reusedCheckedModules--;
+		if (implementation === 'selfhost') second.invalidatedModules++;
+		assert.throws(() => validateCandidatePerformanceReport(report, identity), /work changed between samples/u);
+		Object.assign(second, first);
+	}
+});
+
 test('candidate rejects checker hits exceeding unchanged sources on repair', () => {
 	const report = fixture();
 	const repair = selfhostRows(report).find(row => row.revision === 'signature-repair');
