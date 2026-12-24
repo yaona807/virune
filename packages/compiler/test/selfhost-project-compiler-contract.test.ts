@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdir, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
 import { buildProject } from '../src/project/project.js';
 import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
@@ -4062,6 +4062,31 @@ test('self-emitted Stage 2 checked sessions retain successful lowering packets',
 					{ path: helperPath, text: `pub fn value() -> Int => ${n}\n` },
 				],
 			});
+			// Local and imported variants must have identical nominal identities,
+			// including after decoding a record containing a list of tokens.
+			const directory = dirname(join(stage2.root, stage2.entryModulePath));
+			type Reply = { readonly $tag: string; readonly $values: readonly [string] };
+			const lexer = await import(pathToFileURL(join(directory, 'lexer.js')).href) as {
+				lexMvpJson(text: string): Reply;
+			};
+			const parser = await import(pathToFileURL(join(directory, 'parser.js')).href) as {
+				parseMvpWithAliasesJson(encoded: string, aliases: never[]): Reply;
+				parseMvpSourceWithAliasesJson(text: string, aliases: never[]): Reply;
+			};
+			for (const source of ['', 'pub fn main() -> Int => 42\n', 'pub fn main( -> Int => 42\n']) {
+				const tokens = lexer.lexMvpJson(source);
+				assert.equal(tokens.$tag, 'Ok');
+				const typed = parser.parseMvpSourceWithAliasesJson(source, []);
+				assert.equal(typed.$tag, 'Ok');
+				assert.deepEqual(parser.parseMvpWithAliasesJson(tokens.$values[0], []), typed);
+			}
+			const generic = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'pub fn main() -> List<Int> => [1, 2, 3]\n' },
+			] };
+			const compiled = stage2.compiler.compile(generic);
+			assert.equal(compiled.accepted, true, JSON.stringify(compiled.diagnostics));
+			assert.deepEqual(compiled.emittedModules, compileWithProjectCompilerBoundary(module, generic).emittedModules);
+
 			const session = stage2.openCheckedProjectSession();
 			for (const version of [41, 42]) {
 				const revision = edit(version);

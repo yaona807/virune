@@ -53,6 +53,7 @@ record CheckContext {
 	declarations: List<MvpNominalDeclaration>
 	isAsync: Bool
 	localRecordFields: List<MvpLocalRecordField>
+	unequalEnums: List<String>
 	signatures: List<Signature>
 	bindings: List<Binding>
 	returnType: MvpType
@@ -143,12 +144,34 @@ fn diagnosticRecordNames(name: String) -> String {
 	return display + String.slice(name, start, None)
 }
 
+fn nominalDiagnosticName(name: String) -> String {
+	if String.startsWith(name, "$ProjectEnum$") {
+		let mut offset = 0
+		let mut start = String.length("$ProjectEnum$")
+		for character in String.codePoints(name) {
+			if character == "#" {
+				start = offset + 1
+			}
+			offset = offset + 1
+		}
+		return String.slice(name, start, None)
+	}
+	return diagnosticRecordNames(name)
+}
+
 fn diagnosticTypeName(value: MvpType) -> String {
 	if match value {
 		TupleType(_) => false
 		_ => true
 	} {
-		return diagnosticRecordNames(typeName(value))
+		return match value {
+			NamedType(name) => nominalDiagnosticName(name)
+			NamedListType(name) => "List<" + nominalDiagnosticName(name) + ">"
+			NamedOptionalType(name) => nominalDiagnosticName(name) + "?"
+			NamedListOptionalType(name) => "List<" + nominalDiagnosticName(name) + ">?"
+			FutureType(name) => "Future<" + nominalDiagnosticName(name) + ">"
+			_ => diagnosticRecordNames(typeName(value))
+		}
 	}
 	let mut names: List<String> = []
 	for element in tupleElementTypes(value) {
@@ -4664,6 +4687,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
+		unequalEnums: context.unequalEnums,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
 		returnType: context.returnType,
@@ -4858,7 +4882,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			let source = sourceExpressionAt(context, rightSourceId)?
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
-		if lacksEquality(left.valueType, context.localRecordFields) {
+		if lacksEquality(left.valueType, context.localRecordFields, context.unequalEnums) {
 			return Err(errorDiagnostic("L2049", "Type " + traitDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
@@ -4975,25 +4999,34 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
-fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
+fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>, unequalEnums: List<String>) -> Bool {
 	// Both Option<T> and T? must consult the same declaration for Eq.
 	return match listElementType(value) {
-		Some(element) => lacksEquality(element, fields)
+		Some(element) => lacksEquality(element, fields, unequalEnums)
 		None => match checkerOptionalElementType(value) {
-		Some(inner) => lacksEquality(inner, fields)
+		Some(inner) => lacksEquality(inner, fields, unequalEnums)
 		None => match value {
 		FutureType(_) => true
-		NamedType(name) => scopedRecordLacksEquality(name, fields)
-		TupleType(shape) => tupleLacksEquality(shape, fields)
+		NamedType(name) => enumLacksEquality(name, unequalEnums) || scopedRecordLacksEquality(name, fields)
+		TupleType(shape) => tupleLacksEquality(shape, fields, unequalEnums)
 		_ => false
 	}
 	}
 	}
 }
 
-fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>) -> Bool {
+fn enumLacksEquality(shape: String, unequalEnums: List<String>) -> Bool {
+	for name in unequalEnums {
+		if name == shape {
+			return true
+		}
+	}
+	return false
+}
+
+fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>, unequalEnums: List<String>) -> Bool {
 	for element in tupleElementTypes(MvpType.TupleType(shape)) {
-		if lacksEquality(element, fields) {
+		if lacksEquality(element, fields, unequalEnums) {
 			return true
 		}
 	}
@@ -5049,6 +5082,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				localRecordFields: context.localRecordFields,
+				unequalEnums: context.unequalEnums,
 				signatures: context.signatures,
 				bindings: bindings,
 				returnType: context.returnType,
@@ -5074,6 +5108,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				localRecordFields: context.localRecordFields,
+				unequalEnums: context.unequalEnums,
 				signatures: context.signatures,
 				bindings: bindings,
 				returnType: context.returnType,
@@ -5103,6 +5138,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
+		unequalEnums: context.unequalEnums,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
 		returnType: context.returnType,
@@ -5574,6 +5610,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 			isAsync: context.isAsync,
 			declarations: context.declarations,
 			localRecordFields: context.localRecordFields,
+			unequalEnums: context.unequalEnums,
 			signatures: context.signatures,
 			bindings: blockBindings,
 			returnType: context.returnType,
@@ -5653,6 +5690,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
+		unequalEnums: context.unequalEnums,
 		signatures: context.signatures,
 		bindings: List.append(context.bindings, Binding {
 			name: name,
@@ -5678,6 +5716,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
+		unequalEnums: context.unequalEnums,
 		signatures: context.signatures,
 		bindings: context.bindings,
 		returnType: context.returnType,
@@ -5819,7 +5858,7 @@ fn parameterBindingErrors(parameters: List<MvpParameter>) -> Result<List<Binding
 	}
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, unequalEnums: List<String>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let bindings = parameterBindingErrors(function.parameters)?
 	for node in function.expressions {
 		if node.kind != "record" || !String.contains(node.text, "<") {
@@ -5848,6 +5887,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		isAsync: function.isAsync,
 		declarations: declarations,
 		localRecordFields: localRecordFields,
+		unequalEnums: unequalEnums,
 		signatures: signatures,
 		bindings: bindings,
 		returnType: function.returnType,
@@ -5909,11 +5949,11 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, unequalEnums: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for function in functions {
-		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications)
+		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications, unequalEnums)
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
 			Err(_) => checkedFunctions
@@ -5932,10 +5972,10 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	}
 }
 
-fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> MvpCheckResult {
+fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, unequalEnums: List<String>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, unequalEnums, exports)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
 		diagnostics: [error],
@@ -5953,7 +5993,7 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, unequalEnums: List<String>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
@@ -5970,7 +6010,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 		Some(value) => value
 		None => emptyMvpModule()
 	}
-	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications)
+	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications, unequalEnums)
 	if projectDiagnostics || List.isEmpty(checked.diagnostics) {
 		return Json.encode<MvpCheckResult>(checked)
 	}
@@ -5987,7 +6027,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 
 pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	let externalSignatures: List<MvpExternalSignature> = []
-	return checkMvpEncoded(encoded, externalSignatures, [], [], [], false)
+	return checkMvpEncoded(encoded, externalSignatures, [], [], [], [], false)
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
@@ -6009,5 +6049,11 @@ pub fn checkMvpProjectDeclarationsJson(encoded: String, externalEncoded: String,
 pub fn checkProjectRecords(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, projectDiagnostics)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, [], projectDiagnostics)
+}
+
+pub fn checkMvpProjectTypesJson(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, unequalEnums: List<String>) -> Result<String, List<JsonError>> {
+	let raw = Json.parse(externalEncoded)?
+	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, unequalEnums, true)
 }

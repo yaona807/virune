@@ -314,6 +314,9 @@ fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
 	}
+	if calleeExpression.kind == "typedJsonDecoder" && List.length(argumentValues) == 1 {
+		return "$viruneDecodeBound(" + textAt(argumentValues, 0) + ", " + Debug.format(calleeExpression.text) + ")"
+	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
 		return emitJsonDecode(textAt(argumentValues, 0))
 	}
@@ -533,6 +536,10 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "tuple" {
 		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
+	}
+	if expression.kind == "externalVariant" {
+		let values = emitArguments(expression.children, context)
+		return safeName(expression.text) + "(" + String.join(values, ", ") + ")"
 	}
 	if expression.kind == "list" {
 		return emitList(expression, context)
