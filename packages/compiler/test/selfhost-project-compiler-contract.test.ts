@@ -6422,5 +6422,20 @@ test('optional assignment is directional and leaves list and Result parameters i
 				assert.deepEqual(checked.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code), text);
 			}
 		}
+		// A generic argument cannot borrow a concrete type from the enclosing result.
+		for (const text of [
+			'pub fn main() -> Option<Option<Int>> => Some(None)',
+			'pub fn main() -> Result<Int?, String> => Ok(if true then None else None)',
+			'pub fn main() -> Result<Int, String?> => Err(None)',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			assert.equal((await compileWithLegacyKernel(request)).accepted, false, text);
+			const { stats: _fresh, ...fresh } = await kernel.compile(request);
+			const { stats: _cached, ...cached } = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(cached, fresh, text);
+			assert.equal(cached.accepted, false, text);
+			assert.deepEqual(cached.emittedModules, []);
+			assert.ok(cached.diagnostics.length > 0);
+		}
 	});
 });
