@@ -270,6 +270,17 @@ test('project preview aligns the missing parameter closer before a return arrow'
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
 			exports.compileProjectCheckedV1,
 		);
+		for (const tail of ['?', 'extra', 'next: Int', '==', '"😀"', '[Int]']) {
+			const broken = request('//! 🎲\r\nfn take(v: Int?' + tail + ') -> Int => 42\npub fn main() -> Int => 42\n');
+			const stable = await compileWithLegacyKernel(broken);
+			assert.equal(stable.accepted, false);
+			assert.equal(stable.diagnostics.length, 1);
+			for (const result of [await kernel.compile(broken), projectCompilerResultToKernelOutput(session.compile(broken))]) {
+				assert.equal(result.accepted, false);
+				assert.deepEqual(result.diagnostics, stable.diagnostics);
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
 		for (const text of [
 			'pub fn main( -> Int {\n',
 			'//! 日本語😀\r\npub fn main( -> Int {\r\n',

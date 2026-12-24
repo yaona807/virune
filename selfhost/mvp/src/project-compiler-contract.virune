@@ -320,25 +320,28 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else projectParameterArrowDiagnostic(source.text, value)
+		} else projectParameterCloserDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
 }
 
-fn projectParameterArrowDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+fn projectParameterCloserDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
-	if value.code != "L0002" || value.message != "Expected ) to end parameters" || end.offset != start.offset + 2 || String.slice(text, start.offset, Some(end.offset)) != "->" {
+	if value.code != "L0002" || (value.message != "Expected ) to end parameters" && value.message != "Expected , or ) after a parameter") || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
-	let arrowStart = legacyDiagnosticPosition(text, start, false)
-	let arrowEnd = parserPosition(arrowStart.offset + 1, arrowStart.line, arrowStart.column + 1)
+	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
+	// use the final UTF-16 unit for both the offset and column.
+	let actual = String.slice(text, start.offset, Some(end.offset))
+	let first = legacyDiagnosticPosition(text, start, false)
+	let last = legacyDiagnosticPosition(text, end, true)
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: "Expected RParen, received ->",
-		span: parserSpan(arrowStart, arrowEnd),
+		message: "Expected RParen, received " + actual,
+		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
 
