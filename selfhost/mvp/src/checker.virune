@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
 import { isGlobalBuiltinValueName } from "./builtin-names.virune"
-import { MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+import { functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -368,52 +368,6 @@ fn functionTypeText(value: MvpType) -> String? {
 		NamedType(name) => if String.length(name) >= 6 && String.slice(name, 0, Some(3)) == "fn(" && String.contains(name, ")->") then Some(name) else None
 		_ => None
 	}
-}
-
-fn functionParameterNames(value: String) -> List<String> {
-	let mut values: List<String> = []
-	let mut current = ""
-	let mut depth = 0
-	let mut index = 3
-	while index < String.length(value) {
-		let character = String.slice(value, index, Some(index + 1))
-		if character == ")" && depth == 0 {
-			if String.length(current) > 0 {
-				values = List.append(values, compactTypeName(current))
-			}
-			return values
-		}
-		if character == "<" || character == "(" {
-			depth = depth + 1
-			current = current + character
-		} else {
-			if character == ">" || character == ")" {
-				depth = depth - 1
-				current = current + character
-			} else {
-				if character == "," && depth == 0 {
-					values = List.append(values, compactTypeName(current))
-					current = ""
-				} else {
-					current = current + character
-				}
-			}
-		}
-		index = index + 1
-	}
-	return values
-}
-
-fn functionReturnName(value: String) -> String {
-	let marker = ")->"
-	let mut index = 0
-	while index + String.length(marker) <= String.length(value) {
-		if String.slice(value, index, Some(index + String.length(marker))) == marker {
-			return compactTypeName(String.slice(value, index + String.length(marker), None))
-		}
-		index = index + 1
-	}
-	return "<error>"
 }
 
 fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
