@@ -278,15 +278,31 @@ fn parseNamedType(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	})
 }
 
-fn parseTupleType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
-	let first = parseType(skipNewLines(advance(cursor)))?
-	let mut elements: List<MvpType> = [first.value]
-	let mut current = skipNewLines(first.cursor)
-	while tokenAt(current).text == "," {
-		current = skipNewLines(advance(current))
-		let element = parseType(current)?
-		elements = List.append(elements, element.value)
-		current = skipNewLines(element.cursor)
+fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagnostic> {
+	let mut elements: List<MvpType> = []
+	let mut current = skipNewLines(expectText(cursor, "(")?)
+	if tokenAt(current).text != ")" {
+		while true {
+			let element = parseType(current)?
+			elements = List.append(elements, element.value)
+			current = skipNewLines(element.cursor)
+			if tokenAt(current).text != "," {
+				break
+			}
+			current = skipNewLines(advance(current))
+		}
+	}
+	if callable {
+		let afterClose = expectText(current, ")")?
+		let result = parseType(skipNewLines(expectText(afterClose, "->")?))?
+		let mut names: List<String> = []
+		for element in elements {
+			names = List.append(names, typeName(element))
+		}
+		return Ok(ParsedType {
+			cursor: result.cursor,
+			value: MvpType.NamedType("fn(" + String.join(names, ",") + ")->" + typeName(result.value)),
+		})
 	}
 	if List.length(elements) < 2 {
 		return Err(parseError("MVP tuple type requires at least two elements", tokenAt(current)))
@@ -341,7 +357,10 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
-		return parseTupleType(cursor)
+		return parseTypeGroup(cursor, false)
+	}
+	if token.text == "fn" {
+		return parseTypeGroup(advance(cursor), true)
 	}
 	if token.text == "List" {
 		let afterOpen = expectText(advance(cursor), "<")?
@@ -972,7 +991,12 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
-				typeText = typeText + token.text
+				// Type applications must use the same declaration keys as annotations.
+				let spelling = if token.kind == MvpTokenKind.Identifier then match localAliasType(current.aliases, token.text) {
+					NamedType(name) => name
+					_ => token.text
+				} else token.text
+				typeText = typeText + spelling
 				scan = advance(scan)
 			}
 			if !valid || tokenAt(advance(scan)).text != "(" {

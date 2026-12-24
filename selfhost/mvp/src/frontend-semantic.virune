@@ -1,4 +1,5 @@
 //! Canonical data-type semantic registration and type-reference resolution.
+import { builtinGenericTypeArity } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
@@ -309,16 +310,6 @@ fn replaceDeclaration(state: SemanticState, replacement: SemanticDeclaration) ->
 		values = List.append(values, if declaration.id == replacement.id then replacement else declaration)
 	}
 	return withDeclarations(state, values)
-}
-
-pub fn builtinGenericTypeArity(name: String) -> Int {
-	if name == "List" || name == "Set" || name == "Option" || name == "Stream" {
-		return 1
-	}
-	if name == "Map" || name == "Result" || name == "Validation" {
-		return 2
-	}
-	return -1
 }
 
 fn builtinArity(name: String) -> Int {
