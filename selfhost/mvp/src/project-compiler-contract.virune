@@ -1711,6 +1711,17 @@ fn moduleAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAst
 		None => alias
 	}
 	if target.kind == "NamedTypeReference" && List.isEmpty(target.children) {
+		// Private aliases can name private records in their own module.
+		// Keep the public signature closure restricted to exported types.
+		if !hasPublicAlias(exports, projectModule.path, alias.text) {
+			let nodes = projectModule.parse.nodes
+			for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind == "RecordDeclaration" && declaration.text == target.text && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
+					return "$LocalRecord$" + target.text
+				}
+			}
+		}
 		for binding in scope {
 			if binding.importer == projectModule.path && binding.importId >= 0 && binding.localName == target.text {
 				return binding.key
@@ -1730,7 +1741,7 @@ fn moduleLocalTypeAliases(scope: List<ProjectRecordImport>, projectModule: Proje
 			continue
 		}
 		let exported = hasPublicAlias(exports, projectModule.path, alias.text)
-		let mut target = if exported then moduleAliasTarget(projectModule, alias, exports, scope) else optionText(scalarAliasTarget(projectModule, alias, exports))
+		let mut target = moduleAliasTarget(projectModule, alias, exports, scope)
 		if target == "" && !exported {
 			target = match simpleAliasTarget(projectModule, alias) {
 				Some(value) => optionText(wrappedPrimitiveAliasTarget(nodes, value))

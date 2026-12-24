@@ -2613,6 +2613,49 @@ test('project preview reports builtin type argument errors before alias lowering
 	});
 });
 
+test('private record aliases bind fields by declaration across revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('private-record-alias', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const imported of [false, true]) {
+			for (const change of ['valid', 'field', 'unknown', 'nominal', 'valid']) {
+				const provider = 'record Item { value: ' + (change === 'field' ? 'String' : 'Int') + ' }\n';
+				const target = imported ? 'Local' : 'Item';
+				const text = (imported ? 'import { Item as Local } from "./model.virune"\n' : '')
+					+ 'type Alias = ' + target + '\n' + (imported ? '' : provider)
+					+ 'record Other { value: Int }\n'
+					+ 'fn read(item: Alias) -> Int => item.' + (change === 'unknown' ? 'missing' : 'value') + '\n'
+					+ 'pub fn main() -> Int => read(' + (change === 'nominal' ? 'Other' : target)
+					+ ' { value: ' + (change === 'field' ? '"x"' : '42') + ' })\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					...(imported ? [{ path: 'src/model.virune', text: 'pub ' + provider }] : []),
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = await kernel.compile(request);
+				const checked = projectCompilerResultToKernelOutput(session.compile(request));
+				assert.equal(stable.accepted, change === 'valid', text);
+				assert.equal(fresh.accepted, stable.accepted, text);
+				assert.equal(checked.accepted, stable.accepted, text);
+				assert.deepEqual(checked.diagnostics, fresh.diagnostics);
+				assert.deepEqual(checked.emittedModules, fresh.emittedModules);
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code));
+				if (!stable.accepted) assert.deepEqual(checked.emittedModules, []);
+				else assert.equal((await executeKernelOutputWithNode(request, checked)).returnValue, 42);
+			}
+		}
+	});
+});
+
+
 test('project preview reports unresolved alias targets without mislabeling forward or imported types', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
@@ -2643,9 +2686,10 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 			const stable = await compileWithLegacyKernel(valid);
 			const preview = await kernel.compile(valid);
 			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
-			assert.equal(preview.accepted, false);
-			assert.deepEqual(preview.diagnostics.map(item => item.code), ['SHP3310']);
-			assert.deepEqual(preview.emittedModules, []);
+			assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.deepEqual(preview.emittedModules.map(item => item.sourcePath).sort(), stable.emittedModules.map(item => item.sourcePath).sort());
+			assert.equal((await executeKernelOutputWithNode(valid, preview)).returnValue, 42);
 		}
 	});
 });
