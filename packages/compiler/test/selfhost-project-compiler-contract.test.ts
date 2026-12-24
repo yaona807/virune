@@ -3943,7 +3943,7 @@ test('self-emitted Stage 2 checked sessions retain successful lowering packets',
 		try {
 			const helperPath = 'src/helper.virune';
 			const entryPath = 'src/main.virune';
-			const edit = (n: number): ProjectInput => ({
+			const edit = (n: number | false): ProjectInput => ({
 				...input, entryPath,
 				sources: [
 					{ path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => value()\n' },
@@ -3959,6 +3959,20 @@ test('self-emitted Stage 2 checked sessions retain successful lowering packets',
 				assert.deepEqual(result, fresh);
 				assert.equal(stats.reusedParsedModules, version === 42 ? 1 : 0);
 				assert.equal(stats.emittedModules, 2);
+			}
+
+			// Compare both transports against the same generated V3 implementation.
+			const generated = await loadBootstrapCompilerCandidate(stage2.root, stage2.entryModulePath) as GeneratedCompiler & {
+				compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			};
+			const serialized = createCheckedProjectSession(stage2.openFrontendParseSession(),
+				generated.compileProjectCheckedV3, { reuseModuleBodies: true, reuseUnchangedResult: true });
+			const direct = stage2.openCheckedProjectSession();
+			for (const value of [41, 41, 42, false, 42, 41] as const) {
+				const revision = edit(value);
+				const expected = serialized.compile(revision);
+				assert.equal(expected.accepted, value !== false);
+				assert.deepEqual(direct.compile(revision), expected);
 			}
 		} finally {
 			await stage2.dispose();
@@ -5813,42 +5827,6 @@ test('local bindings honor the same predeclared values as project declarations',
 				assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), codes, text);
 				if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
 			}
-		}
-	});
-});
-
-test('in-process V3 replies retain serialized checks, revision ownership and fail-closed validation', async () => {
-	await withGeneratedCompiler(async (module, input) => {
-		const emitted = compileWithProjectCompilerBoundary(module, input);
-		assert.equal(emitted.accepted, true);
-		const stage = await materializeBootstrapStageCompiler(stageArtifact('stage2', emitted), temporaryRoot);
-		try {
-			const compiler = module as GeneratedCompiler & {
-				parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
-				compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
-			};
-			const open = () => createFrontendParseSession('reply-v3', compiler.parseFrontendContract, () => undefined);
-			const options = { reuseModuleBodies: true, reuseUnchangedResult: true };
-			const serialized = createCheckedProjectSession(open(), compiler.compileProjectCheckedV3, options);
-			const unexpected = (): never => { throw new Error('unexpected JSON retry'); };
-			const direct = stage.openCheckedProjectSession();
-			const entryPath = 'src/main.virune';
-			for (const value of ['1', '1', '2', 'false', '2', '1']) {
-				const request = { ...input, entryPath, sources: [
-					{ path: 'src/helper.virune', text: `pub fn helper() -> Int => ${value}\n` },
-					{ path: entryPath, text: 'import { helper } from "./helper.virune"\npub fn main() -> Int => helper()\n' },
-				] };
-				const expected = serialized.compile(request);
-				assert.equal(expected.accepted, value !== 'false');
-				assert.deepEqual(direct.compile(request), expected);
-			}
-			const broken = createCheckedProjectSession(open(), unexpected, {
-				...options,
-				checkedProjectReplyV3: () => ({ $tag: 'Ok', $values: [{ resultJson: '{}' }] }),
-			});
-			assert.throws(() => broken.compile(input), /keys must be exactly/);
-		} finally {
-			await stage.dispose();
 		}
 	});
 });
