@@ -3736,6 +3736,19 @@ fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 	return diagnostics
 }
 
+fn strictJsonArgument(nodes: List<FrontendAstNode>, attribute: FrontendAstNode) -> Bool {
+	for id in attribute.children {
+		let argumentsNode = projectAstNodeAt(nodes, id)
+		if argumentsNode.kind == "CallArguments" && List.length(argumentsNode.children) == 1 {
+			for argumentId in argumentsNode.children {
+				let argument = projectAstNodeAt(nodes, argumentId)
+				return argument.kind == "IdentifierExpression" && argument.text == "strict"
+			}
+		}
+	}
+	return false
+}
+
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
@@ -3758,6 +3771,20 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 			}
 		}
 		for attribute in attributes {
+			if attribute.text == "json" {
+				if declaration.kind != "RecordDeclaration" {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2056", "@json can be used only on records"))
+					continue
+				}
+				if !strictJsonArgument(nodes, attribute) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2057", "@json currently accepts only the strict argument"))
+				}
+				let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+				if !hasFieldName(traits, "Json") {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2058", "@json(strict) requires derives Json"))
+				}
+				continue
+			}
 			if attribute.text == "jsExport" {
 				if declaration.kind != "FunctionDeclaration" {
 					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2052", "@jsExport can be used only on functions"))
@@ -3779,7 +3806,7 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 					}
 				}
 			} else {
-				if attribute.text != "mustUse" && attribute.text != "json" && attribute.text != "repetitionHost" {
+				if attribute.text != "mustUse" && attribute.text != "repetitionHost" {
 					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
 				}
 			}
