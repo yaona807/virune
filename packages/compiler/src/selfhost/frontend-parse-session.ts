@@ -95,7 +95,7 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 	for (const [index, value] of nodes.entries()) {
 		const node = exactRecord(value, ['id', 'kind', 'text', 'span', 'children', 'documentation']);
 		if (node.id !== index || typeof node.kind !== 'string' || node.kind.length === 0
-			|| (index === record.root && node.kind !== 'Module') || typeof node.text !== 'string'
+			|| ((index === record.root) !== (node.kind === 'Module')) || typeof node.text !== 'string'
 			|| !Array.isArray(node.children) || !validChildren(node.children, index, record.accepted)
 			|| !Array.isArray(node.documentation) || !node.documentation.every(line => typeof line === 'string')) {
 			throw new Error('Malformed Self-host frontend AST node');
@@ -105,8 +105,8 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 	const diagnostics: readonly unknown[] = record.diagnostics;
 	for (const value of diagnostics) {
 		const diagnostic = exactRecord(value, ['code', 'severity', 'message', 'span']);
-		if (typeof diagnostic.code !== 'string' || diagnostic.severity !== 'error'
-			|| typeof diagnostic.message !== 'string') {
+		if (typeof diagnostic.code !== 'string' || diagnostic.code.length === 0 || diagnostic.severity !== 'error'
+			|| typeof diagnostic.message !== 'string' || diagnostic.message.length === 0) {
 			throw new Error('Malformed Self-host frontend parser diagnostic');
 		}
 		validateSpan(diagnostic.span);
