@@ -5,7 +5,7 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, checkMvpProjectApplicationsJson } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkMvpProjectDeclarationsJson } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
@@ -2944,6 +2944,41 @@ fn emptyRecordApplications(modules: List<ProjectLinkModulePayload>, path: String
 	return applications
 }
 
+// Local declarations are already covered by the exact source receipt.
+fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: String) -> List<MvpNominalDeclaration> {
+	let mut facts: List<MvpNominalDeclaration> = []
+	for provider in modules {
+		if provider.path != path {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration" {
+				continue
+			}
+			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+			let mut variants: List<MvpDeclaredVariant> = []
+			for child in declaration.children {
+				let body = projectAstNodeAt(nodes, child)
+				if body.kind == "EnumBody" {
+					for item in body.children {
+						let variant = projectAstNodeAt(nodes, item)
+						variants = List.append(variants, MvpDeclaredVariant { name: variant.text, arity: List.length(variant.children) })
+					}
+				}
+			}
+			facts = List.append(facts, MvpNominalDeclaration {
+				name: declaration.text,
+				declaresDebug: hasFieldName(traits, "Debug"),
+				variants: variants,
+			})
+		}
+		break
+	}
+	return facts
+}
+
 fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
 	if List.isEmpty(fields) && List.isEmpty(emptyApplications) {
 		return Ok(externalJson)
@@ -3171,7 +3206,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkMvpProjectApplicationsJson(source.parsedEncoded, externalJson, fields, emptyApplications)?
+			None => checkMvpProjectDeclarationsJson(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -3736,6 +3771,19 @@ fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 	return diagnostics
 }
 
+fn strictJsonArgument(nodes: List<FrontendAstNode>, attribute: FrontendAstNode) -> Bool {
+	for id in attribute.children {
+		let argumentsNode = projectAstNodeAt(nodes, id)
+		if argumentsNode.kind == "CallArguments" && List.length(argumentsNode.children) == 1 {
+			for argumentId in argumentsNode.children {
+				let argument = projectAstNodeAt(nodes, argumentId)
+				return argument.kind == "IdentifierExpression" && argument.text == "strict"
+			}
+		}
+	}
+	return false
+}
+
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
@@ -3758,6 +3806,20 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 			}
 		}
 		for attribute in attributes {
+			if attribute.text == "json" {
+				if declaration.kind != "RecordDeclaration" {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2056", "@json can be used only on records"))
+					continue
+				}
+				if !strictJsonArgument(nodes, attribute) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2057", "@json currently accepts only the strict argument"))
+				}
+				let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+				if !hasFieldName(traits, "Json") {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2058", "@json(strict) requires derives Json"))
+				}
+				continue
+			}
 			if attribute.text == "jsExport" {
 				if declaration.kind != "FunctionDeclaration" {
 					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2052", "@jsExport can be used only on functions"))
@@ -3779,7 +3841,7 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 					}
 				}
 			} else {
-				if attribute.text != "mustUse" && attribute.text != "json" && attribute.text != "repetitionHost" {
+				if attribute.text != "mustUse" && attribute.text != "repetitionHost" {
 					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
 				}
 			}
@@ -4249,74 +4311,84 @@ fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, b
 	return diagnostics
 }
 
-fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, scopedRecords: List<String>) -> List<String>? {
-	let mut bodyId = -1
-	for childId in declaration.children {
-		let child = projectAstNodeAt(nodes, childId)
-		if child.kind == "TypeParameters" && !List.isEmpty(child.children) {
-			return None
-		}
-		if child.kind == "RecordBody" {
-			bodyId = childId
-		}
+// Keep the complete diagnostic spelling beside the declaration or primitive
+// that determines support. A field need not be lowerable to check its traits.
+fn deriveComponent(nodes: List<FrontendAstNode>, id: Int) -> (String, String) {
+	let node = projectAstNodeAt(nodes, id)
+	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
+		return (node.text, node.text)
+	}
+	let optional = node.kind == "OptionalTypeReference" && List.length(node.children) == 1
+	let container = node.kind == "GenericTypeReference" && List.length(node.children) == 2 && (node.text == "Option" || node.text == "List" || node.text == "Set")
+	if !optional && !container {
+		return ("", "")
+	}
+	let child = match List.get(node.children, if optional then 0 else 1) {
+		Some(value) => value
+		None => -1
+	}
+	let wrapper = if optional then "Option" else node.text
+	return match deriveComponent(nodes, child) {
+		(name, leaf) => (wrapper + "<" + name + ">", leaf)
+	}
+}
+
+fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, scopedRecords: List<String>, parameters: List<String>) -> List<(String, String)>? {
+	let bodyId = match localRecordBody(nodes, [declaration.id], declaration.text) {
+		Some(id) => id
+		None => -1
 	}
 	if bodyId < 0 {
 		return None
 	}
-	// Do not open unrelated lowering paths: only records already chosen by
-	// projectRecordScope can resolve non-scalar fields to their owner.
-	let mut knownRecords: List<String> = []
-	if hasFieldName(scopedRecords, declaration.text) {
-		knownRecords = scopedRecords
-	}
-	let body = projectAstNodeAt(nodes, bodyId)
-	let existing = localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, knownRecords, hasFieldName(scopedRecords, declaration.text), false, [])
-	// Extend derive validation only for closed primitive fields; never add lowering facts.
-	let fields = if List.length(existing) == List.length(body.children) then existing else localFieldsFromRecord(nodes, bodyId, declaration.text, "", false, [], false, true, [])
-	if List.length(fields) != List.length(body.children) {
-		return None
-	}
-	let mut components: List<String> = []
-	for field in fields {
-		let reference = field.typeReference
-		if !isIntrinsicRecordField(reference) && !hasFieldName(knownRecords, reference) {
+	let mut components: List<(String, String)> = []
+	let mut names: List<String> = []
+	for id in projectAstNodeAt(nodes, bodyId).children {
+		let field = projectAstNodeAt(nodes, id)
+		if field.kind != "RecordField" || hasFieldName(names, field.text) {
 			return None
 		}
-		components = List.append(components, reference)
+		names = List.append(names, field.text)
+		let part = match List.get(field.children, 0) {
+			Some(child) => deriveComponent(nodes, child)
+			None => ("", "")
+		}
+		let leaf = match part {
+			(_, name) => name
+		}
+		if !isMvpScalarType(leaf) && leaf != "BigInt" && !hasFieldName(parameters, leaf) && !(hasFieldName(scopedRecords, declaration.text) && hasFieldName(scopedRecords, leaf)) {
+			return None
+		}
+		components = List.append(components, part)
 	}
 	return Some(components)
 }
 
-fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<String>, trait: String) -> String {
-	for fieldType in components {
-		if isIntrinsicRecordField(fieldType) {
-			let referenceType = typeFromName(fieldType)
-			let containsFloat = match referenceType {
-				FloatType => true
-				ListType(FloatElement) => true
-				OptionalType(FloatOptionalElement) => true
-				OptionalType(FloatListOptionalElement) => true
-				_ => false
-			}
-			if containsFloat && trait != "Json" {
-				// The checker reference uses T?; Stable displays Option<T> in derives diagnostics.
-				return match optionalElementType(referenceType) {
-					Some(element) => "Option<" + typeName(element) + ">"
-					None => fieldType
-				}
+fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<(String, String)>, parameters: List<String>, trait: String) -> String {
+	for part in components {
+		let fieldType = match part {
+			(name, _) => name
+		}
+		let leaf = match part {
+			(_, name) => name
+		}
+		if hasFieldName(parameters, leaf) {
+			return fieldType
+		}
+		if isMvpScalarType(leaf) || leaf == "BigInt" {
+			if (leaf == "Float" && trait != "Json") || (leaf == "BigInt" && trait == "Json") {
+				return fieldType
 			}
 			continue
 		}
 		let mut declared = false
 		for id in declarations {
 			let dependency = projectAstNodeAt(nodes, id)
-			if dependency.kind == "RecordDeclaration" && dependency.text == fieldType {
+			if dependency.kind == "RecordDeclaration" && dependency.text == leaf {
 				declared = hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait)
 				break
 			}
 		}
-		// Check each declaration's own edges once before lowering. Every
-		// referenced declaration is also checked by moduleRecordDiagnostics.
 		if !declared {
 			return fieldType
 		}
@@ -4331,14 +4403,15 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	if List.isEmpty(traits) {
 		return []
 	}
-	let supported = recordDeriveComponents(nodes, declaration, scopedRecords)
+	let parameters = declarationTypeParameterNames(nodes, declaration)
+	let supported = recordDeriveComponents(nodes, declaration, scopedRecords, parameters)
 	if match supported {
 		Some(_) => false
 		None => true
 	} {
 		return []
 	}
-	let components: List<String> = match supported {
+	let components: List<(String, String)> = match supported {
 		Some(value) => value
 		None => []
 	}
@@ -4356,7 +4429,7 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	let eq = hasFieldName(seen, "Eq")
 	let hash = hasFieldName(seen, "Hash")
 	if eq {
-		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Eq")
+		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, parameters, "Eq")
 		if missing != "" {
 			pending = List.append(pending, ("L2061", declaration.text + " cannot derive Eq because " + missing + " does not support derived equality"))
 		}
@@ -4365,13 +4438,13 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 		if !eq {
 			pending = List.append(pending, ("L2092", declaration.text + " must derive Eq before Hash"))
 		}
-		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Hash")
+		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, parameters, "Hash")
 		if missing != "" {
 			pending = List.append(pending, ("L2093", declaration.text + " cannot derive Hash because " + missing + " is not hashable"))
 		}
 	}
 	if hasFieldName(seen, "Json") {
-		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, "Json")
+		let missing = firstUnsupportedRecordComponent(nodes, declarations, components, parameters, "Json")
 		if missing != "" {
 			pending = List.append(pending, ("L2062", declaration.text + " cannot derive Json because " + missing + " is not JSON-compatible"))
 		}
@@ -4380,9 +4453,15 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	if List.isEmpty(pending) {
 		return []
 	}
-	let range = match clause {
-		Some(value) => value.span
-		None => declaration.span
+	// Stable anchors declaration errors to the first header group.
+	// A type parameter list precedes the derives clause when present.
+	let mut range = declaration.span
+	for id in declaration.children {
+		let child = projectAstNodeAt(nodes, id)
+		if child.kind == "TypeParameters" || child.kind == "Derives" {
+			range = child.span
+			break
+		}
 	}
 	let span = parserSpan(legacyDiagnosticPosition(projectModule.source, range.start, false), legacyDiagnosticPosition(projectModule.source, range.end, true))
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
