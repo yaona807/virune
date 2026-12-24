@@ -3852,7 +3852,7 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			None => -1
 		}
 		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists, allowExplicitOption, aliases)
-		if typeReference == "" {
+		if typeReference == "" || typeFromName(typeReference) == MvpType.ErrorType {
 			return []
 		}
 		fields = List.append(fields, MvpLocalRecordField {

@@ -5158,3 +5158,26 @@ test('simple statements require a line end before the closing brace of a loop', 
 		}
 	});
 });
+
+test('substituted record fields never accept unrelated values through an error type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const imported of [false, true]) {
+			for (const field of ['T?', 'Option<T>', 'List<T>']) {
+				const provider = 'pub record Box<T> { value: ' + field + ' }\n';
+				const text = (imported ? 'import { Box } from "./model.virune"\n' : provider)
+					+ 'pub fn main() -> Int {\nlet x = Box<Int?> { value: "wrong" }\nreturn 42\n}\n';
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					...(imported ? [{ path: 'src/model.virune', text: provider }] : []),
+				] };
+				const stable = await compileWithLegacyKernel(project);
+				const cold = compileWithProjectCompilerBoundary(module, project);
+				assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043']);
+				assert.equal(cold.accepted, false);
+				assert.ok(cold.diagnostics.length > 0);
+				assert.deepEqual(cold.emittedModules, []);
+			}
+		}
+	});
+});
