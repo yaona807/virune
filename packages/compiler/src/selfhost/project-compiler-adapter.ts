@@ -289,7 +289,9 @@ export function createCheckedProjectSession(
 				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
 					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
 				frontend,
-				checks: previous,
+				// Keep the complete prior map for invalidation accounting. The kernel
+				// can only reuse a check for identical source at the same path.
+				checks: previous.filter(packet => sources.get(packet.path) === packet.text),
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
