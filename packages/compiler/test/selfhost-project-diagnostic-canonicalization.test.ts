@@ -63,6 +63,20 @@ test('Stage 1 and self-emitted Stage 2 sort and deduplicate project diagnostics'
 						assert.deepEqual(output(result), output(expected));
 					}
 				}
+
+				// Equal offsets across run boundaries must retain both messages, in order.
+				const lines = 129;
+				const malformed = { ...profile, entryPath, sources: [{ path: entryPath, text: '}\n'.repeat(lines) }] };
+				const expected = Array.from({ length: lines }, (_, i) => [
+					[2 * i, 'Expected a declaration'],
+					[2 * i, 'Parser made no progress at module scope'],
+				]).flat();
+				for (const result of [stage1.compiler.compile(malformed), stage2.compiler.compile(malformed),
+					prepared.compile(malformed), checked.compile(malformed)]) {
+					assert.equal(result.accepted, false);
+					assert.deepEqual(result.emittedModules, []);
+					assert.deepEqual(result.diagnostics.map(d => [d.span.start.offset, d.message]), expected);
+				}
 			} finally {
 				await stage2.dispose();
 			}

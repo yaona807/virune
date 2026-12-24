@@ -11,8 +11,8 @@ import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
 import { projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 
-const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int { return 1 }\n' };
-const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int { return 2 }\n' };
+const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int { return 1\n}\n' };
+const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int { return 2\n}\n' };
 
 function input(sources: readonly KernelSourceV1[] = [entry, helper]): KernelInputV1 {
 	return {
@@ -137,14 +137,31 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
+		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value()\n}\n' };
+		// Warm one artifact before opening a checked session on the replacement.
+		// Identical source paths and contents must not transfer any receipts.
+		const requestBeforeSwap = input([linkedEntry, helper]);
+		const beforeSwap = materialized.openCheckedProjectSession();
+		const previousCold = beforeSwap.compile(requestBeforeSwap);
+		assert.equal(previousCold.accepted, true);
+		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
+		const replacement = other.openCheckedProjectSession();
+		const afterSwap = replacement.compile(requestBeforeSwap);
+		assert.deepEqual(afterSwap, await other.compiler.compile(requestBeforeSwap));
+		assert.deepEqual(afterSwap, previousCold);
+		assert.equal(afterSwap.stats.reusedParsedModules, 0);
+		assert.equal(afterSwap.stats.reusedCheckedModules, 0);
+		assert.equal(afterSwap.stats.reusedEmittedModules, 0);
+		assert.equal(replacement.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
 		await other.dispose();
+		assert.throws(() => replacement.compile(requestBeforeSwap), /compiler has been disposed/u);
+		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();
-		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value() }\n' };
-		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x }\n' };
+		const changedSignature = { ...helper, text: 'pub fn value(x: Int) -> Int { return x\n}\n' };
 		const signatureEntry = { ...linkedEntry, text: linkedEntry.text.replace('value()', 'value(7)') };
-		const extra = { path: 'src/extra.virune', text: 'pub fn extra() -> Int { return 11 }\n' };
+		const extra = { path: 'src/extra.virune', text: 'pub fn extra() -> Int { return 11\n}\n' };
 		const revisions = [
 			{ sources: [linkedEntry, helper], parsed: 2, reused: 0, accepted: true },
 			{ sources: [helper, linkedEntry], parsed: 0, reused: 2, accepted: true },
@@ -305,22 +322,30 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const regularEntry = { ...entry, text: 'import { value as get } from "' + regularSpecifier + '"\n\npub fn main() -> Int => get()\n' };
 		const dotEntry = { ...regularEntry, text: regularEntry.text.replace(regularSpecifier, dotSpecifier) };
 		const editedNested = { ...nestedHelper, text: 'pub fn value() -> Int => 7\n' };
+		const movedHelper = { ...nestedHelper, path: 'src/moved/helper.virune' };
+		const movedSpecifier = './moved/helper.virune';
+		const movedEntry = { ...regularEntry, text: regularEntry.text.replace(regularSpecifier, movedSpecifier) };
 		const pathSession = materialized.openCheckedProjectSession();
-		for (const [sources, specifier, value, checkedReuse] of [
-			[[regularEntry, nestedHelper], regularSpecifier, 2, 0],
-			[[dotEntry, nestedHelper], dotSpecifier, 2, 1],
-			[[nestedHelper, dotEntry], dotSpecifier, 2, 2],
-			[[dotEntry, editedNested], dotSpecifier, 7, 1],
-			[[dotEntry], dotSpecifier, null, 0],
-			[[dotEntry, nestedHelper], dotSpecifier, 2, 0],
+		for (const [sources, specifier, resolvedPath, value, checkedReuse, parsedReuse] of [
+			[[regularEntry, nestedHelper], regularSpecifier, nestedHelper.path, 2, 0, 0],
+			[[dotEntry, nestedHelper], dotSpecifier, nestedHelper.path, 2, 1, 1],
+			[[nestedHelper, dotEntry], dotSpecifier, nestedHelper.path, 2, 2, 2],
+			[[dotEntry, editedNested], dotSpecifier, nestedHelper.path, 7, 1, 1],
+			[[dotEntry], dotSpecifier, null, null, 0, 1],
+			[[dotEntry, nestedHelper], dotSpecifier, nestedHelper.path, 2, 0, 1],
+			// Move without changing the provider text, repair the import, then move back atomically.
+			[[dotEntry, movedHelper], dotSpecifier, null, null, 0, 1],
+			[[movedEntry, movedHelper], movedSpecifier, movedHelper.path, 2, 0, 1],
+			[[regularEntry, nestedHelper], regularSpecifier, nestedHelper.path, 2, 0, 0],
 		] as const) {
 			const request = input(sources);
 			const fresh = await materialized.compiler.compile(request);
 			const warm = pathSession.compile(request);
 			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedParsedModules, parsedReuse);
 			assert.equal(warm.stats.reusedCheckedModules, checkedReuse);
 			assert.deepEqual(warm.dependencies.map(dependency => [dependency.specifier, dependency.resolvedPath]), [
-				[specifier, value === null ? null : nestedHelper.path],
+				[specifier, resolvedPath],
 			]);
 			if (value === null) {
 				assert.equal(warm.accepted, false);
