@@ -5040,27 +5040,29 @@ test('direct generic record imports specialize at the use site with provider ide
 				assert.deepEqual(warm.emittedModules, []);
 			}
 		}
-		const project = { ...input, entryPath, sources: [
-			{ path: entryPath, text: [
-				'import { Box as Left } from "./a.virune"',
-				'import { Box as Right } from "./b.virune"',
-				'pub fn main() -> Int {',
-				'let x: Left<Int> = Right<Int> { value: 42 }',
-				'return x.value',
-				'}',
-				'',
-			].join('\n') },
-			{ path: 'src/a.virune', text: 'pub record Box<T> { value: T }\n' },
-			{ path: 'src/b.virune', text: 'pub record Box<T> { value: T }\n' },
-		] };
-		const stable = await compileWithLegacyKernel(project);
-		const { stats: _freshStats, ...fresh } = compileWithProjectCompilerBoundary(compiler, project);
-		const { stats: _warmStats, ...warm } = session.compile(project);
-		assert.deepEqual(warm, fresh);
-		assert.equal(stable.accepted, false);
-		assert.equal(warm.accepted, false);
-		assert.deepEqual(warm.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
-		assert.deepEqual(warm.emittedModules, []);
+		for (const constructor of ['Right<Int>', 'Right']) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: [
+					'import { Box as Left } from "./a.virune"',
+					'import { Box as Right } from "./b.virune"',
+					'pub fn main() -> Int {',
+					'let x: Left<Int> = ' + constructor + ' { value: 42 }',
+					'return x.value',
+					'}',
+					'',
+				].join('\n') },
+				{ path: 'src/a.virune', text: 'pub record Box<T> { value: T }\n' },
+				{ path: 'src/b.virune', text: 'pub record Box<T> { value: T }\n' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const { stats: _freshStats, ...fresh } = compileWithProjectCompilerBoundary(compiler, project);
+			const { stats: _warmStats, ...warm } = session.compile(project);
+			assert.deepEqual(warm, fresh);
+			assert.equal(stable.accepted, false);
+			assert.equal(warm.accepted, false);
+			assert.deepEqual(warm.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+			assert.deepEqual(warm.emittedModules, []);
+		}
 	});
 });
 
