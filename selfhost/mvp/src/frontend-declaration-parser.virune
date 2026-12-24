@@ -195,6 +195,9 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	if isText(state, tokens, "<") {
 		state = skipNewLines(advance(state), tokens)
 		let mut children: List<Int> = [rootId]
+		if isText(state, tokens, ">") {
+			state = addDiagnostic(state, tokens, "Expected a type reference in generic arguments")
+		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ">") {
 			let argument = parseTypeReference(state, tokens)
 			state = argument.state
@@ -203,6 +206,9 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
+				if isText(state, tokens, ">") {
+					state = addDiagnostic(state, tokens, "Expected a type reference after , in generic arguments")
+				}
 			} else {
 				if !isText(state, tokens, ">") {
 					state = addDiagnostic(state, tokens, "Expected , or > in generic arguments")
