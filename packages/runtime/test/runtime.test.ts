@@ -507,3 +507,22 @@ test('FFI encoder defines __proto__ as a normal own property', () => {
 	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
 	assert.equal(encoded.__proto__, 'safe');
 });
+
+test('record decoders retain own __proto__ fields including mapped defaults', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString } = await import('../src/json.js');
+	const source = { ['__proto__']: 'own' };
+	const text = { kind: 'string' } as const;
+	const direct = decodeRecord<{ __proto__: string }>({ ['__proto__']: decodeString });
+	for (const result of [
+		direct(source),
+		decodeJsonValue(source, { kind: 'record', name: 'Names', fields: { ['__proto__']: text } }),
+		decodeJsonValue({}, { kind: 'record', name: 'Names', fields: {
+			['__proto__']: { type: text, jsonName: 'label', hasDefault: true, defaultValue: 'own' },
+		} }),
+	]) {
+		assert.equal(result.$tag, 'Ok');
+		const value = result.$values[0] as Record<string, unknown>;
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.entries(value), [['__proto__', 'own']]);
+	}
+});
