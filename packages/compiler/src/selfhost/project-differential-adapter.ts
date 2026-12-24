@@ -77,10 +77,11 @@ function toKernelDiagnostic(
 	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
 ): KernelDiagnosticV1 {
 	const { span } = diagnostic;
-	// Project uses an exclusive end offset; Legacy uses an inclusive offset
-	// for token-derived unknown identifiers, but an exclusive column.
-	const endOffset = diagnostic.sourcePath !== null && diagnostic.code === 'L1010'
-		&& diagnostic.message.startsWith('Unknown name ') && span.end.offset > span.start.offset
+	// Legacy CST spans include the last token offset but keep the column
+	// exclusive. Preserve the raw project's half-open ranges until this boundary.
+	const tokenRange = diagnostic.code === 'L2013'
+		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
+	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
 		? span.end.offset - 1 : span.end.offset;
 	return {
 		code: diagnostic.code,
