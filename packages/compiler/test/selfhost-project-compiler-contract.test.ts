@@ -1027,7 +1027,7 @@ test('unused function annotations resolve only names visible at the declaration'
 });
 
 test('type-only record declarations lower without losing frontend export metadata', async () => {
-	await withGeneratedCompiler((module, input) => {
+	await withGeneratedCompiler(async (module, input) => {
 		const projectInput: ProjectInput = {
 			...input,
 			entryPath: 'src/main.virune',
@@ -1049,7 +1049,30 @@ test('type-only record declarations lower without losing frontend export metadat
 		assert.equal(result.emittedModules.length, 1);
 		assert.equal(result.emittedModules[0]?.sourcePath, 'src/main.virune');
 		assert.ok(result.emittedModules[0]?.code.startsWith(`${BASE_RUNTIME_IMPORT_LINE}\n`));
-		assert.doesNotMatch(result.emittedModules[0]?.code ?? '', /record User/u);
+		const legacy = await compileWithLegacyKernel(projectInput);
+		assert.equal(legacy.accepted, true);
+		assert.deepEqual(result.emittedModules, legacy.emittedModules);
+		assert.match(result.emittedModules[0]?.code ?? '', /export const User = Object\.freeze/u);
+	});
+});
+
+test('record metadata preserves visibility, declaration order and safe JavaScript names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const text of [
+			'pub record Empty {}\n',
+			'record Hidden { value: Int }\n',
+			'pub record Box<T> { value: T }\n',
+			'pub record Z { value: Int }\npub record A { value: String }\n',
+			'pub record class { value: Int }\npub fn main() -> Int => 42\n',
+		]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(legacy.accepted, true, text);
+			assert.equal(result.accepted, true, text);
+			assert.deepEqual(result.emittedModules, legacy.emittedModules, text);
+		}
 	});
 });
 
@@ -4220,6 +4243,12 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 		assert.throws(() => session.compile({ ...editedProvider, entryPath: helper }), /project profile changed/u);
 		await build(editedProvider, 10);
 		assert.equal(offered.length, 0, 'profile failure clears prior bodies');
+
+		const recordProvider = 'pub record class { value: Int }\npub fn base() -> Int => 42\n';
+		await build(request(call('base'), recordProvider), 42);
+		await build(request(call('base', ' + 1'), recordProvider), 43);
+		assert.deepEqual(offered.map(packet => packet.path), [helper]);
+		assert.deepEqual(bodies.map(packet => packet.reused), [true, false]);
 
 		const typeOnly = 'pub record Header { value: Int }\n';
 		await build(request('pub fn main() -> Int => 1\n', typeOnly), 1);
