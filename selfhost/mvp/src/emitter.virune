@@ -204,7 +204,7 @@ fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
 	}
 }
 
-fn emitBuiltinCall(name: String, values: List<String>) -> String? {
+fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> String? {
 	if name == "List.get" {
 		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
 	}
@@ -248,6 +248,9 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 		return Some("((value) => { if (typeof value === \"string\") return JSON.stringify(value); if (typeof value === \"bigint\") return String(value) + \"n\"; try { const encoded = JSON.stringify(value); return encoded === undefined ? String(value) : encoded; } catch { return String(value); } })(" + textAt(values, 0) + ")")
 	}
 	if name == "panic" {
+		if projectRuntime {
+			return Some("panic(" + textAt(values, 0) + ")")
+		}
 		return Some("((message) => { throw new Error(message); })(" + textAt(values, 0) + ")")
 	}
 	if name == "Json.parse" {
@@ -258,7 +261,7 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 
 fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 	let values = emitArguments(expression.children, context)
-	let builtin = emitBuiltinCall(expression.text, values)
+	let builtin = emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
 	if match builtin {
 		Some(_) => true
 		None => false
