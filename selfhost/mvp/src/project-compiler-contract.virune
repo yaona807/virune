@@ -1692,6 +1692,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 		return []
 	}
 	let nonPublic = List.concat(privateTypes, internalTypes)
+	let mut exposesAlias = false
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let owner = projectAstNodeAt(nodes, id)
@@ -1711,11 +1712,25 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			if hasFieldName(restricted, name) && !hasFieldName(reported, name) {
 				reported = List.append(reported, name)
 				let span = declarationDiagnosticSpan(projectModule.source, nodes, owner)
+				if isPublic && !exposesAlias {
+					exposesAlias = match aliasDeclarationByName(nodes, declarations, name) {
+						Some(_) => true
+						None => false
+					}
+				}
 				let visibility = if isPublic then "Public" else "Internal"
 				let exposed = if hasFieldName(privateTypes, name) then "private" else "internal"
 				let message = visibility + " declaration " + owner.text + " exposes " + exposed + " type " + name
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4010", message, span)))
 			}
+		}
+	}
+	// Preserve the preview's alias support diagnostic when both the
+	// language visibility rule and the lowering boundary reject the alias.
+	if exposesAlias {
+		diagnostics = match moduleLocalTypeAliases(projectModule, exports) {
+			Err(issue) => List.append(diagnostics, issue)
+			Ok(_) => diagnostics
 		}
 	}
 	return diagnostics

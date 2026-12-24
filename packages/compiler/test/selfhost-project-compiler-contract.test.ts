@@ -5149,7 +5149,8 @@ test('public signatures reject less visible local types before lowering', async 
 					const candidate = await kernel.compile(request);
 					assert.deepEqual(stable.diagnostics.map(diagnostic => diagnostic.code), ['L4010'], text);
 					assert.equal(candidate.accepted, false, text);
-					assert.deepEqual(candidate.diagnostics, stable.diagnostics, text);
+					assert.deepEqual(candidate.diagnostics[0], stable.diagnostics[0], text);
+					for (const issue of candidate.diagnostics.slice(1)) assert.equal(issue.code, 'SHP3310');
 					assert.deepEqual(candidate.emittedModules, []);
 				}
 			}
