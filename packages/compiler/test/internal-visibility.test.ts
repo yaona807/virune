@@ -458,3 +458,40 @@ test('rejected imports diagnose each unavailable function annotation once', asyn
 		}
 	});
 });
+
+test('tuple signatures resolve their elements in the declaring module', async () => {
+	for (const visibility of ['pub', 'internal']) {
+		await withProject(async root => {
+			await writeFile(join(root, 'src/helper.virune'), [
+				visibility + ' record Item { value: Int }',
+				visibility + ' fn pair(n: Int) -> (String, (Item, Int)) => ("x", (Item { value: n }, 1))',
+				visibility + ' fn read(p: (String, (Item, Int))) -> Int {\n return match p { (_, (item, n)) => item.value + n }\n}',
+			].join('\n') + '\n');
+			await writeFile(join(root, 'src/main.virune'), [
+				'import { pair, read } from "./helper.virune"',
+				'record Item { value: String }',
+				'@jsExport',
+				'pub fn run() -> Int => read(pair(41))',
+			].join('\n') + '\n');
+			const result = await buildProject(root, { write: true });
+			assert.deepEqual(errorCodes(result), [], JSON.stringify(result.diagnostics));
+			const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): number };
+			assert.equal(loaded.run(), 42);
+		});
+	}
+});
+
+test('tuple signatures still reject an unavailable element and exposure of a private type', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/helper.virune'), [
+			'record Secret { value: Int }',
+			'pub fn read(p: (String, (Secret, Int))) -> Int => 0',
+			'internal fn hidden(p: (String, Missing)) -> Int => 0',
+		].join('\n') + '\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { read, hidden } from "./helper.virune"\n');
+		const result = await buildProject(root, { write: false });
+		assert.ok(result.diagnostics.some(d => d.code === 'L4010' && d.message.includes('Secret')));
+		assert.ok(result.diagnostics.some(d => d.code === 'L4011' && d.message.includes('Missing')));
+		assert.equal(result.diagnostics.some(d => d.message.includes('$Tuple')), false);
+	});
+});
