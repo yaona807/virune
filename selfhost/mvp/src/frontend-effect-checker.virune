@@ -68,7 +68,7 @@ fn containsString(values: List<String>, expected: String) -> Bool {
 	return false
 }
 
-fn knownEffect(name: String) -> Bool {
+pub fn knownEffect(name: String) -> Bool {
 	return containsString(knownEffects(), name)
 }
 
