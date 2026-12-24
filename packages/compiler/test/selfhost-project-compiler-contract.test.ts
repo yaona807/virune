@@ -4128,6 +4128,16 @@ test('scoped scalar record providers validate derives before checking their cons
 				assert.deepEqual(cold.emittedModules, []);
 			}
 		}
+		// A single UTF-16 range must be shared by all errors on the clause.
+		const multiple = fixture(' derives Hash, Hash', call);
+		const prefixed = { ...multiple, sources: multiple.sources.map(source =>
+			source.path === providerPath ? { ...source, text: '// 🐦\n' + source.text } : source) };
+		const rejected = compileWithProjectCompilerBoundary(module, prefixed);
+		const legacy = await compileWithLegacyKernel(prefixed);
+		assert.deepEqual(rejected.diagnostics.map(d => d.code), ['L2060', 'L2092']);
+		assert.deepEqual(projectCompilerResultToKernelOutput(rejected).diagnostics, legacy.diagnostics);
+		assert.deepEqual(session.compile(prefixed).diagnostics, rejected.diagnostics);
+		assert.deepEqual(rejected.emittedModules, []);
 	});
 });
 
@@ -4953,6 +4963,26 @@ test('internal parameter identity follows public type-only record re-exports acr
 			const output = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
 			assert.deepEqual(output, await executeKernelOutputWithNode(request, legacy));
 			assert.equal(output.returnValue, 42);
+		}
+	});
+});
+
+test('simple statements require a line end before the closing brace of a loop', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const statement of ['return 42', 'let y = i', 'break', 'continue', 'x = i']) {
+			for (const end of [' ', '\n', '\r\n']) {
+				const text = '//! 😀\n' + 'pub fn main() -> Int {\n let mut x = 0\n for i in [1] {\n '
+					+ statement + end + '}\n return x\n}\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const preview = await kernel.compile(request);
+				assert.equal(stable.accepted, end !== ' ', text);
+				assert.equal(preview.accepted, stable.accepted, text);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) assert.deepEqual(preview.emittedModules, []);
+			}
 		}
 	});
 });
