@@ -727,6 +727,41 @@ test('internal record declarations keep local field checks and stay out of publi
 	});
 });
 
+test('field lookup respects local declarations with no fields across edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-declarations', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [name, member, type] of [['EmitContext', 'isAsync', 'Bool'], ['TypeLookup', 'id', 'Int'], ['Other', 'id', 'Int']]) {
+			const valid = 'record ' + name + ' { ' + member + ': ' + type + ' }';
+			for (const declaration of [valid, 'record ' + name + ' {}', 'enum ' + name + ' { Empty }', valid]) {
+				const text = declaration + '\nfn read(value: ' + name + ') -> ' + type + ' => value.' + member + '\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.accepted, declaration === valid, text);
+				assert.equal(fresh.accepted, stable.accepted, text);
+				for (const result of [session.compile(request), session.compile(request)]) {
+					assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+				}
+				if (!stable.accepted) {
+					assert.deepEqual(fresh.emittedModules, []);
+					assert.equal(fresh.diagnostics.length, 1);
+					assert.equal(fresh.diagnostics[0]?.code, 'L2014');
+					assert.equal(fresh.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+				}
+			}
+		}
+	});
+});
+
 test('project resolves primitive local record fields and emits stable nominal records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
