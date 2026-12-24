@@ -5956,3 +5956,23 @@ test('strict module bindings keep source property keys while escaping local name
 		}
 	});
 });
+
+test('project indexing requires a proven facet for each suffix, including nested index operands', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['x[0]', 'x["s"]', 'x[0][0]', 'x[x[0]]', 'x[]', 'x[0,1]', 'x[\n0\n]', 'List.length(x)']) {
+			const text = `//! 🐦日本語\nfn read(x: List<Int>) -> Int => ${expression}\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(stable.accepted, expression === 'List.length(x)', expression);
+			assert.equal(candidate.accepted, stable.accepted, expression);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			if (!stable.accepted) {
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), expression === 'x[]' || expression === 'x[0,1]' ? ['L0002'] : Array(expression.split('[').length - 1).fill('L2121'));
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});
