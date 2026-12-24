@@ -3429,7 +3429,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
 				preamble: modulePreamble(source, parsedSources, frontendModules, dependencies, jsExports.names, packageLinks)?,
-				statements: projectBodyStatements(compilation.codeBody, localFields),
+				statements: projectBodyStatements(compilation.codeBody, localFields, frontendModules, source.path, exports)?,
 				sourceMap: "",
 			})
 		}
@@ -4195,23 +4195,48 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 	return fields
 }
 
-fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>) -> List<String> {
-	let statements = splitLines(code)
-	return if List.isEmpty(statements) then statements else List.concat(localRecordPrologue(fields), statements)
-}
-
-fn localRecordPrologue(fields: List<MvpLocalRecordField>) -> List<String> {
+fn projectRecordNames(code: String, fields: List<MvpLocalRecordField>, modules: List<ProjectLinkModulePayload>, path: String) -> List<String> {
 	let mut names: List<String> = []
-	let mut lines: List<String> = []
-	for field in fields {
-		let constructor = recordConstructorName(field.recordName)
-		if field.identityLiteral != "" && !hasFieldName(names, constructor) {
-			lines = List.append(lines, "// record " + constructor)
-			lines = List.append(lines, "")
-			names = List.append(names, constructor)
+	if code != "" {
+		// In executable modules preserve the existing constructor representation.
+		// Checking-only fields do not imply a runtime tag.
+		for field in fields {
+			let constructor = recordConstructorName(field.recordName)
+			if field.identityLiteral != "" && !hasFieldName(names, constructor) {
+				names = List.append(names, constructor)
+			}
+		}
+		return names
+	}
+	// A declaration-only module has no executable body or constructor facts.
+	// Its records (including empty and generic declarations) still have output.
+	for projectModule in modules {
+		if projectModule.path == path {
+			let nodes = projectModule.parse.nodes
+			for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind == "RecordDeclaration" {
+					names = List.append(names, declaration.text)
+				}
+			}
+			break
 		}
 	}
-	return lines
+	return names
+}
+
+fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>, modules: List<ProjectLinkModulePayload>, path: String, exports: List<ProjectLinkExport>) -> Result<List<String>, List<JsonError>> {
+	let mut lines: List<String> = []
+	for name in projectRecordNames(code, fields, modules, path) {
+		lines = List.append(lines, "// record " + name)
+		if hasRecordDeclaration(exports, path, name) {
+			let label = Json.encode<String>(name)?
+			let identity = Json.encode<String>("project:" + path + "#" + name)?
+			lines = List.append(lines, "export const " + safeName(name) + " = Object.freeze({ name: " + label + ", typeId: " + identity + " });")
+		}
+		lines = List.append(lines, "")
+	}
+	return Ok(List.concat(lines, splitLines(code)))
 }
 
 // Specialize only closed applications with a validated field for every
