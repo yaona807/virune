@@ -2622,16 +2622,27 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 			entryPath: path,
 			sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
 		});
-		for (const target of ['Missing', 'List<Missing>']) {
+		for (const target of ['List<Int, String>', 'List<Int, String>?']) {
 			const invalid = request('type Broken = ' + target);
 			const stable = await compileWithLegacyKernel(invalid);
 			const preview = await kernel.compile(invalid);
-			const expected = [['L2040', 'Unknown type Missing', path]];
-			assert.equal(stable.accepted, false);
-			assert.equal(preview.accepted, false);
-			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
-			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2041']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, target);
 			assert.deepEqual(preview.emittedModules, []);
+		}
+		for (const prefix of ['', '//! 😀\r\n']) {
+			for (const target of ['Missing', 'List<Missing>', 'Missing?', 'List<Missing?>', 'Missing<Int>', 'Missing<Bool>?']) {
+				const invalid = request(prefix + 'type Broken = ' + target);
+				const stable = await compileWithLegacyKernel(invalid);
+				const preview = await kernel.compile(invalid);
+				const expected = [['L2040', 'Unknown type Missing', path]];
+				assert.equal(stable.accepted, false);
+				assert.equal(preview.accepted, false);
+				assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics, target);
+				assert.deepEqual(preview.emittedModules, []);
+			}
 		}
 
 		const forward = request('type Valid = Later\nrecord Later { value: Int }');
@@ -2646,6 +2657,37 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 			assert.equal(preview.accepted, false);
 			assert.deepEqual(preview.diagnostics.map(item => item.code), ['SHP3310']);
 			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('record fields and enum payloads resolve nested annotations in their declaration scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('annotation-resolution', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		for (const container of ['record Box<T> { value: TYPE }', 'enum Box<T> { Item(T, TYPE) }']) {
+			for (const annotation of ['List<T?>', 'List<Missing?>', 'Missing<Int>?', 'Result<Int>?', 'List<Result<Int>?>', 'List<Later?>', 'List<T?>']) {
+				const text = '//! 🎲\r\n' + container.replace('TYPE', annotation) + '\nrecord Later { id: Int }\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = await kernel.compile(request);
+				const warm = projectCompilerResultToKernelOutput(session.compile(request));
+				assert.equal(stable.accepted, !annotation.includes('Missing') && !annotation.includes('Result'), text);
+				for (const actual of [fresh, warm]) {
+					assert.equal(actual.accepted, stable.accepted, text);
+					assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+					if (!stable.accepted) assert.deepEqual(actual.emittedModules, []);
+				}
+				assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+			}
 		}
 	});
 });
