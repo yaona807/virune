@@ -224,13 +224,13 @@ test('rejects candidates without the complete project compiler boundary', async 
 
 test('checked V3 transport is scoped to a verified runtime dependency and never retries invalid replies', async () => {
 	const root = await mkdtemp(join(tmpdir(), 'virune-stage-transport-'));
-	const point = { offset: 0, line: 1, column: 1 };
-	const parse = JSON.stringify({
-		accepted: true, root: 0, diagnostics: [],
-		nodes: [{ id: 0, kind: 'Module', text: '', span: { start: point, end: point }, children: [], documentation: [] }],
-	});
 	const entry = compilerModuleSource(result('')) + [
-		`export const parseFrontendContract = () => ({ $tag: 'Ok', $values: [${JSON.stringify(parse)}] });`,
+		'const point = { offset: 0, line: 1, column: 1 };',
+		'const parse = JSON.stringify({',
+		'  accepted: true, root: 0, diagnostics: [],',
+		"  nodes: [{ id: 0, kind: 'Module', text: '', span: { start: point, end: point }, children: [], documentation: [] }],",
+		'});',
+		"export const parseFrontendContract = () => ({ $tag: 'Ok', $values: [parse] });",
 		"export const compileProjectCheckedV3 = () => { throw new Error('serialized transport'); };",
 	].join('\n');
 	const provider = 'src/packets.virune';
