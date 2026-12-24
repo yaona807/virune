@@ -1596,7 +1596,7 @@ fn scalarAliasTarget(projectModule: ProjectLinkModulePayload, alias: FrontendAst
 	return None
 }
 
-fn aliasReferenceDiagnostic(projectModule: ProjectLinkModulePayload, value: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+fn typeReferenceDiagnostic(projectModule: ProjectLinkModulePayload, value: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
 	let start = legacyDiagnosticPosition(projectModule.source, value.span.start, false)
 	let end = legacyDiagnosticPosition(projectModule.source, value.span.end, true)
 	return sourceDiagnostic(projectModule.path, parserDiagnostic(value.code, value.message, parserSpan(start, end)))
@@ -1634,7 +1634,7 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 				None => false
 			} {
 				return match firstError {
-					Some(error) => Some(aliasReferenceDiagnostic(projectModule, error))
+					Some(error) => Some(typeReferenceDiagnostic(projectModule, error))
 					None => None
 				}
 			}
@@ -4255,17 +4255,13 @@ fn recordAritiesNotShadowedBy(arities: List<(String, Int)>, parameters: List<Str
 }
 
 fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
-	return List.concat(moduleRecordFieldTypeDiagnostics(projectModule, arities), moduleEnumPayloadArityDiagnostics(projectModule, arities))
-}
-
-fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let localNames = moduleLocalTypeNames(nodes, declarations)
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind != "RecordDeclaration" {
+		if declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration" {
 			continue
 		}
 		let parameters = declarationTypeParameterNames(nodes, declaration)
@@ -4279,18 +4275,16 @@ fn moduleRecordFieldTypeDiagnostics(projectModule: ProjectLinkModulePayload, ari
 		let visibleRecords = recordAritiesNotShadowedBy(arities, parameters)
 		for childId in declaration.children {
 			let body = projectAstNodeAt(nodes, childId)
-			if body.kind != "RecordBody" {
+			if body.kind != "RecordBody" && body.kind != "EnumBody" {
 				continue
 			}
-			for fieldId in body.children {
-				let field = projectAstNodeAt(nodes, fieldId)
-				if field.kind == "RecordField" {
-					let annotationId = match List.get(field.children, 0) {
-						Some(value) => value
-						None => -1
-					}
+			for memberId in body.children {
+				let member = projectAstNodeAt(nodes, memberId)
+				for annotationId in member.children {
 					let annotation = projectAstNodeAt(nodes, annotationId)
-					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords))
+					for issue in projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords) {
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
+					}
 				}
 			}
 		}
@@ -4434,34 +4428,6 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasI
 	return diagnostics
 }
 
-fn moduleEnumPayloadArityDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
-	let nodes = projectModule.parse.nodes
-	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
-	for id in declarations {
-		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind != "EnumDeclaration" {
-			continue
-		}
-		let parameters = declarationTypeParameterNames(nodes, declaration)
-		let visibleRecords = recordAritiesNotShadowedBy(arities, parameters)
-		for childId in declaration.children {
-			let body = projectAstNodeAt(nodes, childId)
-			if body.kind != "EnumBody" {
-				continue
-			}
-			for variantId in body.children {
-				let variant = projectAstNodeAt(nodes, variantId)
-				for payloadId in variant.children {
-					let annotation = projectAstNodeAt(nodes, payloadId)
-					diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, None, visibleRecords))
-				}
-			}
-		}
-	}
-	return diagnostics
-}
-
 fn predeclaredProjectTypeName(name: String) -> Bool {
 	// Match the Stable checker's predeclared named types. Generic constructors
 	// and Future are resolved separately, not registered as named types.
@@ -4577,7 +4543,7 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 				let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None, [])
 				for value in errors {
 					if value.code == "L2041" {
-						diagnostics = List.append(diagnostics, aliasReferenceDiagnostic(projectModule, value))
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, value))
 					}
 				}
 			}
