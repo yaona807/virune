@@ -5191,3 +5191,24 @@ test('substituted record fields never accept unrelated values through an error t
 		}
 	});
 });
+
+for (const [label, model, source, accepted] of [
+	['empty Eq', 'pub record Marker<T> derives Eq {}', 'import { Marker } from "./model.virune"\npub fn main() -> Bool => Marker<Int> {} == Marker<Int> {}', true],
+	['empty without Eq', 'pub record Marker<T> {}', 'import { Marker } from "./model.virune"\npub fn main() -> Bool => Marker<Int> {} == Marker<Int> {}', false],
+	['internal annotation', 'internal record Box<T> { value: T }', 'import { Box } from "./model.virune"\npub fn main() -> Int {\nlet x: Box<Int> = Box<Int> { value: 42 }\nreturn x.value\n}', true],
+	['awaited fields', '', 'pub record Duo<A, B> { left: A, right: B }\nasync fn make() -> Duo<Int, String> => Duo<Int, String> { left: 42, right: "ok" }\npub async fn main() -> Int {\nlet x = await make()\nreturn x.left\n}', true],
+] as const) {
+	test('applied record identity retains ' + label, async () => {
+		await withGeneratedCompiler(async (module, input) => {
+			const entryPath = 'src/main.virune';
+			const sources = [{ path: entryPath, text: source + '\n' }];
+			if (model) sources.push({ path: 'src/model.virune', text: model + '\n' });
+			const project = { ...input, entryPath, sources };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(candidate.accepted, accepted, JSON.stringify(candidate.diagnostics));
+			if (!accepted) assert.deepEqual(candidate.emittedModules, []);
+		});
+	});
+}

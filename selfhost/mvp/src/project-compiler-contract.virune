@@ -2662,6 +2662,16 @@ fn visibleRecordExports(exports: List<ProjectLinkExport>, forwarded: List<Forwar
 	return visible
 }
 
+fn isGenericRecordProvider(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> Bool {
+	for provider in modules {
+		if provider.path == owner {
+			let nodes = provider.parse.nodes
+			return localRecordParameterCount(nodes, projectAstNodeAt(nodes, provider.parse.root).children, name) > 0
+		}
+	}
+	return false
+}
+
 fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>, forwarded: List<ForwardedRecord>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut imports: List<ProjectRecordImport> = []
 	let mut declaredBindings: List<ProjectRecordImport> = []
@@ -2756,7 +2766,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		// When signatures use a provider key for one spelling, every explicit
 		// spelling of that declaration in this module must use that same key.
 		for binding in candidates {
-			if hasFieldName(boundKeys, binding.key) {
+			if hasFieldName(boundKeys, binding.key) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
 				imports = List.append(imports, binding)
 			}
 		}
@@ -2790,7 +2800,7 @@ fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModul
 		let nodes = provider.parse.nodes
 		for id in projectAstNodeAt(nodes, provider.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind != "RecordDeclaration" || declaration.text != binding.name {
+			if declaration.kind != "RecordDeclaration" || declaration.text != recordConstructorName(binding.name) {
 				continue
 			}
 			for childId in declaration.children {
