@@ -271,8 +271,17 @@ fn consumeLineEnd(stateValue: CoreState, tokens: List<FrontendToken>, context: S
 	if currentKind(state, tokens) == FrontendTokenKind.NewLine {
 		return skipNewLines(state, tokens)
 	}
-	if atEnd(state, tokens) || isText(state, tokens, "}") || isText(state, tokens, "else") {
+	if atEnd(state, tokens) {
 		return state
+	}
+	if isText(state, tokens, "}") || isText(state, tokens, "else") {
+		// During recovery an unclosed grouping delimiter can suppress a
+		// physical newline. Do not diagnose it again at the end of a later statement.
+		if state.index > 0 && tokenAt(tokens, state.index - 1).span.end.line < tokenAt(tokens, state.index).span.start.line {
+			return state
+		}
+		// Leave the delimiter for the enclosing block after reporting the missing newline.
+		return addDiagnosticAt(state, tokens, "L0002", "Expected another item before " + currentText(state, tokens), state.index)
 	}
 	state = addDiagnosticAt(state, tokens, "L0002", "Expected a line end after " + context, state.index)
 	return synchronizeLine(state, tokens)
@@ -764,11 +773,11 @@ fn parseParenthesizedOrTupleExpression(stateValue: CoreState, tokens: List<Front
 	return addNode(state, tokens, "ParenthesizedExpression", "()", start, state.index, children, [])
 }
 
-fn parseRecordEntry(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+fn parseAggregateEntry(stateValue: CoreState, tokens: List<FrontendToken>, contextual: Bool) -> CoreParsedNode {
 	let start = stateValue.index
 	let mut state = stateValue
 	let name = currentText(state, tokens)
-	if currentKind(state, tokens) == FrontendTokenKind.Identifier {
+	if currentKind(state, tokens) == FrontendTokenKind.Identifier || contextual && isIdentifierName(state, tokens) {
 		state = advance(state)
 	} else {
 		state = addDiagnosticAt(state, tokens, "L0002", "Expected a record entry name", state.index)
@@ -783,11 +792,16 @@ fn parseRecordEntry(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreP
 		if value.id >= 0 {
 			children = List.append(children, value.id)
 		}
+	} else {
+		if contextual {
+			state = addDiagnosticAt(state, tokens, "L0002", "Expected : and a value after an aggregate key", state.index)
+		}
 	}
-	return addNode(state, tokens, "RecordEntry", name, start, state.index, children, [])
+	let kind = if contextual then "ContextualAggregateEntry" else "RecordEntry"
+	return addNode(state, tokens, kind, name, start, state.index, children, [])
 }
 
-fn parseRecordFieldBlock(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+fn parseAggregateBlock(stateValue: CoreState, tokens: List<FrontendToken>, contextual: Bool) -> CoreParsedNode {
 	let start = stateValue.index
 	let mut state = stateValue
 	if isText(state, tokens, "{") {
@@ -798,7 +812,7 @@ fn parseRecordFieldBlock(stateValue: CoreState, tokens: List<FrontendToken>) -> 
 	let mut children: List<Int> = []
 	while !atEnd(state, tokens) && !isText(state, tokens, "}") {
 		let before = state.index
-		let entry = parseRecordEntry(state, tokens)
+		let entry = parseAggregateEntry(state, tokens, contextual)
 		state = entry.state
 		if entry.id >= 0 {
 			children = List.append(children, entry.id)
@@ -828,7 +842,12 @@ fn parseRecordFieldBlock(stateValue: CoreState, tokens: List<FrontendToken>) -> 
 	} else {
 		state = addDiagnosticAt(state, tokens, "L0002", "Expected } to end record entries", state.index)
 	}
-	return addNode(state, tokens, "RecordFieldBlock", "{}", start, state.index, children, [])
+	let kind = if contextual then "ContextualAggregateExpression" else "RecordFieldBlock"
+	return addNode(state, tokens, kind, "{}", start, state.index, children, [])
+}
+
+fn parseRecordFieldBlock(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+	return parseAggregateBlock(stateValue, tokens, false)
 }
 
 fn parseRecordExpression(stateValue: CoreState, tokens: List<FrontendToken>, name: String) -> CoreParsedNode {
@@ -1093,7 +1112,7 @@ fn parseParallelExpression(stateValue: CoreState, tokens: List<FrontendToken>) -
 	return parseControlPostfix(expression.state, tokens, start, expression.id)
 }
 
-fn isViewIdentifierName(state: CoreState, tokens: List<FrontendToken>) -> Bool {
+fn isIdentifierName(state: CoreState, tokens: List<FrontendToken>) -> Bool {
 	let kind = currentKind(state, tokens)
 	return kind == FrontendTokenKind.Identifier || kind == FrontendTokenKind.Keyword
 }
@@ -1102,7 +1121,7 @@ fn parseViewProperty(stateValue: CoreState, tokens: List<FrontendToken>) -> Core
 	let start = stateValue.index
 	let mut state = stateValue
 	let kind = currentKind(state, tokens)
-	let validName = isViewIdentifierName(state, tokens) || kind == FrontendTokenKind.StringLiteral
+	let validName = isIdentifierName(state, tokens) || kind == FrontendTokenKind.StringLiteral
 	let name = if validName then currentText(state, tokens) else ""
 	if validName {
 		state = advance(state)
@@ -1140,7 +1159,7 @@ fn parseViewElement(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreP
 	}
 	while isText(state, tokens, ".") {
 		state = advance(state)
-		if isViewIdentifierName(state, tokens) {
+		if isIdentifierName(state, tokens) {
 			tag = tag + "." + currentText(state, tokens)
 			state = advance(state)
 		} else {
@@ -1391,6 +1410,10 @@ fn parsePrimary(stateValue: CoreState, tokens: List<FrontendToken>, stopAtBrace:
 	}
 	if text == "(" {
 		return parseParenthesizedLambda(state, tokens)
+	}
+	if text == "{" {
+		let aggregate = parseAggregateBlock(state, tokens, true)
+		return parsePostfix(aggregate.state, tokens, start, aggregate.id)
 	}
 	if text == "[" {
 		let list = parseListExpression(state, tokens)
