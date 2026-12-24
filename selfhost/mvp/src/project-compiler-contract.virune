@@ -4469,16 +4469,11 @@ fn recordImportBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserv
 	return diagnostics
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, exports: List<ProjectLinkExport>, recordNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut dataValueNames = recordNames
+	let mut dataValueNames = importedNames
 	let mut valueNames: List<String> = []
-	for binding in aliasImports {
-		if binding.importer == projectModule.path {
-			dataValueNames = List.append(dataValueNames, binding.name)
-		}
-	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" || declaration.kind == "TypeAliasDeclaration" && hasPublicAlias(exports, projectModule.path, declaration.text) {
@@ -4747,11 +4742,17 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleRecordDiagnostics(projectModule, recordScope, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		let recordNames = recordImportValueNames(projectModule.path, recordScope)
-		for value in moduleValueBindingDiagnostics(projectModule, aliasImports, linked.exportedSymbols, recordNames) {
+		// A hidden dependency carries field identity, not the local alias spelling.
+		let mut importedNames = recordImportValueNames(projectModule.path, recordScope)
+		for binding in aliasImports {
+			if binding.importer == projectModule.path {
+				importedNames = List.append(importedNames, binding.name)
+			}
+		}
+		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		frontendDiagnostics = List.concat(frontendDiagnostics, recordImportBinderDiagnostics(projectModule, recordNames))
+		frontendDiagnostics = List.concat(frontendDiagnostics, recordImportBinderDiagnostics(projectModule, importedNames))
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
 	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {

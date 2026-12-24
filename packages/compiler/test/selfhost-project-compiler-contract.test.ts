@@ -5105,3 +5105,29 @@ test('simple statements require a line end before the closing brace of a loop', 
 		}
 	});
 });
+
+test('local binders cannot shadow the spelling of an imported record alias', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = 'pub record Token { value: Int }\npub type Part = Token\npub fn make() -> Part => Token { value: 42 }\n';
+		for (const [name, body, code] of [
+			['Part', 'fn read(Part: Part) -> Int => Part.value', 'L1006'],
+			['alias', 'fn read(x: alias) -> Int {\nlet alias = x\nreturn alias.value\n}', 'L1007'],
+			['alias', 'fn read(x: alias) -> Int {\nfor alias in [x] {\nreturn alias.value\n}\nreturn 0\n}', 'L1008'],
+			['alias', 'fn read(x: alias) -> Int => match Some(x) {\nSome(alias) => alias.value\nNone => 0\n}', 'L1011'],
+			['alias', 'fn read(Part: alias) -> Int => Part.value', undefined],
+			['alias', 'fn read(Token: alias) -> Int => Token.value', undefined],
+		] as const) {
+			const binding = name === 'Part' ? name : 'Part as ' + name;
+			const text = 'import { ' + binding + ', make } from "./model.virune"\n' + body + '\npub fn main() -> Int => read(make())\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: 'src/model.virune', text: model }] };
+			const stable = await compileWithLegacyKernel(project);
+			const cold = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, code === undefined, text);
+			assert.equal(cold.accepted, stable.accepted, text);
+			assert.equal(stable.diagnostics[0]?.code, code, text);
+			assert.equal(cold.diagnostics[0]?.code, code, text);
+			if (code) assert.deepEqual(cold.emittedModules, []);
+		}
+	});
+});
