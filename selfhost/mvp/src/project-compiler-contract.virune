@@ -1072,7 +1072,7 @@ fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer
 	// A closed application can itself be a declared provider binding.
 	// Prefer its identity before resolving arguments of a wrapper.
 	let direct = importedRecordName(name, scope, importer, owner)
-	if direct != name || !String.contains(name, "<") {
+	if direct != name || !String.contains(name, "<") && !String.contains(name, "?") {
 		return direct
 	}
 	let mut result = ""

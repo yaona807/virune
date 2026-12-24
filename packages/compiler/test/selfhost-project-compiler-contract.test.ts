@@ -5082,3 +5082,59 @@ test('internal parameter identity follows public type-only record re-exports acr
 		}
 	});
 });
+
+test('optional List elements retain provider identity and a separate lookup Option', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of ['Item?', 'Option<Item>']) {
+			for (const derives of ['', ' derives Eq', '']) {
+				const text = 'import { Item } from "./model.virune"\npub fn main() -> Bool {\n'
+					+ ' let items: List<' + type + '> = [Some(Item { value: 42 })]\n return items == items\n}\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/model.virune', text: 'pub record Item' + derives + ' { value: Int }\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const preview = await kernel.compile(request);
+				assert.equal(stable.accepted, derives !== '');
+				assert.equal(preview.accepted, stable.accepted, text);
+				assert.deepEqual(preview.diagnostics.map(item => item.code), stable.diagnostics.map(item => item.code));
+				if (preview.accepted) assert.equal((await executeKernelOutputWithNode(request, preview)).returnValue, true);
+				else assert.deepEqual(preview.emittedModules, []);
+			}
+			for (const lookup of ['List.get(items, 0)', 'List.last(items)']) {
+				for (const literal of ['[Some(Item { value: 42 })]', '[]', '[None]', '[Some(Other { value: 42 })]']) {
+					const text = [
+						'import { Item } from "./model.virune"',
+						'record Other { value: Int }',
+						'pub fn main() -> Int {',
+						' let items: List<' + type + '> = ' + literal,
+						' return match ' + lookup + ' {',
+						'  Some(inner) => match inner {',
+						'   Some(item) => item.value',
+						'   None => 1',
+						'  }',
+						'  None => 2',
+						' }',
+						'}',
+						'',
+					].join('\n');
+					const request = { ...input, entryPath, sources: [
+						{ path: entryPath, text },
+						{ path: 'src/model.virune', text: 'pub record Item { value: Int }\n' },
+					] };
+					const stable = await compileWithLegacyKernel(request);
+					const preview = await kernel.compile(request);
+					assert.equal(stable.accepted, literal === '[]' || literal.startsWith('[Some(Item'), text);
+					assert.equal(preview.accepted, stable.accepted, text + JSON.stringify(preview.diagnostics));
+					if (stable.accepted) {
+						assert.equal((await executeKernelOutputWithNode(request, preview)).returnValue, literal === '[]' ? 2 : 42);
+					} else {
+						assert.deepEqual(preview.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
