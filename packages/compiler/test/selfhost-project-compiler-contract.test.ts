@@ -5243,3 +5243,36 @@ for (const [label, model, source, accepted] of [
 		});
 	});
 }
+
+test('adjacent record bindings keep generic applications separate from provider facts', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = 'pub record A { count: Int }\npub record Box<T> { value: T }\npub record B { enabled: Bool }\n';
+		for (const [value, valid] of [['"ok"', true], ['3', false]] as const) {
+			const text = [
+				'import { A, Box, B } from "./model.virune"',
+				'pub fn main() -> Int {',
+				'let a = A { count: 40 }',
+				'let left = Box<Int> { value: 2 }',
+				'let right = Box<String> { value: ' + value + ' }',
+				'let b = B { enabled: true }',
+				'if b.enabled && right.value == "ok" {',
+				'return a.count + left.value',
+				'}',
+				'return 0',
+				'}', '',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: 'src/model.virune', text: model }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, valid, JSON.stringify(stable.diagnostics));
+			assert.equal(candidate.accepted, valid, JSON.stringify(candidate.diagnostics));
+			if (valid) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, 42);
+			} else {
+				assert.equal(candidate.diagnostics[0]?.code, stable.diagnostics[0]?.code);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});

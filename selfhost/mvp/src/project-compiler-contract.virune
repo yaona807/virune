@@ -3832,9 +3832,7 @@ fn recordIdentityLiteral(path: String, name: String) -> Result<String, List<Json
 	let encoded = Json.encode<String>("project:" + path + "#" + name)?
 	let mut escaped = ""
 	for character in String.codePoints(encoded) {
-		let value = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == "
-" then "\\u2028" else if character == "
-" then "\\u2029" else character
+		let value = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == " " then "\\u2028" else if character == " " then "\\u2029" else character
 		escaped = escaped + value
 	}
 	return Ok(escaped)
