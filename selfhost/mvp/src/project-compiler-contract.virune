@@ -4048,6 +4048,19 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 	return fields
 }
 
+// An empty field set is still a declaration. Without a scope entry,
+// member lookup would fall through to an unrelated bootstrap type.
+fn fieldlessDeclaration(name: String, declaresEq: Bool) -> MvpLocalRecordField {
+	return MvpLocalRecordField {
+		recordName: name,
+		visibleName: "",
+		fieldName: "",
+		typeReference: name,
+		identityLiteral: "",
+		declaresEq: declaresEq,
+	}
+}
+
 fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool, uniqueNames: Bool, importedTypes: List<String>, aliases: List<MvpLocalTypeAlias>, applicationNodes: List<FrontendAstNode>, imported: String, spelling: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	// Declaration fields drive checking independently of the existing JS representation.
 	let mut emitIdentity = true
@@ -4072,6 +4085,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	let mut knownRecords: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
+		if uniqueNames && declaration.kind == "EnumDeclaration" {
+			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+			fields = List.append(fields, fieldlessDeclaration(declaration.text, hasFieldName(traits, "Eq")))
+		}
 		if declaration.kind != "RecordDeclaration" {
 			emitIdentity = false
 			continue
@@ -4090,6 +4107,13 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			}
 			fields = List.concat(fields, closed)
 		} else {
+			if uniqueNames && (match body {
+				Some(bodyId) => List.isEmpty(projectAstNodeAt(nodes, bodyId).children)
+				None => false
+			}) {
+				fields = List.append(fields, fieldlessDeclaration(declaration.text, declaresEq))
+				continue
+			}
 			let legacy: List<MvpLocalRecordField> = match body {
 				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false, false, [])
 				None => []
