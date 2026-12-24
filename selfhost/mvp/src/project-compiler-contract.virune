@@ -2914,10 +2914,12 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLink
 			let mut raw = providerFields
 			if String.contains(binding.name, "<") {
 				raw = scopedProviderFields(modules, binding.owner, binding.name, binding.key, path, scope)?
-			} else if provider != binding.owner {
-				providerFields = localRecordFieldsForPath(modules, binding.owner, false, false, [], [])?
-				provider = binding.owner
-				raw = providerFields
+			} else {
+				if provider != binding.owner {
+					providerFields = localRecordFieldsForPath(modules, binding.owner, false, false, [], [])?
+					provider = binding.owner
+					raw = providerFields
+				}
 			}
 			let selected = scopedRecordFieldsInModule(raw, binding.owner, binding.name, binding.key, path, scope)
 			let facts = if List.isEmpty(selected) then emptyRecordFacts(binding, modules) else selected
