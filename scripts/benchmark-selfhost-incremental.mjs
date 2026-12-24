@@ -162,7 +162,7 @@ export function validateParserReuse(stats, previous, input, label) {
 	assert.equal(stats.reusedParsedModules, hits, `${label}: incorrect parser reuse`);
 }
 
-function validateSelfhostWork(stats, sourceCount, accepted, label) {
+export function validateSelfhostWork(stats, sourceCount, accepted, label) {
 	const checked = stats.checkedModules + stats.reusedCheckedModules;
 	const emitted = stats.emittedModules + stats.reusedEmittedModules;
 	// Rejected builds can stop before checking all sources but never produce output.
