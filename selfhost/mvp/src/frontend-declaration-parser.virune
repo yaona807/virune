@@ -140,6 +140,27 @@ fn consumeExpected(stateValue: DetailState, tokens: List<FrontendToken>, text: S
 	return state
 }
 
+fn parseFunctionEffects(initial: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
+	let mut state = advance(initial)
+	let mut effects: List<Int> = []
+	let mut more = true
+	while more {
+		let token = tokenAt(tokens, state.index)
+		if token.kind != FrontendTokenKind.Identifier && token.text != "*" {
+			state = addDiagnostic(state, tokens, "Expected an effect name after uses")
+			break
+		}
+		let effect = addNode(advance(state), tokens, "EffectName", token.text, state.index, state.index + 1, [], [])
+		state = effect.state
+		effects = List.append(effects, effect.id)
+		more = isText(state, tokens, ",")
+		if more {
+			state = advance(state)
+		}
+	}
+	return addNode(state, tokens, "UsesClause", "uses", initial.index, state.index, effects, [])
+}
+
 fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
 	let mut state = stateValue
 	let start = state.index
@@ -150,7 +171,23 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		state = consumeExpected(element.state, tokens, "]", "after a list type")
 		return addNode(state, tokens, "ListTypeReference", "[]", start, state.index, [element.id], [])
 	}
-	if value.text == "(" {
+	let asyncFunction = value.text == "async" && tokenAt(tokens, start + 1).text == "fn"
+	let functionType = value.text == "fn" || asyncFunction
+	if functionType {
+		if asyncFunction {
+			state = advance(state)
+		}
+		state = advance(state)
+		if !isText(state, tokens, "(") {
+			state = addDiagnostic(state, tokens, "Expected ( in a function type")
+			return ParsedDetail {
+				state: state,
+				id: -1,
+			}
+		}
+	}
+	if isText(state, tokens, "(") {
+		let listStart = state.index
 		state = advance(state)
 		state = skipNewLines(state, tokens)
 		let mut children: List<Int> = []
@@ -162,6 +199,9 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
+				if functionType && isText(state, tokens, ")") {
+					state = addDiagnostic(state, tokens, "Expected a parameter type")
+				}
 			} else {
 				if !isText(state, tokens, ")") {
 					state = addDiagnostic(state, tokens, "Expected , or ) in a tuple type")
@@ -172,12 +212,25 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			}
 		}
 		state = consumeExpected(state, tokens, ")", "after a tuple type")
-		let tuple = addNode(state, tokens, "TupleTypeReference", "()", start, state.index, children, [])
+		let listKind = if functionType then "TypeList" else "TupleTypeReference"
+		let listText = if functionType then ")" else "()"
+		let tuple = addNode(state, tokens, listKind, listText, listStart, state.index, children, [])
 		state = tuple.state
-		if isText(state, tokens, "->") {
-			let resultType = parseTypeReference(advance(state), tokens)
+		if functionType || isText(state, tokens, "->") {
+			state = consumeExpected(state, tokens, "->", "after function-type parameters")
+			let resultType = parseTypeReference(state, tokens)
 			state = resultType.state
-			return addNode(state, tokens, "FunctionTypeReference", "->", start, state.index, [tuple.id, resultType.id], [])
+			let mut parts: List<Int> = [tuple.id]
+			if resultType.id >= 0 {
+				parts = List.append(parts, resultType.id)
+			}
+			if functionType && isText(state, tokens, "uses") {
+				let effects = parseFunctionEffects(state, tokens)
+				state = effects.state
+				parts = List.append(parts, effects.id)
+			}
+			let label = if asyncFunction then "async fn" else if functionType then "fn" else "->"
+			return addNode(state, tokens, "FunctionTypeReference", label, start, state.index, parts, [])
 		}
 		return tuple
 	}
@@ -195,6 +248,9 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	if isText(state, tokens, "<") {
 		state = skipNewLines(advance(state), tokens)
 		let mut children: List<Int> = [rootId]
+		if isText(state, tokens, ">") {
+			state = addDiagnostic(state, tokens, "Expected a type reference in generic arguments")
+		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ">") {
 			let argument = parseTypeReference(state, tokens)
 			state = argument.state
@@ -203,6 +259,9 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
+				if isText(state, tokens, ">") {
+					state = addDiagnostic(state, tokens, "Expected a type reference after , in generic arguments")
+				}
 			} else {
 				if !isText(state, tokens, ">") {
 					state = addDiagnostic(state, tokens, "Expected , or > in generic arguments")
@@ -228,7 +287,7 @@ fn parseTypeReference(stateValue: DetailState, tokens: List<FrontendToken>) -> P
 	let primary = parseTypePrimary(stateValue, tokens)
 	let mut state = primary.state
 	let mut rootId = primary.id
-	while rootId >= 0 && isText(state, tokens, "?") {
+	if rootId >= 0 && isText(state, tokens, "?") {
 		state = advance(state)
 		let optional = addNode(state, tokens, "OptionalTypeReference", "?", start, state.index, [rootId], [])
 		state = optional.state
@@ -466,7 +525,11 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 			if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
 				state = consumeExpected(state, tokens, "=", "before an underlying type")
 				let underlying = parseTypeReference(state, tokens)
-				state = consumeDeclarationLine(underlying.state, tokens)
+				state = underlying.state
+				if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
+					state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
+				}
+				state = consumeDeclarationLine(state, tokens)
 				if underlying.id >= 0 {
 					children = List.append(children, underlying.id)
 				}

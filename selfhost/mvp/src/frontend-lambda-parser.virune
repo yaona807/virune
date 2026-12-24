@@ -143,7 +143,7 @@ fn parseTypeReference(stateValue: LambdaState, tokens: List<FrontendToken>, dept
 	let primary = parseTypePrimary(stateValue, tokens, depth)
 	let mut state = primary.state
 	let mut rootId = primary.id
-	while rootId >= 0 && isText(state, tokens, "?") {
+	if rootId >= 0 && isText(state, tokens, "?") {
 		state = advance(state)
 		let optional = addNode(state, tokens, "OptionalTypeReference", "?", start, state.index, [rootId])
 		state = optional.state

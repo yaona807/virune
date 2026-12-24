@@ -893,7 +893,7 @@ fn parseCallArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> Cor
 	return addNode(state, tokens, "CallArguments", "()", start, state.index, children, [])
 }
 
-fn looksLikeTypeArgumentCall(state: CoreState, tokens: List<FrontendToken>) -> Bool {
+fn typeArgumentsFollowedBy(state: CoreState, tokens: List<FrontendToken>, following: String) -> Bool {
 	if !isText(state, tokens, "<") {
 		return false
 	}
@@ -916,7 +916,7 @@ fn looksLikeTypeArgumentCall(state: CoreState, tokens: List<FrontendToken>) -> B
 		}
 		index = index + 1
 	}
-	return done && tokenAt(tokens, index).text == "("
+	return done && tokenAt(tokens, index).text == following
 }
 
 fn parsePostfix(stateValue: CoreState, tokens: List<FrontendToken>, start: Int, valueIdValue: Int) -> CoreParsedNode {
@@ -924,7 +924,7 @@ fn parsePostfix(stateValue: CoreState, tokens: List<FrontendToken>, start: Int, 
 	let mut valueId = valueIdValue
 	let mut done = false
 	while !done && !expressionStop(state, tokens, false) {
-		if looksLikeTypeArgumentCall(state, tokens) {
+		if typeArgumentsFollowedBy(state, tokens, "(") {
 			let typeArguments = consumeBalanced(state, tokens, "<", ">", "TypeArguments")
 			state = typeArguments.state
 			let callArguments = parseCallArguments(state, tokens)
@@ -1418,6 +1418,19 @@ fn parsePrimary(stateValue: CoreState, tokens: List<FrontendToken>, stopAtBrace:
 	if text == "[" {
 		let list = parseListExpression(state, tokens)
 		return parsePostfix(list.state, tokens, start, list.id)
+	}
+	if !stopAtBrace && currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, start + 1).text == "<" {
+		let first = String.slice(text, 0, Some(1))
+		let adjacent = tokenAt(tokens, start).span.end.offset == tokenAt(tokens, start + 1).span.start.offset
+		if first >= "A" && first <= "Z" && adjacent && typeArgumentsFollowedBy(advance(state), tokens, "{") {
+			let reference = parseTypeReferenceNode(state, tokens)
+			if reference.id < 0 || !isText(reference.state, tokens, "{") {
+				return reference
+			}
+			let fields = parseRecordFieldBlock(reference.state, tokens)
+			let recordValue = addNode(fields.state, tokens, "RecordExpression", text, start, fields.state.index, [reference.id, fields.id], [])
+			return parsePostfix(recordValue.state, tokens, start, recordValue.id)
+		}
 	}
 	if currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, state.index + 1).text == "{" && !stopAtBrace {
 		let recordValue = parseRecordExpression(state, tokens, text)
