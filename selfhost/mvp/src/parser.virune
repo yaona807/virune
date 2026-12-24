@@ -165,6 +165,7 @@ fn statementSpan(value: MvpStatement) -> MvpSpan {
 		IfValue(_, _, _, valueSpan) => valueSpan
 		BreakValue(valueSpan) => valueSpan
 		ContinueValue(valueSpan) => valueSpan
+		DiscardValue(_, valueSpan) => valueSpan
 		ReturnValue(_, valueSpan) => valueSpan
 	}
 }
@@ -344,6 +345,9 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 			}
 			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
 				return MvpType.TupleType(alias.target)
+			}
+			if String.startsWith(alias.target, "$LocalRecord$") {
+				return MvpType.NamedType(String.slice(alias.target, String.length("$LocalRecord$"), None))
 			}
 			return mvpScalarType(alias.target)
 		}
@@ -719,6 +723,11 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 		current = expectText(current, "}")?
 		return Ok(addStatement(consumeLineEnd(current)?, statementArena, expressionArena, MvpStatement.ForValue(nameToken.text, parsedIterable.expressionId, bodyStatementIds, span(start.span.start, closeToken.span.end))))
 	}
+	if start.text == "discard" {
+		let parsed = parseExpression(advance(cursor), expressions)?
+		let expression = expressionAt(parsed.expressions, parsed.expressionId, start.span)?
+		return Ok(addStatement(consumeLineEnd(parsed.cursor)?, statements, parsed.expressions, MvpStatement.DiscardValue(parsed.expressionId, span(start.span.start, expression.span.end))))
+	}
 	if start.text == "return" {
 		let next = tokenAt(advance(cursor))
 		if next.kind == MvpTokenKind.NewLine || next.text == "}" || next.kind == MvpTokenKind.EndOfFile {
@@ -740,7 +749,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 		let expression = expressionAt(parsedExpression.expressions, parsedExpression.expressionId, start.span)?
 		return Ok(addStatement(consumeLineEnd(parsedExpression.cursor)?, statements, parsedExpression.expressions, MvpStatement.AssignValue(start.text, parsedExpression.expressionId, span(start.span.start, expression.span.end))))
 	}
-	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, and return statements", start))
+	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, discard, and return statements", start))
 }
 
 fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
