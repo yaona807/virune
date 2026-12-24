@@ -6533,3 +6533,141 @@ test('optional assignment is directional and leaves list and Result parameters i
 		}
 	});
 });
+
+test('JSON calls require a derived nominal target through container types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const target of ['Item', 'List<Item>', 'Item?', 'Result<Int, Item>', 'Map<String, Item>', 'Set<Item>']) {
+			for (const derive of ['', ' derives Json']) {
+				const record = '// 型 🌱\nrecord Item' + derive + ' { name: String, age: Int }';
+				for (const text of [
+					[record, 'fn decode() -> Result<' + target + ', List<JsonError>> {',
+						'	let raw = Json.parse("{}")?', '	return Json.decode<' + target + '>(raw)', '}', ''].join('\n'),
+					[record, 'fn encode(raw: ' + target + ') -> Result<String, List<JsonError>> {',
+						'	return Json.encode<' + target + '>(raw)', '}', ''].join('\n'),
+				]) {
+					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const legacy = await compileWithLegacyKernel(project);
+					const preview = await kernel.compile(project);
+					assert.equal(legacy.accepted, derive !== '', text);
+					assert.equal(preview.accepted, legacy.accepted, text);
+					if (!legacy.accepted) {
+						assert.deepEqual(preview.emittedModules, []);
+						assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('record JSON reads and writes share the checked shape across strict and field edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('json-shape', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [annotation, type, json, tag] of [
+			['', 'Int?', '{"value":42}', 'Ok'],
+			['', 'String', '{"value":42}', 'Err'],
+			['', 'Int?', '{"value":null}', 'Ok'],
+			['', 'Int?', '{}', 'Err'],
+			['', 'Int?', '1', 'Err'],
+			['', 'Int?', '{"value":1,"extra":2}', 'Ok'],
+			['@json(strict)', 'Int?', '{"value":1,"extra":2}', 'Err'],
+			['', 'Int?', '{"value":1,"extra":2}', 'Ok'],
+			['', 'Int?', '{"value":42}', 'Ok'],
+		] as const) {
+			const text = [
+				annotation,
+				'record Packet derives Json { value: ' + type + ' }',
+				'@jsExport',
+				'pub fn main() -> Result<String, List<JsonError>> {',
+				' let raw = Json.parse(' + JSON.stringify(json) + ')?',
+				' let packet = Json.decode<Packet>(raw)?',
+				' return Json.encode<Packet>(packet)',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+			assert.equal(stable.accepted, true, text);
+			assert.equal(cold.accepted, true, JSON.stringify(cold.diagnostics));
+			const actual = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
+			assert.deepEqual(actual, await executeKernelOutputWithNode(request, stable));
+			assert.equal((actual.returnValue as { $tag: string }).$tag, tag);
+		}
+	});
+});
+
+test('project JSON decoding checks primitive, record and container descriptors before returning Ok', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [target, value, tag] of [
+			['Int', '42', 'Ok'], ['Int', '"bad"', 'Err'], ['List<Int>', '[1,2]', 'Ok'],
+			['List<Int>', '[1,false]', 'Err'], ['Int?', '{}', 'Err'], ['Result<Int,String>', '{}', 'Err'],
+			['List<User>', '[{}]', 'Err'], ['List<User>', 'null', 'Err'], ['List<List<User>>', '[[{}]]', 'Err'],
+			['User?', '{}', 'Err'], ['User?', 'null', 'Ok'], ['List<User>', '[{"name":"hi","age":12}]', 'Ok'],
+		] as const) {
+			const text = [
+				'record User derives Json { name: String, age: Int }',
+				'@jsExport',
+				'pub fn main() -> Result<Int, List<JsonError>> {',
+				'	let raw = Json.parse(' + JSON.stringify(value) + ')?',
+				'	let decoded = Json.decode<' + target + '>(raw)?',
+				'	return Ok(42)',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.equal(preview.accepted, true, text);
+			const actual = await executeKernelOutputWithNode(request, preview);
+			assert.deepEqual(actual, await executeKernelOutputWithNode(request, stable));
+			assert.equal((actual.returnValue as { $tag: string }).$tag, tag);
+		}
+	});
+});
+
+test('explicit JSON targets validate application arity and compatible components before decoding Unknown', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [target, code] of [
+			['User', null], ['List<User>', null], ['List<Bare>', 'L2048'],
+			['User<Int>', 'L2041'], ['BigInt', 'L2048'], ['Map<Int, User>', 'L2048'],
+		] as const) {
+			const text = [
+				'record User derives Json { name: String, age: Int }',
+				'record Bare { name: String, age: Int }',
+				'fn decode(raw: Unknown) -> Result<' + target + ', List<JsonError>> {',
+				'	return Json.decode<' + target + '>(raw)',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, code === null, text);
+			assert.equal(preview.accepted, stable.accepted, text);
+			if (code !== null) {
+				assert.deepEqual(preview.emittedModules, []);
+				assert.equal(stable.diagnostics[0]?.code, code, text);
+				assert.equal(preview.diagnostics[0]?.code, code, text);
+				assert.equal(preview.diagnostics[0]?.message, stable.diagnostics[0]?.message, text);
+			}
+		}
+	});
+});

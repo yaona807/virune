@@ -2203,19 +2203,19 @@ fn isReturnedValue(nodes: List<FrontendAstNode>, location: ParserSpan) -> Bool {
 	return false
 }
 
-fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1, mismatchedReturn: Bool) -> List<ProjectCompilerDiagnosticV1> {
+fn checkedTypeDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1, mismatchedReturn: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	for source in modules {
 		if source.path != path {
 			continue
 		}
 		let nodes = source.parse.nodes
-		let explicitReturn = isReturnedValue(nodes, item.span)
 		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
 		let end = legacyDiagnosticPosition(source.source, item.span.end, item.span.end.offset > item.span.start.offset)
 		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
 		if !mismatchedReturn {
 			return [value]
 		}
+		let explicitReturn = isReturnedValue(nodes, item.span)
 		for id in projectAstNodeAt(nodes, source.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind != "FunctionDeclaration" || declaration.span.start.offset > item.span.start.offset || declaration.span.end.offset < item.span.end.offset {
@@ -3158,8 +3158,12 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 			}
 			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
 			let mut variants: List<MvpDeclaredVariant> = []
+			let mut strict = false
 			for child in declaration.children {
 				let body = projectAstNodeAt(nodes, child)
+				if body.kind == "Attribute" && body.text == "json" {
+					strict = true
+				}
 				if body.kind == "EnumBody" {
 					for item in body.children {
 						let variant = projectAstNodeAt(nodes, item)
@@ -3173,6 +3177,10 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 			facts = List.append(facts, MvpNominalDeclaration {
 				name: declaration.text,
 				declaresDebug: hasFieldName(traits, "Debug"),
+				declaresJson: hasFieldName(traits, "Json"),
+				arity: List.length(declarationTypeParameterNames(nodes, declaration)),
+				strict: strict,
+				owner: provider.path,
 				variants: variants,
 			})
 		}
@@ -3439,9 +3447,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			if value.code == "ReturnMismatch" || value.code == "L2043" {
-				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
-				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
+			if value.code == "ReturnMismatch" || value.code == "L2043" || value.code == "L2048" || value.code == "L2041" {
+				let code = if value.code == "ReturnMismatch" then "L2043" else value.code
+				let item = mvpDiagnostic(source.path, errorDiagnostic(code, value.message, value.span))
+				diagnostics = List.concat(diagnostics, checkedTypeDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))

@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { isGlobalBuiltinValueName } from "./builtin-names.virune"
-import { functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+import { builtinArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { boundaryDescriptor, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -46,6 +46,10 @@ pub record MvpDeclaredVariant {
 pub record MvpNominalDeclaration {
 	name: String
 	declaresDebug: Bool
+	declaresJson: Bool
+	arity: Int
+	strict: Bool
+	owner: String
 	variants: List<MvpDeclaredVariant>
 }
 
@@ -3885,12 +3889,78 @@ fn sourceQualifiedName(expressionId: Int, context: CheckContext) -> Result<Strin
 fn genericJsonFunctionType(qualifiedName: String, typeArgument: String) -> MvpType? {
 	let argumentType = typeFromName(typeArgument)
 	if qualifiedName == "Json.decode" {
-		return Some(MvpType.NamedType("fn(JsonValue)->Result<" + typeName(argumentType) + ",List<JsonError>>"))
+		return Some(MvpType.NamedType("fn(Unknown)->Result<" + typeName(argumentType) + ",List<JsonError>>"))
 	}
 	if qualifiedName == "Json.encode" {
 		return Some(MvpType.NamedType("fn(" + typeName(argumentType) + ")->Result<String,List<JsonError>>"))
 	}
 	return None
+}
+
+// A complete shape ends at the final index. Failed resolution leaves the
+// original arena unchanged so consumers cannot observe partial descriptors.
+fn jsonApplicationShape(value: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, location: MvpSpan) -> List<MvpHirExpression> {
+	let item = listElementType(value)
+	let child = match item {
+		Some(element) => Some(element)
+		None => checkerOptionalElementType(value)
+	}
+	let inner = match child {
+		Some(element) => element
+		None => MvpType.ErrorType
+	}
+	if inner != MvpType.ErrorType {
+		let nested = jsonApplicationShape(inner, context, expressions, location)
+		if List.length(nested) == List.length(expressions) {
+			return expressions
+		}
+		let kind = match item {
+			Some(_) => "jsonList"
+			None => "jsonOption"
+		}
+		return List.append(nested, MvpHirExpression {
+			kind: kind, text: "", valueType: value, children: [List.length(nested) - 1], span: location,
+		})
+	}
+	let name = typeName(value)
+	let mut arena = expressions
+	for declaration in context.declarations {
+		if declaration.name != name {
+			continue
+		}
+		if !declaration.declaresJson {
+			break
+		}
+		// Install a descriptor only when every field has a closed representation.
+		let mut fields: List<Int> = []
+		for field in context.localRecordFields {
+			if field.recordName != name || field.fieldName == "" {
+				continue
+			}
+			let fieldType = typeFromName(field.typeReference)
+			let supported = match boundaryDescriptor(fieldType) {
+				Some(_) => true
+				None => false
+			}
+			if !supported {
+				fields = []
+				arena = expressions
+				break
+			}
+			fields = List.append(fields, List.length(arena))
+			arena = List.append(arena, MvpHirExpression {
+				kind: "jsonField", text: field.fieldName, valueType: fieldType, children: [], span: location,
+			})
+		}
+		if List.isNotEmpty(fields) {
+			arena = List.append(arena, MvpHirExpression {
+				kind: if declaration.strict then "strictJsonRecord" else "jsonRecord",
+				text: declaration.owner, valueType: MvpType.NamedType(name), children: fields, span: location,
+			})
+		}
+		break
+	}
+	return arena
 }
 
 fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -3911,11 +3981,13 @@ fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	return Ok(addHir(expressions, MvpHirExpression {
+	let arena = jsonApplicationShape(typeFromName(node.text), context, expressions, node.span)
+	let metadata: List<Int> = if List.length(arena) == List.length(expressions) then [] else [List.length(arena) - 1]
+	return Ok(addHir(arena, MvpHirExpression {
 		kind: "function",
 		text: qualifiedName,
 		valueType: valueType,
-		children: [],
+		children: metadata,
 		span: node.span,
 	}, valueType))
 }
@@ -3928,7 +4000,7 @@ fn checkField(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		None => ""
 	}
 	if ownerName == "Json" && node.text == "parse" {
-		let valueType = MvpType.NamedType("fn(String)->Result<JsonValue,List<JsonError>>")
+		let valueType = MvpType.NamedType("fn(String)->Result<Unknown,List<JsonError>>")
 		return Ok(addHir(expressions, MvpHirExpression {
 			kind: "function",
 			text: "Json.parse",
@@ -4207,6 +4279,58 @@ fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> 
 	return None
 }
 
+fn checkApplicationArity(value: MvpType, declarations: List<MvpNominalDeclaration>, location: MvpSpan) -> Result<Unit, MvpDiagnostic> {
+	let name = typeName(value)
+	let base = namedBaseTypeName(name)
+	let expected = match declarationFor(value, declarations) {
+		Some(declaration) => declaration.arity
+		None => builtinArity(base)
+	}
+	let mut count = 0
+	while true {
+		let argument = match genericArgument(name, count) {
+			Some(item) => item
+			None => ""
+		}
+		if argument == "" {
+			break
+		}
+		let checkedArgument = checkApplicationArity(typeFromName(argument), declarations, location)?
+		count = count + 1
+	}
+	if expected >= 0 && count != expected {
+		return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(expected) + " type arguments, received " + Debug.format(count), location))
+	}
+	return Ok(Unit)
+}
+
+// Check only known nominal declarations. An absent declaration is not evidence
+// of a missing derive (e.g. imported metadata or the standalone MVP path).
+fn missingJson(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bool {
+	let name = typeName(value)
+	let base = namedBaseTypeName(name)
+	if base == "Map" && typeArgumentName(name, 0) != "String" {
+		return true
+	}
+	if base == "Result" || base == "Map" || base == "Set" {
+		if base != "Map" && missingJson(typeFromName(typeArgumentName(name, 0)), declarations) {
+			return true
+		}
+		return base != "Set" && missingJson(typeFromName(typeArgumentName(name, 1)), declarations)
+	}
+	let element = match listElementType(value) {
+		Some(item) => Some(item)
+		None => checkerOptionalElementType(value)
+	}
+	return match element {
+		Some(inner) => missingJson(inner, declarations)
+		None => match declarationFor(value, declarations) {
+		Some(declaration) => !declaration.declaresJson
+		None => builtinArity(base) >= 0 && base != "Unknown" && base != "JsonError" && base != "Bool" && base != "Int" && base != "Float" && base != "String" && base != "Unit"
+	}
+	}
+}
+
 fn missingDebug(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bool {
 	let element = match listElementType(value) {
 		Some(item) => Some(item)
@@ -4356,7 +4480,7 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 		return checkKnownCall(node, Signature {
 			name: "Json.parse",
 			parameters: [MvpType.StringType],
-			returnType: MvpType.NamedType("Result<JsonValue,List<JsonError>>"),
+			returnType: MvpType.NamedType("Result<Unknown,List<JsonError>>"),
 			isPublic: false,
 			span: node.span,
 		}, context, expressions)
@@ -4715,6 +4839,12 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 	}, expectedType))
 }
 
+// Assignment to Unknown is directional. Keep equality and nested
+// type comparisons invariant, including List and generic arguments.
+fn assignableTo(actual: MvpType, expected: MvpType) -> Bool {
+	return expected == MvpType.NamedType("Unknown") || typesCompatible(actual, expected)
+}
+
 fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
 }
@@ -4730,7 +4860,7 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 // use this directional relation for equality or invariant collection elements.
 // The runtime preserves the original value, just like an explicit annotation.
 fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
-	if typesCompatible(actual, expected) {
+	if assignableTo(actual, expected) {
 		return true
 	}
 	if !allowOptional {
@@ -4798,6 +4928,19 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	if argumentCount != List.length(expectedNames) {
 		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(List.length(expectedNames)) + " arguments, received " + Debug.format(argumentCount), node.span))
 	}
+	let sourceCallee = sourceExpressionAt(context, calleeSourceId)?
+	if sourceCallee.kind == "typeApply" {
+		let target = typeFromName(sourceCallee.text)
+		let checkedArity = checkApplicationArity(target, context.declarations, sourceCallee.span)?
+		let receiver = childAt(sourceCallee, 0)?
+		let name = match sourceQualifiedName(receiver, context)? {
+			Some(qualified) => qualified
+			None => ""
+		}
+		if (name == "Json.decode" || name == "Json.encode") && missingJson(target, context.declarations) {
+			return Err(errorDiagnostic("L2048", "Type " + traitDiagnosticName(target, context.localRecordFields) + " does not support Json", node.span))
+		}
+	}
 	let mut expressionIds: List<Int> = [callee.expressionId]
 	let mut arena = callee.expressions
 	let mut index = 0
@@ -4809,7 +4952,7 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 		let expectedType = typeFromName(expectedName)
 		let checked = checkExpression(sourceId, context, arena)?
-		if !typesCompatible(checked.valueType, expectedType) {
+		if !assignableTo(checked.valueType, expectedType) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
