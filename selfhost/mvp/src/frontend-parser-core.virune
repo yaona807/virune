@@ -275,6 +275,11 @@ fn consumeLineEnd(stateValue: CoreState, tokens: List<FrontendToken>, context: S
 		return state
 	}
 	if isText(state, tokens, "}") || isText(state, tokens, "else") {
+		// During recovery an unclosed grouping delimiter can suppress a
+		// physical newline. Do not diagnose it again at the end of a later statement.
+		if state.index > 0 && tokenAt(tokens, state.index - 1).span.end.line < tokenAt(tokens, state.index).span.start.line {
+			return state
+		}
 		// Leave the delimiter for the enclosing block after reporting the missing newline.
 		return addDiagnosticAt(state, tokens, "L0002", "Expected another item before " + currentText(state, tokens), state.index)
 	}
