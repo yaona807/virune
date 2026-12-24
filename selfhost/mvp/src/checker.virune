@@ -4546,13 +4546,15 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			None => MvpType.ErrorType
 		}
 		let sourceId = childAt(node, 0)?
-		let checked = checkExpectedExpression(sourceId, expectedPayload, context, expressions)?
+		// Result parameters are invariant. Inferring the payload cannot introduce
+		// a new optional layer beneath the enclosing Result.
+		let checked = checkExpectedValue(sourceId, expectedPayload, context, expressions, false, false)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
 }
 
-fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkExpectedConditional(allowOptional: Bool, node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let conditionSourceId = childAt(node, 0)?
 	let consequentSourceId = childAt(node, 1)?
 	let alternateSourceId = childAt(node, 2)?
@@ -4561,8 +4563,8 @@ fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context:
 		let source = sourceExpressionAt(context, conditionSourceId)?
 		return Err(typeMismatch(condition.valueType, MvpType.BoolType, source.span))
 	}
-	let consequent = checkExpectedExpression(consequentSourceId, expectedType, context, condition.expressions)?
-	let alternate = checkExpectedExpression(alternateSourceId, expectedType, context, consequent.expressions)?
+	let consequent = checkExpectedValue(consequentSourceId, expectedType, context, condition.expressions, false, allowOptional)?
+	let alternate = checkExpectedValue(alternateSourceId, expectedType, context, consequent.expressions, false, allowOptional)?
 	return Ok(addHir(alternate.expressions, MvpHirExpression {
 		kind: "if",
 		text: node.text,
@@ -4652,7 +4654,7 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 	return Ok(Unit)
 }
 
-fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkExpectedMatchArm(allowOptional: Bool, armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let arm = sourceExpressionAt(context, armSourceId)?
 	if arm.kind != "matchArm" {
 		return Err(errorDiagnostic("L9001", "Match expression contains a non-arm child", arm.span))
@@ -4660,7 +4662,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	let patternSourceId = childAt(arm, 0)?
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
-	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
+	let checkedBody = checkExpectedValue(bodySourceId, expectedType, CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
@@ -4670,7 +4672,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 		loopDepth: context.loopDepth,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
-	}, checkedPattern.expressions)?
+	}, checkedPattern.expressions, false, allowOptional)?
 	return Ok(addHir(checkedBody.expressions, MvpHirExpression {
 		kind: "matchArm",
 		text: arm.text,
@@ -4680,7 +4682,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	}, expectedType))
 }
 
-fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkExpectedMatch(allowOptional: Bool, node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let targetSourceId = childAt(node, 0)?
 	let checkedTarget = checkExpression(targetSourceId, context, expressions)?
 	let mut childIds: List<Int> = [checkedTarget.expressionId]
@@ -4688,7 +4690,7 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 	let mut index = 1
 	while index < List.length(node.children) {
 		let armSourceId = childAt(node, index)?
-		let checkedArm = checkExpectedMatchArm(armSourceId, checkedTarget.valueType, expectedType, context, arena)?
+		let checkedArm = checkExpectedMatchArm(allowOptional, armSourceId, checkedTarget.valueType, expectedType, context, arena)?
 		childIds = List.append(childIds, checkedArm.expressionId)
 		arena = checkedArm.expressions
 		index = index + 1
@@ -4704,7 +4706,7 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 }
 
 fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
+	return checkExpectedValue(expressionId, expectedType, context, expressions, false, true)
 }
 
 // Preserve the origin of a mismatch until project diagnostics are projected.
@@ -4714,7 +4716,23 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 	return if returned then errorDiagnostic("ReturnMismatch", mismatch.message, location) else mismatch
 }
 
-fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+// Assignment may introduce an optional layer at the destination. Do not
+// use this directional relation for equality or invariant collection elements.
+// The runtime preserves the original value, just like an explicit annotation.
+fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
+	if typesCompatible(actual, expected) {
+		return true
+	}
+	if !allowOptional {
+		return false
+	}
+	return match checkerOptionalElementType(expected) {
+		Some(element) => element != expected && assignableValue(actual, element, true)
+		None => false
+	}
+}
+
+fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool, allowOptional: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
@@ -4735,16 +4753,16 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 		}
 	}
 	if node.kind == "if" {
-		return checkExpectedConditional(node, expectedType, context, expressions)
+		return checkExpectedConditional(allowOptional, node, expectedType, context, expressions)
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if typesCompatible(checked.valueType, expectedType) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
-			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
+			Ok(checked) => if assignableValue(checked.valueType, expectedType, allowOptional) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(allowOptional, node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
-	if !typesCompatible(checked.valueType, expectedType) {
+	if !assignableValue(checked.valueType, expectedType, allowOptional) {
 		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 	}
 	return Ok(checked)
@@ -5743,7 +5761,7 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	return match checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true) {
+	return match checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true, true) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
 		Err(error) => Err(failedReturnDiagnostics(sourceExpressionId, context, error))
 	}
