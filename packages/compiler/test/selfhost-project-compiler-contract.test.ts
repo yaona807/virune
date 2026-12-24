@@ -4174,6 +4174,44 @@ test('separate import bindings of one record share the declared type and depende
 	});
 });
 
+test('equality follows the local declaration through wrappers and derives edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-traits', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const declaration of ['record Item $ { name: String }', 'record Item $ {}', 'enum Item $ { A, B }']) {
+			for (const type of ['Item', 'Item?', 'List<Item>']) {
+				for (const traits of ['derives Eq', '', 'derives Eq']) {
+					const text = [
+						declaration.replace('$', traits),
+						'fn same(a: ' + type + ', b: ' + type + ') -> Bool => a == b',
+						'pub fn main() -> Int => 42',
+						'',
+					].join('\n');
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const result = session.compile(request);
+					assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+					assert.equal(stable.accepted, traits !== '', text);
+					assert.equal(result.accepted, stable.accepted, text);
+					if (!stable.accepted) {
+						assert.equal(result.diagnostics[0]?.code, 'L2049');
+						assert.equal(result.diagnostics[0]?.message, stable.diagnostics[0]?.message);
+						assert.deepEqual(result.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
 test('scoped record equality follows the provider declaration across checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

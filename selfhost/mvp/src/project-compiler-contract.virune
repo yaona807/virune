@@ -4024,7 +4024,8 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if uniqueNames && declaration.kind == "EnumDeclaration" {
-			fields = List.append(fields, fieldlessDeclaration(declaration.text, false))
+			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+			fields = List.append(fields, fieldlessDeclaration(declaration.text, hasFieldName(traits, "Eq")))
 		}
 		if declaration.kind != "RecordDeclaration" {
 			emitIdentity = false
