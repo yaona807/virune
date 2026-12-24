@@ -4901,6 +4901,15 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	return Ok(checkedBinary(node, left, right, operandType))
 }
 
+// Branches share a type when either value is assignable to the other.
+// A surrounding annotation cannot make unrelated branches compatible.
+fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
+	if assignableValue(right, left, true) {
+		return Some(preferredType(left, right))
+	}
+	return if assignableValue(left, right, true) then Some(right) else None
+}
+
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let conditionSourceId = childAt(node, 0)?
 	let consequentSourceId = childAt(node, 1)?
@@ -4912,11 +4921,18 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	}
 	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
 	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
-	if !typesCompatible(alternate.valueType, consequent.valueType) {
+	let common = commonValueType(consequent.valueType, alternate.valueType)
+	if match common {
+		Some(_) => false
+		None => true
+	} {
 		let source = sourceExpressionAt(context, alternateSourceId)?
 		return Err(typeMismatch(alternate.valueType, consequent.valueType, source.span))
 	}
-	let resultType = preferredType(consequent.valueType, alternate.valueType)
+	let resultType = match common {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
 	return Ok(addHir(alternate.expressions, MvpHirExpression {
 		kind: "if",
 		text: node.text,
@@ -5149,7 +5165,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		let checkedArm = checkMatchArm(armSourceId, checkedTarget.valueType, context, arena)?
 		resultType = match resultType {
 			None => Some(checkedArm.valueType)
-			Some(existing) => if typesCompatible(existing, checkedArm.valueType) then Some(preferredType(existing, checkedArm.valueType)) else None
+			Some(existing) => commonValueType(existing, checkedArm.valueType)
 		}
 		if match resultType {
 			Some(_) => false

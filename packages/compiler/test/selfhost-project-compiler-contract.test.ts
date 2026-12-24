@@ -6312,6 +6312,8 @@ test('optional assignment is directional and leaves list and Result parameters i
 			['record Box { value: Int? }\npub fn main() -> Int? => Box { value: 42 }.value', true],
 			['pub fn main() -> Int? {\n let mut value: Int? = None\n value = 42\n return value\n}', true],
 			['pub fn main() -> Int? => match true { true => 42, false => 0 }', true],
+			['pub fn main() -> Int? => match true { true => 42, false => Some(0) }', true],
+			['pub fn main() -> Option<Int> => match true { true => Some(42), false => 0 }', true],
 			['fn read(x: Int?) -> Int => x\npub fn main() -> Int => 42', false],
 			['pub fn main() -> String? => 42', false],
 			['pub fn main() -> List<Int?> => [42]', false],
