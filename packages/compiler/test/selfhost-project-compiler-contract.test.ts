@@ -5871,3 +5871,30 @@ test('imported tuple parameters and results bind renamed record elements in the 
 		}
 	});
 });
+
+test('strict module bindings keep source property keys while escaping local names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
+			const text = [
+				'record Item { ' + name + ': Int }',
+				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
+				'fn unwrap(x: Int?) -> Int => match x { Some(' + name + ') => ' + name + ', None => 0 }',
+				'pub fn main() -> Int {',
+				' let mut ' + name + ' = 41',
+				' ' + name + ' = ' + name + ' + 1',
+				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await kernel.compile(request)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, name);
+				assert.equal(execution.returnValue, 42, name);
+			}
+		}
+	});
+});
