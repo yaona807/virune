@@ -5994,6 +5994,41 @@ test('simple statements require a line end before the closing brace of a loop', 
 	});
 });
 
+test('renamed public aliases preserve provider identity through nested signatures and target edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('import-of-alias', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const target of ['Item', 'Label', 'Item']) {
+			const helper = 'pub record Item { value: Int }\npub record Label { value: String }\npub type Alias = ' + target + '\n'
+				+ 'pub fn read(f: fn(List<Alias>) -> Int) -> Int => 42\n';
+			for (const [declaration, accepted] of [
+				['fn use(x: Local) -> Int => x.value', target === 'Item'],
+				['fn use(f: fn(List<Local>) -> Int) -> Int => read(f)', true],
+				['record Other { value: Int }\nfn use(f: fn(List<Other>) -> Int) -> Int => read(f)', false],
+			] as const) {
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: 'import { Alias as Local, read } from "./helper.virune"\n' + declaration + '\npub fn main() -> Int => 42\n' },
+					{ path: 'src/helper.virune', text: helper },
+				] };
+				const stable = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+				assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+				assert.deepEqual({ ...session.compile(project), stats: fresh.stats }, fresh);
+			}
+		}
+	});
+});
+
 test('local binders cannot shadow the spelling of an imported record alias', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
