@@ -2622,16 +2622,27 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 			entryPath: path,
 			sources: [{ path, text: declarations + '\npub fn main() -> Int => 42\n' }],
 		});
-		for (const target of ['Missing', 'List<Missing>']) {
+		for (const target of ['List<Int, String>', 'List<Int, String>?']) {
 			const invalid = request('type Broken = ' + target);
 			const stable = await compileWithLegacyKernel(invalid);
 			const preview = await kernel.compile(invalid);
-			const expected = [['L2040', 'Unknown type Missing', path]];
-			assert.equal(stable.accepted, false);
-			assert.equal(preview.accepted, false);
-			assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
-			assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2041']);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, target);
 			assert.deepEqual(preview.emittedModules, []);
+		}
+		for (const prefix of ['', '//! 😀\r\n']) {
+			for (const target of ['Missing', 'List<Missing>', 'Missing?', 'List<Missing?>', 'Missing<Int>', 'Missing<Bool>?']) {
+				const invalid = request(prefix + 'type Broken = ' + target);
+				const stable = await compileWithLegacyKernel(invalid);
+				const preview = await kernel.compile(invalid);
+				const expected = [['L2040', 'Unknown type Missing', path]];
+				assert.equal(stable.accepted, false);
+				assert.equal(preview.accepted, false);
+				assert.deepEqual(stable.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath]), expected);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics, target);
+				assert.deepEqual(preview.emittedModules, []);
+			}
 		}
 
 		const forward = request('type Valid = Later\nrecord Later { value: Int }');
@@ -2646,6 +2657,37 @@ test('project preview reports unresolved alias targets without mislabeling forwa
 			assert.equal(preview.accepted, false);
 			assert.deepEqual(preview.diagnostics.map(item => item.code), ['SHP3310']);
 			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('record fields and enum payloads resolve nested annotations in their declaration scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('annotation-resolution', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		for (const container of ['record Box<T> { value: TYPE }', 'enum Box<T> { Item(T, TYPE) }']) {
+			for (const annotation of ['List<T?>', 'List<Missing?>', 'Missing<Int>?', 'Result<Int>?', 'List<Result<Int>?>', 'List<Later?>', 'List<T?>']) {
+				const text = '//! 🎲\r\n' + container.replace('TYPE', annotation) + '\nrecord Later { id: Int }\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = await kernel.compile(request);
+				const warm = projectCompilerResultToKernelOutput(session.compile(request));
+				assert.equal(stable.accepted, !annotation.includes('Missing') && !annotation.includes('Result'), text);
+				for (const actual of [fresh, warm]) {
+					assert.equal(actual.accepted, stable.accepted, text);
+					assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+					if (!stable.accepted) assert.deepEqual(actual.emittedModules, []);
+				}
+				assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+			}
 		}
 	});
 });
@@ -4086,6 +4128,16 @@ test('scoped scalar record providers validate derives before checking their cons
 				assert.deepEqual(cold.emittedModules, []);
 			}
 		}
+		// A single UTF-16 range must be shared by all errors on the clause.
+		const multiple = fixture(' derives Hash, Hash', call);
+		const prefixed = { ...multiple, sources: multiple.sources.map(source =>
+			source.path === providerPath ? { ...source, text: '// 🐦\n' + source.text } : source) };
+		const rejected = compileWithProjectCompilerBoundary(module, prefixed);
+		const legacy = await compileWithLegacyKernel(prefixed);
+		assert.deepEqual(rejected.diagnostics.map(d => d.code), ['L2060', 'L2092']);
+		assert.deepEqual(projectCompilerResultToKernelOutput(rejected).diagnostics, legacy.diagnostics);
+		assert.deepEqual(session.compile(prefixed).diagnostics, rejected.diagnostics);
+		assert.deepEqual(rejected.emittedModules, []);
 	});
 });
 
@@ -4322,6 +4374,9 @@ test('internal record signatures carry declaration identity and record facts thr
 		const derivedModel = eqModel.replaceAll('derives Eq ', 'derives Eq, Hash, Json ');
 		const aliasLexer = lexer.replace('{ Token, makeSpan }', '{ Token as ResultToken, makeSpan }')
 			.replace('-> Token => Token {', '-> ResultToken => ResultToken {');
+		const batchModel = 'pub record Item { value: Int }\npub record Batch { items: List<Item> }\n';
+		const batchLexer = 'import { Batch, Item } from "./model.virune"\ninternal fn read(value: Int) -> Batch => Batch { items: [Item { value: value }] }\n';
+		const batchCaller = caller('', 'return List.length(read(42).items) + 41');
 		const consume = aliasLexer + 'internal fn consume(token: ResultToken) -> Int => token.span.start.offset\n';
 		const pass = caller('', 'return consume(read(42))').replace('{ read }', '{ read, consume }');
 		const impostor = caller('import { Token, makeSpan } from "./other.virune"\n', 'return consume(Token { span: makeSpan(42) })')
@@ -4341,6 +4396,9 @@ test('internal record signatures carry declaration identity and record facts thr
 		});
 		const readDependency = 'internal fn read(value: Int) -> Output => Output { value: value }\n';
 		for (const [project, expected] of [
+			[fixture(batchCaller, batchLexer, batchModel), 42],
+			[fixture(batchCaller, batchLexer, batchModel.replace('value: Int', 'value: Bool')), 'L2043'],
+			[fixture(batchCaller, batchLexer, batchModel), 42],
 			[dependency(readDependency), 42],
 			[dependency(readDependency.replace('internal fn', 'fn')), 'L4004'],
 			[dependency(readDependency), 42],
@@ -4858,6 +4916,73 @@ test('a named record import keeps function return fields across provider edits a
 			const result = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
 			assert.deepEqual(result, await executeKernelOutputWithNode(request, legacy));
 			assert.equal(result.returnValue, Number(value));
+		}
+	});
+});
+
+test('internal parameter identity follows public type-only record re-exports across revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('type-reexport', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		const model = 'pub record Token { value: Int }\n';
+		for (const change of ['alias', 'other', 'alias', 'unrenamed', 'chain', 'private', 'internal', 'local', 'cycle', 'alias']) {
+			const chain = change === 'chain' || change === 'cycle';
+			const target = change === 'other' ? 'other' : change === 'cycle' ? 'second' : 'model';
+			const binding = change === 'unrenamed' ? 'Token' : 'Token as Shared';
+			const exposed = change === 'unrenamed' || chain ? 'Token' : 'Shared';
+			const entryPath = 'src/main.virune';
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/bridge.virune', text: `${change === 'local' ? '' : 'pub '}import type { ${binding} } from "./${target}.virune"\n` },
+				{ path: 'src/lexer.virune', text: 'import { Token } from "./model.virune"\ninternal fn scan() -> Token => Token { value: 42 }\n' },
+				{ path: entryPath, text: 'import { scan } from "./lexer.virune"\nimport { read } from "./parser.virune"\npub fn main() -> Int => read(scan())\n' },
+				{ path: 'src/model.virune', text: change === 'private' ? model.slice(4) : change === 'internal' ? model.replace('pub ', 'internal ') : model },
+				...(change === 'other' ? [{ path: 'src/other.virune', text: model }] : []),
+				{ path: 'src/parser.virune', text: `import type { ${exposed} as Input } from "./${chain ? 'second' : 'bridge'}.virune"\ninternal fn read(t: Input) -> Int => t.value\n` },
+				...(chain ? [{ path: 'src/second.virune', text: 'pub import type { Shared as Token } from "./bridge.virune"\n' }] : []),
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, change);
+			assert.equal(legacy.accepted, ['alias', 'chain', 'unrenamed'].includes(change));
+			assert.equal(warm.accepted, legacy.accepted, change);
+			if (!legacy.accepted) {
+				assert.deepEqual(warm.emittedModules, []);
+				if (change === 'other') assert.deepEqual(warm.diagnostics.map(d => d.code), ['L2043']);
+				if (change === 'internal') assert.ok(warm.diagnostics.some(d => d.code === 'L4018'));
+				continue;
+			}
+			assert.deepEqual(warm.dependencies, legacy.dependencies);
+			assert.deepEqual(warm.exportedSymbols, legacy.exportedSymbols);
+			const output = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
+			assert.deepEqual(output, await executeKernelOutputWithNode(request, legacy));
+			assert.equal(output.returnValue, 42);
+		}
+	});
+});
+
+test('simple statements require a line end before the closing brace of a loop', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const statement of ['return 42', 'let y = i', 'break', 'continue', 'x = i']) {
+			for (const end of [' ', '\n', '\r\n']) {
+				const text = '//! 😀\n' + 'pub fn main() -> Int {\n let mut x = 0\n for i in [1] {\n '
+					+ statement + end + '}\n return x\n}\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const preview = await kernel.compile(request);
+				assert.equal(stable.accepted, end !== ' ', text);
+				assert.equal(preview.accepted, stable.accepted, text);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) assert.deepEqual(preview.emittedModules, []);
+			}
 		}
 	});
 });
