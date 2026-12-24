@@ -1759,6 +1759,36 @@ test('explicit same-name imports retain declaration fields across provider chang
 	});
 });
 
+test('adjacent aliases and a return to an earlier provider use their own record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'import { Packet as Left, Header as First } from "./a.virune"',
+			'import { Packet as Right } from "./b.virune"',
+			'import { Footer as Last } from "./a.virune"',
+			'fn read(left: Left, first: First, right: Right, last: Last) -> Int {',
+			'if right.enabled {',
+			'return left.value + first.start + last.end',
+			'}',
+			'return 0',
+			'}',
+			'pub fn main() -> Int => read(Left { value: 30 }, First { start: 5 }, Right { enabled: true }, Last { end: 7 })',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [
+			{ path: 'src/a.virune', text: 'pub record Packet { value: Int }\npub record Header { start: Int }\npub record Footer { end: Int }\n' },
+			{ path: 'src/b.virune', text: 'pub record Packet { enabled: Bool }\n' },
+			{ path: entryPath, text },
+		] };
+		const stable = await compileWithLegacyKernel(project);
+		const preview = await createSelfhostProjectKernel(module).compile(project);
+		for (const result of [stable, preview]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 42);
+		}
+	});
+});
+
 test('aliased public record bindings check provider fields and nominal identities without stale reuse', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -5909,6 +5939,39 @@ test('local bindings honor the same predeclared values as project declarations',
 				assert.equal(result.accepted, codes.length === 0, text);
 				assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), codes, text);
 				if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('adjacent record bindings keep generic applications separate from provider facts', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = 'pub record A { count: Int }\npub record Box<T> { value: T }\npub record B { enabled: Bool }\n';
+		for (const [value, valid] of [['"ok"', true], ['3', false]] as const) {
+			const text = [
+				'import { A, Box, B } from "./model.virune"',
+				'pub fn main() -> Int {',
+				'let a = A { count: 40 }',
+				'let left = Box<Int> { value: 2 }',
+				'let right = Box<String> { value: ' + value + ' }',
+				'let b = B { enabled: true }',
+				'if b.enabled && right.value == "ok" {',
+				'return a.count + left.value',
+				'}',
+				'return 0',
+				'}', '',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: 'src/model.virune', text: model }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, valid, JSON.stringify(stable.diagnostics));
+			assert.equal(candidate.accepted, valid, JSON.stringify(candidate.diagnostics));
+			if (valid) {
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, 42);
+			} else {
+				assert.equal(candidate.diagnostics[0]?.code, stable.diagnostics[0]?.code);
+				assert.deepEqual(candidate.emittedModules, []);
 			}
 		}
 	});
