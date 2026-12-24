@@ -6289,3 +6289,25 @@ test('project indexing requires a proven facet for each suffix, including nested
 		}
 	});
 });
+
+test('index recovery keeps bindings from the selected match arm and its enclosing arms', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['y[i]', 'y[i][z]', 'x[y][i]', 'y[i[z]]', 'y[missing]', 'match x { Some(j) => y[i][j][z], None => 0 }']) {
+			const text = [
+				'fn read(x: Int?) -> Int => match x { Some(i) => ' + expression + ', None => 0 }',
+				'pub fn main() -> Int => 42',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = await kernel.compile(project);
+			assert.equal(stable.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.message === 'Unknown name y'));
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});

@@ -4653,15 +4653,8 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 	return Ok(Unit)
 }
 
-fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	let arm = sourceExpressionAt(context, armSourceId)?
-	if arm.kind != "matchArm" {
-		return Err(errorDiagnostic("L9001", "Match expression contains a non-arm child", arm.span))
-	}
-	let patternSourceId = childAt(arm, 0)?
-	let bodySourceId = childAt(arm, 1)?
-	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
-	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
+fn matchArmContext(context: CheckContext, checkedPattern: CheckedPattern) -> CheckContext {
+	return CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
@@ -4672,7 +4665,18 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 		projectDiagnostics: context.projectDiagnostics,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
-	}, checkedPattern.expressions)?
+	}
+}
+
+fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let arm = sourceExpressionAt(context, armSourceId)?
+	if arm.kind != "matchArm" {
+		return Err(errorDiagnostic("L9001", "Match expression contains a non-arm child", arm.span))
+	}
+	let patternSourceId = childAt(arm, 0)?
+	let bodySourceId = childAt(arm, 1)?
+	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
+	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, matchArmContext(context, checkedPattern), checkedPattern.expressions)?
 	return Ok(addHir(checkedBody.expressions, MvpHirExpression {
 		kind: "matchArm",
 		text: arm.text,
@@ -5103,18 +5107,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 	let patternSourceId = childAt(arm, 0)?
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
-	let checkedBody = checkExpression(bodySourceId, CheckContext {
-		isAsync: context.isAsync,
-		declarations: context.declarations,
-		localRecordFields: context.localRecordFields,
-		signatures: context.signatures,
-		bindings: checkedPattern.bindings,
-		returnType: context.returnType,
-		loopDepth: context.loopDepth,
-		projectDiagnostics: context.projectDiagnostics,
-		sourceExpressions: context.sourceExpressions,
-		sourceStatements: context.sourceStatements,
-	}, checkedPattern.expressions)?
+	let checkedBody = checkExpression(bodySourceId, matchArmContext(context, checkedPattern), checkedPattern.expressions)?
 	return Ok(addHir(checkedBody.expressions, MvpHirExpression {
 		kind: "matchArm",
 		text: arm.text,
@@ -5794,6 +5787,15 @@ fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic) 
 	}
 }
 
+// Re-enter the selected arm with the same bindings as normal checking.
+// If its target or pattern failed, there is no body scope to recover.
+fn recoveredArmContext(node: MvpExpression, armId: Int, context: CheckContext) -> Result<CheckContext, MvpDiagnostic> {
+	let target = checkExpression(childAt(node, 0)?, context, [])?
+	let arm = sourceExpressionAt(context, armId)?
+	let pattern = checkPattern(childAt(arm, 0)?, target.valueType, context, target.expressions)?
+	return Ok(matchArmContext(context, pattern))
+}
+
 fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: MvpDiagnostic) -> List<MvpDiagnostic> {
 	let mut first = true
 	for childId in node.children {
@@ -5802,6 +5804,12 @@ fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: Mvp
 			Err(_) => false
 		}
 		if contains {
+			if node.kind == "match" && !first {
+				return match recoveredArmContext(node, childId, context) {
+					Ok(scope) => recoverIndexOperands(childId, scope, failure)
+					Err(_) => [failure]
+				}
+			}
 			let errors = recoverIndexOperands(childId, context, failure)
 			if node.kind == "index" && first {
 				return match List.get(node.children, 1) {
