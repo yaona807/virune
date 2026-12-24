@@ -255,6 +255,35 @@ test('project preview aligns missing block closers at physical EOF', async () =>
 	});
 });
 
+test('function types check effect names even in unused declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const declaration of [
+			'type Handler = fn(Int) -> Int uses Unknown',
+			'fn ignore(handler: fn(Int) -> Int uses Unknown) -> Int => 42',
+			'record Container { callback: async fn() -> Int uses Console, Unknown }',
+			'record Container { callback: fn(fn() -> Int uses Unknown) -> Int }',
+			'record Container { callback: fn() -> Int uses Console }',
+			'record Container { callback: fn() -> Int uses * }',
+			'record Container { callback: List<fn() -> Int uses *> }',
+		]) {
+			const text = '//! 🎲\r\n' + declaration + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			const expected = declaration.includes('Unknown') ? ['L2085'] : declaration.includes('uses *') ? ['L2113'] : [];
+			assert.equal(stable.accepted, expected.length === 0, declaration);
+			assert.equal(candidate.accepted, stable.accepted, declaration);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, declaration);
+			if (!stable.accepted) {
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), expected);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('project preview aligns the missing parameter closer before a return arrow', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
