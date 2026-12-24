@@ -37,7 +37,14 @@ pub record MvpLocalRecordField {
 	declaresEq: Bool
 }
 
+pub record MvpNominalDeclaration {
+	name: String
+	declaresDebug: Bool
+	variants: List<String>
+}
+
 record CheckContext {
+	declarations: List<MvpNominalDeclaration>
 	isAsync: Bool
 	localRecordFields: List<MvpLocalRecordField>
 	signatures: List<Signature>
@@ -4225,12 +4232,44 @@ fn checkStringJoinCall(node: MvpExpression, context: CheckContext, expressions: 
 	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValues.expressionId, checkedSeparator.expressionId], checkedSeparator.expressions))
 }
 
+fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> MvpNominalDeclaration? {
+	let name = match value {
+		NamedType(text) => namedBaseTypeName(text)
+		_ => ""
+	}
+	if name != "" {
+		for declaration in declarations {
+			if declaration.name == name {
+				return Some(declaration)
+			}
+		}
+	}
+	return None
+}
+
+fn missingDebug(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bool {
+	let element = match listElementType(value) {
+		Some(item) => Some(item)
+		None => optionalElementType(value)
+	}
+	return match element {
+		Some(inner) => missingDebug(inner, declarations)
+		None => match declarationFor(value, declarations) {
+			Some(declaration) => !declaration.declaresDebug
+			None => false
+		}
+	}
+}
+
 fn checkDebugFormatCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 1 {
 		return Err(errorDiagnostic("L2012", "Debug.format expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
+	if missingDebug(checked.valueType, context.declarations) {
+		return Err(errorDiagnostic("L2063", "Type " + traitDiagnosticName(checked.valueType, context.localRecordFields) + " does not support Debug", node.span))
+	}
 	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checked.expressionId], checked.expressions))
 }
 
@@ -4579,9 +4618,14 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 		Some(_) => true
 		None => false
 	}
-	if !requiresWildcard && !isOption {
+	let variants: List<String> = match declarationFor(targetType, context.declarations) {
+		Some(declaration) => declaration.variants
+		None => []
+	}
+	if !requiresWildcard && !isOption && List.isEmpty(variants) {
 		return Ok(Unit)
 	}
+	let mut covered: List<String> = []
 	let mut coversSome = false
 	let mut coversNone = false
 	let mut index = 1
@@ -4592,6 +4636,9 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 			return Ok(Unit)
 		}
 		if pattern.kind == "patternVariant" {
+			if List.isNotEmpty(variants) {
+				covered = List.append(covered, pattern.text)
+			}
 			coversSome = coversSome || pattern.text == "Some"
 			coversNone = coversNone || pattern.text == "None"
 		}
@@ -4601,7 +4648,19 @@ fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpT
 	if requiresWildcard {
 		return Err(errorDiagnostic("L3005", "Int and String matches require a wildcard arm", target.span))
 	}
-	if !coversSome || !coversNone {
+	for variant in variants {
+		let mut found = false
+		for name in covered {
+			if name == variant || name == typeName(targetType) + "." + variant {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return Err(errorDiagnostic("L3004", "Non-exhaustive match: missing " + variant, target.span))
+		}
+	}
+	if isOption && (!coversSome || !coversNone) {
 		let missing = if !coversSome then "Some" else "None"
 		return Err(errorDiagnostic("L3004", "Non-exhaustive match: missing " + missing, target.span))
 	}
@@ -4618,6 +4677,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
 	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
 		isAsync: context.isAsync,
+		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -4803,7 +4863,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + equalityDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
+			return Err(errorDiagnostic("L2049", "Type " + traitDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
@@ -4891,7 +4951,7 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 
 // A declaration-only fact retains its local type reference for diagnostics.
 // The scoped key still controls nominal identity and trait checking.
-fn equalityDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
+fn traitDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
 	let name = typeName(value)
 	for field in fields {
 		if field.recordName == name && field.fieldName == "" && field.typeReference != "" {
@@ -4991,6 +5051,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let element = expectedAt(types, index, node.span)?
 			let checked = checkPattern(child, element, CheckContext {
 				isAsync: context.isAsync,
+				declarations: context.declarations,
 				localRecordFields: context.localRecordFields,
 				signatures: context.signatures,
 				bindings: bindings,
@@ -5015,6 +5076,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let payloadType = bindVisibleRecord(variantPayloadType(targetType, node.text, index), context.localRecordFields)
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				isAsync: context.isAsync,
+				declarations: context.declarations,
 				localRecordFields: context.localRecordFields,
 				signatures: context.signatures,
 				bindings: bindings,
@@ -5043,6 +5105,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
 	let checkedBody = checkExpression(bodySourceId, CheckContext {
 		isAsync: context.isAsync,
+		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -5513,6 +5576,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	for sourceStatementId in sourceStatementIds {
 		let checked = checkStatement(sourceStatementId, CheckContext {
 			isAsync: context.isAsync,
+			declarations: context.declarations,
 			localRecordFields: context.localRecordFields,
 			signatures: context.signatures,
 			bindings: blockBindings,
@@ -5591,6 +5655,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 	}
 	let loopContext = CheckContext {
 		isAsync: context.isAsync,
+		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: List.append(context.bindings, Binding {
@@ -5615,6 +5680,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 	}
 	let loopContext = CheckContext {
 		isAsync: context.isAsync,
+		declarations: context.declarations,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: context.bindings,
@@ -5727,7 +5793,7 @@ fn parameterBindingErrors(parameters: List<MvpParameter>) -> Result<List<Binding
 	}
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let bindings = parameterBindingErrors(function.parameters)?
 	for node in function.expressions {
 		if node.kind != "record" || !String.contains(node.text, "<") {
@@ -5754,6 +5820,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 	}
 	let body = checkBlock(function.statementIds, CheckContext {
 		isAsync: function.isAsync,
+		declarations: declarations,
 		localRecordFields: localRecordFields,
 		signatures: signatures,
 		bindings: bindings,
@@ -5816,11 +5883,11 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for function in functions {
-		let checked = checkFunction(function, signatures, localRecordFields, emptyApplications)
+		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications)
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
 			Err(_) => checkedFunctions
@@ -5839,10 +5906,10 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	}
 }
 
-fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> MvpCheckResult {
+fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, emptyApplications, exports)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
 		diagnostics: [error],
@@ -5860,7 +5927,7 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
@@ -5877,12 +5944,12 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 		Some(value) => value
 		None => emptyMvpModule()
 	}
-	return Json.encode<MvpCheckResult>(checkMvp(moduleValue, externalSignatures, localRecordFields, emptyApplications))
+	return Json.encode<MvpCheckResult>(checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications))
 }
 
 pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	let externalSignatures: List<MvpExternalSignature> = []
-	return checkMvpEncoded(encoded, externalSignatures, [], [])
+	return checkMvpEncoded(encoded, externalSignatures, [], [], [])
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
@@ -5894,7 +5961,11 @@ pub fn checkMvpProjectRecordsJson(encoded: String, externalEncoded: String, loca
 }
 
 pub fn checkMvpProjectApplicationsJson(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
+	return checkMvpProjectDeclarationsJson(encoded, externalEncoded, localRecordFields, [], emptyApplications)
+}
+
+pub fn checkMvpProjectDeclarationsJson(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, emptyApplications)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications)
 }
