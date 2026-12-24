@@ -92,8 +92,8 @@ export interface TypeCheckerOptions {
 	readonly typeOnlyNodeIds?: ReadonlySet<number>;
 	// Type shape needed by a signature, but not an import of its value names.
 	readonly signatureDependencyNodeIds?: ReadonlySet<number>;
-	// Cloned type-reference ID to its already selected local declaration binding.
-	readonly signatureTypeBindings?: ReadonlyMap<number, string>;
+	// Cloned type-reference ID to its selected local binding, or null for a failed signature lookup.
+	readonly signatureTypeBindings?: ReadonlyMap<number, string | null>;
 	readonly platform?: 'node' | 'browser' | 'neutral';
 	readonly moduleId?: string;
 	readonly containingFile?: string;
@@ -126,7 +126,7 @@ export class TypeChecker {
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
 	readonly #signatureDependencyNodeIds: ReadonlySet<number> | undefined;
-	readonly #signatureTypeBindings: ReadonlyMap<number, string> | undefined;
+	readonly #signatureTypeBindings: ReadonlyMap<number, string | null> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
 	readonly #types: TypeOperations;
@@ -2262,6 +2262,12 @@ export class TypeChecker {
 			return resolved;
 		}
 		const binding = this.#signatureTypeBindings?.get(reference.id);
+		// The import already reports L4011. Diagnose the original annotation
+		// in its declaring module, never again on the synthetic copy.
+		if (binding === null) {
+			reference.resolvedTypeId = this.arena.error;
+			return this.arena.error;
+		}
 		let typeId = binding === undefined ? typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
 		if (binding === undefined && typeId === undefined) {
 			const imported = this.globalScope.lookup(reference.name);
