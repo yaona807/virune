@@ -5208,6 +5208,69 @@ test('local records derive field types from declared lists and imported nominal 
 	});
 });
 
+test('json strict checks its declaration, argument and derive independently', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [header, declaration, codes] of [
+			['@json(strict)', 'enum Data { A, B }', ['L2056']],
+			['@json(strict)', 'record Data { id: Int }', ['L2058']],
+			['@json', 'record Data { id: Int }', ['L2057', 'L2058']],
+			['@json("strict")', 'record Data derives Json { id: Int }', ['L2057']],
+			['@json(strict, strict)', 'record Data derives Json { id: Int }', ['L2057']],
+			['@json(strict)', 'record Data derives Json { id: Int }', []],
+		] as const) {
+			const text = header + '\n' + declaration + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, text);
+			assert.equal(result.accepted, stable.accepted, text);
+			assert.deepEqual(result.diagnostics.map(item => item.code), codes, text);
+			assert.deepEqual(result.diagnostics.map(item => item.message), stable.diagnostics.map(item => item.message), text);
+			if (!stable.accepted) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
+test('record derives inspect the declared component before generic instantiation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('derive-components', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [field, traits, codes] of [
+			['Int', 'Eq, Hash', []],
+			['Value', 'Eq, Hash', ['L2061', 'L2093']],
+			['Value?', 'Json', ['L2062']],
+			['List<Value>', 'Eq', ['L2061']],
+			['Option<List<Value>>', 'Json', ['L2062']],
+			['Value', 'Debug', []],
+			['BigInt', 'Eq, Hash', []],
+			['BigInt', 'Json', ['L2062']],
+			['List<BigInt>', 'Json', ['L2062']],
+			['BigInt?', 'Json', ['L2062']],
+			['Int', 'Json', []],
+		] as const) {
+			const name = field.includes('Value') ? 'Box<Value>' : 'Box';
+			const text = 'record ' + name + ' derives ' + traits + ' { value: ' + field + ' }\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const checked = session.compile(request);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, text);
+			assert.equal(fresh.accepted, stable.accepted, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			if (!stable.accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
 test('preview validates derives for a closed primitive record using explicit Option', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const fixture = (fieldType: string, derives: string, value: string) =>
