@@ -374,9 +374,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
-		value: MvpType.NamedType(named.text),
+		value: if applied == MvpType.ErrorType then MvpType.NamedType(named.text) else applied,
 	})
 }
 
@@ -1442,6 +1443,15 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
+		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
+			let applied = match parseNamedType(cursor) {
+				Ok(value) => value
+				Err(_) => name
+			}
+			if looksLikeRecordLiteral(applied.cursor) {
+				return parseRecordLiteral(applied, expressions)
+			}
+		}
 		if looksLikeRecordLiteral(afterName) {
 			return parseRecordLiteral(name, expressions)
 		}
