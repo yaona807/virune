@@ -5,10 +5,11 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkMvpProjectDeclarationsJson } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectRecords } from "./checker.virune"
 import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
-import { builtinGenericTypeArity, isBuiltinDataTypeName } from "./frontend-semantic.virune"
+import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
+import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
@@ -1385,17 +1386,6 @@ fn hasCheckedPacket(oldChecks: List<ProjectCheckPacketV1>, source: ParsedMvpProj
 	return None
 }
 
-fn isBuiltinValueName(name: String) -> Bool {
-	// Keep the value-only bindings in sync with the stable checker's global namespace.
-	let valueOnly = ["expect", "panic", "Some", "Ok", "Err", "None", "Json", "Console", "Debug", "Task", "Queue", "Stack", "File", "Path", "Process", "Http", "Fetch", "Timer", "Storage", "Dom", "Crypto", "Url"]
-	for builtin in valueOnly {
-		if builtin == name {
-			return true
-		}
-	}
-	return false
-}
-
 fn importItemBindsName(item: String, name: String) -> Bool {
 	if item == name {
 		return true
@@ -2114,6 +2104,62 @@ fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, decla
 		return parserSpan(legacyDiagnosticPosition(source, span.start, false), legacyDiagnosticPosition(source, span.end, true))
 	}
 	return declaration.span
+}
+
+// An explicit return is checked at both the value and the annotated function.
+// Only the complete returned expression qualifies, never a nested argument.
+fn isReturnedValue(nodes: List<FrontendAstNode>, location: ParserSpan) -> Bool {
+	for statement in nodes {
+		if statement.kind == "ReturnStatement" {
+			for id in statement.children {
+				let span = projectAstNodeAt(nodes, id).span
+				if span.start.offset == location.start.offset && span.end.offset == location.end.offset {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1, mismatchedReturn: Bool) -> List<ProjectCompilerDiagnosticV1> {
+	for source in modules {
+		if source.path != path {
+			continue
+		}
+		let nodes = source.parse.nodes
+		let explicitReturn = isReturnedValue(nodes, item.span)
+		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
+		let end = legacyDiagnosticPosition(source.source, item.span.end, item.span.end.offset > item.span.start.offset)
+		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
+		if !mismatchedReturn {
+			return [value]
+		}
+		for id in projectAstNodeAt(nodes, source.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "FunctionDeclaration" || declaration.span.start.offset > item.span.start.offset || declaration.span.end.offset < item.span.end.offset {
+				continue
+			}
+			for child in declaration.children {
+				if projectAstNodeAt(nodes, child).kind == "ReturnType" {
+					let header = declarationDiagnosticSpan(source.source, nodes, declaration)
+					let annotated = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header))
+					if explicitReturn {
+						return [annotated, value]
+					}
+					// An expression body is a direct child of the function. A
+					// nested argument failure must keep its own source span.
+					for bodyId in declaration.children {
+						let body = projectAstNodeAt(nodes, bodyId)
+						if body.span.start.offset == item.span.start.offset && body.span.end.offset == item.span.end.offset {
+							return [annotated]
+						}
+					}
+				}
+			}
+		}
+	}
+	return [item]
 }
 
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
@@ -3206,7 +3252,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkMvpProjectDeclarationsJson(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications)?
+			None => checkProjectRecords(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, true)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -3237,6 +3283,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "ReturnMismatch" || value.code == "L2043" {
+				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
+				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
+				continue
+			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}
 		if compilation.accepted {
@@ -4723,12 +4774,6 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 		}
 	}
 	return diagnostics
-}
-
-fn isGlobalBuiltinValueName(name: String) -> Bool {
-	// Some named types also have a binding in the Stable value namespace.
-	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
-	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || hasFieldName(namedValueBindings, name)
 }
 
 fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> List<String> {
