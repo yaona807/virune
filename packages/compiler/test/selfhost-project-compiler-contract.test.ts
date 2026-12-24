@@ -3675,10 +3675,18 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
 		};
 		const requests: ParsePacket[][] = [];
+		const offeredChecks: string[][] = [];
 		const replies: ParsePacket[][] = [];
 		const open = () => createCheckedProjectSession(
 			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined), request => {
-				const payload = JSON.parse(request) as { schema: string; loweringParses: ParsePacket[] };
+				const payload = JSON.parse(request) as {
+					schema: string; loweringParses: ParsePacket[];
+					checks: { path: string; text: string }[];
+					frontend: { request: { sources: { path: string; text: string }[] } };
+				};
+				const current = new Map(payload.frontend.request.sources.map(source => [source.path, source.text]));
+				for (const check of payload.checks) assert.equal(check.text, current.get(check.path), check.path);
+				offeredChecks.push(payload.checks.map(check => check.path));
 				assert.equal(payload.schema, 'virune.selfhost.project-checked.v2');
 				requests.push(payload.loweringParses);
 				const result = exports.compileProjectCheckedV2(request);
@@ -3702,6 +3710,8 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			assert.deepEqual(actual, fresh);
 			assert.ok(actualStats.parsedModules <= freshStats.parsedModules);
 		}
+		assert.deepEqual(offeredChecks[1], [entryPath]);
+		assert.deepEqual(offeredChecks[4], []);
 		assert.deepEqual(requests.map(packets => packets.map(p => p.path)), [[], [entryPath], [entryPath], [], [], []]);
 		assert.deepEqual(replies[0]?.map(p => [p.path, JSON.parse(p.aliasesJson)]), [[helperPath, ['Local', 'Int']], [entryPath, []]]);
 		assert.deepEqual(replies[2], []);
