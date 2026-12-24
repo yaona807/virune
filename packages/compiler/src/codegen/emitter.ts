@@ -18,6 +18,9 @@ export interface EmitOptions {
 
 const nativeChildrenProperty = '$viruneChildren';
 
+// Strict-mode binding restrictions do not apply to record keys or exports.
+const strictBindings = new Set(['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
+
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
 	readonly #semantic: SemanticModel;
@@ -40,7 +43,10 @@ export class JavaScriptEmitter {
 		this.#repetitionHost = options.repetitionHost;
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
-		for (const [id, symbol] of hir.semantic.symbols) this.#symbolNames.set(id, safeName(symbol.name));
+		for (const [id, symbol] of hir.semantic.symbols) {
+			const local = symbol.kind === 'parameter' || (symbol.kind === 'variable' && !symbol.public);
+			this.#symbolNames.set(id, local && strictBindings.has(symbol.name) ? `$v_${symbol.name}` : safeName(symbol.name));
+		}
 	}
 
 	public emit(module: A.ModuleNode): EmitResult {
