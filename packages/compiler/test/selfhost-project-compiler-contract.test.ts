@@ -5795,6 +5795,28 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 	});
 });
 
+test('local bindings honor the same predeclared values as project declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [text, codes] of [
+			['fn f() -> Int {\n let String = 3\n return 1\n}\n', ['L1007']],
+			['fn f(List: Int) -> Int => 1\n', ['L1006']],
+			['fn f() -> Int {\n for Debug in [1] {\n let n = 0\n }\n return 1\n}\n', ['L1008']],
+			['fn f() -> Int {\n return match 1 {\n panic => 1\n }\n}\n', ['L1011']],
+			['fn f(Bool: Int) -> Int => Bool\n', []],
+		] as const) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, project));
+			for (const result of [stable, candidate]) {
+				assert.equal(result.accepted, codes.length === 0, text);
+				assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), codes, text);
+				if (codes.length > 0) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('inserting an unrelated earlier path preserves nominal checker identities', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
