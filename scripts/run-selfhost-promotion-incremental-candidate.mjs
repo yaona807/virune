@@ -97,7 +97,7 @@ export function validateCandidatePerformanceReport(report, expected) {
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					if (implementation === 'selfhost' && i > 0 && !entryChanged) {
 						validateParserReuse(row.stats, revisions[i - 1].input, revision.input, revision.name);
-						validateCheckerReuse(row.stats, revisions[i - 1], revision);
+						validateCheckerReuse(row.stats, revisions[i - 1], revision, previous.stats);
 					}
 					if (implementation === 'selfhost') {
 						validateFinalEmissionReuse(row, previous, revision.input.sources.length, 'selfhost-checked');
