@@ -1750,9 +1750,11 @@ test('explicit same-name imports retain declaration fields across provider chang
 				assert.equal((await executeKernelOutputWithNode(project, preview)).returnValue, 42);
 			} else {
 				assert.equal(fresh.diagnostics[0]?.code, stable.diagnostics[0]?.code);
-				// Literal validation rejects before the checker. A variable requires full checking.
-				assert.equal(warm.stats.checkedModules, index === 1 ? 0 : 2);
-				assert.equal(warm.stats.reusedCheckedModules, index === 1 ? 0 : 1);
+				// Both revisions check the provider and its consumer. Only the
+				// unrelated module can be reused after the field changes.
+				assert.equal(warm.stats.checkedModules, 2);
+				assert.equal(warm.stats.reusedCheckedModules, 1);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
 				assert.deepEqual(warm.emittedModules, []);
 			}
 		}
