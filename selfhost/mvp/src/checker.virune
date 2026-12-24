@@ -50,6 +50,7 @@ pub record MvpNominalDeclaration {
 }
 
 record CheckContext {
+	projectDiagnostics: Bool
 	declarations: List<MvpNominalDeclaration>
 	isAsync: Bool
 	localRecordFields: List<MvpLocalRecordField>
@@ -4714,6 +4715,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 		bindings: checkedPattern.bindings,
 		returnType: context.returnType,
 		loopDepth: context.loopDepth,
+		projectDiagnostics: context.projectDiagnostics,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}, checkedPattern.expressions)?
@@ -5099,6 +5101,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 				bindings: bindings,
 				returnType: context.returnType,
 				loopDepth: context.loopDepth,
+				projectDiagnostics: context.projectDiagnostics,
 				sourceExpressions: context.sourceExpressions,
 				sourceStatements: context.sourceStatements,
 			}, arena)?
@@ -5124,6 +5127,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 				bindings: bindings,
 				returnType: context.returnType,
 				loopDepth: context.loopDepth,
+				projectDiagnostics: context.projectDiagnostics,
 				sourceExpressions: context.sourceExpressions,
 				sourceStatements: context.sourceStatements,
 			}, arena)?
@@ -5153,6 +5157,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 		bindings: checkedPattern.bindings,
 		returnType: context.returnType,
 		loopDepth: context.loopDepth,
+		projectDiagnostics: context.projectDiagnostics,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}, checkedPattern.expressions)?
@@ -5247,11 +5252,11 @@ fn checkIndex(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 	let indexSourceId = childAt(node, 1)?
 	let target = checkExpression(targetSourceId, context, expressions)?
 	let index = checkExpression(indexSourceId, context, target.expressions)?
-	if !typesCompatible(index.valueType, MvpType.IntType) {
+	if !context.projectDiagnostics && !typesCompatible(index.valueType, MvpType.IntType) {
 		let source = sourceExpressionAt(context, indexSourceId)?
 		return Err(typeMismatch(index.valueType, MvpType.IntType, source.span))
 	}
-	if target.valueType == MvpType.ErrorType {
+	if context.projectDiagnostics || target.valueType == MvpType.ErrorType {
 		return Ok(addHir(index.expressions, MvpHirExpression {
 			kind: "index",
 			text: node.text,
@@ -5624,6 +5629,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 			bindings: blockBindings,
 			returnType: context.returnType,
 			loopDepth: context.loopDepth,
+			projectDiagnostics: context.projectDiagnostics,
 			sourceExpressions: context.sourceExpressions,
 			sourceStatements: context.sourceStatements,
 		}, statementArena, expressionArena)
@@ -5707,6 +5713,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 		}),
 		returnType: context.returnType,
 		loopDepth: context.loopDepth + 1,
+		projectDiagnostics: context.projectDiagnostics,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
@@ -5728,6 +5735,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 		bindings: context.bindings,
 		returnType: context.returnType,
 		loopDepth: context.loopDepth + 1,
+		projectDiagnostics: context.projectDiagnostics,
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
@@ -5897,10 +5905,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 			return Err([errorDiagnostic("L2024", "Unknown record type " + node.text, node.span)])
 		}
 	}
-	if List.isNotEmpty(facetErrors) {
-		return Err(facetErrors)
-	}
-	let body = checkBlock(function.statementIds, CheckContext {
+	let checkedBody = checkBlock(function.statementIds, CheckContext {
 		isAsync: function.isAsync,
 		declarations: declarations,
 		localRecordFields: localRecordFields,
@@ -5908,9 +5913,14 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		bindings: bindings,
 		returnType: function.returnType,
 		loopDepth: 0,
+		projectDiagnostics: projectDiagnostics,
 		sourceExpressions: function.expressions,
 		sourceStatements: function.statements,
-	}, [], [])?
+	}, [], [])
+	if List.isNotEmpty(facetErrors) {
+		return Err(List.concat(facetErrors, blockDiagnostics(checkedBody)))
+	}
+	let body = checkedBody?
 	return Ok(MvpHirFunction {
 		isPublic: function.isPublic,
 		isAsync: function.isAsync,
