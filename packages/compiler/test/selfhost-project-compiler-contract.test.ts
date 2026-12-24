@@ -4908,18 +4908,22 @@ test('direct generic record imports specialize at the use site with provider ide
 			{ reuseUnchangedResult: true, reuseModuleBodies: true },
 		);
 		const entryPath = 'src/main.virune';
-		for (const [name, field, valid] of [
+		for (const [name, field, valid, explicit = true] of [
 			['Box', 'T', true],
 			['Local', 'T', true],
 			['Local', 'String', false],
 			['Local', 'T', true],
 			['Box', 'T', true],
+			['Box', 'T', true, false],
+			['Local', 'T', true, false],
+			['Local', 'String', false, false],
+			['Local', 'T', true, false],
 		] as const) {
 			const binding = name === 'Box' ? name : 'Box as Local';
 			const source = [
 				'import { ' + binding + ' } from "./model.virune"',
 				'pub fn main() -> Int {',
-				'let box: ' + name + '<Int> = ' + name + '<Int> { value: 42 }',
+				'let box: ' + name + '<Int> = ' + name + (explicit ? '<Int>' : '') + ' { value: 42 }',
 				'return box.value',
 				'}',
 				'',

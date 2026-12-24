@@ -4720,9 +4720,13 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	// of the same declaration. Never infer from an unrelated use in scope.
 	if node.kind == "record" {
 		let applied = typeName(expectedType)
-		if String.contains(applied, "<") && namedBaseTypeName(applied) == node.text {
+		if String.contains(applied, "<") {
 			for field in context.localRecordFields {
-				if field.recordName == applied && field.fieldName != "" {
+				if field.recordName != applied || field.fieldName == "" {
+					continue
+				}
+				let visible = if field.visibleName != "" then field.visibleName else applied
+				if namedBaseTypeName(visible) == node.text {
 					return checkRecord(node, applied, context, expressions)
 				}
 			}
