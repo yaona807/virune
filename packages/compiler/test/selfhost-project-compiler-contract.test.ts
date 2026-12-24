@@ -255,6 +255,49 @@ test('project preview aligns missing block closers at physical EOF', async () =>
 	});
 });
 
+test('data annotations use the same provider bindings as function signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('imported-annotations', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const template of ['record Box<T> { value: TYPE }', 'enum Box<T> { Item(T, TYPE) }']) {
+			for (const [binding, type, accepted] of [
+				['type { Token as Local }', 'List<Local?>', true],
+				['type { Token as Local }', 'List<Token?>', false],
+				['{ Token as Local }', 'Missing', false],
+				['{ make }', 'make', false],
+				['{ make }', 'T', true],
+				['{ make }', 'Later', true],
+				['type { Token as Local }', 'List<Local?>', true],
+			] as const) {
+				const text = '//! 🎲\r\nimport ' + binding + ' from "./model.virune"\n'
+					+ template.replace('TYPE', type) + '\nrecord Later { id: Int }\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/model.virune', text: 'pub record Token { value: Int }\npub fn make() -> Int => 7\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = await kernel.compile(request);
+				const checked = projectCompilerResultToKernelOutput(session.compile(request));
+				assert.equal(stable.accepted, accepted, text);
+				for (const result of [fresh, checked]) {
+					assert.equal(result.accepted, accepted, text);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+					if (!accepted) assert.deepEqual(result.emittedModules, []);
+				}
+				assert.deepEqual(checked.emittedModules, fresh.emittedModules);
+			}
+		}
+	});
+});
+
 test('function types check effect names even in unused declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

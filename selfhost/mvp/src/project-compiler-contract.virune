@@ -794,7 +794,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
-		let mut unavailable: List<String> = []
+		let mut hasImports = false
 		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
@@ -803,6 +803,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			if declaration.kind != "ImportDeclaration" || !String.startsWith(declaration.text, "virune") {
 				continue
 			}
+			hasImports = true
 			let typeOnly = String.contains(declaration.text, " type")
 			for dependency in dependencies {
 				if dependency.modulePath != projectModule.path || dependency.sourceKind != "virune" || !importMatchesDependency(nodes, declaration, dependency) {
@@ -840,9 +841,6 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					let reexport = String.contains(declaration.text, " public")
 					if !visible || reexport {
-						if !visible {
-							unavailable = List.append(unavailable, localName)
-						}
 						let span = importedNameSpan(projectModule.source, binding.span.start, imported)
 						let message = if visible then "Public import cannot re-export internal declaration " + imported else "Module " + dependency.specifier + " does not export " + imported
 						let code = if visible then "L4018" else "L4004"
@@ -874,20 +872,21 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		}
 		for id in ids {
 			let declaration = projectAstNodeAt(nodes, id)
-			if dataTypeDeclaration(declaration.kind) && List.isNotEmpty(unavailable) {
-				let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-				diagnostics = List.concat(diagnostics, unavailableTypeUses(projectModule, declaration, unavailable, parameters))
-			}
-			if declaration.kind == "FunctionDeclaration" {
+			let function = declaration.kind == "FunctionDeclaration"
+			// Module-local validation defers names once imports are present.
+			// Resolve those annotations against the same bindings as signatures.
+			if function || hasImports && dataTypeDeclaration(declaration.kind) {
 				let mut missing: List<String> = []
-				for name in functionSignatureTypeUses(nodes, declaration) {
+				let typeUses = if function then functionSignatureTypeUses(nodes, declaration) else signatureTypeUses(nodes, declaration, declarationTypeParameterNames(nodes, declaration))
+				for name in typeUses {
 					if !isBuiltinDataTypeName(name) && !hasFieldName(localTypes, name) && !hasFieldName(pendingBindings, name) {
 						missing = List.append(missing, name)
 					}
 				}
 				if List.isNotEmpty(missing) {
 					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
-					diagnostics = List.concat(diagnostics, unavailableFunctionTypes(projectModule, declaration, missing, parameters))
+					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
+					diagnostics = List.concat(diagnostics, errors)
 				}
 			}
 		}
