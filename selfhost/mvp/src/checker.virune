@@ -4625,16 +4625,30 @@ fn checkerOptionalElementType(value: MvpType) -> MvpType? {
 }
 
 // Generic constructor arguments are inferred before the result is unified.
-fn inferVariantArgument(sourceId: Int, expected: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, allowOptional: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
-	let node = sourceExpressionAt(context, sourceId)?
+fn inferVariantArgument(node: MvpExpression, expected: MvpType, expectedPayload: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
-	if !assignableValue(checked.valueType, expected, allowOptional) {
-		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false))
+	let constructor = standardConstructorName(node.text)
+	let compatible = if constructor == "Some" then assignableValue(checked.valueType, expectedPayload) else typesCompatible(checked.valueType, expectedPayload)
+	if compatible {
+		return Ok(checked)
 	}
-	return Ok(checked)
+	// Report the inferred constructor at the assignment boundary, keeping
+	// the contextual type of the other Result parameter.
+	let payload = diagnosticTypeName(checked.valueType)
+	let mut actual = "Option<" + payload + ">"
+	let mut target = "Option<" + diagnosticTypeName(expectedPayload) + ">"
+	if constructor == "Ok" || constructor == "Err" {
+		let name = typeName(expected)
+		let success = if constructor == "Ok" then payload else typeArgumentName(name, 0)
+		let failure = if constructor == "Err" then payload else typeArgumentName(name, 1)
+		actual = "Result<" + success + ", " + failure + ">"
+		target = diagnosticTypeName(expected)
+	}
+	return Err(expectedValueMismatch(MvpType.NamedType(actual), MvpType.NamedType(target), node.span, returned))
 }
 
-fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let constructorName = standardConstructorName(node.text)
 	if constructorName == "None" {
 		if node.kind != "identifier" || List.isNotEmpty(node.children) {
@@ -4660,8 +4674,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
-		let sourceId = childAt(node, 0)?
-		let checked = inferVariantArgument(sourceId, expectedPayload, context, expressions, true)?
+		let checked = inferVariantArgument(node, expectedType, expectedPayload, context, expressions, returned)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	if constructorName == "Ok" || constructorName == "Err" {
@@ -4679,10 +4692,9 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
-		let sourceId = childAt(node, 0)?
 		// Result parameters are invariant. Inferring the payload cannot introduce
 		// a new optional layer beneath the enclosing Result.
-		let checked = inferVariantArgument(sourceId, expectedPayload, context, expressions, false)?
+		let checked = inferVariantArgument(node, expectedType, expectedPayload, context, expressions, returned)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
@@ -4859,15 +4871,12 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 // Assignment may introduce an optional layer at the destination. Do not
 // use this directional relation for equality or invariant collection elements.
 // The runtime preserves the original value, just like an explicit annotation.
-fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
+fn assignableValue(actual: MvpType, expected: MvpType) -> Bool {
 	if assignableTo(actual, expected) {
 		return true
 	}
-	if !allowOptional {
-		return false
-	}
 	return match checkerOptionalElementType(expected) {
-		Some(element) => element != expected && assignableValue(actual, element, true)
+		Some(element) => element != expected && assignableValue(actual, element)
 		None => false
 	}
 }
@@ -4876,7 +4885,7 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	let node = sourceExpressionAt(context, expressionId)?
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
-		return checkExpectedVariant(node, expectedType, context, expressions)
+		return checkExpectedVariant(node, expectedType, context, expressions, returned)
 	}
 	// Only empty lists inherit the expected type. Infer nonempty lists
 	// before assignment so unresolved constructor arguments stay visible.
@@ -4897,12 +4906,12 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Ok(checked) => if assignableValue(checked.valueType, expectedType) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
-	if !assignableValue(checked.valueType, expectedType, true) {
+	if !assignableValue(checked.valueType, expectedType) {
 		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 	}
 	return Ok(checked)
@@ -5057,10 +5066,10 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 // Branches share a type when either value is assignable to the other.
 // A surrounding annotation cannot make unrelated branches compatible.
 fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
-	if assignableValue(right, left, true) {
+	if assignableValue(right, left) {
 		return Some(preferredType(left, right))
 	}
-	return if assignableValue(left, right, true) then Some(right) else None
+	return if assignableValue(left, right) then Some(right) else None
 }
 
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {

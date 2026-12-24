@@ -6671,3 +6671,33 @@ test('explicit JSON targets validate application arity and compatible components
 		}
 	});
 });
+
+test('Unknown is a directional assignment target and does not erase invariant arguments', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [source, accepted] of [
+			['fn f(a: Int) -> Unknown => a', true],
+			['fn f(a: Unknown) -> Int => a', false],
+			['fn f(a: List<Int>) -> List<Unknown> => a', false],
+			['fn f(a: Int) -> Result<Unknown, String> => Ok(a)', false],
+			['fn f(a: Int) -> Result<String, Unknown> => Err(a)', false],
+			['fn f(a: Int) -> Option<Unknown> => Some(a)', true],
+			['fn f(a: Int) -> Option<Unknown> => a', true],
+			['fn g(a: Unknown) -> Int => 1\nfn f(a: Int) -> Int => g(a)', true],
+			['fn f(a: Unknown) -> Unknown => if true then 1 else a', true],
+			['fn f(a: Unknown) -> Unknown => if true then a else 1', true],
+			['fn f(a: List<Int>) -> Option<List<Unknown>> => Some(a)', false],
+		] as const) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text: source + '\n' }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, accepted, source);
+			assert.equal(preview.accepted, legacy.accepted, source);
+			if (!accepted) {
+				assert.deepEqual(preview.emittedModules, []);
+				assert.deepEqual(preview.diagnostics, legacy.diagnostics, source);
+			}
+		}
+	});
+});
