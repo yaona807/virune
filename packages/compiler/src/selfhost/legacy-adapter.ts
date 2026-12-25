@@ -59,7 +59,7 @@ export async function compileWithLegacyKernel(value: unknown): Promise<KernelOut
 				code: module.output.code,
 				sourceMap: input.emit.sourceMap ? module.output.map : '',
 			}))
-			.sort((left, right) => left.sourcePath.localeCompare(right.sourcePath)),
+			.sort((left, right) => compareText(left.sourcePath, right.sourcePath)),
 		dependencies: collectDependencies(result.modules),
 		exportedSymbols: collectExportedSymbols(result.modules),
 		stats: copyStats(result.stats),
@@ -209,15 +209,26 @@ function resolveRelativeKernelImport(modulePath: string, specifier: string): str
 }
 
 function compareDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	return compareTuple(
-		[left.sourcePath ?? '', String(left.span.start.offset).padStart(12, '0'), left.code, left.message],
-		[right.sourcePath ?? '', String(right.span.start.offset).padStart(12, '0'), right.code, right.message],
-	);
+	// Follow the project diagnostic key, including nested spans with a shared start.
+	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
+		|| left.span.start.offset - right.span.start.offset
+		|| left.span.end.offset - right.span.end.offset
+		|| left.span.start.line - right.span.start.line
+		|| left.span.start.column - right.span.start.column
+		|| left.span.end.line - right.span.end.line
+		|| left.span.end.column - right.span.end.column
+		|| compareText(left.code, right.code)
+		|| compareText(left.message, right.message);
+}
+
+// Match the project boundary independently of locale and ICU version.
+function compareText(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function compareTuple(left: readonly string[], right: readonly string[]): number {
 	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		const comparison = (left[index] ?? '').localeCompare(right[index] ?? '');
+		const comparison = compareText(left[index] ?? '', right[index] ?? '');
 		if (comparison !== 0) return comparison;
 	}
 	return 0;
