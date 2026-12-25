@@ -884,10 +884,18 @@ function sortableInteger(value: number): string {
 }
 
 function assertCanonical<T>(values: readonly T[], key: (value: T) => string, path: string): void {
-	const keys = values.map(key);
-	if (new Set(keys).size !== keys.length) throw new SelfhostMvpError(`${path} must be unique`);
-	const sorted = [...keys].sort(compareText);
-	if (JSON.stringify(keys) !== JSON.stringify(sorted)) throw new SelfhostMvpError(`${path} must be sorted`);
+	let previous: string | undefined;
+	for (const value of values) {
+		const current = key(value);
+		if (previous !== undefined && previous >= current) {
+			// Preserve duplicate diagnostics even for unsorted, non-adjacent repeats.
+			if (previous === current || new Set(values.map(key)).size !== values.length) {
+				throw new SelfhostMvpError(`${path} must be unique`);
+			}
+			throw new SelfhostMvpError(`${path} must be sorted`);
+		}
+		previous = current;
+	}
 }
 
 function compareText(left: string, right: string): number {

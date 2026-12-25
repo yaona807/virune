@@ -3570,6 +3570,7 @@ test('project boundary still rejects duplicate, unsorted, or conflicting depende
 			compileWithProjectCompilerBoundary(compilerReturning(module, { ...valid, dependencies }), project);
 		assert.deepEqual(deliver([dependency, reexport, namedType]).dependencies, [dependency, reexport, namedType]);
 		assert.throws(() => deliver([dependency, dependency]), /dependencies must be unique/u);
+		assert.throws(() => deliver([namedType, dependency, namedType]), /dependencies must be unique/u);
 		assert.throws(() => deliver([namedType, dependency]), /dependencies must be sorted/u);
 		assert.throws(() => deliver([dependency, { ...namedType, resolvedPath: 'src/main.virune' }]), /dependencies disagree on resolvedPath/u);
 	});
