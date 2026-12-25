@@ -19,6 +19,18 @@ test('typed HIR records resolved types, symbols, and MIR control flow', () => {
 	assert.ok(hir.mirFunctions[0]!.blocks.some(block => block.terminator.kind === 'branch'));
 });
 
+test('list literal diagnostics include both brackets and all items', () => {
+	for (const [literal, code] of [['[]', 'L2030'], ['[1]', 'L2043'], ['[1, 2]', 'L2043']] as const) {
+		const text = 'fn take(value: String) -> String => value\nfn wrong() -> String => take(' + literal + ')\n';
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(literal);
+		assert.deepEqual(diagnostic.span.start, { offset: start, line: 2, column: start - text.indexOf('fn wrong') + 1 });
+		assert.deepEqual(diagnostic.span.end, { offset: start + literal.length - 1, line: 2, column: start - text.indexOf('fn wrong') + literal.length + 1 });
+	}
+});
+
 test('TypeArena interns composite types and preserves nominal identity', () => {
 	const arena = new TypeArena();
 	assert.equal(arena.list(arena.int), arena.list(arena.int));
@@ -366,5 +378,17 @@ test('builtin namespaces expose only declared members', () => {
 	for (const field of ['constructor', '__proto__', 'toString']) {
 		const result = compileSource(source('fn read() -> String => String.' + field + '\n'), { emit: false });
 		assert.deepEqual(result.diagnostics.map(item => item.code), ['L2014'], field);
+	}
+});
+
+test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
+	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
+		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(pattern);
+		assert.deepEqual(diagnostic.span.start, { offset: start, line: 1, column: start + 1 });
+		assert.deepEqual(diagnostic.span.end, { offset: start + pattern.length - 1, line: 1, column: start + pattern.length + 1 });
 	}
 });

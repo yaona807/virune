@@ -93,6 +93,7 @@ pub enum MvpStatement derives Json {
 	IfValue(Int, List<Int>, List<Int>, MvpSpan)
 	BreakValue(MvpSpan)
 	ContinueValue(MvpSpan)
+	DiscardValue(Int, MvpSpan)
 	ReturnValue(Int, MvpSpan)
 }
 
@@ -137,6 +138,7 @@ pub enum MvpHirStatement derives Json {
 	HirIf(Int, List<Int>, List<Int>, MvpSpan)
 	HirBreak(MvpSpan)
 	HirContinue(MvpSpan)
+	HirDiscard(Int, MvpSpan)
 	HirReturn(Int, MvpSpan)
 }
 
@@ -216,6 +218,11 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
 		TupleType(shape) => Some(MvpType.NamedListType(shape))
+		ListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		NamedListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		NamedListOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		NamedOptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
+		OptionalType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		_ => None
 	}
 }
@@ -227,7 +234,7 @@ pub fn listElementType(value: MvpType) -> MvpType? {
 		ListType(FloatElement) => Some(MvpType.FloatType)
 		ListType(StringElement) => Some(MvpType.StringType)
 		ListType(UnitElement) => Some(MvpType.UnitType)
-		NamedListType(name) => if String.startsWith(name, "$Tuple<") then Some(MvpType.TupleType(name)) else Some(MvpType.NamedType(name))
+		NamedListType(name) => Some(typeFromName(name))
 		_ => None
 	}
 }
@@ -244,9 +251,14 @@ pub fn optionalType(elementType: MvpType) -> MvpType? {
 		ListType(FloatElement) => Some(MvpType.OptionalType(MvpOptionalElementType.FloatListOptionalElement))
 		ListType(StringElement) => Some(MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement))
 		ListType(UnitElement) => Some(MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement))
+		FutureType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
 		NamedType(name) => Some(MvpType.NamedOptionalType(name))
 		TupleType(shape) => Some(MvpType.NamedOptionalType(shape))
 		NamedListType(name) => Some(MvpType.NamedListOptionalType(name))
+		// Wrapping an Option adds a layer, including for a list lookup.
+		OptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
+		NamedOptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
+		NamedListOptionalType(_) => Some(MvpType.NamedOptionalType(typeName(elementType)))
 		_ => None
 	}
 }
@@ -263,7 +275,7 @@ pub fn optionalElementType(value: MvpType) -> MvpType? {
 		OptionalType(FloatListOptionalElement) => Some(MvpType.ListType(MvpListElementType.FloatElement))
 		OptionalType(StringListOptionalElement) => Some(MvpType.ListType(MvpListElementType.StringElement))
 		OptionalType(UnitListOptionalElement) => Some(MvpType.ListType(MvpListElementType.UnitElement))
-		NamedOptionalType(name) => if String.startsWith(name, "$Tuple<") then Some(MvpType.TupleType(name)) else Some(MvpType.NamedType(name))
+		NamedOptionalType(name) => Some(typeFromName(name))
 		NamedListOptionalType(name) => Some(MvpType.NamedListType(name))
 		_ => None
 	}
@@ -294,7 +306,7 @@ pub fn typeName(value: MvpType) -> String {
 		OptionalType(elementType) => optionalElementTypeName(elementType) + "?"
 		NamedType(name) => name
 		NamedListType(name) => "List<" + name + ">"
-		NamedOptionalType(name) => name + "?"
+		NamedOptionalType(name) => if String.startsWith(name, "fn(") then "(" + name + ")?" else name + "?"
 		NamedListOptionalType(name) => "List<" + name + ">?"
 		FutureType(name) => "Future<" + name + ">"
 		TupleType(shape) => shape
@@ -319,6 +331,60 @@ pub fn compactTypeName(value: String) -> String {
 		}
 	}
 	return result
+}
+
+pub fn functionParameterNames(value: String) -> List<String> {
+	let mut values: List<String> = []
+	let mut current = ""
+	let mut depth = 0
+	let mut index = 3
+	while index < String.length(value) {
+		let character = String.slice(value, index, Some(index + 1))
+		if character == ")" && depth == 0 {
+			if String.length(current) > 0 {
+				values = List.append(values, compactTypeName(current))
+			}
+			return values
+		}
+		if character == "<" || character == "(" {
+			depth = depth + 1
+			current = current + character
+		} else {
+			if character == ")" || character == ">" && String.slice(value, index - 1, Some(index)) != "-" {
+				depth = depth - 1
+				current = current + character
+			} else {
+				if character == "," && depth == 0 {
+					values = List.append(values, compactTypeName(current))
+					current = ""
+				} else {
+					current = current + character
+				}
+			}
+		}
+		index = index + 1
+	}
+	return values
+}
+
+pub fn functionReturnName(value: String) -> String {
+	let marker = ")->"
+	let mut index = 3
+	let mut depth = 0
+	while index + String.length(marker) <= String.length(value) {
+		if depth == 0 && String.slice(value, index, Some(index + String.length(marker))) == marker {
+			return compactTypeName(String.slice(value, index + String.length(marker), None))
+		}
+		let character = String.slice(value, index, Some(index + 1))
+		if character == "(" {
+			depth = depth + 1
+		}
+		if character == ")" {
+			depth = depth - 1
+		}
+		index = index + 1
+	}
+	return "<error>"
 }
 
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
@@ -381,23 +447,19 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 
 pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
+	// Parentheses distinguish an optional callable from an optional return.
+	if String.startsWith(compact, "(fn(") && String.slice(compact, String.length(compact) - 1, None) == ")" {
+		return typeFromName(String.slice(compact, 1, Some(String.length(compact) - 1)))
+	}
+	// The suffix of a signature belongs to its return type.
+	if String.startsWith(compact, "fn(") && String.contains(compact, ")->") {
+		return MvpType.NamedType(value)
+	}
 	if String.length(compact) > 1 && String.slice(compact, String.length(compact) - 1, None) == "?" {
 		let wrapped = typeFromName(String.slice(compact, 0, Some(String.length(compact) - 1)))
-		return match wrapped {
-			BoolType => MvpType.OptionalType(MvpOptionalElementType.BoolOptionalElement)
-			IntType => MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
-			FloatType => MvpType.OptionalType(MvpOptionalElementType.FloatOptionalElement)
-			StringType => MvpType.OptionalType(MvpOptionalElementType.StringOptionalElement)
-			UnitType => MvpType.OptionalType(MvpOptionalElementType.UnitOptionalElement)
-			ListType(BoolElement) => MvpType.OptionalType(MvpOptionalElementType.BoolListOptionalElement)
-			ListType(IntElement) => MvpType.OptionalType(MvpOptionalElementType.IntListOptionalElement)
-			ListType(FloatElement) => MvpType.OptionalType(MvpOptionalElementType.FloatListOptionalElement)
-			ListType(StringElement) => MvpType.OptionalType(MvpOptionalElementType.StringListOptionalElement)
-			ListType(UnitElement) => MvpType.OptionalType(MvpOptionalElementType.UnitListOptionalElement)
-			NamedType(name) => MvpType.NamedOptionalType(name)
-			TupleType(shape) => MvpType.NamedOptionalType(shape)
-			NamedListType(name) => MvpType.NamedListOptionalType(name)
-			_ => MvpType.ErrorType
+		return match optionalType(wrapped) {
+			Some(valueType) => valueType
+			None => MvpType.ErrorType
 		}
 	}
 	if compact == "Bool" {
@@ -444,6 +506,19 @@ pub fn typeFromName(value: String) -> MvpType {
 				None => MvpType.ErrorType
 			}
 		}
+	}
+	// Restore the same argument separators as parseNamedType after decoding
+	// a compact wrapper such as Future, including nested applications.
+	// Provider keys are opaque identities, never user-facing type syntax.
+	if !String.startsWith(compact, "$ProjectRecord$") && String.contains(compact, "<") && String.contains(compact, ",") {
+		let mut name = ""
+		for character in String.codePoints(compact) {
+			name = name + character
+			if character == "," {
+				name = name + " "
+			}
+		}
+		return MvpType.NamedType(name)
 	}
 	return MvpType.NamedType(compact)
 }
@@ -664,6 +739,10 @@ fn attributeLineEnd(chars: List<String>, index: Int) -> Int {
 fn isTypeOnlyDeclarationStart(chars: List<String>, index: Int) -> Bool {
 	if matchesWord(chars, index, "record") || matchesWord(chars, index, "enum") {
 		return true
+	}
+	if matchesWord(chars, index, "internal") {
+		let afterInternal = skipWhitespace(chars, index + 8)
+		return matchesWord(chars, afterInternal, "record")
 	}
 	if !matchesWord(chars, index, "pub") {
 		return false
