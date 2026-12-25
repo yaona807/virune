@@ -165,6 +165,7 @@ fn statementSpan(value: MvpStatement) -> MvpSpan {
 		IfValue(_, _, _, valueSpan) => valueSpan
 		BreakValue(valueSpan) => valueSpan
 		ContinueValue(valueSpan) => valueSpan
+		DiscardValue(_, valueSpan) => valueSpan
 		ReturnValue(_, valueSpan) => valueSpan
 	}
 }
@@ -278,15 +279,31 @@ fn parseNamedType(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	})
 }
 
-fn parseTupleType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
-	let first = parseType(skipNewLines(advance(cursor)))?
-	let mut elements: List<MvpType> = [first.value]
-	let mut current = skipNewLines(first.cursor)
-	while tokenAt(current).text == "," {
-		current = skipNewLines(advance(current))
-		let element = parseType(current)?
-		elements = List.append(elements, element.value)
-		current = skipNewLines(element.cursor)
+fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagnostic> {
+	let mut elements: List<MvpType> = []
+	let mut current = skipNewLines(expectText(cursor, "(")?)
+	if tokenAt(current).text != ")" {
+		while true {
+			let element = parseType(current)?
+			elements = List.append(elements, element.value)
+			current = skipNewLines(element.cursor)
+			if tokenAt(current).text != "," {
+				break
+			}
+			current = skipNewLines(advance(current))
+		}
+	}
+	if callable {
+		let afterClose = expectText(current, ")")?
+		let result = parseType(skipNewLines(expectText(afterClose, "->")?))?
+		let mut names: List<String> = []
+		for element in elements {
+			names = List.append(names, typeName(element))
+		}
+		return Ok(ParsedType {
+			cursor: result.cursor,
+			value: MvpType.NamedType("fn(" + String.join(names, ",") + ")->" + typeName(result.value)),
+		})
 	}
 	if List.length(elements) < 2 {
 		return Err(parseError("MVP tuple type requires at least two elements", tokenAt(current)))
@@ -329,6 +346,9 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
 				return MvpType.TupleType(alias.target)
 			}
+			if String.startsWith(alias.target, "$LocalRecord$") {
+				return MvpType.NamedType(String.slice(alias.target, String.length("$LocalRecord$"), None))
+			}
 			return mvpScalarType(alias.target)
 		}
 	}
@@ -338,7 +358,10 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
-		return parseTupleType(cursor)
+		return parseTypeGroup(cursor, false)
+	}
+	if token.text == "fn" {
+		return parseTypeGroup(advance(cursor), true)
 	}
 	if token.text == "List" {
 		let afterOpen = expectText(advance(cursor), "<")?
@@ -374,9 +397,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
-		value: MvpType.NamedType(named.text),
+		value: if applied == MvpType.ErrorType then MvpType.NamedType(named.text) else applied,
 	})
 }
 
@@ -699,6 +723,11 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 		current = expectText(current, "}")?
 		return Ok(addStatement(consumeLineEnd(current)?, statementArena, expressionArena, MvpStatement.ForValue(nameToken.text, parsedIterable.expressionId, bodyStatementIds, span(start.span.start, closeToken.span.end))))
 	}
+	if start.text == "discard" {
+		let parsed = parseExpression(advance(cursor), expressions)?
+		let expression = expressionAt(parsed.expressions, parsed.expressionId, start.span)?
+		return Ok(addStatement(consumeLineEnd(parsed.cursor)?, statements, parsed.expressions, MvpStatement.DiscardValue(parsed.expressionId, span(start.span.start, expression.span.end))))
+	}
 	if start.text == "return" {
 		let next = tokenAt(advance(cursor))
 		if next.kind == MvpTokenKind.NewLine || next.text == "}" || next.kind == MvpTokenKind.EndOfFile {
@@ -720,7 +749,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 		let expression = expressionAt(parsedExpression.expressions, parsedExpression.expressionId, start.span)?
 		return Ok(addStatement(consumeLineEnd(parsedExpression.cursor)?, statements, parsedExpression.expressions, MvpStatement.AssignValue(start.text, parsedExpression.expressionId, span(start.span.start, expression.span.end))))
 	}
-	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, and return statements", start))
+	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, discard, and return statements", start))
 }
 
 fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
@@ -968,7 +997,12 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
-				typeText = typeText + token.text
+				// Type applications must use the same declaration keys as annotations.
+				let spelling = if token.kind == MvpTokenKind.Identifier then match localAliasType(current.aliases, token.text) {
+					NamedType(name) => name
+					_ => token.text
+				} else token.text
+				typeText = typeText + spelling
 				scan = advance(scan)
 			}
 			if !valid || tokenAt(advance(scan)).text != "(" {
@@ -1437,6 +1471,15 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
+		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
+			let applied = match parseNamedType(cursor) {
+				Ok(value) => value
+				Err(_) => name
+			}
+			if looksLikeRecordLiteral(applied.cursor) {
+				return parseRecordLiteral(applied, expressions)
+			}
+		}
 		if looksLikeRecordLiteral(afterName) {
 			return parseRecordLiteral(name, expressions)
 		}
@@ -1545,6 +1588,11 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	let mut imports: List<MvpImport> = []
 	let mut functions: List<MvpFunction> = []
 	while tokenAt(cursor).kind != MvpTokenKind.EndOfFile {
+		// Public type bindings have already been resolved by the project linker.
+		// They have no value import in the lowered module.
+		if tokenAt(cursor).text == "pub" && tokenAt(advance(cursor)).text == "import" && tokenAt(skipNewLines(advance(advance(cursor)))).text == "type" {
+			cursor = advance(cursor)
+		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
 			let parsedImport = parseImport(cursor, typeOnly)?
