@@ -176,6 +176,7 @@ function sameProjectRequestCacheKey(
 // The materializer owns the verified parser. Its identity is fixed for this session.
 function bindFrontend(parseSession: FrontendParseSession) {
 	let identity: string | undefined;
+	let previous = new Map<string, { text: string; parseJson: string }>();
 	return (input: KernelInputV1) => {
 		const revision = parseSession.parseRevision(input);
 		const { artifactSha256, parsedModules, reusedParsedModules, modules } = revision;
@@ -189,6 +190,24 @@ function bindFrontend(parseSession: FrontendParseSession) {
 			throw new SelfhostMvpError('Inconsistent frontend revision identity, version or coverage');
 		}
 		const frontend = prepareFrontend(input, revision);
+		// The bound parser keeps exactly the preceding revision, keyed by path
+		// and source text. Verify its counters independently before snapshot reuse.
+		const current = new Map<string, { text: string; parseJson: string }>();
+		let reused = 0;
+		for (const packet of frontend.packets) {
+			const prior = previous.get(packet.path);
+			if (prior?.text === packet.text) {
+				if (prior.parseJson !== packet.parseJson) {
+					throw new SelfhostMvpError('Inconsistent frontend revision packet for unchanged source');
+				}
+				reused++;
+			}
+			current.set(packet.path, packet);
+		}
+		if (reused !== reusedParsedModules) {
+			throw new SelfhostMvpError('Inconsistent frontend revision reuse count');
+		}
+		previous = current;
 		identity = artifactSha256;
 		return frontend;
 	};
