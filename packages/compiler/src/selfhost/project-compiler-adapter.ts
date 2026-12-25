@@ -1,3 +1,4 @@
+import { safeName } from '../codegen/helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
@@ -5,7 +6,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import type { FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -47,6 +48,17 @@ export interface ProjectCompilerDiagnosticV1 {
 	readonly sourcePath: string | null;
 	readonly span: ProjectCompilerSpanV1;
 	readonly notes: readonly string[];
+}
+
+export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosticV1): ProjectCompilerSpanV1 {
+	const { span } = diagnostic;
+	// Legacy CST spans include the last token offset but keep the column
+	// exclusive. Preserve the raw project's half-open ranges until this boundary.
+	const tokenRange = diagnostic.code === 'L2013'
+		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
+	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
+	return { start: { ...span.start }, end: { ...span.end, offset: endOffset } };
 }
 
 export interface ProjectCompilerEmittedModuleV1 {
@@ -137,7 +149,9 @@ function projectCompilerRequest(input: KernelInputV1) {
 		languageVersion: input.languageVersion,
 		platform: input.platform,
 		entryPath: input.entryPath,
-		sources: input.sources.map(source => ({ path: source.path, text: source.text })),
+		// Kernel input uses locale order, but the project boundary compares paths with <.
+		sources: input.sources.map(source => ({ path: source.path, text: source.text }))
+			.sort((left, right) => compareText(left.path, right.path)),
 		emit: input.emit,
 	};
 }
@@ -158,8 +172,48 @@ function sameProjectRequestCacheKey(
 		});
 }
 
-function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
-	const revision = parseSession.parseRevision(input);
+// Check the revision before either the unchanged snapshot or a kernel call.
+// The materializer owns the verified parser. Its identity is fixed for this session.
+function bindFrontend(parseSession: FrontendParseSession) {
+	let identity: string | undefined;
+	let previous = new Map<string, { text: string; parseJson: string }>();
+	return (input: KernelInputV1) => {
+		const revision = parseSession.parseRevision(input);
+		const { artifactSha256, parsedModules, reusedParsedModules, modules } = revision;
+		if (revision.schema !== FRONTEND_PARSE_SESSION_VERSION
+			|| typeof artifactSha256 !== 'string' || artifactSha256.length === 0
+			|| (identity !== undefined && identity !== artifactSha256)
+			|| !Number.isInteger(parsedModules) || parsedModules < 0
+			|| !Number.isInteger(reusedParsedModules) || reusedParsedModules < 0
+			|| parsedModules + reusedParsedModules !== input.sources.length
+			|| !Array.isArray(modules) || modules.length !== input.sources.length) {
+			throw new SelfhostMvpError('Inconsistent frontend revision identity, version or coverage');
+		}
+		const frontend = prepareFrontend(input, revision);
+		// The bound parser keeps exactly the preceding revision, keyed by path
+		// and source text. Verify its counters independently before snapshot reuse.
+		const current = new Map<string, { text: string; parseJson: string }>();
+		let reused = 0;
+		for (const packet of frontend.packets) {
+			const prior = previous.get(packet.path);
+			if (prior?.text === packet.text) {
+				if (prior.parseJson !== packet.parseJson) {
+					throw new SelfhostMvpError('Inconsistent frontend revision packet for unchanged source');
+				}
+				reused++;
+			}
+			current.set(packet.path, packet);
+		}
+		if (reused !== reusedParsedModules) {
+			throw new SelfhostMvpError('Inconsistent frontend revision reuse count');
+		}
+		previous = current;
+		identity = artifactSha256;
+		return frontend;
+	};
+}
+
+function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendParseSession['parseRevision']>) {
 	const request = projectCompilerRequest(input);
 	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
 	const packets = request.sources.map(source => {
@@ -187,10 +241,11 @@ export function createProjectFrontendSession(
 	parseSession: FrontendParseSession,
 	compilePrepared: (request: string) => ViruneResultValue<string>,
 ) {
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const encoded = unwrapResult(compilePrepared(JSON.stringify(frontend)), 'Virune prepared frontend build failed');
 			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
 			validateFrontendCounts(frontend, result);
@@ -244,6 +299,7 @@ export function createCheckedProjectSession(
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
 	} | undefined;
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const snapshot = acceptedSnapshot;
@@ -252,7 +308,7 @@ export function createCheckedProjectSession(
 			// A rejected or contradictory revision cannot leave body receipts live.
 			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
 			if (snapshot !== undefined && key !== undefined && frontend.parsedModules === 0
 				&& sameProjectRequestCacheKey(snapshot.key, key)) {
@@ -280,7 +336,9 @@ export function createCheckedProjectSession(
 				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
 					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
 				frontend,
-				checks: previous,
+				// Keep the complete prior map for invalidation accounting. The kernel
+				// can only reuse a check for identical source at the same path.
+				checks: previous.filter(packet => sources.get(packet.path) === packet.text),
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
@@ -386,7 +444,7 @@ export function createCheckedProjectSession(
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}
-					const emittedBody = checkedEmittedBody(emittedCode);
+					const emittedBody = checkedEmittedBody(emittedCode, body.path);
 					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
 						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
 					}
@@ -404,7 +462,7 @@ export function createCheckedProjectSession(
 	};
 }
 
-function checkedEmittedBody(code: string): string | undefined {
+function checkedEmittedBody(code: string, path: string): string | undefined {
 	// emitFunction is the first body line, including for exported/async functions.
 	// Its task-context parameter distinguishes it from the preamble FFI helper.
 	// splitLines/appendLines preserve the LF-terminated body exactly.
@@ -412,11 +470,21 @@ function checkedEmittedBody(code: string): string | undefined {
 	const start = first === null ? code.length : first.index + first[0].length;
 	const preamble = code.slice(0, start);
 	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
-	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// Only the known modulePreamble and record declaration shapes may precede
 	// that boundary. A new output shape keeps ordinary output, but cannot mint
 	// a receipt on the strength of a later function with a matching header.
+	let expectedRecordExport: string | undefined;
 	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
-		if (line === '' || line.startsWith('// record ')
+		const expected = expectedRecordExport;
+		expectedRecordExport = undefined;
+		if (line.startsWith('// record ')) {
+			const name = line.slice('// record '.length);
+			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) return;
+			const identity = JSON.stringify(`project:${path}#${name}`);
+			expectedRecordExport = `export const ${safeName(name)} = Object.freeze({ name: ${JSON.stringify(name)}, typeId: ${identity} });`;
+			continue;
+		}
+		if (line === '' || line === expected
 			|| (line.startsWith('import { ') && line.endsWith(';'))
 			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
 			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
@@ -592,18 +660,22 @@ function validateProjectCompilerResult(
 		.map((item, index) => validateExportedSymbol(item, `$.exportedSymbols[${index}]`));
 	const stats = validateStats(record.stats, '$.stats');
 
-	const inputPaths = new Set(input.sources.map(source => source.path));
+	const sourceLengths = new Map(input.sources.map(source => [source.path, source.text.length]));
 	for (const diagnostic of diagnostics) {
-		assertRequestSource(diagnostic.sourcePath, inputPaths, '$.diagnostics sourcePath', true);
+		if (diagnostic.sourcePath === null) continue;
+		const length = assertRequestSource(diagnostic.sourcePath, sourceLengths, '$.diagnostics sourcePath');
+		if (diagnostic.span.end.offset > length) {
+			throw new SelfhostMvpError('Project diagnostic span exceeds its request source');
+		}
 	}
 	for (const module of emittedModules) {
-		assertRequestSource(module.sourcePath, inputPaths, '$.emittedModules sourcePath');
+		assertRequestSource(module.sourcePath, sourceLengths, '$.emittedModules sourcePath');
 	}
 	const resolvedByLocation = new Map<string, string | null>();
 	for (const dependency of dependencies) {
-		assertRequestSource(dependency.modulePath, inputPaths, '$.dependencies modulePath');
+		assertRequestSource(dependency.modulePath, sourceLengths, '$.dependencies modulePath');
 		if (dependency.sourceKind === 'virune' && dependency.resolvedPath !== null) {
-			assertRequestSource(dependency.resolvedPath, inputPaths, '$.dependencies resolvedPath');
+			assertRequestSource(dependency.resolvedPath, sourceLengths, '$.dependencies resolvedPath');
 		}
 		const location = dependencyLocationKey(dependency);
 		const previousPath = resolvedByLocation.get(location);
@@ -613,7 +685,7 @@ function validateProjectCompilerResult(
 		resolvedByLocation.set(location, dependency.resolvedPath);
 	}
 	for (const symbol of exportedSymbols) {
-		assertRequestSource(symbol.modulePath, inputPaths, '$.exportedSymbols modulePath');
+		assertRequestSource(symbol.modulePath, sourceLengths, '$.exportedSymbols modulePath');
 	}
 
 	assertCanonical(diagnostics, diagnosticKey, '$.diagnostics');
@@ -669,16 +741,13 @@ function validateProjectCompilerResult(
 }
 
 function assertRequestSource(
-	value: string | null,
-	inputPaths: ReadonlySet<string>,
+	value: string,
+	sourceLengths: ReadonlyMap<string, number>,
 	path: string,
-	nullable = false,
-): void {
-	if (value === null) {
-		if (nullable) return;
-		throw new SelfhostMvpError(`${path} must identify a request source`);
-	}
-	if (!inputPaths.has(value)) throw new SelfhostMvpError(`${path} must identify a request source`);
+): number {
+	const length = sourceLengths.get(value);
+	if (length === undefined) throw new SelfhostMvpError(`${path} must identify a request source`);
+	return length;
 }
 
 function validateDiagnostic(value: unknown, path: string): ProjectCompilerDiagnosticV1 {
@@ -857,10 +926,18 @@ function sortableInteger(value: number): string {
 }
 
 function assertCanonical<T>(values: readonly T[], key: (value: T) => string, path: string): void {
-	const keys = values.map(key);
-	if (new Set(keys).size !== keys.length) throw new SelfhostMvpError(`${path} must be unique`);
-	const sorted = [...keys].sort(compareText);
-	if (JSON.stringify(keys) !== JSON.stringify(sorted)) throw new SelfhostMvpError(`${path} must be sorted`);
+	let previous: string | undefined;
+	for (const value of values) {
+		const current = key(value);
+		if (previous !== undefined && previous >= current) {
+			// Preserve duplicate diagnostics even for unsorted, non-adjacent repeats.
+			if (previous === current || new Set(values.map(key)).size !== values.length) {
+				throw new SelfhostMvpError(`${path} must be unique`);
+			}
+			throw new SelfhostMvpError(`${path} must be sorted`);
+		}
+		previous = current;
+	}
 }
 
 function compareText(left: string, right: string): number {
@@ -868,9 +945,10 @@ function compareText(left: string, right: string): number {
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], path: string): void {
+	// Object.keys is unique, so equal lengths and inclusion prove the
+	// same key set. Only sort when rendering a validation error.
+	const actual = Object.keys(value);
+	if (actual.length === keys.length && actual.every(key => keys.includes(key))) return;
 	const expected = [...keys].sort(compareText);
-	const actual = Object.keys(value).sort(compareText);
-	if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-		throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
-	}
+	throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
 }
