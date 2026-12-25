@@ -50,6 +50,17 @@ export interface ProjectCompilerDiagnosticV1 {
 	readonly notes: readonly string[];
 }
 
+export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosticV1): ProjectCompilerSpanV1 {
+	const { span } = diagnostic;
+	// Legacy CST spans include the last token offset but keep the column
+	// exclusive. Preserve the raw project's half-open ranges until this boundary.
+	const tokenRange = diagnostic.code === 'L2013'
+		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
+	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
+	return { start: { ...span.start }, end: { ...span.end, offset: endOffset } };
+}
+
 export interface ProjectCompilerEmittedModuleV1 {
 	readonly sourcePath: string;
 	readonly outputPath: string;

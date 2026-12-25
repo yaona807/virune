@@ -13,6 +13,7 @@ import {
 import { createFrontendParseSession } from '../src/selfhost/frontend-parse-session.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { projectCompilerResultToKernelOutput as stageKernelOutput } from '../src/selfhost/stage-compiler-facade.js';
 import { createSelfhostProjectKernel, projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 import { stageArtifact } from '../src/selfhost/bootstrap-stage-executor.js';
 import { materializeBootstrapStageCompiler } from '../src/selfhost/bootstrap-stage-loader.js';
@@ -96,6 +97,7 @@ test('project kernel call arity diagnostics match Legacy through nested calls', 
 			const { start, end } = raw.diagnostics[0]!.span;
 			assert.equal(text.slice(start.offset, end.offset), call === 'read(read())' ? 'read()' : call);
 			assert.deepEqual(kernel.diagnostics, stable.diagnostics);
+			assert.deepEqual(stageKernelOutput(raw).diagnostics, stable.diagnostics);
 		}
 	});
 });
