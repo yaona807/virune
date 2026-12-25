@@ -16,7 +16,7 @@ import {
 	type KernelDiagnosticV1,
 	type KernelOutputV1,
 } from './contract.js';
-import type { ProjectCompilerResultV1 } from './project-compiler-adapter.js';
+import { projectDiagnosticKernelSpan, type ProjectCompilerResultV1 } from './project-compiler-adapter.js';
 
 export interface StageCompilerFacadeDependencies {
 	readonly legacyCompiler?: InternalKernelCompiler;
@@ -124,10 +124,7 @@ function toKernelDiagnostic(
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: {
-			start: { ...diagnostic.span.start },
-			end: { ...diagnostic.span.end },
-		},
+		span: projectDiagnosticKernelSpan(diagnostic),
 		...(diagnostic.notes.length === 0 ? {} : { help: diagnostic.notes.join('\n') }),
 	};
 }

@@ -1,3 +1,4 @@
+import { safeName } from '../codegen/helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
@@ -47,6 +48,17 @@ export interface ProjectCompilerDiagnosticV1 {
 	readonly sourcePath: string | null;
 	readonly span: ProjectCompilerSpanV1;
 	readonly notes: readonly string[];
+}
+
+export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosticV1): ProjectCompilerSpanV1 {
+	const { span } = diagnostic;
+	// Legacy CST spans include the last token offset but keep the column
+	// exclusive. Preserve the raw project's half-open ranges until this boundary.
+	const tokenRange = diagnostic.code === 'L2013'
+		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
+	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
+	return { start: { ...span.start }, end: { ...span.end, offset: endOffset } };
 }
 
 export interface ProjectCompilerEmittedModuleV1 {
@@ -413,7 +425,7 @@ export function createCheckedProjectSession(
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}
-					const emittedBody = checkedEmittedBody(emittedCode);
+					const emittedBody = checkedEmittedBody(emittedCode, body.path);
 					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
 						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
 					}
@@ -431,7 +443,7 @@ export function createCheckedProjectSession(
 	};
 }
 
-function checkedEmittedBody(code: string): string | undefined {
+function checkedEmittedBody(code: string, path: string): string | undefined {
 	// emitFunction is the first body line, including for exported/async functions.
 	// Its task-context parameter distinguishes it from the preamble FFI helper.
 	// splitLines/appendLines preserve the LF-terminated body exactly.
@@ -439,11 +451,21 @@ function checkedEmittedBody(code: string): string | undefined {
 	const start = first === null ? code.length : first.index + first[0].length;
 	const preamble = code.slice(0, start);
 	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
-	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// Only the known modulePreamble and record declaration shapes may precede
 	// that boundary. A new output shape keeps ordinary output, but cannot mint
 	// a receipt on the strength of a later function with a matching header.
+	let expectedRecordExport: string | undefined;
 	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
-		if (line === '' || line.startsWith('// record ')
+		const expected = expectedRecordExport;
+		expectedRecordExport = undefined;
+		if (line.startsWith('// record ')) {
+			const name = line.slice('// record '.length);
+			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) return;
+			const identity = JSON.stringify(`project:${path}#${name}`);
+			expectedRecordExport = `export const ${safeName(name)} = Object.freeze({ name: ${JSON.stringify(name)}, typeId: ${identity} });`;
+			continue;
+		}
+		if (line === '' || line === expected
 			|| (line.startsWith('import { ') && line.endsWith(';'))
 			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
 			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
@@ -885,10 +907,18 @@ function sortableInteger(value: number): string {
 }
 
 function assertCanonical<T>(values: readonly T[], key: (value: T) => string, path: string): void {
-	const keys = values.map(key);
-	if (new Set(keys).size !== keys.length) throw new SelfhostMvpError(`${path} must be unique`);
-	const sorted = [...keys].sort(compareText);
-	if (JSON.stringify(keys) !== JSON.stringify(sorted)) throw new SelfhostMvpError(`${path} must be sorted`);
+	let previous: string | undefined;
+	for (const value of values) {
+		const current = key(value);
+		if (previous !== undefined && previous >= current) {
+			// Preserve duplicate diagnostics even for unsorted, non-adjacent repeats.
+			if (previous === current || new Set(values.map(key)).size !== values.length) {
+				throw new SelfhostMvpError(`${path} must be unique`);
+			}
+			throw new SelfhostMvpError(`${path} must be sorted`);
+		}
+		previous = current;
+	}
 }
 
 function compareText(left: string, right: string): number {
@@ -896,9 +926,10 @@ function compareText(left: string, right: string): number {
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], path: string): void {
+	// Object.keys is unique, so equal lengths and inclusion prove the
+	// same key set. Only sort when rendering a validation error.
+	const actual = Object.keys(value);
+	if (actual.length === keys.length && actual.every(key => keys.includes(key))) return;
 	const expected = [...keys].sort(compareText);
-	const actual = Object.keys(value).sort(compareText);
-	if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-		throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
-	}
+	throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
 }

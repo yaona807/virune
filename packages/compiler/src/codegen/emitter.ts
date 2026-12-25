@@ -113,7 +113,13 @@ export class JavaScriptEmitter {
 			return;
 		}
 		if (declaration.items.length === 0) { this.#writer.line(`import ${JSON.stringify(source)};`); return; }
-		const items = declaration.items.map(item => item.imported === item.local ? item.imported : `${item.imported} as ${safeName(item.local)}`).join(', ');
+		const items = declaration.items.map(item => {
+			// Virune providers export their JavaScript binding, including at re-export edges.
+			// External modules retain their original property names.
+			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
+			const local = safeName(item.local);
+			return imported === local ? imported : `${imported} as ${local}`;
+		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
 		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => safeName(item.local)).join(', ')} };`);
 	}
