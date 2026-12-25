@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
@@ -135,6 +136,24 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 	}
 }
 
+// Parser counts have already been checked against exact path and source identity.
+export function validateCheckerReuse(stats, previous, current, priorStats) {
+	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
+	// Only the immediately preceding revision can supply checker packets.
+	const available = priorStats.checkedModules + priorStats.reusedCheckedModules;
+	assert(stats.reusedCheckedModules <= available, `${current.name}: checker hits exceed prior checked work`);
+	// Rejections can omit receipts. With two complete accepted snapshots
+	// every shared path contributes exactly one hit or invalidation.
+	if (!previous.accepted || !current.accepted) return;
+	if (isDeepStrictEqual(previous.input, current.input)) {
+		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
+	}
+	const paths = new Set(previous.input.sources.map(source => source.path));
+	const shared = current.input.sources.filter(source => paths.has(source.path)).length;
+	assert.equal(stats.invalidatedModules + stats.reusedCheckedModules, shared,
+		`${current.name}: inconsistent checker invalidations`);
+}
+
 // The Self-host frontend retains only the previous revision in this session.
 // Derive expected hits from inputs independently of the measured counters.
 export function validateParserReuse(stats, previous, input, label) {
@@ -143,7 +162,7 @@ export function validateParserReuse(stats, previous, input, label) {
 	assert.equal(stats.reusedParsedModules, hits, `${label}: incorrect parser reuse`);
 }
 
-function validateSelfhostWork(stats, sourceCount, accepted, label) {
+export function validateSelfhostWork(stats, sourceCount, accepted, label) {
 	const checked = stats.checkedModules + stats.reusedCheckedModules;
 	const emitted = stats.emittedModules + stats.reusedEmittedModules;
 	// Rejected builds can stop before checking all sources but never produce output.
@@ -212,6 +231,9 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			} : {}),
 		};
 		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
+			validateCheckerReuse(stats, previous, revisions[index], result.at(-1).stats);
+		}
 		result.push(row);
 	}
 	return result;

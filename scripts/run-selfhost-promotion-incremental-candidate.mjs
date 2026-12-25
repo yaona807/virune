@@ -6,7 +6,7 @@ import { link, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateFinalEmissionReuse, validateParserReuse,
+	benchmarkRevisions, benchmarkWorkloads, measureBenchmarkWorkload, validateFinalEmissionReuse, validateParserReuse, validateCheckerReuse, validateSelfhostWork,
 } from './benchmark-selfhost-incremental.mjs';
 import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
@@ -93,10 +93,15 @@ export function validateCandidatePerformanceReport(report, expected) {
 					const product = productIdentity(row);
 					if (index === 0) baselineProducts.set(key, product);
 					else assert.deepEqual(product, baselineProducts.get(key), 'revision product changed between samples');
+					if (index > 0) {
+						const first = entry.samples[0][implementation].revisions[i];
+						assert.deepEqual(row.stats, first.stats, 'revision work changed between samples');
+					}
 					const entryChanged = i > 0 && revision.input.entryPath !== revisions[i - 1].input.entryPath;
 					validateCacheProgress(row, previous, implementation, revision.input.sources.length, entryChanged);
 					if (implementation === 'selfhost' && i > 0 && !entryChanged) {
 						validateParserReuse(row.stats, revisions[i - 1].input, revision.input, revision.name);
+						validateCheckerReuse(row.stats, revisions[i - 1], revision, previous.stats);
 					}
 					if (implementation === 'selfhost') {
 						validateFinalEmissionReuse(row, previous, revision.input.sources.length, 'selfhost-checked');
@@ -130,7 +135,11 @@ function productIdentity(row) {
 
 function validateCacheProgress(row, previous, implementation, sources, entryChanged) {
 	const stats = row.stats;
-	if (implementation === 'selfhost') assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
+	if (implementation === 'selfhost') {
+		assert.equal(stats.parsedModules + stats.reusedParsedModules, sources, 'incomplete Self-host parser accounting');
+		validateSelfhostWork(stats, sources, row.accepted, row.revision);
+		assert.equal(row.emittedSourcePaths.length, row.accepted ? sources : 0, 'inconsistent Self-host output');
+	}
 	const cold = row.revision === 'cold';
 	if (cold || (implementation === 'selfhost' && entryChanged)) {
 		const error = cold ? 'false cold reuse' : 'false reuse across Self-host entry restart';
@@ -146,6 +155,12 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 		if (implementation === 'selfhost') assert(stats.reusedCheckedModules > 0 && stats.reusedEmittedModules === 0, 'missing checker reuse or false final-emission reuse');
 	} else if (row.revision.endsWith('signature-break') && implementation === 'selfhost') {
 		assert(stats.checkedModules >= 2 && stats.invalidatedModules >= 2, 'signature edit did not invalidate provider and importer work');
+	}
+	if (implementation === 'legacy') {
+		// Legacy may emit only a subset of the supplied modules, even on
+		// failure. Each actual output is either newly emitted or reused.
+		assert.equal(stats.emittedModules + stats.reusedEmittedModules,
+			row.emittedSourcePaths.length, 'inconsistent Legacy emission coverage');
 	}
 }
 
@@ -184,7 +199,12 @@ async function measureWorker(request) {
 			mode: loaded ? 'selfhost-checked' : 'legacy', revisions, artifactEvidence: true,
 			open: loaded?.openCheckedProjectSession, compileFresh: loaded?.compiler.compile,
 		});
-		return { peakRssKb: process.resourceUsage().maxRSS, revisions: rows };
+		// On Linux getrusage can retain the parent's resident footprint across
+		// exec. VmHWM belongs to this worker's current address space.
+		const status = readFileSync('/proc/self/status', 'utf8');
+		const peakRssKb = Number(/^VmHWM:[ \t]+([0-9]+)[ \t]+kB$/mu.exec(status)?.[1]);
+		assert(Number.isSafeInteger(peakRssKb) && peakRssKb > 0, 'missing Linux worker peak RSS');
+		return { peakRssKb, revisions: rows };
 	} finally {
 		await loaded?.dispose();
 	}

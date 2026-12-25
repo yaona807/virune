@@ -323,6 +323,7 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
 		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
 		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
+		if (mode === 'selfhost-checked') Object.assign(reuse, { checkedModules: 0, reusedCheckedModules: 3 });
 		const rows = await run(mode, 'switch-entry', initial.input, reuse);
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
 	}
@@ -348,6 +349,24 @@ test('Self-host parser counts reject missed hits and reuse of edited text', asyn
 	}
 });
 
+test('identical accepted inputs require every available checker hit even after repair', async () => {
+	const product = { accepted: true };
+	for (const name of ['unchanged', 'unchanged-after-repair', 'repeat']) {
+		let cold = true;
+		const partial = { ...counts, parsedModules: 0, reusedParsedModules: 2,
+			checkedModules: 1, reusedCheckedModules: 1 };
+		await assert.rejects(measureRevisions({
+			mode: 'selfhost-checked', revisions: [base, { ...base, name }],
+			incremental: async () => {
+				const stats = cold ? counts : partial;
+				cold = false;
+				return { product, stats };
+			},
+			fresh: async () => ({ product, stats: counts }),
+		}), /missed checker reuse/u);
+	}
+});
+
 test('Self-host final emission hits require the exact prior accepted snapshot', async () => {
 	const [cold, unchanged, edit] = benchmarkRevisions();
 	const hit = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 0,
@@ -370,4 +389,43 @@ test('Self-host final emission hits require the exact prior accepted snapshot', 
 	await assert.rejects(run(unchanged.input, { emittedModules: 1, reusedEmittedModules: 1 }), /unproven final emission reuse/u);
 	await assert.rejects(run(unchanged.input, { checkedModules: 2, reusedCheckedModules: 0 }, 'selfhost-parse-only'), /unproven final emission reuse/u);
 	await assert.rejects(run(unchanged.input, {}, 'selfhost-checked', true), /unproven final emission reuse/u);
+});
+
+test('an edited source cannot claim a checker hit even with matching fresh output', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const falseHits = { ...counts, parsedModules: 1, reusedParsedModules: 1,
+		checkedModules: 0, reusedCheckedModules: 2 };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : falseHits }),
+		fresh: async () => ({ product, stats: counts }),
+	}), /checker hits exceed unchanged sources/u);
+});
+
+test('a repaired source cannot reuse checker work absent from the prior revision', async () => {
+	const [broken, repaired] = benchmarkRevisions('recovery').slice(2, 4);
+	const failed = { product: { accepted: false }, stats: { ...counts, checkedModules: 0, emittedModules: 0 } };
+	const product = { accepted: true };
+	const falseHit = { ...counts, parsedModules: 1, reusedParsedModules: 1,
+		checkedModules: 1, reusedCheckedModules: 1 };
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [broken, repaired],
+		incremental: async input => input === broken.input ? failed : { product, stats: falseHit },
+		fresh: async input => input === broken.input ? failed : { product, stats: counts },
+	}), /checker hits exceed prior checked work/u);
+});
+
+test('a checked edit must account for the changed path as invalidated', async () => {
+	const edit = benchmarkRevisions()[2];
+	const product = { accepted: true };
+	const run = invalidatedModules => measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, edit],
+		incremental: async input => ({ product, stats: input === base.input ? counts : {
+			...counts, parsedModules: 1, reusedParsedModules: 1, checkedModules: 1, reusedCheckedModules: 1, invalidatedModules,
+		} }),
+		fresh: async () => ({ product, stats: counts }),
+	});
+	await run(1);
+	for (const count of [0, 2]) await assert.rejects(run(count), /inconsistent checker invalidations/u);
 });

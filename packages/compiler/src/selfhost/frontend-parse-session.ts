@@ -1,14 +1,14 @@
 import { validateKernelInput } from './contract.js';
 import type { ViruneResultValue } from './mvp-adapter.js';
 
-const SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
+export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
 
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
 }
 
 interface FrontendParseRevision {
-	readonly schema: typeof SESSION_VERSION;
+	readonly schema: typeof FRONTEND_PARSE_SESSION_VERSION;
 	readonly artifactSha256: string;
 	readonly modules: ReadonlyArray<{ readonly path: string; readonly parseJson: string }>;
 	readonly parsedModules: number;
@@ -66,7 +66,7 @@ export function createFrontendParseSession(
 			previous = current;
 			projectIdentity = identity;
 			return {
-				schema: SESSION_VERSION,
+				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
 				modules: Array.from(current, ([path, source]) => ({ path, parseJson: source.parseJson })),
 				parsedModules,
@@ -95,7 +95,7 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 	for (const [index, value] of nodes.entries()) {
 		const node = exactRecord(value, ['id', 'kind', 'text', 'span', 'children', 'documentation']);
 		if (node.id !== index || typeof node.kind !== 'string' || node.kind.length === 0
-			|| (index === record.root && node.kind !== 'Module') || typeof node.text !== 'string'
+			|| ((index === record.root) !== (node.kind === 'Module')) || typeof node.text !== 'string'
 			|| !Array.isArray(node.children) || !validChildren(node.children, index, record.accepted)
 			|| !Array.isArray(node.documentation) || !node.documentation.every(line => typeof line === 'string')) {
 			throw new Error('Malformed Self-host frontend AST node');
@@ -105,8 +105,8 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 	const diagnostics: readonly unknown[] = record.diagnostics;
 	for (const value of diagnostics) {
 		const diagnostic = exactRecord(value, ['code', 'severity', 'message', 'span']);
-		if (typeof diagnostic.code !== 'string' || diagnostic.severity !== 'error'
-			|| typeof diagnostic.message !== 'string') {
+		if (typeof diagnostic.code !== 'string' || diagnostic.code.length === 0 || diagnostic.severity !== 'error'
+			|| typeof diagnostic.message !== 'string' || diagnostic.message.length === 0) {
 			throw new Error('Malformed Self-host frontend parser diagnostic');
 		}
 		validateSpan(diagnostic.span);

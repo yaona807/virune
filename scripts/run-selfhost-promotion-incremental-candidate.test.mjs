@@ -36,7 +36,7 @@ function fixture() {
 					emittedSourcePaths: accepted ? input.sources.map(({ path }) => path).sort() : [],
 					stats: {
 						parsedModules: input.sources.length - reusable, reusedParsedModules: reusable,
-						checkedModules: name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
+						checkedModules: accepted ? input.sources.length - reusable : name.endsWith('signature-break') ? 2 : 1, reusedCheckedModules: reusable,
 						emittedModules: accepted ? input.sources.length : 0, reusedEmittedModules: 0,
 						invalidatedModules: name.endsWith('signature-break') ? 2 : 0,
 					},
@@ -53,6 +53,14 @@ function fixture() {
 					old => old.path === source.path && old.text === source.text)).length;
 				row.stats.reusedParsedModules = hits;
 				row.stats.parsedModules = current.sources.length - hits;
+				if (row.sourceSha256 === revisions[index - 1].sourceSha256) {
+					row.stats.checkedModules = 0;
+					row.stats.reusedCheckedModules = current.sources.length;
+				}
+				if (row.accepted && revisions[index - 1].accepted) {
+					const shared = current.sources.filter(source => before.sources.some(old => old.path === source.path));
+					row.stats.invalidatedModules = shared.length - row.stats.reusedCheckedModules;
+				}
 			}
 			return { workload, samples: [{ index: 0, legacy, selfhost: worker, comparison: compareCandidateScopes(legacy, worker) }] };
 		}),
@@ -123,6 +131,21 @@ test('Self-host entry restarts preserve fresh cache accounting', () => {
 	assert.equal(validateCandidatePerformanceReport(report, expected), report);
 });
 
+test('candidate rejects checker hits without matching input or prior checked work', () => {
+	for (const missing of ['source', 'check']) {
+		const report = fixture();
+		const rows = report.workloads.find(item => item.workload === 'recovery').samples[0].selfhost.revisions;
+		const malformed = rows.find(row => row.revision === 'malformed-leaf');
+		const repaired = rows.find(row => row.revision === 'repair-leaf');
+		// Only the unchanged importer could possibly have a reusable checker packet.
+		Object.assign(malformed.stats, { checkedModules: missing === 'source' ? 2 : 0, reusedCheckedModules: 0 });
+		const hits = missing === 'source' ? 2 : 1;
+		Object.assign(repaired.stats, { checkedModules: 2 - hits, reusedCheckedModules: hits, parsedModules: 1, reusedParsedModules: 1 });
+		const reason = missing === 'source' ? /checker hits exceed unchanged sources/u : /checker hits exceed prior checked work/u;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), reason);
+	}
+});
+
 test('retains incomparable partial and unequal-output rows and forbids relabeling them as speedups', () => {
 	const report = fixture();
 	const sample = report.workloads[0].samples[0];
@@ -131,12 +154,43 @@ test('retains incomparable partial and unequal-output rows and forbids relabelin
 	unchanged.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.emittedSourcePaths = [...cold.emittedSourcePaths];
 	rejected.artifactSizeBytes = 73;
+	// Legacy can emit just the reachable subset, including on rejection.
+	cold.stats.emittedModules = 1;
+	unchanged.stats.emittedModules = 0;
+	unchanged.stats.reusedEmittedModules = 1;
+	rejected.stats.emittedModules = 1;
 	sample.comparison = compareCandidateScopes(sample.legacy, sample.selfhost);
 	assert.deepEqual(sample.comparison[0], { revision: 'cold', comparable: false, reason: 'different-emitted-scope' });
 	assert.deepEqual(sample.comparison[3], { revision: 'signature-break', comparable: false, reason: 'different-emitted-scope' });
 	assert.equal(validateCandidatePerformanceReport(report, expected), report);
 	sample.comparison[3].comparable = true;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /incorrect comparison scope/u);
+});
+
+test('Legacy emitted work must account for the actual output paths, including partial failures', () => {
+	for (const [index, key, delta] of [
+		[0, 'emittedModules', -1],
+		[1, 'reusedEmittedModules', 1],
+		[3, 'emittedModules', 1],
+	]) {
+		const report = fixture();
+		const row = report.workloads[0].samples[0].legacy.revisions[index];
+		row.stats[key] += delta;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /inconsistent Legacy emission coverage/u);
+	}
+});
+
+test('Linux candidate worker excludes the inherited pre-exec RSS peak', { skip: process.platform !== 'linux' }, () => {
+	const script = fileURLToPath(new URL('./run-selfhost-promotion-incremental-candidate.mjs', import.meta.url));
+	// Model a large bootstrap parent without allocating that memory in CI.
+	const preload = 'process.resourceUsage = () => ({ maxRSS: Number.MAX_SAFE_INTEGER })';
+	const result = spawnSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), script, '--worker'], {
+		encoding: 'utf8', input: JSON.stringify({ implementation: 'legacy', workload: 'linked', snapshot: null }),
+	});
+	assert.equal(result.status, 0, result.stderr);
+	const { peakRssKb } = JSON.parse(result.stdout);
+	assert(Number.isSafeInteger(peakRssKb) && peakRssKb > 0);
+	assert.notEqual(peakRssKb, Number.MAX_SAFE_INTEGER);
 });
 
 test('worker rejects substituted or malformed runtime before importing it', async () => {
@@ -194,6 +248,29 @@ test('unchanged products cannot change diagnostics, emitted paths or byte counts
 	}
 });
 
+test('candidate reader reconciles Self-host work and output with each revision', () => {
+	for (const [index, mutate, message] of [
+		[0, row => row.stats.checkedModules--, /inconsistent checker coverage/u],
+		[1, row => row.stats.reusedCheckedModules++, /invalid work counters/u],
+		[1, row => row.stats.checkedModules++, /inconsistent checker coverage/u],
+		[2, row => row.stats.emittedModules--, /inconsistent emission coverage/u],
+		[2, row => row.emittedSourcePaths.pop(), /inconsistent Self-host output/u],
+		[3, row => row.stats.emittedModules++, /inconsistent emission coverage/u],
+		[3, row => row.emittedSourcePaths.push(selfhostRows(fixture())[0].emittedSourcePaths[0]), /inconsistent Self-host output/u],
+	]) {
+		const report = fixture();
+		mutate(selfhostRows(report)[index]);
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), message);
+	}
+});
+
+test('a repeated accepted candidate cannot hide unnecessary checker work', () => {
+	const report = fixture();
+	const [, repeat] = selfhostRows(report);
+	Object.assign(repeat.stats, { checkedModules: 1, reusedCheckedModules: 1 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /missed checker reuse/u);
+});
+
 test('candidate reader distinguishes full accepted snapshots from partial emission claims', () => {
 	const report = fixture();
 	const [, unchanged] = selfhostRows(report);
@@ -205,4 +282,55 @@ test('candidate reader distinguishes full accepted snapshots from partial emissi
 	unchanged.stats.reusedEmittedModules--;
 	unchanged.stats.emittedModules++;
 	assert.throws(() => validateCandidatePerformanceReport(report, expected), /unproven final emission reuse/u);
+});
+
+test('repeated samples can vary in time and RSS but must perform the same work', () => {
+	const report = fixture();
+	report.samplesPerImplementation = 2;
+	const identity = { ...expected, samples: 2 };
+	for (const workload of report.workloads) {
+		const repeat = structuredClone(workload.samples[0]);
+		repeat.index = 1;
+		for (const worker of [repeat.legacy, repeat.selfhost]) {
+			worker.peakRssKb += 100;
+			for (const row of worker.revisions) row.milliseconds += 0.25;
+		}
+		workload.samples.push(repeat);
+	}
+	const chain = report.workloads.find(item => item.workload === 'chain');
+	for (const implementation of ['legacy', 'selfhost']) {
+		const [first, second] = chain.samples.map(sample =>
+			sample[implementation].revisions.find(row => row.revision === 'implementation-edit').stats);
+		for (const stats of [first, second]) {
+			stats.checkedModules = 1;
+			stats.reusedCheckedModules = 2;
+			if (implementation === 'selfhost') stats.invalidatedModules = 1;
+		}
+		assert.equal(validateCandidatePerformanceReport(report, identity), report);
+		second.checkedModules++;
+		second.reusedCheckedModules--;
+		if (implementation === 'selfhost') second.invalidatedModules++;
+		assert.throws(() => validateCandidatePerformanceReport(report, identity), /work changed between samples/u);
+		Object.assign(second, first);
+	}
+});
+
+test('candidate rejects checker hits exceeding unchanged sources on repair', () => {
+	const report = fixture();
+	const repair = selfhostRows(report).find(row => row.revision === 'signature-repair');
+	assert.equal(repair.stats.reusedParsedModules, 1);
+	Object.assign(repair.stats, { checkedModules: 0, reusedCheckedModules: 2 });
+	assert.throws(() => validateCandidatePerformanceReport(report, expected), /checker hits exceed unchanged sources/u);
+});
+
+test('candidate counts only overlapping paths as previous checks on module restoration', () => {
+	const report = fixture();
+	const membership = report.workloads.find(item => item.workload === 'membership');
+	const restored = membership.samples[0].selfhost.revisions.find(row => row.revision === 'restore-leaf-edited');
+	Object.assign(restored.stats, { checkedModules: 2, reusedCheckedModules: 1, invalidatedModules: 1 });
+	assert.equal(validateCandidatePerformanceReport(report, expected), report);
+	for (const count of [0, 2]) {
+		restored.stats.invalidatedModules = count;
+		assert.throws(() => validateCandidatePerformanceReport(report, expected), /inconsistent checker invalidations/u);
+	}
 });
