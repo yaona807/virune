@@ -5567,6 +5567,54 @@ test('only record declarations supply constructors through local and imported na
 	});
 });
 
+test('unavailable imported return types retain independent and dependent body diagnostics across visibility changes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('unavailable-return', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const viaParser of [false, true]) {
+			for (const [visibility, body] of [
+				['internal', '=> read().value'],
+				['pub', '=> read().value'],
+				['pub', '=> read().value'],
+				['pub', '{\n let token = read()\n return token.value\n}'],
+				['pub', '=> false'],
+				['pub', '=> 42'],
+				['internal', '=> read().value'],
+			]) {
+				const consumer = '//! 🎲\r\nimport { scan as read } from "./lexer.virune"\r\n';
+				const sources = [
+					{ path: 'src/lexer.virune', text: 'import { Token } from "./model.virune"\n' + visibility + ' fn scan() -> Token => Token { value: 42 }\n' },
+					{ path: entryPath, text: viaParser
+						? 'import { parse } from "./parser.virune"\npub fn main() -> Int => parse()\n'
+						: consumer + 'pub fn main() -> Int ' + body + '\n' },
+					{ path: 'src/model.virune', text: 'pub record Token { value: Int }\n' },
+				];
+				if (viaParser) sources.push({ path: 'src/parser.virune', text: consumer + 'pub fn parse() -> Int ' + body + '\n' });
+				const project = { ...input, entryPath, sources };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				assert.deepEqual({ ...session.compile(project), stats: fresh.stats }, fresh);
+				assert.equal(legacy.accepted, visibility === 'internal', JSON.stringify(legacy.diagnostics));
+				assert.equal(fresh.accepted, legacy.accepted);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
+				if (fresh.accepted) {
+					assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(fresh))).returnValue, 42);
+				} else {
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('a public alias can target an explicitly imported record without losing its provider', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {

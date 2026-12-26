@@ -228,6 +228,11 @@ record ParsedMvpProjectSource {
 	moduleValue: MvpModule
 }
 
+record ImportedSignatures {
+	values: List<ProjectExternalSignature>
+	diagnostics: List<ProjectCompilerDiagnosticV1>
+}
+
 record ProjectExternalSignature derives Json {
 	isAsync: Bool
 	name: String
@@ -1171,8 +1176,30 @@ fn internalSignatureTypeInScope(value: MvpType, records: List<ProjectRecordImpor
 	return false
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
+fn directImportedResult(records: List<ProjectRecordImport>, provider: String, localName: String, function: MvpFunction) -> Bool {
+	if function.isAsync {
+		return false
+	}
+	for parameter in function.parameters {
+		if !isMvpScalarType(typeName(parameter.valueType)) {
+			return false
+		}
+	}
+	let key = match function.returnType {
+		NamedType(name) => name
+		_ => ""
+	}
+	for binding in records {
+		if binding.importer == provider && binding.localName == localName && binding.key == key {
+			return true
+		}
+	}
+	return false
+}
+
+fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<ImportedSignatures, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for importValue in projectModule.moduleValue.imports {
 		let targetPath = dependencyTargetPath(dependencies, projectModule.path, importValue.specifier)
 		let targetValue = findParsedMvpSource(modules, targetPath)
@@ -1192,6 +1219,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 				},
 			}
 			}
+			let mut reported: List<String> = []
 			let imported = importedDataNames(target, records, dependencies, exports)
 			for binding in importValue.bindings {
 				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
@@ -1215,6 +1243,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					}
 					}
 					let parameters = projectParameterTypes(function.parameters)
+					let mut resultType = function.returnType
 					let mut internalSignatureProven = false
 					if packageAccess && !function.isPublic {
 						internalSignatureProven = internalSignatureTypeInScope(function.returnType, records, projectModule.path)
@@ -1228,7 +1257,17 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					if !internalSignatureProven {
 						let exposed = exposedImportedType(frontendModules, targetPath, function.name, imported)
 						if exposed != "" {
-							return Err(unavailableSignatureType(projectModule, importValue, exposed))
+							let issue = unavailableSignatureType(projectModule, importValue, exposed)
+							// Only a direct result can be replaced without losing the
+							// shape of another component of the signature.
+							if !directImportedResult(records, targetPath, exposed, function) {
+								return Err(issue)
+							}
+							if !hasFieldName(reported, exposed) {
+								diagnostics = List.append(diagnostics, issue)
+								reported = List.append(reported, exposed)
+							}
+							resultType = MvpType.ErrorType
 						}
 					}
 					let mut resolvedParameters = parameters
@@ -1242,7 +1281,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						name: binding.localName,
 						isAsync: function.isAsync,
 						parameters: resolvedParameters,
-						returnType: bindImportedRecordType(function.returnType, records, projectModule.path, targetPath),
+						returnType: bindImportedRecordType(resultType, records, projectModule.path, targetPath),
 						span: binding.span,
 					})
 				} else {
@@ -1262,7 +1301,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 		}
 	}
-	return Ok(signatures)
+	return Ok(ImportedSignatures { values: signatures, diagnostics: diagnostics })
 }
 
 fn compileMvpSource(checkedJson: String, jsExports: List<String>, nativeExports: List<String>) -> Result<MvpCompilation, List<JsonError>> {
@@ -3528,10 +3567,12 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			}
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
-		let signatures = match imported {
-			Ok(values) => values
-			Err(_) => noSignatures
+		let resolution = match imported {
+			Ok(value) => value
+			Err(_) => ImportedSignatures { values: noSignatures, diagnostics: noImportErrors }
 		}
+		diagnostics = List.concat(diagnostics, resolution.diagnostics)
+		let signatures = resolution.values
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let importedFields = recordScopeFields(recordScope, frontendModules, source.path)?
@@ -3606,6 +3647,13 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
 				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
+				continue
+			}
+			if value.code == "L2014" {
+				let location = mvpDiagnostic(source.path, value).span
+				let start = legacyDiagnosticPosition(source.text, location.start, false)
+				let end = legacyDiagnosticPosition(source.text, location.end, true)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
