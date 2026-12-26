@@ -56,6 +56,7 @@ export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosti
 	// exclusive. Preserve the raw project's half-open ranges until this boundary.
 	const tokenRange = diagnostic.code === 'L2013'
 		|| diagnostic.code === 'L2097'
+		|| (diagnostic.code === 'L2012' && diagnostic.message.startsWith('Value of type '))
 		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
 	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
 		? span.end.offset - 1 : span.end.offset;

@@ -128,6 +128,9 @@ test('call statements preserve emitted calls and require explicit discard for mu
 		for (const [declaration, statement, expected] of [
 			['fn step() -> Unit => Unit', 'step()', true],
 			['fn step() -> Int => 1', 'step()', true],
+			['fn step() -> Result<Int, String>? => None', 'step()', true],
+			['fn step() -> Option<Result<Int, String>> => None', 'step()', true],
+			['fn step() -> Future<Int>? => None', 'step()', false],
 			['fn step() -> Result<Int, String> => Ok(1)', 'step()', false],
 			['async fn step() -> Int => 1', 'step()', false],
 			['fn step() -> Result<Int, String> => Ok(1)', 'discard step()', true],
@@ -141,6 +144,29 @@ test('call statements preserve emitted calls and require explicit discard for mu
 			assert.equal(result.accepted, expected, text);
 			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
 			assert.deepEqual(result.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code), text);
+		}
+	});
+});
+
+test('unresolved callees report name spans and check independent arguments in the current scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const body of [
+			'missing (arg, other)\n return 42',
+			'discard missing(unknown())\n return 42',
+			'let y = missing(\n arg,\n 2\n)\n return 42',
+			'return step(missing())',
+			'arg(other)\n return 42',
+			'if true {\n missing(arg)\n }\n return 42',
+		]) {
+			const text = `fn step(x: Int) -> Int => x\npub fn main() -> Int {\n let arg = 1\n ${body}\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
 		}
 	});
 });

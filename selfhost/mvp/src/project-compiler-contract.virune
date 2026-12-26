@@ -5342,8 +5342,8 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 
 fn predeclaredProjectTypeName(name: String) -> Bool {
 	// Match the Stable checker's predeclared named types. Generic constructors
-	// and Future are resolved separately, not registered as named types.
-	return name != "Future" && builtinGenericTypeArity(name) < 0 && isBuiltinDataTypeName(name)
+	// are resolved separately, not registered as named types.
+	return builtinGenericTypeArity(name) < 0 && isBuiltinDataTypeName(name)
 }
 
 fn duplicateTypeDiagnosticSpan(projectModule: ProjectLinkModulePayload, declaration: FrontendAstNode) -> ParserSpan {
