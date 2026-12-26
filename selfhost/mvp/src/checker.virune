@@ -1,6 +1,8 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
 import { isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+
+// Keep the payload operation table shared with the emitter.
 import { payloadRuntimeName } from "./builtin-names.virune"
 
 record MvpParseTransport derives Json {
