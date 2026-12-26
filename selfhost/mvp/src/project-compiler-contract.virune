@@ -1310,7 +1310,10 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 		}
 	}
-	return Ok(ImportedSignatures { values: signatures, diagnostics: diagnostics })
+	return Ok(ImportedSignatures {
+		values: signatures,
+		diagnostics: diagnostics,
+	})
 }
 
 fn compileMvpSource(checkedJson: String, jsExports: List<String>, nativeExports: List<String>) -> Result<MvpCompilation, List<JsonError>> {
@@ -1566,7 +1569,7 @@ fn closedCollectionComponent(nodes: List<FrontendAstNode>, node: FrontendAstNode
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) && isMvpScalarType(node.text) {
 		return Some(node.text)
 	}
-	if node.kind != "GenericTypeReference" || (node.text != "Map" && node.text != "Set" && node.text != "List") {
+	if node.kind != "GenericTypeReference" || node.text != "Map" && node.text != "Set" && node.text != "List" {
 		return None
 	}
 	if List.length(node.children) != builtinGenericTypeArity(node.text) + 1 {
@@ -3536,7 +3539,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let noSignatures: List<ProjectExternalSignature> = []
 		let resolution = match imported {
 			Ok(value) => value
-			Err(_) => ImportedSignatures { values: noSignatures, diagnostics: noImportErrors }
+			Err(_) => ImportedSignatures {
+			values: noSignatures,
+			diagnostics: noImportErrors,
+		}
 		}
 		diagnostics = List.concat(diagnostics, resolution.diagnostics)
 		let mut importedTypes: List<String> = []
