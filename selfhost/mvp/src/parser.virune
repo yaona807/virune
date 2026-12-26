@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, compactTypeName, genericArgument, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -322,6 +322,24 @@ pub fn isMvpScalarType(name: String) -> Bool {
 	return mvpScalarType(name) != MvpType.ErrorType
 }
 
+// Only a direct Result with exactly two scalar arguments is closed here.
+// Do not decode a wider generic descriptor or discard trailing arguments.
+pub fn isMvpScalarResultName(spelling: String) -> Bool {
+	let name = compactTypeName(spelling)
+	if !String.startsWith(name, "Result<") {
+		return false
+	}
+	let success = match genericArgument(name, 0) {
+		Some(text) => text
+		None => ""
+	}
+	let failure = match genericArgument(name, 1) {
+		Some(text) => text
+		None => ""
+	}
+	return isMvpScalarType(success) && isMvpScalarType(failure) && name == "Result<" + success + "," + failure + ">"
+}
+
 fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 	for alias in aliases {
 		if alias.name == name {
@@ -494,7 +512,7 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 fn supportedInternalType(value: MvpType) -> Bool {
 	return match value {
 		ListType(_) => true
-		NamedType(name) => String.startsWith(name, "$ProjectRecord$")
+		NamedType(name) => String.startsWith(name, "$ProjectRecord$") || isMvpScalarResultName(name)
 		_ => isMvpScalarType(typeName(value))
 	}
 }
@@ -534,7 +552,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	let parsedReturn = parseType(current)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
-		let message = "Self-host lowering only supports synchronous internal functions with scalar, scalar List, or resolved record parameters and returns"
+		let message = "Self-host lowering only supports synchronous internal functions with scalar, scalar List, scalar Result, or resolved record parameters and returns"
 		if isAsync || !supportedInternalType(parsedReturn.value) {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
