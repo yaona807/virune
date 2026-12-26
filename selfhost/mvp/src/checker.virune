@@ -188,10 +188,12 @@ fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	let actualName = match actual {
 		NamedType(name) => name
+		TupleType(shape) => shape
 		_ => ""
 	}
 	let expectedName = match expected {
 		NamedType(name) => name
+		TupleType(shape) => shape
 		_ => ""
 	}
 	let left = compactTypeName(actualName)
@@ -203,28 +205,34 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		return true
 	}
 	let base = namedBaseTypeName(left)
-	if (base != "Map" && base != "Set" && base != "Result") || namedBaseTypeName(right) != base {
+	if (base != "Map" && base != "Set" && base != "Result" && base != "$Tuple") || namedBaseTypeName(right) != base {
 		return false
 	}
-	let arity = builtinGenericTypeArity(base)
+	// Tuples have variable arity. Walk both applications together so an
+	// extra component cannot disappear behind an equivalent prefix.
 	let mut index = 0
-	while index < arity {
-		let a = typeFromName(typeArgumentName(left, index))
-		let b = typeFromName(typeArgumentName(right, index))
-		if a == MvpType.ErrorType || b == MvpType.ErrorType || !typesCompatible(a, b) {
+	while true {
+		let a = genericArgument(left, index)
+		let b = genericArgument(right, index)
+		let leftName = match a {
+			Some(name) => name
+			None => ""
+		}
+		let rightName = match b {
+			Some(name) => name
+			None => ""
+		}
+		if leftName == "" || rightName == "" {
+			return a == b && (if base == "$Tuple" then index >= 2 else index == builtinGenericTypeArity(base))
+		}
+		let x = typeFromName(leftName)
+		let y = typeFromName(rightName)
+		if x == MvpType.ErrorType || y == MvpType.ErrorType || !typesCompatible(x, y) {
 			return false
 		}
 		index = index + 1
 	}
-	for name in [left, right] {
-		if match genericArgument(name, arity) {
-			Some(_) => true
-			None => false
-		} {
-			return false
-		}
-	}
-	return arity > 0
+	return false
 }
 
 fn preferredType(left: MvpType, right: MvpType) -> MvpType {
