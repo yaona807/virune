@@ -206,8 +206,12 @@ fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
 }
 
 fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> String? {
-	if name == "List.get" {
-		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
+	if name == "String.at" && projectRuntime {
+		return Some("stringAt(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
+	}
+	if name == "List.get" || name == "String.at" {
+		let items = if name == "String.at" then "[..." + textAt(values, 0) + "]" else textAt(values, 0)
+		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + items + ", " + textAt(values, 1) + ")")
 	}
 	if name == "List.append" {
 		return Some("[..." + textAt(values, 0) + ", " + textAt(values, 1) + "]")
@@ -268,6 +272,12 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 			return Some("stringGraphemeLength(" + textAt(values, 0) + ")")
 		}
 		return Some("[...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(" + textAt(values, 0) + ")].length")
+	}
+	if name == "String.split" {
+		return Some("(" + textAt(values, 0) + ").split(" + textAt(values, 1) + ")")
+	}
+	if name == "String.replace" {
+		return Some("(" + textAt(values, 0) + ").replaceAll(" + textAt(values, 1) + ", " + textAt(values, 2) + ")")
 	}
 	if name == "String.slice" {
 		return Some("((text, start, end) => [...text].slice(start, end?.$tag === \"Some\" ? end.$values[0] : undefined).join(\"\"))(" + textAt(values, 0) + ", " + textAt(values, 1) + ", " + textAt(values, 2) + ")")

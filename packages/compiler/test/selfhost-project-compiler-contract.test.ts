@@ -7411,6 +7411,10 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			...input, entryPath, sources: [{ path: entryPath, text: `pub fn main() -> ${type} => ${body}\n` }],
 		});
 		for (const [body, type, expected] of [
+			['String.join(String.split("a::b", ":"), "-")', 'String', 'a--b'],
+			['String.replace("ababa", "a", "x")', 'String', 'xbxbx'],
+			['match String.at("a😀b", 1) { Some(c) => c None => "" }', 'String', '😀'],
+			['match String.at("😀", 1) { Some(c) => c None => "missing" }', 'String', 'missing'],
 			['String.trim("　x　")', 'String', 'x'],
 			['String.trimStart(" x ")', 'String', 'x '],
 			['String.trimEnd(" x ")', 'String', ' x'],
@@ -7438,6 +7442,12 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			['String.endsWith("a", 1)', 'Bool'],
 			['String.contains("a")', 'Bool'],
 			['String.startsWith(1, "a")', 'Bool'],
+			['String.split("x", 1)', 'List<String>'],
+			['String.at("a", "b")', 'String?'],
+			['String.replace("x", "y")', 'String'],
+			['String.join(["a"])', 'String'],
+			['String.join("a", ",")', 'String'],
+			['String.slice("a", 0)', 'String'],
 			['String.trim(1)', 'String'],
 			['String.isEmpty()', 'Bool'],
 			['String.normalizeNfc(1)', 'String'],

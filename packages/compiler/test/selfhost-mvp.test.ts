@@ -329,6 +329,8 @@ test('standalone Unicode calls preserve normalization forms and extended graphem
 	try {
 		const compiler = createSelfhostMvpKernel(loaded.module);
 		for (const [expression, expected] of [
+			['match String.at("a😀b", 1) { Some(c) => String.length(c) None => 0 }', 1],
+			['List.length(String.split(String.replace("aaa", "a", ":"), ":"))', 4],
 			['String.length(String.toUpperCase(String.trim(" ß ")))', 2],
 			['if String.endsWith("abc", "bc") then 1 else 0', 1],
 			['String.length(String.normalizeNfc("é"))', 1],
