@@ -14,7 +14,7 @@ import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition,
 import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
-import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
+import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, LinkModule, LinkNode, linkModules } from "./project-linker.virune"
 import { ProjectSemanticDiagnostic, ProjectSemanticModule, ProjectSemanticReference, ProjectSemanticRequest, ProjectSemanticResult, ProjectSemanticSymbol, checkProjectSemantics } from "./project-semantic.virune"
 
 record ProjectCompilerCapabilityV1 derives Eq, Debug, Json {
@@ -193,11 +193,6 @@ record ProjectLinkModulePayload derives Json {
 	path: String
 	source: String
 	parse: FrontendParseResult
-}
-
-record ProjectLinkRequestPayload derives Json {
-	entryPath: String
-	modules: List<ProjectLinkModulePayload>
 }
 
 record ProjectParseSummary {
@@ -5419,26 +5414,26 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 	return diagnostics
 }
 
-fn linkerModules(modules: List<ProjectLinkModulePayload>) -> List<ProjectLinkModulePayload> {
-	let mut result: List<ProjectLinkModulePayload> = []
+fn linkerModules(modules: List<ProjectLinkModulePayload>) -> List<LinkModule> {
+	let mut result: List<LinkModule> = []
 	for projectModule in modules {
-		let mut nodes: List<FrontendAstNode> = []
-		// The linker reads declaration nodes and import-source children, not
-		// expression or body nodes. Keep original IDs, order, and spans.
+		let mut nodes: List<LinkNode> = []
 		for node in projectModule.parse.nodes {
 			if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
-				nodes = List.append(nodes, node)
+				nodes = List.append(nodes, LinkNode {
+					id: node.id,
+					kind: node.kind,
+					text: node.text,
+					start: node.span.start.offset,
+					end: node.span.end.offset,
+					children: node.children,
+				})
 			}
 		}
-		result = List.append(result, ProjectLinkModulePayload {
+		result = List.append(result, LinkModule {
 			path: projectModule.path,
 			source: projectModule.source,
-			parse: FrontendParseResult {
-				accepted: projectModule.parse.accepted,
-				root: projectModule.parse.root,
-				nodes: nodes,
-				diagnostics: projectModule.parse.diagnostics,
-			},
+			nodes: nodes,
 		})
 	}
 	return result
@@ -5448,13 +5443,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(parsed.diagnostics) {
 		return checkedReply(rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
 	}
-	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
-		entryPath: request.entryPath,
-		modules: linkerModules(parsed.modules),
-	})?
-	let linkEncoded = linkProjectJson(linkRequest)?
-	let linkRaw = Json.parse(linkEncoded)?
-	let linked = Json.decode<ProjectLinkResult>(linkRaw)?
+	let linked = linkModules(request.entryPath, linkerModules(parsed.modules))
 	let dependencies = compilerDependencies(linked.dependencies)
 	let exportedSymbols = compilerExports(linked.exportedSymbols)
 	if !linked.accepted {
