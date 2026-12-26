@@ -5224,6 +5224,81 @@ test('self-host links scalar internal functions only within their declaring pack
 		assert.deepEqual(projectCompilerResultToKernelOutput(aliasRejection).diagnostics, (await compileWithLegacyKernel(aliasDrift)).diagnostics);
 		await verify(listAliasRequest('Int'), 2);
 
+		const resultIdentity = (type: string) => 'internal fn answer(value: ' + type + ') -> ' + type + ' => value\n';
+		const resultCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => match answer(Ok(42)) { Ok(x) => x, Err(_) => 0 }\n';
+		const intResult = 'Result<Int, String>';
+		await verify(project(resultCaller, resultIdentity(intResult)), 42);
+		await verify(project(resultCaller.replace('Ok(42)', 'Err("failed")'), resultIdentity(intResult)), 0);
+		for (const [type, successValue, failureValue] of [
+			['Result<Bool, Float>', 'true', '1.5'],
+			['Result<String, Unit>', '"ok"', 'Unit'],
+		] as const) {
+			const caller = resultCaller.replace('Ok(x) => x', 'Ok(_) => 42');
+			await verify(project(caller.replace('Ok(42)', 'Ok(' + successValue + ')'), resultIdentity(type)), 42);
+			await verify(project(caller.replace('Ok(42)', 'Err(' + failureValue + ')'), resultIdentity(type)), 0);
+		}
+
+		// The argument is an already resolved Result, not a constructor whose
+		// type could be inferred anew from the provider's changed signature.
+		const typedResultCaller = 'import { answer } from "./helper.virune"\nfn supplied() -> Result<Int, String> => Ok(42)\npub fn main() -> Int => match answer(supplied()) { Ok(x) => x, Err(_) => 0 }\n';
+		await verify(project(typedResultCaller, resultIdentity(intResult)), 42);
+		const resultDrift = project(typedResultCaller, resultIdentity('Result<Int, Bool>'));
+		const resultRejection = await verify(resultDrift, 'L2043');
+		assert.deepEqual(projectCompilerResultToKernelOutput(resultRejection).diagnostics, (await compileWithLegacyKernel(resultDrift)).diagnostics);
+		await verify(project(typedResultCaller, resultIdentity(intResult)), 42);
+
+		// Test the return edge separately: the provider's changed result is
+		// received by a function with its own fixed parameter type.
+		const resultReturn = (type: string, body = 'Ok(value)') => 'internal fn answer(value: Int) -> ' + type + ' => ' + body + '\n';
+		const resultReturnCaller = 'import { answer } from "./helper.virune"\nfn consume(value: Result<Int, String>) -> Int => match value { Ok(x) => x, Err(_) => 0 }\npub fn main() -> Int => consume(answer(42))\n';
+		await verify(project(resultReturnCaller, resultReturn(intResult)), 42);
+		await verify(project(resultReturnCaller, resultReturn(intResult, 'Err("failed")')), 0);
+		const returnDrift = project(resultReturnCaller, resultReturn('Result<Int, Bool>'));
+		const returnRejection = await verify(returnDrift, 'L2043');
+		assert.deepEqual(projectCompilerResultToKernelOutput(returnRejection).diagnostics, (await compileWithLegacyKernel(returnDrift)).diagnostics);
+		await verify(project(resultReturnCaller, resultReturn(intResult)), 42);
+
+		const aliasResult = project(typedResultCaller.replace('Ok(x) => x', 'Ok(_) => 42'), 'import { Count } from "./types.virune"\n' + resultIdentity('Result<Count, String>'));
+		const resultAliasRequest = (type: string): ProjectInput => ({
+			...aliasResult, sources: [...aliasResult.sources, { path: 'src/types.virune', text: 'pub type Count = ' + type + '\n' }],
+		});
+		await verify(resultAliasRequest('Int'), 42);
+		const resultAliasDrift = resultAliasRequest('Bool');
+		const resultAliasRejection = await verify(resultAliasDrift, 'L2043');
+		assert.deepEqual(projectCompilerResultToKernelOutput(resultAliasRejection).diagnostics, (await compileWithLegacyKernel(resultAliasDrift)).diagnostics);
+		await verify(resultAliasRequest('Int'), 42);
+
+		await verify(project(resultCaller.replace('./helper.virune', '../node_modules/library/src/helper.virune'),
+			resultIdentity(intResult), app, 'node_modules/library/src/helper.virune'), 'L4004');
+		await verify(project('pub import { answer } from "./helper.virune"\npub fn main() -> Int => 42\n', resultIdentity(intResult)), 'L4018');
+
+		// Excluded compound forms and malformed arity retain the current
+		// fail-closed diagnostic rather than acquiring a scalar Result witness.
+		for (const [annotation, code] of [
+			['Result<Int, String, Bool>', 'SHP3312'],
+			['Result<Int>', 'SHP3312'],
+			['Result<Int, Result<Int, String, Bool>>', 'SHP3312'],
+			['Result<Int, List<String, Bool>>', 'L0002'],
+			['Result<Int?, String>', 'SHP3312'],
+			['Result<Option<Int>, String>', 'SHP3312'],
+			['Result<Int, List<String>>', 'SHP3312'],
+			['Result<Int, String>?', 'SHP3312'],
+			['Option<Result<Int, String>>', 'SHP3312'],
+			['Result<Token, String>', 'SHP3312'],
+		] as const) {
+			const request = project('import { answer } from "./helper.virune"\npub fn main() -> Int => 42\n',
+				(annotation.includes('Token') ? 'pub record Token { value: Int }\n' : '') +
+				'internal fn answer(value: ' + annotation + ') -> Int => 0\n');
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(cold.accepted, false, annotation);
+			assert.deepEqual(cold.diagnostics.map(value => value.code), [code], annotation);
+			assert.deepEqual(cold.emittedModules, []);
+			const checked = sessions.get(request.entryPath)!;
+			assert.deepEqual(product(checked.compile(request)), product(cold));
+			assert.deepEqual(product(checked.compile(request)), product(cold));
+		}
+		await verify(project(resultCaller, resultIdentity(intResult)), 42);
+
 		const typeModule = 'src/types.virune';
 		const scalarSource = 'pub type Count = Int\n';
 		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {
