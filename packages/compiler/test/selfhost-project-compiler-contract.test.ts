@@ -7445,6 +7445,8 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			['String.split("x", 1)', 'List<String>'],
 			['String.at("a", "b")', 'String?'],
 			['String.replace("x", "y")', 'String'],
+			['String.join("a")', 'String'],
+			['String.replace(1, false)', 'String'],
 			['String.join(["a"])', 'String'],
 			['String.join("a", ",")', 'String'],
 			['String.slice("a", 0)', 'String'],
@@ -7462,6 +7464,28 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			assert.equal(legacy.accepted, false);
 			assert.equal(result.accepted, false);
 			assert.deepEqual(result.diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
+test('arity errors preserve supplied argument diagnostics at statement boundaries', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const statement of [
+			'return pair(1)',
+			'let result = pair(1)\n\treturn "done"',
+			'let mut result = ""\n\tresult = pair(1)\n\treturn result',
+			'discard pair(1)\n\treturn "done"',
+		]) {
+			const text = 'fn pair(a: String, b: String) -> String => a + b\n'
+				+ `pub fn main() -> String {\n\t${statement}\n}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), ['L2013', 'L2043'], statement);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, statement);
 		}
 	});
 });
