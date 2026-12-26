@@ -5815,7 +5815,7 @@ fn recoverCallArguments(call: MvpExpression, context: CheckContext, error: MvpDi
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	let diagnostics = argumentDiagnostics(id, context, error)
-	if error.code != "L2043" {
+	if error.code != "L2043" && error.code != "L2013" {
 		return diagnostics
 	}
 	return match sourceExpressionAt(context, id) {
@@ -5825,7 +5825,11 @@ fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic)
 }
 
 fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, diagnostics: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
-	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
+	if call.kind != "call" {
+		return diagnostics
+	}
+	let arity = error.code == "L2013" && call.span == error.span
+	if !arity && (error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset) {
 		return diagnostics
 	}
 	return match unshadowedSignature(call, context) {
