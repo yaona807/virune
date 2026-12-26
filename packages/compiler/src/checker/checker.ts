@@ -2073,7 +2073,7 @@ export class TypeChecker {
 			if (rawExpected === undefined) this.diagnostics.error('L2026', `Record ${expression.name} has no field ${entry.name}`, entry.span);
 			else { this.unify(rawExpected, actual, substitutions); const fieldExpected = this.substitute(rawExpected, substitutions); if (!this.isAssignable(actual, fieldExpected)) this.typeMismatch(actual, fieldExpected, entry.value.span); }
 		}
-		for (const field of type.fields.keys()) if (!supplied.has(field)) this.diagnostics.error('L2027', `Missing record field ${field}`, expression.span);
+		for (const field of type.fields.keys()) if (!supplied.has(field)) this.diagnostics.error('L2027', `Missing record field ${field}`, expression.fieldBlockSpan);
 		if (declaration === undefined || declaration.typeParameters.length === 0) return typeId;
 		const argumentsList = declaration.typeParameters.map(parameter => substitutions.get(parameter.name) ?? this.arena.error);
 		declaration.typeParameters.forEach((parameter, index) => { if (argumentsList[index] === this.arena.error) this.diagnostics.error('L2045', `Cannot infer type argument ${parameter.name} for ${expression.name}`, expression.span); });
