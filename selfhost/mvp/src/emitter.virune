@@ -233,6 +233,42 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	if name == "String.codePoints" {
 		return Some("[..." + textAt(values, 0) + "]")
 	}
+	if name == "String.normalizeNfc" {
+		if projectRuntime {
+			return Some("stringNormalizeNfc(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFC')")
+	}
+	if name == "String.normalizeNfd" {
+		if projectRuntime {
+			return Some("stringNormalizeNfd(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFD')")
+	}
+	if name == "String.normalizeNfkc" {
+		if projectRuntime {
+			return Some("stringNormalizeNfkc(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFKC')")
+	}
+	if name == "String.normalizeNfkd" {
+		if projectRuntime {
+			return Some("stringNormalizeNfkd(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFKD')")
+	}
+	if name == "String.graphemes" {
+		if projectRuntime {
+			return Some("stringGraphemes(" + textAt(values, 0) + ")")
+		}
+		return Some("[...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(" + textAt(values, 0) + ")].map(item => item.segment)")
+	}
+	if name == "String.graphemeLength" {
+		if projectRuntime {
+			return Some("stringGraphemeLength(" + textAt(values, 0) + ")")
+		}
+		return Some("[...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(" + textAt(values, 0) + ")].length")
+	}
 	if name == "String.slice" {
 		return Some("((text, start, end) => [...text].slice(start, end?.$tag === \"Some\" ? end.$values[0] : undefined).join(\"\"))(" + textAt(values, 0) + ", " + textAt(values, 1) + ", " + textAt(values, 2) + ")")
 	}

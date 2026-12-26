@@ -7402,3 +7402,43 @@ test('hidden imported record field diagnostics keep declared source spelling acr
 		for (const result of [session.compile(request), session.compile(request)]) assert.deepEqual({ ...result, stats: cold.stats }, cold);
 	});
 });
+
+test('Unicode normalization and grapheme boundaries agree with Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (body: string, type: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text: `pub fn main() -> ${type} => ${body}\n` }],
+		});
+		for (const [body, type, expected] of [
+			['String.normalizeNfc("é")', 'String', 'é'],
+			['String.normalizeNfd("é")', 'String', 'é'],
+			['String.normalizeNfkc("Ａ")', 'String', 'A'],
+			['String.normalizeNfkd("ﬁ")', 'String', 'fi'],
+			['String.graphemeLength("é👩‍💻")', 'Int', 2],
+			['List.length(String.graphemes("🇯🇵é"))', 'Int', 2],
+		] as const) {
+			const project = request(body, type);
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, expected);
+			}
+		}
+		for (const [body, type] of [
+			['String.normalizeNfc(1)', 'String'],
+			['String.graphemes()', 'List<String>'],
+			['String.graphemeLength("a", "b")', 'Int'],
+			['String.length()', 'Int'],
+			['String.codePoints(1)', 'List<String>'],
+		] as const) {
+			const project = request(body, type);
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.equal(legacy.accepted, false);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics);
+		}
+	});
+});

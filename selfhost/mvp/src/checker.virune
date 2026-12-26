@@ -4125,23 +4125,9 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
 }
 
-fn checkStringLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
-}
-
-fn checkStringCodePointsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.codePoints expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	let valueType = MvpType.ListType(MvpListElementType.StringElement)
-	return Ok(checkedBuiltinCall(node, valueType, [checked.expressionId], checked.expressions))
+fn checkUnaryStringCall(valueType: MvpType, node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let checked = checkArguments(node, [MvpType.StringType], context, expressions)?
+	return Ok(checkedBuiltinCall(node, valueType, checked.expressionIds, checked.expressions))
 }
 
 fn checkStringSliceCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4328,11 +4314,14 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
 	}
-	if node.text == "String.length" {
-		return checkStringLengthCall(node, context, expressions)
+	if node.text == "String.length" || node.text == "String.graphemeLength" {
+		return checkUnaryStringCall(MvpType.IntType, node, context, expressions)
 	}
-	if node.text == "String.codePoints" {
-		return checkStringCodePointsCall(node, context, expressions)
+	if node.text == "String.codePoints" || node.text == "String.graphemes" {
+		return checkUnaryStringCall(MvpType.ListType(MvpListElementType.StringElement), node, context, expressions)
+	}
+	if node.text == "String.normalizeNfc" || node.text == "String.normalizeNfd" || node.text == "String.normalizeNfkc" || node.text == "String.normalizeNfkd" {
+		return checkUnaryStringCall(MvpType.StringType, node, context, expressions)
 	}
 	if node.text == "String.slice" {
 		return checkStringSliceCall(node, context, expressions)
