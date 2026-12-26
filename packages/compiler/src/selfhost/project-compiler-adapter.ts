@@ -304,6 +304,7 @@ export function createCheckedProjectSession(
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
 	let previousBodies: readonly BodyPacket[] = [];
 	let previousPublicAliases = false;
+	let previousAccepted = false;
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
@@ -359,7 +360,10 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
+			// Revalidate previously rejected packets when the project becomes accepted.
+			const validated = result.accepted && !previousAccepted ? undefined : prior;
+			const checks = array(reply.checks, '$.checks').map((item, index) =>
+				readCheckedPacket(item, sources, validated, index, result.accepted));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
@@ -461,6 +465,7 @@ export function createCheckedProjectSession(
 			}
 			previousLoweringParses = nextLoweringParses;
 			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
+			previousAccepted = result.accepted;
 			previousPublicAliases = result.accepted && publicAliases;
 			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
@@ -544,7 +549,15 @@ function readLoweringParsePacket(
 		throw new SelfhostMvpError(`${at} cannot cache a rejected lowering parse`);
 	}
 	const modulePath = `${at}.parsedJson.parsedModule`;
-	let module = object(parsed.parsedModule, modulePath);
+	const module = successfulModule(parsed.parsedModule, modulePath);
+	exactKeys(module, ['imports', 'functions'], modulePath);
+	array(module.imports, `${modulePath}.imports`);
+	array(module.functions, `${modulePath}.functions`);
+	return { path, text: source, aliasesJson, parsedJson };
+}
+
+function successfulModule(value: unknown, modulePath: string): Record<string, unknown> {
+	let module = object(value, modulePath);
 	// Legacy JSON encodes Optional as value-or-null; self-emitted JSON preserves the tag.
 	if (Object.hasOwn(module, 'tag')) {
 		exactKeys(module, ['tag', 'values'], modulePath);
@@ -554,17 +567,15 @@ function readLoweringParsePacket(
 		}
 		module = object(values[0], `${modulePath}.values[0]`);
 	}
-	exactKeys(module, ['imports', 'functions'], modulePath);
-	array(module.imports, `${modulePath}.imports`);
-	array(module.functions, `${modulePath}.functions`);
-	return { path, text: source, aliasesJson, parsedJson };
+	return module;
 }
 
 function readCheckedPacket(
 	value: unknown,
 	sources: ReadonlyMap<string, string>,
-	prior: ReadonlyMap<string, CheckedPacket>,
+	prior: ReadonlyMap<string, CheckedPacket> | undefined,
 	index: number,
+	accepted: boolean,
 ): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
@@ -574,13 +585,26 @@ function readCheckedPacket(
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
-	const cached = prior.get(path);
+	const cached = prior?.get(path);
 	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
-	if (checked.hirModule !== null) object(checked.hirModule, `${at}.checkedJson.hirModule`);
-	array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
+	const diagnostics = array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
+	const modulePath = `${at}.checkedJson.hirModule`;
+	if (diagnostics.length === 0) {
+		const module = successfulModule(checked.hirModule, modulePath);
+		exactKeys(module, ['functions'], modulePath);
+		array(module.functions, `${modulePath}.functions`);
+	} else if (accepted) {
+		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
+	} else if (checked.hirModule !== null) {
+		const absent = object(checked.hirModule, modulePath);
+		exactKeys(absent, ['tag', 'values'], modulePath);
+		if (absent.tag !== 'None' || array(absent.values, `${modulePath}.values`).length !== 0) {
+			throw new SelfhostMvpError(`${modulePath} must be absent for a failed check`);
+		}
+	}
 	array(checked.exports, `${at}.checkedJson.exports`);
 	return { path, text: source, externalJson, checkedJson };
 }
