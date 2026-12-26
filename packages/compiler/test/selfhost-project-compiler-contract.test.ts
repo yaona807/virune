@@ -7403,3 +7403,55 @@ test('hidden imported record field diagnostics keep declared source spelling acr
 		for (const result of [session.compile(request), session.compile(request)]) assert.deepEqual({ ...result, stats: cold.stats }, cold);
 	});
 });
+
+test('runtime helpers and source functions keep distinct bindings across modules', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [name, local, annotation] of [
+			['intAdd', 'intAdd', ''],
+			['intAdd', 'viruneEquals', ''],
+			['plus', 'intAdd', ''],
+			['intAdd', 'intAdd', '@jsExport\n'],
+		] as const) {
+			const project = {
+				...input, entryPath, sources: [
+					{ path: 'src/lib.virune', text: `${annotation}pub fn ${name}(n: Int) -> Int => n + 1\n` },
+					{ path: entryPath, text: [
+						`import { ${name === local ? name : name + ' as ' + local} } from "./lib.virune"`,
+						'fn stringNormalizeNfc(n: Int) -> Int => n + 1',
+						`pub fn main() -> Int => stringNormalizeNfc(${local}(40))`,
+						'',
+					].join('\n') },
+				],
+			};
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const execution = await executeKernelOutputWithNode(project, result);
+				assert.equal(execution.panic, null, JSON.stringify(execution.panic));
+				assert.equal(execution.returnValue, 42);
+			}
+		}
+	});
+});
+
+test('Legacy interpolation escapes the binding root and keeps property spelling', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Box { intAdd: Int }',
+			'pub fn main() -> String {',
+			' let intAdd = 41',
+			' let viruneEquals = Box { intAdd: intAdd + 1 }',
+			' return "{intAdd}/{viruneEquals.intAdd}"',
+			'}',
+			'',
+		].join('\n');
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const result = await compileWithLegacyKernel(request);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const execution = await executeKernelOutputWithNode(request, result);
+		assert.equal(execution.panic, null);
+		assert.equal(execution.returnValue, '41/42');
+	});
+});

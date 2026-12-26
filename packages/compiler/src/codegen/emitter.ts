@@ -23,7 +23,20 @@ const nativeChildrenProperty = '$viruneChildren';
 const runtimeBindings = BASE_RUNTIME_IMPORT_LINE.slice(
 	BASE_RUNTIME_IMPORT_LINE.indexOf('{') + 1, BASE_RUNTIME_IMPORT_LINE.indexOf('}'),
 ).trim().split(', ');
-const reservedLocals = new Set([...runtimeBindings, 'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
+const moduleBindings = new Set([...runtimeBindings, 'Intl']);
+function moduleBinding(name: string): string {
+	return moduleBindings.has(name) ? `$v_${name}` : safeName(name);
+}
+function exportBinding(name: string): string {
+	const local = moduleBinding(name);
+	const visible = safeName(name);
+	return local === visible ? local : `${local} as ${visible}`;
+}
+const reservedLocals = new Set([...moduleBindings, 'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
+function localBinding(name: string): string {
+	return reservedLocals.has(name) ? `$v_${name}` : safeName(name);
+}
+
 
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
@@ -49,14 +62,18 @@ export class JavaScriptEmitter {
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
 			const local = symbol.kind === 'parameter' || (symbol.kind === 'variable' && !symbol.public);
-			this.#symbolNames.set(id, local && reservedLocals.has(symbol.name) ? `$v_${symbol.name}` : safeName(symbol.name));
+			const callable = symbol.kind === 'import' || symbol.kind === 'function';
+			this.#symbolNames.set(id, local ? localBinding(symbol.name) : callable ? moduleBinding(symbol.name) : safeName(symbol.name));
 		}
 	}
 
 	public emit(module: A.ModuleNode): EmitResult {
 		this.#moduleDeclarations = module.declarations;
 		for (const declaration of module.declarations) {
-			if (declaration.kind === 'FunctionDeclaration' && declaration.symbolId !== undefined && declaration.attributes.some(item => item.name === 'jsExport')) this.#symbolNames.set(declaration.symbolId, `$impl_${safeName(declaration.name)}`);
+			if (declaration.kind === 'FunctionDeclaration' && declaration.symbolId !== undefined) {
+				const wrapper = declaration.attributes.some(item => item.name === 'jsExport');
+				this.#symbolNames.set(declaration.symbolId, wrapper ? `$impl_${safeName(declaration.name)}` : moduleBinding(declaration.name));
+			}
 		}
 		this.emitHeader(module);
 		for (const declaration of module.imports) this.emitImport(declaration);
@@ -107,13 +124,13 @@ export class JavaScriptEmitter {
 				: declaration.source;
 		this.#writer.mark(declaration.span);
 		if (declaration.defaultImport !== undefined) {
-			this.#writer.line(`import ${safeName(declaration.defaultImport)} from ${JSON.stringify(source)};`);
-			if (declaration.public) this.#writer.line(`export { ${safeName(declaration.defaultImport)} };`);
+			this.#writer.line(`import ${moduleBinding(declaration.defaultImport)} from ${JSON.stringify(source)};`);
+			if (declaration.public) this.#writer.line(`export { ${exportBinding(declaration.defaultImport)} };`);
 			return;
 		}
 		if (declaration.namespaceImport !== undefined) {
-			this.#writer.line(`import * as ${safeName(declaration.namespaceImport)} from ${JSON.stringify(source)};`);
-			if (declaration.public) this.#writer.line(`export { ${safeName(declaration.namespaceImport)} };`);
+			this.#writer.line(`import * as ${moduleBinding(declaration.namespaceImport)} from ${JSON.stringify(source)};`);
+			if (declaration.public) this.#writer.line(`export { ${exportBinding(declaration.namespaceImport)} };`);
 			return;
 		}
 		if (declaration.items.length === 0) { this.#writer.line(`import ${JSON.stringify(source)};`); return; }
@@ -121,11 +138,11 @@ export class JavaScriptEmitter {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
 			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
-			const local = safeName(item.local);
+			const local = moduleBinding(item.local);
 			return imported === local ? imported : `${imported} as ${local}`;
 		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
-		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => safeName(item.local)).join(', ')} };`);
+		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => exportBinding(item.local)).join(', ')} };`);
 	}
 
 	private emitExternImports(declarations: readonly A.Declaration[]): void {
@@ -178,7 +195,8 @@ export class JavaScriptEmitter {
 
 	private emitFunction(declaration: A.FunctionDeclaration): void {
 		const jsExport = declaration.attributes.some(item => item.name === 'jsExport');
-		const prefix = this.moduleExported(declaration) && !jsExport ? 'export ' : '';
+		const alias = this.moduleExported(declaration) && moduleBindings.has(declaration.name);
+		const prefix = this.moduleExported(declaration) && !jsExport && !alias ? 'export ' : '';
 		const asyncKeyword = declaration.async ? 'async ' : '';
 		const name = this.nameOf(declaration.symbolId, declaration.name);
 		const parameters = declaration.parameters.map(parameter => this.nameOf(parameter.symbolId, parameter.name));
@@ -205,6 +223,7 @@ export class JavaScriptEmitter {
 		this.#currentAsync = previousAsync;
 		this.#contextName = previousContextName;
 		if (jsExport) this.emitJsExportWrapper(declaration, name);
+		if (alias) this.#writer.line(`export { ${exportBinding(declaration.name)} };`);
 	}
 
 	private emitComponent(declaration: A.ComponentDeclaration): void {
@@ -239,7 +258,7 @@ export class JavaScriptEmitter {
 
 	private emitJsExportWrapper(declaration: A.FunctionDeclaration, implementationName: string): void {
 		const rawParameters = declaration.parameters.map(parameter => `$js_${safeName(parameter.name)}`);
-		this.#writer.line(`export ${declaration.async ? 'async ' : ''}function ${safeName(declaration.name)}(${rawParameters.join(', ')}) {`);
+		this.#writer.line(`${moduleBindings.has(declaration.name) ? '' : 'export '}${declaration.async ? 'async ' : ''}function ${moduleBinding(declaration.name)}(${rawParameters.join(', ')}) {`);
 		this.#writer.indent(() => {
 			const validated = declaration.parameters.map((parameter, index) => {
 				const local = `$arg_${safeName(parameter.name)}`;
@@ -651,7 +670,8 @@ export class JavaScriptEmitter {
 		let result = '`'; let cursor = 0;
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
-			result += `\${${match[1]}}`; cursor = (match.index ?? 0) + match[0].length;
+			const path = match[1]!.replace(/^[^.]+/u, localBinding);
+			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
 		result += `${escapeTemplate(value.slice(cursor).replaceAll('{{', '{').replaceAll('}}', '}'))}\``;
 		return result;
