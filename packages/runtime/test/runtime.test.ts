@@ -480,6 +480,22 @@ test('FFI decoder rejects getters, cycles, sparse arrays, and class instances', 
 	assert.throws(() => validateFfiValue(new User(), { kind: 'record', name: 'User', fields: { name: { kind: 'string' } } }), /does not match record/);
 });
 
+test('JSON encoding keeps own names on records, mapped fields and string maps', async () => {
+	const { encodeJsonValue } = await import('../src/index.js');
+	const text = { kind: 'string' } as const;
+	const value = { ['__proto__']: 'own', constructor: 'name', toString: 'text' };
+	const expected = Ok('{"__proto__":"own","constructor":"name","toString":"text"}');
+	assert.deepEqual(encodeJsonValue(value, {
+		kind: 'record', name: 'Names', fields: { ['__proto__']: text, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue({ label: 'own', constructor: 'name', toString: 'text' }, {
+		kind: 'record', name: 'Mapped', fields: { label: { type: text, jsonName: '__proto__' }, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue(new Map(Object.entries(value)), {
+		kind: 'map', key: text, value: text,
+	}), expected);
+});
+
 test('FFI encoder defines __proto__ as a normal own property', () => {
 	const fields = Object.create(null) as Record<string, { readonly kind: 'string' }>;
 	Object.defineProperty(fields, '__proto__', { value: { kind: 'string' as const }, enumerable: true });
@@ -490,4 +506,23 @@ test('FFI encoder defines __proto__ as a normal own property', () => {
 	assert.equal(Object.getPrototypeOf(encoded), Object.prototype);
 	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
 	assert.equal(encoded.__proto__, 'safe');
+});
+
+test('record decoders retain own __proto__ fields including mapped defaults', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString } = await import('../src/json.js');
+	const source = { ['__proto__']: 'own' };
+	const text = { kind: 'string' } as const;
+	const direct = decodeRecord<{ __proto__: string }>({ ['__proto__']: decodeString });
+	for (const result of [
+		direct(source),
+		decodeJsonValue(source, { kind: 'record', name: 'Names', fields: { ['__proto__']: text } }),
+		decodeJsonValue({}, { kind: 'record', name: 'Names', fields: {
+			['__proto__']: { type: text, jsonName: 'label', hasDefault: true, defaultValue: 'own' },
+		} }),
+	]) {
+		assert.equal(result.$tag, 'Ok');
+		const value = result.$values[0] as Record<string, unknown>;
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.entries(value), [['__proto__', 'own']]);
+	}
 });
