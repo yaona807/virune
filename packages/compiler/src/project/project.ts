@@ -309,7 +309,7 @@ export async function buildProject(
 		if (cached?.buildFingerprint === buildFingerprint) {
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
-			mutableStats.reusedCheckedModules++;
+			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
 			if (cached.built.output !== undefined) {
 				mutableStats.reusedEmittedModules++;
 				if (write && cached.built.outputPath !== undefined) await writeEmitOutput(cached.built.outputPath, cached.built.output, config.sourceMap);
