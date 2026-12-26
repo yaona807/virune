@@ -29,3 +29,23 @@ pub fn isGlobalBuiltinValueName(name: String) -> Bool {
 	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || containsName(namedValueBindings, name)
 }
+
+// Only operations with a checked payload signature may reach emission.
+pub fn payloadRuntimeName(name: String) -> String {
+	if name == "Option.map" {
+		return "optionMap"
+	}
+	if name == "Option.filter" {
+		return "optionFilter"
+	}
+	if name == "Option.unwrapOr" {
+		return "optionUnwrapOr"
+	}
+	if name == "Result.map" {
+		return "resultMap"
+	}
+	if name == "Result.unwrapOr" {
+		return "resultUnwrapOr"
+	}
+	return ""
+}

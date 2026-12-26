@@ -1,4 +1,5 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
+import { payloadRuntimeName } from "./builtin-names.virune"
 import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 
 record MvpCheckTransport derives Json {
@@ -267,6 +268,26 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 			return Some("panic(" + textAt(values, 0) + ")")
 		}
 		return Some("((message) => { throw new Error(message); })(" + textAt(values, 0) + ")")
+	}
+	let runtimeName = payloadRuntimeName(name)
+	if runtimeName != "" {
+		let args = String.join(values, ", ")
+		if projectRuntime {
+			return Some(runtimeName + "(" + args + ")")
+		}
+		// The standalone compiler has no runtime imports. Evaluate both
+		// arguments once, including the fallback on the success path.
+		let tag = if String.startsWith(name, "Option.") then "Some" else "Ok"
+		let success = "v.$tag === " + Debug.format(tag)
+		let payload = "v.$values[0]"
+		let mut body = success + " ? " + payload + " : f"
+		if name == "Option.filter" {
+			body = success + " && f(" + payload + ") ? v : ({$tag: \"None\", $values: []})"
+		}
+		if name == "Option.map" || name == "Result.map" {
+			body = success + " ? ({$tag: v.$tag, $values: [f(" + payload + ")]}) : v"
+		}
+		return Some("((v, f) => " + body + ")(" + args + ")")
 	}
 	if name == "Json.parse" {
 		return Some(emitJsonParse(textAt(values, 0)))

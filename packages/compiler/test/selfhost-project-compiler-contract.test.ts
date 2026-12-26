@@ -7890,6 +7890,86 @@ test('optional assignment is directional and leaves list and Result parameters i
 	});
 });
 
+test('unwrap fallbacks infer before directional optional assignment', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [receiver, operation, fallback, target, accepted] of [
+			['Option<Int?>', 'Option', '1', 'Int?', true],
+			['Result<Int?, String>', 'Result', '1', 'Int?', true],
+			['Option<Int?>', 'Option', 'Some(1)', 'Int?', true],
+			['Result<Int?, String>', 'Result', 'Some(true)', 'Int?', false],
+			['List<Int>?', 'Option', '[]', 'List<Int>', false],
+			['Result<List<Int>, String>', 'Result', '[]', 'List<Int>', false],
+			['Option<Int?>', 'Option', 'None', 'Int?', false],
+			['Result<Int?, String>', 'Result', 'None', 'Int?', false],
+		] as const) {
+			const text = `fn values(x: ${receiver}) -> ${target} => ${operation}.unwrapOr(x, ${fallback})\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const output of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(output.accepted, accepted, text);
+				if (!accepted) assert.deepEqual(output.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('Option and Result payload operations check callbacks and execute both branches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const fixture = await readFile(join(repositoryRoot, 'conformance/stdlib/result-option-ok.virune'), 'utf8');
+		for (const [args, expected] of [
+			['Some(10), Ok(11)', 42],
+			['Some(-1), Err("failure")', 0],
+			['None, Ok(5)', 10],
+		] as const) {
+			const text = fixture + `\npub fn main() -> Int => useValues(${args})\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			for (const output of [legacy, preview]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, output);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, expected);
+			}
+		}
+		const convert = `fn show(n: Int) -> String => if n > 0 then "yes" else "no"
+fn mapped(x: Int?, r: Result<Int, String>) -> String {
+	let a: String? = Option.map(x, show)
+	let b: Result<String, String> = Result.map(r, show)
+	return Option.unwrapOr(a, "-") + Result.unwrapOr(b, "-")
+}
+pub fn main() -> String => mapped(Some(1), Ok(0)) + mapped(None, Err("skip"))
+`;
+		const converted = { ...input, entryPath, sources: [{ path: entryPath, text: convert }] };
+		for (const output of [await compileWithLegacyKernel(converted), await kernel.compile(converted)]) {
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(converted, output)).returnValue, 'yesno--');
+		}
+		for (const expression of [
+			'Option.map(x, wrong)',
+			'Option.filter(x, double)',
+			'Option.unwrapOr(x, false)',
+			'Result.map(r, wrong)',
+			'Result.unwrapOr(r, false)',
+			'Result.map(r)',
+			'Option.map(1, double)',
+		]) {
+			const text = fixture + '\nfn wrong(b: Bool) -> Int => 1\n'
+				+ `fn bad(x: Int?, r: Result<Int, String>) -> Int {\n let v = ${expression}\n return 0\n}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('hidden imported record field diagnostics keep declared source spelling across compilers', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
