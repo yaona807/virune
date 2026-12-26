@@ -542,7 +542,7 @@ function readLoweringParsePacket(
 	if (cached?.text === source && cached.aliasesJson === aliasesJson && cached.parsedJson === parsedJson) return cached;
 	const aliases = array(JSON.parse(aliasesJson) as unknown, `${at}.aliasesJson`);
 	if (aliases.length % 2 !== 0) throw new SelfhostMvpError(`${at} must contain alias name/target pairs`);
-	for (const [index, alias] of aliases.entries()) string(alias, `${at}.aliasesJson[${index}]`);
+	for (const [index, alias] of aliases.entries()) text(alias, `${at}.aliasesJson[${index}]`);
 	const parsed = object(JSON.parse(parsedJson) as unknown, `${at}.parsedJson`);
 	exactKeys(parsed, ['parsedModule', 'diagnostics'], `${at}.parsedJson`);
 	if (array(parsed.diagnostics, `${at}.parsedJson.diagnostics`).length !== 0) {
