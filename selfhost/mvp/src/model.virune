@@ -469,6 +469,22 @@ pub fn typeFromName(value: String) -> MvpType {
 			None => MvpType.ErrorType
 		}
 	}
+	// Validation is the standard alias for a Result accumulating errors.
+	if String.startsWith(compact, "Validation<") {
+		let parts = splitTypeNames(String.slice(compact, String.length("Validation<"), Some(String.length(compact) - 1)), 0)
+		if List.length(parts) != 2 {
+			return MvpType.ErrorType
+		}
+		let item = match List.get(parts, 0) {
+			Some(text) => typeFromName(text)
+			None => MvpType.ErrorType
+		}
+		let failure = match List.get(parts, 1) {
+			Some(text) => typeFromName(text)
+			None => MvpType.ErrorType
+		}
+		return MvpType.NamedType("Result<" + typeName(item) + ", List<" + typeName(failure) + ">>")
+	}
 	if compact == "Bool" {
 		return MvpType.BoolType
 	}

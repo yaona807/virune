@@ -2322,6 +2322,66 @@ pub fn main() -> Int {
 	});
 });
 
+test('Validation applications preserve Result identity and collect errors in order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const valid = project(`fn inc(n: Int) -> Int => n + 1
+fn twice(n: Int) -> Validation<Int, String> => Validation.valid(n * 2)
+
+fn combine() -> Result<List<Int>, List<String>> {
+	let initial = Validation.valid<Int, String>(20)
+	let mapped = Validation.map<Int, String, Int>(initial, inc)
+	let changed = Validation.andThen<Int, String, Int>(mapped, twice)
+	return Validation.collect<Int, String>([initial, changed])
+}
+
+fn failures() -> Validation<List<Int>, String> {
+	return Validation.collect<Int, String>([
+		Validation.invalid<Int, String>("first"),
+		Validation.valid<Int, String>(42),
+		Validation.invalid<Int, String>("last"),
+	])
+}
+
+pub fn main() -> Bool {
+	let items = match combine() { Ok(values) => values, Err(_) => [0] }
+	let errors = match failures() { Ok(_) => ["ok"], Err(values) => values }
+	let value = match List.get(items, 1) { Some(n) => n, None => 0 }
+	return value == 42 && String.join(errors, ",") == "first,last"
+}
+`);
+		for (const result of [await compileWithLegacyKernel(valid), await kernel.compile(valid)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(valid, result);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, true);
+		}
+		for (const expression of [
+			'Validation.valid<Int, String>("bad")',
+			'Validation.invalid<Int, String>(1)',
+			'Validation.valid<Int>(1)',
+			'Validation.valid<Int, String>()',
+			'Validation.invalid(1)',
+			'Validation.collect([Validation.valid<Int, String>(42)])',
+		]) {
+			const source = project(`fn f() -> Validation<Int, String> {\n return ${expression}\n}\n`);
+			const stable = await compileWithLegacyKernel(source);
+			const actual = await kernel.compile(source);
+			assert.equal(stable.accepted, false, expression);
+			assert.equal(actual.accepted, false, expression);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, expression);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+		const empty = project('fn f() -> Validation<List<Int>, String> => Validation.collect<Int, String>([])\n');
+		for (const result of [await compileWithLegacyKernel(empty), await kernel.compile(empty)]) {
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('byte buffers and fixed-width conversions retain runtime bindings and nominal types', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

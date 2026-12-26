@@ -381,6 +381,9 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		})
 	}
 	let named = parseNamedType(cursor)?
+	if token.text == "Validation" && String.startsWith(named.text, "Validation<") {
+		return Ok(ParsedType { cursor: named.cursor, value: typeFromName(named.text) })
+	}
 	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {
 		cursor: named.cursor,
