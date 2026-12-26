@@ -266,7 +266,11 @@ export function createProjectFrontendSession(
 	};
 }
 
+// Local metadata only. Symbol keys never enter the JSON request or artifact.
+const declarations = Symbol('validated function declarations');
+
 interface CheckedPacket {
+	readonly [declarations]: string | undefined;
 	readonly path: string;
 	readonly text: string;
 	readonly externalJson: string;
@@ -274,6 +278,7 @@ interface CheckedPacket {
 }
 
 interface LoweringParsePacket {
+	readonly [declarations]: string;
 	readonly path: string;
 	readonly text: string;
 	readonly aliasesJson: string;
@@ -374,7 +379,12 @@ export function createCheckedProjectSession(
 				if (nextLoweringParses.length !== (result.accepted ? sources.size : 0)) {
 					throw new SelfhostMvpError('Lowering parse coverage contradicts the compilation result');
 				}
-				for (const packet of nextLoweringParses) {
+				for (const [index, packet] of nextLoweringParses.entries()) {
+					// Both arrays must be canonical and cover every accepted source.
+					const check = checks[index];
+					if (check?.path !== packet.path || check[declarations] !== packet[declarations]) {
+						throw new SelfhostMvpError('Checked function declarations disagree with the lowering parse');
+					}
 					const cached = priorParses.get(packet.path);
 					if (cached?.text === packet.text && cached.aliasesJson === packet.aliasesJson && cached.parsedJson !== packet.parsedJson) {
 						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
@@ -552,8 +562,87 @@ function readLoweringParsePacket(
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
 	array(module.imports, `${modulePath}.imports`);
-	array(module.functions, `${modulePath}.functions`);
-	return { path, text: source, aliasesJson, parsedJson };
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
+}
+
+function validateArenaReferences(value: unknown, limit: number, path: string): void {
+	const ids = array(value, path);
+	for (let i = 0; i < ids.length; i++) {
+		const id = ids[i];
+		if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id >= limit) {
+			throw new SelfhostMvpError(`${path}[${i}] must reference an existing arena entry below ${limit}`);
+		}
+	}
+}
+
+// The wire variants in model.virune differ where checking inserts a type.
+// Nested blocks are built before their containing statement in both arenas.
+type StatementLayouts = ReadonlyMap<string, readonly [arity: number, expression: number | null, ...blocks: number[]]>;
+const parsedStatements: StatementLayouts = new Map([
+	['LetValue', [5, 3]], ['AssignValue', [3, 1]], ['ForValue', [4, 1, 2]],
+	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
+	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
+	['DiscardValue', [2, 0]],
+]);
+const checkedStatements: StatementLayouts = new Map([
+	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
+	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
+	['HirBreak', [1, null]], ['HirContinue', [1, null]],
+	['HirDiscard', [2, 0]],
+]);
+
+function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {
+	const statement = object(value, path);
+	exactKeys(statement, ['tag', 'values'], path);
+	const layout = layouts.get(text(statement.tag, `${path}.tag`));
+	const values = array(statement.values, `${path}.values`);
+	if (!layout || values.length !== layout[0]) throw new SelfhostMvpError(`${path} has an invalid statement variant or arity`);
+	const expression = layout[1];
+	if (expression !== null) {
+		const location = `${path}.values[${expression}]`;
+		if (integer(values[expression], location, 0) >= expressions) throw new SelfhostMvpError(`${location} must reference an existing expression`);
+	}
+	for (let i = 2; i < layout.length; i++) {
+		const block = layout[i]!;
+		validateArenaReferences(values[block], index, `${path}.values[${block}]`);
+	}
+}
+
+// checkFunction preserves these fields in order. The expression and statement
+// arenas can differ after checking and are not declaration identity.
+function functionDeclarations(
+	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
+	publicNames?: string[],
+): string {
+	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
+		const path = `${at}.functions[${index}]`;
+		const fn = object(value, path);
+		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
+		// Both builders append parents after their children. Backward edges
+		// alone are sufficient to exclude cycles without a recursive walk.
+		const expressions = array(fn.expressions, `${path}.expressions`);
+		for (let i = 0; i < expressions.length; i++) {
+			const location = `${path}.expressions[${i}]`;
+			const expression = object(expressions[i], location);
+			validateArenaReferences(expression.children, i, `${location}.children`);
+		}
+		const statements = array(fn.statements, `${path}.statements`);
+		for (let i = 0; i < statements.length; i++) {
+			validateStatement(statements[i], layouts, i, expressions.length, `${path}.statements[${i}]`);
+		}
+		validateArenaReferences(fn.statementIds, statements.length, `${path}.statementIds`);
+		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
+			const location = `${path}.parameters[${i}]`;
+			const parameter = object(item, location);
+			exactKeys(parameter, ['name', 'valueType', 'span'], location);
+			return [text(parameter.name, location), object(parameter.valueType, location), validateSpan(parameter.span, location)];
+		});
+		const name = text(fn.name, path);
+		const isPublic = boolean(fn.isPublic, path);
+		if (isPublic) publicNames?.push(name);
+		return [name, isPublic, boolean(fn.isAsync, path),
+			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
+	}));
 }
 
 function successfulModule(value: unknown, modulePath: string): Record<string, unknown> {
@@ -592,10 +681,12 @@ function readCheckedPacket(
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
 	const diagnostics = array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
 	const modulePath = `${at}.checkedJson.hirModule`;
+	let signature: string | undefined;
+	const publicNames: string[] = [];
 	if (diagnostics.length === 0) {
 		const module = successfulModule(checked.hirModule, modulePath);
 		exactKeys(module, ['functions'], modulePath);
-		array(module.functions, `${modulePath}.functions`);
+		signature = functionDeclarations(module, modulePath, checkedStatements, publicNames);
 	} else if (accepted) {
 		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
 	} else if (checked.hirModule !== null) {
@@ -605,8 +696,23 @@ function readCheckedPacket(
 			throw new SelfhostMvpError(`${modulePath} must be absent for a failed check`);
 		}
 	}
-	array(checked.exports, `${at}.checkedJson.exports`);
-	return { path, text: source, externalJson, checkedJson };
+	// sourceExports walks public functions in source order. Failed checks
+	// may still report exports but have no successful HIR to compare.
+	const exportPath = `${at}.checkedJson.exports`;
+	const exported = array(checked.exports, exportPath);
+	if (signature !== undefined && exported.length !== publicNames.length) {
+		throw new SelfhostMvpError(`${exportPath} does not cover public function declarations`);
+	}
+	for (const [i, value] of exported.entries()) {
+		const location = `${exportPath}[${i}]`;
+		const item = object(value, location);
+		exactKeys(item, ['name', 'declarationKind'], location);
+		const name = text(item.name, location);
+		if (item.declarationKind !== 'FunctionDeclaration' || (signature !== undefined && name !== publicNames[i])) {
+			throw new SelfhostMvpError(`${location} contradicts public function declarations`);
+		}
+	}
+	return { path, text: source, externalJson, checkedJson, [declarations]: signature };
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {
