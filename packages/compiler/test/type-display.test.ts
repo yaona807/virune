@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { TypeId } from '../src/source.js';
 import { TypeArena } from '../src/types/types.js';
-import { displaySignatureMismatch } from '../src/types/type-display.js';
+import { displaySignatureMismatch, displaySignatureType } from '../src/types/type-display.js';
 import * as experimental from '../src/experimental-api.js';
 
 test('nested TypeArena display retains override dispatch and existing exports', () => {
@@ -15,6 +15,7 @@ test('nested TypeArena display retains override dispatch and existing exports', 
 	assert.equal('formatType' in experimental, false);
 	assert.equal('displayTypeNode' in experimental, false);
 	assert.equal('displaySignatureMismatch' in experimental, false);
+	assert.equal('displaySignatureType' in experimental, false);
 });
 
 test('diagnostic name projection checks both the binding spelling and its definition identity', () => {
@@ -25,6 +26,8 @@ test('diagnostic name projection checks both the binding spelling and its defini
 		['Token', { definitionId: 'different#Token', displayName: 'Unexpected' }],
 		['$import_example_Token', { definitionId: 'opaque-hidden#Token', displayName: 'Token' }],
 	]);
+	assert.equal(displaySignatureType(arena, visible, names), 'Token');
+	assert.equal(displaySignatureType(arena, arena.list(hidden), names), 'List<Token>');
 	assert.deepEqual(displaySignatureMismatch(arena, visible, arena.int, names), ['Token', 'Int']);
 	assert.deepEqual(displaySignatureMismatch(arena, hidden, visible, names), ['Token', 'Token']);
 	assert.deepEqual(displaySignatureMismatch(arena, arena.list(hidden), arena.list(visible), names), ['List<Token>', 'List<Token>']);

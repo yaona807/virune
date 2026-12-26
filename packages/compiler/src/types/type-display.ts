@@ -22,8 +22,9 @@ export function displayTypeNode(type: Type, display: (id: TypeId) => string, dis
 	}
 }
 
-export function displaySignatureMismatch(arena: TypeArena, actual: TypeId, expected: TypeId, hidden: ReadonlyMap<string, SignatureDisplayBinding>): readonly [string, string] {
-	if (hidden.size === 0) return [arena.display(actual), arena.display(expected)];
+// Render an entire diagnostic using the same projection decision for every type.
+function displaySignature<T>(arena: TypeArena, hidden: ReadonlyMap<string, SignatureDisplayBinding>, renderDiagnostic: (display: (id: TypeId) => string) => T): T {
+	if (hidden.size === 0) return renderDiagnostic(id => arena.display(id));
 	let projected = false;
 	const spelling = (type: NamedType): string => {
 		const binding = hidden.get(type.name);
@@ -32,8 +33,16 @@ export function displaySignatureMismatch(arena: TypeArena, actual: TypeId, expec
 		return binding.displayName;
 	};
 	const render = (id: TypeId): string => displayTypeNode(arena.get(id), render, spelling);
-	const pair = [render(actual), render(expected)] as const;
+	const diagnostic = renderDiagnostic(render);
 	// Preserve source spelling parity even when different definitions share a name.
 	// This projection affects diagnostic text only, never nominal identity.
-	return projected ? pair : [arena.display(actual), arena.display(expected)];
+	return projected ? diagnostic : renderDiagnostic(id => arena.display(id));
+}
+
+export function displaySignatureType(arena: TypeArena, type: TypeId, hidden: ReadonlyMap<string, SignatureDisplayBinding>): string {
+	return displaySignature(arena, hidden, display => display(type));
+}
+
+export function displaySignatureMismatch(arena: TypeArena, actual: TypeId, expected: TypeId, hidden: ReadonlyMap<string, SignatureDisplayBinding>): readonly [string, string] {
+	return displaySignature(arena, hidden, display => [display(actual), display(expected)] as const);
 }

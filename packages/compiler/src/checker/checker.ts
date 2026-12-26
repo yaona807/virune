@@ -21,7 +21,7 @@ import type {
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
 import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
-import { displaySignatureMismatch, type SignatureDisplayBinding } from '../types/type-display.js';
+import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { TypeOperations } from './type-operations.js';
@@ -1934,7 +1934,7 @@ export class TypeChecker {
 		}
 		if (targetType.kind === 'named' && targetType.fields?.has(expression.field)) return targetType.fields.get(expression.field)!;
 		if (targetType.kind === 'list' && expression.field === 'length') return this.arena.int;
-		this.diagnostics.error('L2014', `Type ${this.arena.display(targetTypeId)} has no field ${expression.field}`, expression.span);
+		this.diagnostics.error('L2014', `Type ${this.diagnosticTypeName(targetTypeId)} has no field ${expression.field}`, expression.span);
 		return this.arena.error;
 	}
 
@@ -2155,7 +2155,7 @@ export class TypeChecker {
 						}
 					}
 				}
-				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
+				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.diagnosticTypeName(target)}`, pattern.span); return pattern.name; }
 				if (values.length !== pattern.values.length) this.diagnostics.error('L2032', `Variant ${pattern.name} expects ${values.length} patterns`, pattern.span);
 				const childKeys = pattern.values.map((item, index) => this.checkPattern(item, values[index] ?? this.arena.error, scope) ?? '?'); return `${pattern.name}(${childKeys.join(',')})`;
 			}
@@ -2402,6 +2402,7 @@ export class TypeChecker {
 	}
 
 	private requireBool(typeId: TypeId, span: SourceSpan): void { if (!this.arena.equals(typeId, this.arena.bool)) this.typeMismatch(typeId, this.arena.bool, span); }
+	private diagnosticTypeName(type: TypeId): string { return displaySignatureType(this.arena, type, this.#signatureDisplayNames); }
 	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void {
 		const [actualName, expectedName] = displaySignatureMismatch(this.arena, actual, expected, this.#signatureDisplayNames);
 		this.diagnostics.error('L2043', `${actualName} cannot be used as ${expectedName}`, span);
