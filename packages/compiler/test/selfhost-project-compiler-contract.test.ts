@@ -2402,6 +2402,59 @@ test('discard evaluates match operands and propagates their panic', async () => 
 	});
 });
 
+test('checked V2 and V3 preserve discard in fresh and reused module receipts', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		for (const [version, compile, options] of [
+			['V2', compiler.compileProjectCheckedV2, { reuseLoweringParses: true }],
+			['V3', compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true }],
+		] as const) {
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('discard-' + version, compiler.parseFrontendContract, () => undefined),
+				compile, options,
+			);
+			for (const [index, [operand, addend, accepted]] of ([
+				['1', 0, true],
+				['1', 1, true],
+				['missing', 1, false],
+				['1', 1, true],
+			] as const).entries()) {
+				const label = version + ' revision ' + index;
+				const request = { ...input, entryPath, sources: [
+					{ path: helperPath, text: 'pub fn value() -> Int {\n\tdiscard ' + operand + '\n\treturn 7\n}\n' },
+					{ path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => value() + ' + addend + '\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				const candidate = projectCompilerResultToKernelOutput(checked);
+				assert.equal(stable.accepted, accepted, label);
+				assert.equal(fresh.accepted, accepted, label);
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, label);
+				assert.deepEqual(candidate.diagnostics, stable.diagnostics, label);
+				if (accepted) {
+					assert.deepEqual(candidate.emittedModules, stable.emittedModules, label);
+				} else {
+					// Rejection is atomic in Self-host; Legacy still emits the unaffected entry.
+					assert.deepEqual(candidate.emittedModules, [], label);
+					assert.deepEqual(stable.emittedModules.map(module => module.sourcePath), [entryPath], label);
+				}
+				if (index === 1) {
+					assert.equal(checked.stats.reusedParsedModules, 1, label);
+					assert.equal(checked.stats.reusedCheckedModules, 1, label);
+				}
+				if (accepted) assert.equal((await executeKernelOutputWithNode(request, candidate)).returnValue, 7 + addend, label);
+			}
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
@@ -4172,6 +4225,86 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 			Object.assign(packet, { unexpected: true });
 		};
 		assert.throws(() => warm.compile(two), /keys must be exactly/u);
+		for (const arena of ['checked', 'parsed']) {
+			for (const field of ['statementIds', 'children', 'expression', 'block']) {
+				for (const id of [-1, 0.5, '0', null, 'past-end']) {
+					const corrupt = (fn: { statementIds: unknown[]; statements: { tag: string; values: unknown[] }[]; expressions: { children: unknown[] }[] }) => {
+						if (field === 'expression') {
+							const statement = fn.statements.at(-1)!;
+							assert.equal(statement.tag, arena === 'checked' ? 'HirReturn' : 'ReturnValue');
+							statement.values[0] = id === 'past-end' ? fn.expressions.length : id;
+						} else if (field === 'block') {
+							const statement = fn.statements[0]!;
+							statement.tag = arena === 'checked' ? 'HirWhile' : 'WhileValue';
+							statement.values = [0, [id === 'past-end' ? 0 : id], statement.values.at(-1)];
+						} else if (field === 'statementIds') {
+							fn.statementIds = [id === 'past-end' ? fn.statements.length : id];
+						} else {
+							// The first expression has no valid children. A self-edge would cycle.
+							fn.expressions[0]!.children = [id === 'past-end' ? 0 : id];
+						}
+					};
+					mutate = reply => {
+						if (arena === 'checked') {
+							const packet = reply.checks.find(item => item.path === helperPath)!;
+							const checked = JSON.parse(packet.checkedJson);
+							corrupt(checked.hirModule.functions[0]);
+							packet.checkedJson = JSON.stringify(checked);
+						} else {
+							const packet = reply.loweringParses.find(item => item.path === helperPath)!;
+							const parsed = JSON.parse(packet.parsedJson);
+							corrupt(parsed.parsedModule.functions[0]);
+							packet.parsedJson = JSON.stringify(parsed);
+						}
+					};
+					assert.throws(() => warm.compile(two), field === 'children' ? /children/u : field === 'statementIds' ? /statementIds/u : /statements/u, arena + ' ' + String(id));
+				}
+			}
+		}
+		// A new source has no prior receipt. Its exports must still agree
+		// with the ordered public function declarations in its checked HIR.
+		for (const corrupt of ['missing', 'duplicate', 'renamed', 'kind', 'extra', 'malformed']) {
+			mutate = reply => {
+				const packet = reply.checks.find(item => item.path === helperPath);
+				assert.ok(packet);
+				const checked = JSON.parse(packet.checkedJson);
+				assert.equal(checked.exports.length, 1);
+				if (corrupt === 'missing') checked.exports.pop();
+				if (corrupt === 'duplicate') checked.exports.push(checked.exports[0]);
+				if (corrupt === 'renamed') checked.exports[0].name = 'stale';
+				if (corrupt === 'kind') checked.exports[0].declarationKind = 'RecordDeclaration';
+				if (corrupt === 'extra') checked.exports[0].unexpected = true;
+				if (corrupt === 'malformed') checked.exports[0] = null;
+				packet.checkedJson = JSON.stringify(checked);
+			};
+			assert.throws(() => warm.compile(two), /exports/u, corrupt);
+		}
+		// Mutate the edited helper, where the previous receipt cannot prove the result.
+		for (const corrupt of ['missing', 'renamed', 'async', 'malformed', 'wrong-parameters', 'wrong-result']) {
+			mutate = reply => {
+				const packet = reply.checks.find(item => item.path === helperPath);
+				assert.ok(packet);
+				const checked = JSON.parse(packet.checkedJson);
+				const functions = checked.hirModule.functions;
+				assert.equal(functions.length, 1);
+				if (corrupt === 'missing') functions.pop();
+				if (corrupt === 'renamed') functions[0].name = 'stale';
+				if (corrupt === 'async') functions[0].isAsync = true;
+				if (corrupt === 'malformed') functions[0] = null;
+				if (corrupt === 'wrong-parameters') functions[0].parameters = [null];
+				if (corrupt === 'wrong-result') functions[0].returnType = { tag: 'BoolType', values: [] };
+				packet.checkedJson = JSON.stringify(checked);
+			};
+			assert.throws(() => warm.compile(two), /functions|function declarations/u, corrupt);
+		}
+		mutate = reply => {
+			const packet = reply.loweringParses.find(item => item.path === helperPath);
+			assert.ok(packet);
+			const parsed = JSON.parse(packet.parsedJson);
+			parsed.parsedModule.functions[0].name = 'stale';
+			packet.parsedJson = JSON.stringify(parsed);
+		};
+		assert.throws(() => warm.compile(two), /function declarations/u);
 		mutate = undefined;
 		const { stats: warmStats, ...warmResult } = warm.compile(two);
 		const { stats: _freshStats, ...freshResult } = compileWithProjectCompilerBoundary(module, two);
