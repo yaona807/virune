@@ -2,6 +2,9 @@
 import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
+// Keep the payload operation table shared with the emitter.
+import { payloadRuntimeName } from "./builtin-names.virune"
+
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
 	diagnostics: List<MvpDiagnostic>
@@ -161,8 +164,23 @@ fn tupleDiagnosticName(value: MvpType) -> String {
 	return "(" + String.join(names, ", ") + ")"
 }
 
+fn mismatchTypeName(value: MvpType) -> String {
+	let signature = match functionTypeText(value) {
+		Some(text) => text
+		None => ""
+	}
+	if signature != "" {
+		let mut parameters: List<String> = []
+		for parameter in functionParameterNames(signature) {
+			parameters = List.append(parameters, mismatchTypeName(typeFromName(parameter)))
+		}
+		return "fn(" + String.join(parameters, ", ") + ") -> " + mismatchTypeName(typeFromName(functionReturnName(signature)))
+	}
+	return diagnosticTypeName(value)
+}
+
 fn typeMismatch(actual: MvpType, expected: MvpType, valueSpan: MvpSpan) -> MvpDiagnostic {
-	return errorDiagnostic("L2043", diagnosticTypeName(actual) + " cannot be used as " + diagnosticTypeName(expected), valueSpan)
+	return errorDiagnostic("L2043", mismatchTypeName(actual) + " cannot be used as " + mismatchTypeName(expected), valueSpan)
 }
 
 fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
@@ -4510,6 +4528,75 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 	}, resultType))
 }
 
+fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if List.length(node.children) != 2 {
+		return Err(errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let first = childAt(node, 0)?
+	let receiver = checkExpression(first, context, expressions)?
+	let isResult = String.startsWith(node.text, "Result.")
+	let shape = compactTypeName(typeName(receiver.valueType))
+	let payload = if isResult then propagationResultPayloadType(receiver.valueType, 0) else checkerOptionalElementType(receiver.valueType)
+	let item = match payload {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
+	if item == MvpType.ErrorType || (isResult && !String.startsWith(shape, "Result<")) {
+		let expected = if isResult then "Result<T, E>" else "Option<T>"
+		let source = sourceExpressionAt(context, first)?
+		return Err(typeMismatch(receiver.valueType, MvpType.NamedType(expected), source.span))
+	}
+	let second = childAt(node, 1)?
+	let argument = checkExpression(second, context, receiver.expressions)?
+	let source = sourceExpressionAt(context, second)?
+	let mut output = item
+	if node.text == "Option.unwrapOr" || node.text == "Result.unwrapOr" {
+		// Generic arguments are inferred before unification. Preserve the
+		// directional optional conversion without contextualizing [] or None.
+		if !assignableValue(argument.valueType, item, true) {
+			return Err(typeMismatch(argument.valueType, item, source.span))
+		}
+	} else {
+		let signature = match functionTypeText(argument.valueType) {
+			Some(text) => text
+			None => ""
+		}
+		let parameters = functionParameterNames(signature)
+		let parameter = match List.get(parameters, 0) {
+			Some(name) => typeFromName(name)
+			None => MvpType.ErrorType
+		}
+		let filter = node.text == "Option.filter"
+		let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
+		if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || (filter && mapped != MvpType.BoolType) {
+			let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
+			let expected = "fn(" + typeName(item) + ")->" + resultName
+			return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))
+		}
+		if filter {
+			output = receiver.valueType
+		} else if isResult {
+			let failure = match genericArgument(shape, 1) {
+				Some(name) => name
+				None => ""
+			}
+			if failure == "" {
+				return Err(errorDiagnostic("SHP3310", "Expected a resolved Result error type", node.span))
+			}
+			output = typeFromName("Result<" + typeName(mapped) + ", " + failure + ">")
+		} else {
+			output = match optionalType(mapped) {
+				Some(value) => value
+				None => MvpType.ErrorType
+			}
+			if output == MvpType.ErrorType {
+				return Err(errorDiagnostic("SHP3310", "Unsupported Option payload", node.span))
+			}
+		}
+	}
+	return Ok(checkedBuiltinCall(node, output, [receiver.expressionId, argument.expressionId], argument.expressions))
+}
+
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
 		return checkCollectionCall(node, context, expressions)
@@ -4555,6 +4642,9 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	}
 	if node.text == "Debug.format" {
 		return checkDebugFormatCall(node, context, expressions)
+	}
+	if payloadRuntimeName(node.text) != "" {
+		return checkPayloadCall(node, context, expressions)
 	}
 	if node.text == "panic" {
 		return checkPanicCall(node, context, expressions)

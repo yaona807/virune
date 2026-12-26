@@ -190,6 +190,51 @@ test('List literals and index access lower through checker, emitter, and Node ex
 	}
 });
 
+test('standalone payload operations preserve variants and only call the mapper on success', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const request = input(`fn increment(n: Int) -> Int => n + 1
+fn positive(n: Int) -> Bool => n > 0
+fn compute(x: Int?, r: Result<Int, String>) -> Int {
+	let selected = Option.filter(Option.map(x, increment), positive)
+	return Option.unwrapOr(selected, 0) + Result.unwrapOr(Result.map(r, increment), 0)
+}
+pub fn main() -> Int => compute(Some(20), Ok(20)) + compute(None, Err("skip"))
+`);
+		const output = await createSelfhostMvpKernel(loaded.module).compile(request);
+		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+		const runtime = await executeKernelOutputWithNode(request, output);
+		assert.equal(runtime.panic, null);
+		assert.equal(runtime.returnValue, 42);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('standalone mapping canonicalizes Option absence and preserves the Result error', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const kernel = createSelfhostMvpKernel(loaded.module);
+		for (const [family, type, value, expected] of [
+			['Option', 'Int?', '7', { $tag: 'None', $values: [] }],
+			['Option', 'Int?', 'Some(7)', { $tag: 'Some', $values: [7] }],
+			['Option', 'Int?', 'None', { $tag: 'None', $values: [] }],
+			['Result', 'Result<Int, String>', 'Ok(7)', { $tag: 'Ok', $values: [7] }],
+			['Result', 'Result<Int, String>', 'Err("kept")', { $tag: 'Err', $values: ['kept'] }],
+		] as const) {
+			const request = input(`fn id(n: Int) -> Int => n\nfn run(x: ${type}) -> ${type} => ${family}.map(x, id)\npub fn main() -> ${type} => run(${value})\n`);
+			for (const output of [await legacyMvpKernel.compile(request), await kernel.compile(request)]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				const runtime = await executeKernelOutputWithNode(request, output);
+				assert.equal(runtime.panic, null, value);
+				assert.deepEqual(runtime.returnValue, expected, value);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('List literals reject heterogeneous element types', async () => {
 	const loaded = await loadMvpModule();
 	try {
