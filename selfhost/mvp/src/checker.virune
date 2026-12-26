@@ -147,9 +147,9 @@ fn diagnosticTypeName(value: MvpType) -> String {
 	return match optionalElementType(value) {
 		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
 		None => match value {
-			TupleType(_) => tupleDiagnosticName(value)
-			_ => diagnosticRecordNames(typeName(value))
-		}
+		TupleType(_) => tupleDiagnosticName(value)
+		_ => diagnosticRecordNames(typeName(value))
+	}
 	}
 }
 
@@ -205,7 +205,7 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		return true
 	}
 	let base = namedBaseTypeName(left)
-	if (base != "Map" && base != "Set" && base != "Result" && base != "$Tuple") || namedBaseTypeName(right) != base {
+	if base != "Map" && base != "Set" && base != "Result" && base != "$Tuple" || namedBaseTypeName(right) != base {
 		return false
 	}
 	// Tuples have variable arity. Walk both applications together so an
@@ -3943,7 +3943,7 @@ fn checkCollectionKey(name: String, isMap: Bool, location: MvpSpan) -> Result<Mv
 // all components, including the values of a Map used as a key.
 fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 	let text = compactTypeName(name)
-	if text == "Bool" || text == "String" || text == "Int" || text == "Unit" || (text == "Float" && !requireHash) {
+	if text == "Bool" || text == "String" || text == "Int" || text == "Unit" || text == "Float" && !requireHash {
 		return Some(typeFromName(text))
 	}
 	let end = String.length(text) - 1
@@ -3960,7 +3960,7 @@ fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 		return None
 	}
 	for base in ["List", "Set", "Map", "Option", "Result", "$Tuple"] {
-		if (tuple && base == "$Tuple") || String.startsWith(text, base + "<") {
+		if tuple && base == "$Tuple" || String.startsWith(text, base + "<") {
 			let start = if tuple then 1 else String.length(base) + 1
 			let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
 			if base == "$Tuple" {
@@ -3979,7 +3979,7 @@ fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 			}
 			let mut names: List<String> = []
 			for part in parts {
-				let key = base == "Set" || (base == "Map" && List.isEmpty(names))
+				let key = base == "Set" || base == "Map" && List.isEmpty(names)
 				let nested = collectionComponent(part, requireHash || key)?
 				names = List.append(names, typeName(nested))
 			}
@@ -4142,9 +4142,9 @@ fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: 
 	let target = match receiver.valueType {
 		NamedType(text) => text
 		_ => match listElementType(receiver.valueType) {
-			Some(element) => "List<" + typeName(element) + ">"
-			None => ""
-		}
+		Some(element) => "List<" + typeName(element) + ">"
+		None => ""
+	}
 	}
 	let base = if isMap then "Map" else if name == "Set.from" then "List" else "Set"
 	if !String.startsWith(target, base + "<") {

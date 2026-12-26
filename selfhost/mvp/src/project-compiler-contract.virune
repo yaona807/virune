@@ -1518,7 +1518,7 @@ fn closedCollectionComponent(nodes: List<FrontendAstNode>, node: FrontendAstNode
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) && isMvpScalarType(node.text) {
 		return Some(node.text)
 	}
-	if node.kind != "GenericTypeReference" || (node.text != "Map" && node.text != "Set" && node.text != "List") {
+	if node.kind != "GenericTypeReference" || node.text != "Map" && node.text != "Set" && node.text != "List" {
 		return None
 	}
 	if List.length(node.children) != builtinGenericTypeArity(node.text) + 1 {
