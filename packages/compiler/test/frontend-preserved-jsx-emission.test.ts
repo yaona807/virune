@@ -312,3 +312,19 @@ test('explicit single-file output artifact names remain authoritative', () => {
 	assert.ok(result.output.code.endsWith('//# sourceMappingURL=card.js.map\n'));
 	assert.equal(JSON.parse(result.output.map).file, 'card.js');
 });
+
+test('renamed JavaScript imports use their emitted bindings for direct and dotted JSX tags', () => {
+	const result = compileSource(source(`import js { Card as Intl, ui as intAdd } from "./library.js"
+
+component Page() uses JavaScript {
+	return view {
+		Intl()
+		intAdd.Tile(tone: "warm")
+	}
+}
+`), { jsInteropProvider: externalJsxProvider });
+	assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+	assert.ok(result.output);
+	assert.ok(result.output.code.includes('import { Card as $v_Intl, ui as $v_intAdd } from "./library.js";'));
+	assert.ok(result.output.code.includes('<$v_Intl /><$v_intAdd.Tile tone={"warm"} />'));
+});

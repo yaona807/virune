@@ -7428,11 +7428,11 @@ test('optional record fields preserve nominal elements without depending on decl
 	});
 });
 
-test('strict module bindings keep source property keys while escaping local names', async () => {
+test('strict and runtime bindings keep source property keys while escaping local names', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
 		const entryPath = 'src/main.virune';
-		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
+		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'intAdd', 'viruneEquals']) {
 			const text = [
 				'record Item { ' + name + ': Int }',
 				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
@@ -7440,6 +7440,7 @@ test('strict module bindings keep source property keys while escaping local name
 				'pub fn main() -> Int {',
 				' let mut ' + name + ' = 41',
 				' ' + name + ' = ' + name + ' + 1',
+				' if ' + name + ' != 42 {', '  return 0', ' }',
 				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
 				'}',
 				'',
@@ -7451,6 +7452,114 @@ test('strict module bindings keep source property keys while escaping local name
 				assert.equal(execution.panic, null, name);
 				assert.equal(execution.returnValue, 42, name);
 			}
+		}
+	});
+});
+
+test('runtime helpers and source functions keep distinct bindings across modules', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [name, local, annotation] of [
+			['intAdd', 'intAdd', ''],
+			['intAdd', 'viruneEquals', ''],
+			['plus', 'intAdd', ''],
+			['intAdd', 'intAdd', '@jsExport\n'],
+		] as const) {
+			const project = {
+				...input, entryPath, sources: [
+					{ path: 'src/lib.virune', text: `${annotation}pub fn ${name}(n: Int) -> Int => n + 1\n` },
+					{ path: entryPath, text: [
+						`import { ${name === local ? name : name + ' as ' + local} } from "./lib.virune"`,
+						'fn stringNormalizeNfc(n: Int) -> Int => n + 1',
+						`pub fn main() -> Int => stringNormalizeNfc(${local}(40))`,
+						'',
+					].join('\n') },
+				],
+			};
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const execution = await executeKernelOutputWithNode(project, result);
+				assert.equal(execution.panic, null, JSON.stringify(execution.panic));
+				assert.equal(execution.returnValue, 42);
+			}
+		}
+	});
+});
+
+test('Legacy interpolation escapes the binding root and keeps property spelling', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'record Box { intAdd: Int }',
+			'pub fn main() -> String {',
+			' let intAdd = 41',
+			' let viruneEquals = Box { intAdd: intAdd + 1 }',
+			' return "{intAdd}/{viruneEquals.intAdd}"',
+			'}',
+			'',
+		].join('\n');
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const result = await compileWithLegacyKernel(request);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const execution = await executeKernelOutputWithNode(request, result);
+		assert.equal(execution.panic, null);
+		assert.equal(execution.returnValue, '41/42');
+	});
+});
+
+test('Legacy named imports retain provider enum values through escaped local aliases', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const name of ['Intl', 'intAdd', 'MyMood']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: entryPath, text: `import { Mood as ${name} } from "./mood.virune"\npub fn main() -> ${name} => ${name}.Happy\n` },
+					{ path: 'src/mood.virune', text: 'pub enum Mood { Happy }\n' },
+				],
+			};
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(request, result);
+			assert.equal(runtime.panic, null);
+			assert.deepEqual(runtime.returnValue, { $tag: 'Happy', $values: [] });
+		}
+	});
+});
+
+test('Legacy interpolation keeps builtin names alongside escaped local bindings', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = 'pub fn main() -> String {\n let intAdd = 42\n return "{None}/{intAdd}"\n}\n';
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const result = await compileWithLegacyKernel(request);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const execution = await executeKernelOutputWithNode(request, result);
+		assert.equal(execution.panic, null, JSON.stringify(execution.panic));
+		assert.equal(execution.returnValue, '[object Object]/42');
+	});
+});
+
+test('Legacy public and package constants retain export spelling and interpolation bindings', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const name of ['Intl', 'intAdd']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: `internal const ${name}: Int = 41\n` },
+					{ path: entryPath, text: [
+						`import { ${name} as value } from "./helper.virune"`,
+						`pub const ${name}: Int = 42`,
+						`pub fn main() -> String => "{value}/{${name}}"`,
+						'',
+					].join('\n') },
+				],
+			};
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.panic, null, JSON.stringify(execution.panic));
+			assert.equal(execution.returnValue, '41/42');
 		}
 	});
 });
