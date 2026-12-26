@@ -4127,6 +4127,25 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 				return { $tag: 'Ok', $values: [JSON.stringify(payload)] };
 			}, { reuseLoweringParses: true },
 		);
+		for (const hirModule of [
+			null, {}, { functions: null }, { functions: [], extra: true },
+			{ tag: 'None', values: [] },
+			{ tag: 'Some', values: [] },
+			{ tag: 'Some', values: [{ functions: [] }, {}] },
+			{ tag: 'Some', values: [{ functions: [] }], extra: true },
+		]) {
+			mutate = reply => {
+				const packet = reply.checks[0]!;
+				packet.checkedJson = JSON.stringify({ hirModule, diagnostics: [], exports: [] });
+			};
+			assert.throws(() => warm.compile(one), /hirModule/u);
+		}
+		mutate = reply => {
+			const packet = reply.checks[0]!;
+			packet.checkedJson = JSON.stringify({ hirModule: null, diagnostics: [{}], exports: [] });
+		};
+		assert.throws(() => warm.compile(one), /accepted project/u);
+		mutate = undefined;
 		assert.equal(warm.compile(one).accepted, true);
 		mutate = reply => {
 			const packet = reply.checks.find(item => item.path === entryPath);
@@ -4151,6 +4170,71 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 		const { stats: _freshStats, ...freshResult } = compileWithProjectCompilerBoundary(module, two);
 		assert.equal(warmStats.reusedCheckedModules, 1);
 		assert.deepEqual(warmResult, freshResult);
+	});
+});
+
+test('checked V2 revalidates a cached diagnostic packet on rejected-to-accepted recovery', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const helper = { path: helperPath, text: 'pub fn value() -> Int => 42\n' };
+		const project = (body: string): ProjectInput => ({
+			...input, entryPath, sources: [
+				helper, { path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => ' + body + '\n' },
+			],
+		});
+		const broken = project('false');
+		const fixed = project('value()');
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV2: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (transport: Parameters<typeof createCheckedProjectSession>[1]) => createCheckedProjectSession(
+			createFrontendParseSession('c'.repeat(64), exports.parseFrontendContract, () => undefined),
+			transport, { reuseLoweringParses: true },
+		);
+
+		// Keep both real kernel replies, including their original results and counters.
+		const wires: string[] = [];
+		const control = open(request => {
+			const reply = exports.compileProjectCheckedV2(request);
+			const raw = reply.$values[0];
+			if (reply.$tag !== 'Ok' || typeof raw !== 'string') throw new Error('expected checked V2 reply');
+			wires.push(raw);
+			return reply;
+		});
+		for (const request of [broken, fixed]) {
+			const { stats, ...actual } = control.compile(request);
+			const { stats: _freshStats, ...fresh } = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(actual.accepted, request === fixed);
+			assert.deepEqual(actual, fresh);
+			if (request === fixed) assert.equal(stats.reusedCheckedModules, 1);
+		}
+		type Receipt = { path: string; text: string; externalJson: string; checkedJson: string };
+		let carried: Receipt | undefined;
+		let step = 0;
+		const replay = open(request => {
+			const reply = JSON.parse(wires[step++]!) as { checks: Receipt[] };
+			const receipt = reply.checks.find(item => item.path === helperPath);
+			assert.ok(receipt);
+			if (step === 1) {
+				const failed = reply.checks.find(item => item.path === entryPath);
+				assert.ok(failed);
+				assert.ok((JSON.parse(failed.checkedJson) as { diagnostics: unknown[] }).diagnostics.length > 0);
+				receipt.checkedJson = failed.checkedJson;
+				carried = { ...receipt };
+			} else {
+				// Same source, checker inputs, and diagnostic-bearing packet bytes.
+				assert.ok(carried);
+				assert.deepEqual((JSON.parse(request) as { checks: Receipt[] }).checks, [carried]);
+				receipt.checkedJson = carried.checkedJson;
+				assert.deepEqual(receipt, carried);
+			}
+			return { $tag: 'Ok', $values: [JSON.stringify(reply)] };
+		});
+		assert.equal(replay.compile(broken).accepted, false);
+		assert.throws(() => replay.compile(fixed), /cannot cache checker diagnostics for an accepted project/u);
+		assert.equal(step, 2);
 	});
 });
 
