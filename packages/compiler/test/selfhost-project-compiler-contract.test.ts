@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
@@ -2274,6 +2274,76 @@ test('private List aliases with primitive elements lower like direct List types'
 			for (const result of [await kernel.compile(invalid), session.compile(invalid)]) {
 				assert.equal(result.accepted, false, text);
 				assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('private collection aliases preserve nested arguments across fields and checked revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const candidate = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('collection-alias', candidate.parseFrontendContract, () => {}),
+			candidate.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const compare = async (text: string, accepted: boolean) => {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+			for (let i = 0; i < 2; i++) {
+				const result = session.compile(project);
+				assert.deepEqual({ ...result, stats: fresh.stats }, fresh, text);
+				if (i === 1 && accepted) assert.equal(result.stats.reusedCheckedModules, 1);
+			}
+		};
+		for (const file of ['type-alias-only', 'type-alias-followed-by-declarations']) {
+			await compare(await readFile(join(repositoryRoot, 'conformance', 'accepted', file + '.virune'), 'utf8'), true);
+		}
+		const source = (target: string, result: string) =>
+			`record Box { value: Items }\ntype Items = ${target}\n`
+			+ `fn read(b: Box) -> Items => b.value\nfn keep(x: Items) -> ${result} => x\n`;
+		for (const target of ['Map<String, List<String>>', 'Set<Int>', 'Map<Int, Set<String>>', 'Map<String, Map<Int, Bool>>']) {
+			await compare(source(target, target), true);
+			await compare(source(target, 'Map<String, List<Int>>'), false);
+			await compare(source(target, target), true);
+		}
+		await compare('type Bad = Map<Int>\n', false);
+		await compare('type Bad = Set<Missing>\n', false);
+		await compare('type Hidden = Set<String>\npub record Box { items: Hidden }\n', false);
+	});
+});
+
+test('module functions reserve their names for local binding checks irrespective of declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const declaration of [
+			'fn keep(value: Items) -> Int => 42',
+			'fn keep(value: Int) -> Int => 42',
+			'fn keep() -> Int {\n let value = 2\n return 42\n}',
+			'fn keep() -> Int {\n for value in [1] {\n  let nested = 1\n }\n return 42\n}',
+			'fn keep() -> Int {\n let twice = fn(value: Int) => 42\n return 42\n}',
+			'fn keep() -> Int => match Some(1) { Some(value) => 42 None => 0 }',
+		]) {
+			const owner = 'pub fn value() -> Int => 42';
+			for (const order of [[owner, declaration], [declaration, owner]]) {
+				const text = 'type Items = Map<String, List<String>>\n' + order.join('\n') + '\n';
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(project);
+				const result = await kernel.compile(project);
+				assert.equal(legacy.accepted, false);
+				assert.equal(result.accepted, false);
+				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
 				assert.deepEqual(result.emittedModules, []);
 			}
 		}
