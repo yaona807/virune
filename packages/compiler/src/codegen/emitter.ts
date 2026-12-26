@@ -683,7 +683,7 @@ export class JavaScriptEmitter {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
 			const path = match[1]!.replace(/^[^.]+/u, root => {
 				const symbol = this.#semantic.globalScope.lookup(root);
-				return symbol?.kind === 'variable' || symbol?.kind === 'import' ? this.nameOf(symbol.id, root) : localBinding(root);
+				return symbol === undefined ? localBinding(root) : this.nameOf(symbol.id, root);
 			});
 			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
