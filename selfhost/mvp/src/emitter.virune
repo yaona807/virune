@@ -274,9 +274,75 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	return None
 }
 
+fn emitCollectionCall(name: String, values: List<String>) -> String? {
+	if name == "Map.empty" {
+		return Some("mapEmpty()")
+	}
+	if name == "Set.empty" {
+		return Some("setEmpty()")
+	}
+	let callArguments = "(" + String.join(values, ", ") + ")"
+	if name == "Map.get" {
+		return Some("mapGet" + callArguments)
+	}
+	if name == "Map.set" {
+		return Some("mapSet" + callArguments)
+	}
+	if name == "Map.has" {
+		return Some("mapHas" + callArguments)
+	}
+	if name == "Map.remove" {
+		return Some("mapRemove" + callArguments)
+	}
+	if name == "Map.size" {
+		return Some("mapSize" + callArguments)
+	}
+	if name == "Map.keys" {
+		return Some("mapKeys" + callArguments)
+	}
+	if name == "Map.values" {
+		return Some("mapValues" + callArguments)
+	}
+	if name == "Map.entries" {
+		return Some("mapEntries" + callArguments)
+	}
+	if name == "Map.merge" {
+		return Some("mapMerge" + callArguments)
+	}
+	if name == "Set.from" {
+		return Some("setFrom" + callArguments)
+	}
+	if name == "Set.add" {
+		return Some("setAdd" + callArguments)
+	}
+	if name == "Set.has" {
+		return Some("setHas" + callArguments)
+	}
+	if name == "Set.remove" {
+		return Some("setRemove" + callArguments)
+	}
+	if name == "Set.size" {
+		return Some("setSize" + callArguments)
+	}
+	if name == "Set.toList" {
+		return Some("setToList" + callArguments)
+	}
+	if name == "Set.union" {
+		return Some("setUnion" + callArguments)
+	}
+	if name == "Set.intersection" {
+		return Some("setIntersection" + callArguments)
+	}
+	if name == "Set.difference" {
+		return Some("setDifference" + callArguments)
+	}
+	return None
+}
+
 fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 	let values = emitArguments(expression.children, context)
-	let builtin = emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
+	let collection = String.startsWith(expression.text, "Map.") || String.startsWith(expression.text, "Set.")
+	let builtin = if collection then emitCollectionCall(expression.text, values) else emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
 	if match builtin {
 		Some(_) => true
 		None => false
