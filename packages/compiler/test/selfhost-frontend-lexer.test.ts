@@ -87,6 +87,30 @@ test('frontend lexer preserves comment metadata and normalizes CRLF positions', 
 	}
 });
 
+test('frontend lexer preserves code-point spans after long same-line runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const indent = ' \t'.repeat(80);
+		const identifier = 'name_2'.repeat(60);
+		const literal = String.raw`"🍑\\\"文字"`;
+		const comment = '😀語'.repeat(120);
+		const line = indent + identifier + ' ' + literal + ' // ' + comment;
+		const source = line + '\r\n' + indent + '"unclosed🍑';
+		const result = lex(loaded.module, source);
+		assert.deepEqual(result.tokens.map(item => item.text), [identifier, literal, '\n', '"unclosed🍑', '']);
+		assert.equal(result.comments[0]?.text, comment);
+		assert.equal(result.comments[0]?.span.end.offset, [...line].length);
+		assert.equal(result.tokens[0]?.span.start.column, indent.length + 1);
+		assert.equal(result.tokens[1]?.span.end.offset, indent.length + identifier.length + 1 + [...literal].length);
+		assert.deepEqual(result.diagnostics.map(item => item.span), [{
+			start: { offset: [...line].length + 2 + indent.length, line: 2, column: indent.length + 1 },
+			end: { offset: [...source].length, line: 2, column: indent.length + 1 + [...'"unclosed🍑'].length },
+		}]);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend lexer applies the normative soft-line rules without suppressing brace line ends', async () => {
 	const loaded = await loadFrontendLexer();
 	try {

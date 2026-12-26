@@ -322,18 +322,18 @@ fn scanNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
 
 fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 	let start = position(initial)
-	let mut state = lexAdvance(initial, 1)
+	let mut index = initial.index + 1
 	let mut text = "\""
 	let mut escaped = false
 	let mut closed = false
 	let mut done = false
-	while state.index < List.length(chars) && !done {
-		let value = characterOrEmpty(chars, state.index)
+	while index < List.length(chars) && !done {
+		let value = characterOrEmpty(chars, index)
 		if value == "\n" || value == "\r" {
 			done = true
 		} else {
 			text = text + value
-			state = lexAdvance(state, 1)
+			index = index + 1
 			if value == "\"" && !escaped {
 				closed = true
 				done = true
@@ -346,6 +346,7 @@ fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 			}
 		}
 	}
+	let state = lexAdvance(initial, index - initial.index)
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	if !closed {
 		diagnostics = List.append(diagnostics, frontendError("Unterminated string literal", frontendSpan(start, position(state))))
@@ -377,15 +378,20 @@ fn scanComment(chars: List<String>, initial: ScannerState) -> ScannedComment {
 	let start = position(initial)
 	let kind = commentKind(chars, initial.index)
 	let markerWidth = commentMarkerWidth(kind)
-	let mut state = lexAdvance(initial, markerWidth)
-	if characterOrEmpty(chars, state.index) == " " {
-		state = lexAdvance(state, 1)
+	let mut index = initial.index + markerWidth
+	if characterOrEmpty(chars, index) == " " {
+		index = index + 1
 	}
 	let mut body = ""
-	while state.index < List.length(chars) && characterOrEmpty(chars, state.index) != "\n" && characterOrEmpty(chars, state.index) != "\r" {
-		body = body + characterOrEmpty(chars, state.index)
-		state = lexAdvance(state, 1)
+	while index < List.length(chars) {
+		let value = characterOrEmpty(chars, index)
+		if value == "\n" || value == "\r" {
+			break
+		}
+		body = body + value
+		index = index + 1
 	}
+	let state = lexAdvance(initial, index - initial.index)
 	return ScannedComment {
 		state: state,
 		comment: FrontendComment {
@@ -709,7 +715,11 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 		}
 		let value = characterOrEmpty(chars, state.index)
 		if isHorizontalWhitespace(value) {
-			state = lexAdvance(state, 1)
+			let mut end = state.index + 1
+			while end < List.length(chars) && isHorizontalWhitespace(characterOrEmpty(chars, end)) {
+				end = end + 1
+			}
+			state = lexAdvance(state, end - state.index)
 			continue
 		}
 		if value == "\n" || value == "\r" {
@@ -727,11 +737,17 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 		}
 		let start = position(state)
 		if isIdentifierStart(value) {
-			let mut text = ""
-			while state.index < List.length(chars) && isIdentifierPart(characterOrEmpty(chars, state.index)) {
-				text = text + characterOrEmpty(chars, state.index)
-				state = lexAdvance(state, 1)
+			let mut text = value
+			let mut end = state.index + 1
+			while end < List.length(chars) {
+				let part = characterOrEmpty(chars, end)
+				if !isIdentifierPart(part) {
+					break
+				}
+				text = text + part
+				end = end + 1
 			}
+			state = lexAdvance(state, end - state.index)
 			let kind = if isKeyword(text) then FrontendTokenKind.Keyword else FrontendTokenKind.Identifier
 			rawTokens = List.append(rawTokens, token(kind, text, start, position(state)))
 			continue
