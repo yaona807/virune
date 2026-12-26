@@ -90,6 +90,55 @@ test('incremental build reuses unchanged parse, type-check, and emit results', a
 	});
 });
 
+test('an unchanged dependency reuses a check only if the checker actually ran', async () => {
+	const root = resolve('virtual-legacy-check-reuse');
+	const entry = join(root, 'src/main.virune');
+	const dependency = join(root, 'src/value.virune');
+	const files = new Map([
+		[join(root, 'virune.json'), JSON.stringify({
+			languageVersion: '1.0',
+			platform: 'node',
+			sourceDir: 'src',
+			outDir: 'dist',
+			entry: 'src/main.virune',
+			target: 'es2022',
+			sourceMap: false,
+			sourcesContent: true,
+		})],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const content = files.get(path);
+		if (content === undefined) throw new Error('missing ' + path);
+		return content;
+	} };
+	const source = 'import { value } from "./value.virune"\npub fn main() -> Int => value() + ';
+	const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+	for (const [body, hasCheck, diagnosticCode] of [
+		['pub fn value( -> Int {\n', false, 'L0002'],
+		['pub fn value() -> Int => "wrong"\n', true, 'L2043'],
+		['pub fn value() -> Int => 5\n', true, undefined],
+	] as const) {
+		const builder = new IncrementalProjectBuilder();
+		files.set(dependency, body);
+		files.set(entry, source + '1\n');
+		const initial = await builder.build(root, { write: false, host });
+		const initialDependency = initial.modules.find(module => module.source.path === dependency);
+		assert.ok(initialDependency);
+		assert.equal(initialDependency.semantic !== undefined, hasCheck);
+		assert.ok(diagnosticCode
+			? initial.diagnostics.some(diagnostic => diagnostic.code === diagnosticCode)
+			: initial.diagnostics.length === 0);
+		files.set(entry, source + '2\n');
+		const fresh = await buildProject(root, { write: false, host });
+		const edited = await builder.build(root, { write: false, host });
+		assert.deepEqual(edited.diagnostics, fresh.diagnostics);
+		assert.deepEqual(edited.modules.map(module => module.output), fresh.modules.map(module => module.output));
+		assert.equal(edited.stats.reusedParsedModules, 1);
+		assert.equal(edited.stats.reusedCheckedModules, Number(hasCheck));
+		assert.equal(edited.stats.checkedModules + edited.stats.reusedCheckedModules, fresh.stats.checkedModules);
+	}
+});
+
 test('changing the project root invalidates checked and emitted results at the same source path', async () => {
 	await withProject(async root => {
 		const nested = join(root, 'src', 'nested');
