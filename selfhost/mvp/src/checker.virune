@@ -3829,8 +3829,9 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		NamedType(name) => scopedRecordFieldType(name, fieldName, context.localRecordFields)
 		_ => MvpType.ErrorType
 	}
-	if fieldType == MvpType.ErrorType && target.valueType != MvpType.ErrorType {
-		return Err(errorDiagnostic("L2014", "Type " + diagnosticTypeName(target.valueType) + " has no field " + fieldName, node.span))
+	if fieldType == MvpType.ErrorType {
+		let owner = if target.valueType == MvpType.ErrorType then "<invalid>" else diagnosticTypeName(target.valueType)
+		return Err(errorDiagnostic("L2014", "Type " + owner + " has no field " + fieldName, node.span))
 	}
 	let hasLocalIdentity = match target.valueType {
 		NamedType(name) => localRecordIdentity(name, context.localRecordFields) != ""
