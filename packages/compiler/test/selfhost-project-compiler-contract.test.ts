@@ -5670,6 +5670,27 @@ test('self-host links scalar internal functions only within their declaring pack
 	});
 });
 
+test('function signatures resolve explicit arguments against local nominal declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const declaration of ['enum Tag { A, B }', 'record Tag { value: Int }']) {
+			for (const signature of ['fn read(x: Tag<Int>) -> Int => 42', 'fn read(x: List<Tag<Int>>) -> Int => 42']) {
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: declaration + '\n' + signature + '\npub fn main() -> Int => 42\n' },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const preview = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(legacy.accepted, false);
+				assert.equal(preview.accepted, false);
+				assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L2041']);
+				assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.span]),
+					legacy.diagnostics.map(item => [item.code, item.message, item.span]));
+				assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('internal record signatures carry declaration identity and record facts through checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
@@ -5762,7 +5783,7 @@ test('internal record signatures carry declaration identity and record facts thr
 					...source,
 					text: [
 						cross ? 'import { Box } from "./model.virune"' : `import { Box, Tag as Chosen${extra} } from "./model.virune"`,
-						cross ? 'import { Tag as Chosen } from "./other.virune"' : separate,
+						cross ? `import { Tag as Chosen${extra} } from "./other.virune"` : separate,
 						'internal fn read(x: Box) -> Bool => consume(x.value)',
 						'fn consume(value: Chosen) -> Bool => true',
 						'pub fn main() -> Int => 42',
@@ -5771,16 +5792,44 @@ test('internal record signatures carry declaration identity and record facts thr
 				} : source),
 			};
 		};
+		// Both bindings are valid type references. Their variants collide,
+		// but that must not hide the independent argument mismatch.
+		const mixed = explicitEnum(true);
+		const conflict = { ...mixed, sources: mixed.sources.map(source => source.path === mixed.entryPath
+			? { ...source, text: source.text.replace('{ Box }', '{ Box, Tag }') }
+			: source) };
+		const legacyConflict = await compileWithLegacyKernel(conflict);
+		assert.deepEqual(legacyConflict.diagnostics.map(item => item.code), ['L2043', 'L1005', 'L1005']);
+		const freshConflict = compileWithProjectCompilerBoundary(module, conflict);
+		assert.deepEqual(freshConflict.diagnostics.map(item => item.code), legacyConflict.diagnostics.map(item => item.code));
+		assert.deepEqual(freshConflict.emittedModules, []);
+		assert.deepEqual(session.compile(conflict).diagnostics, freshConflict.diagnostics);
+		const invalidConstructor = (imported: boolean, contents: string): ProjectInput => ({
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [
+				...(imported ? [{ path: 'src/model.virune', text: 'pub enum Tag { A, B }\n' }] : []),
+				{ path: 'src/main.virune', text: [
+					imported ? 'import { Tag as Choice } from "./model.virune"' : 'enum Choice { A, B }',
+					`fn make() -> Choice => Choice {${contents}}`,
+					'pub fn main() -> Int => 42',
+					'',
+				].join('\n') },
+			],
+		});
 		const derivedEnum = (traits: string) => fixture(
 			'import { identity } from "./lexer.virune"\npub fn main() -> Int => 42\n',
 			'import { Box } from "./model.virune"\ninternal fn identity(x: Box) -> Box => x\n',
 			`pub enum Tag derives ${traits} { A, B }\npub record Box derives Eq, Json { value: Tag }\n`,
 		);
 		for (const [project, expected] of [
+			[invalidConstructor(true, ''), 'L2024'],
+			[invalidConstructor(false, ' value: 1 '), 'L2024'],
 			[explicitEnum(false), 42],
 			[explicitEnum(false, ', Tag as Chosen'), 42],
 			[explicitEnum(false, ', Tag as OtherName'), 'L4012'],
 			[explicitEnum(false, '', 'import { Tag as OtherName } from "./model.virune"'), 'L1005'],
+			[explicitEnum(true, ', Tag as Chosen'), 'L2043'],
 			[explicitEnum(true), 'L2043'],
 			[explicitEnum(false), 42],
 			[derivedEnum('Eq, Json'), 42],

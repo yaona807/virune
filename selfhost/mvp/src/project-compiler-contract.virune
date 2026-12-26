@@ -1951,7 +1951,6 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 	for item in source.moduleValue.imports {
 		let owner = dependencyTargetPath(dependencies, source.path, item.specifier)
 		let mut imported: List<String> = []
-		let mut declarations: List<MvpNominalDeclaration> = []
 		for binding in item.bindings {
 			if directProjectExportKind(exports, owner, binding.importedName) != "EnumDeclaration" {
 				continue
@@ -1961,26 +1960,55 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 				let message = "Type " + binding.importedName + " cannot be imported under multiple local names"
 				return [mvpDiagnostic(source.path, errorDiagnostic("L4012", message, binding.span))]
 			}
-			if List.isEmpty(imported) {
-				declarations = localNominalDeclarations(modules, owner)
-			}
 			imported = List.append(imported, binding.importedName)
-			for declaration in declarations {
-				if declaration.name != binding.importedName {
+			for provider in modules {
+				if provider.path != owner {
 					continue
 				}
-				for variant in declaration.variants {
-					if hasFieldName(names, variant.name) {
-						let message = "Name " + variant.name + " is already defined"
-						conflicts = List.append(conflicts, mvpDiagnostic(source.path, errorDiagnostic("L1005", message, binding.span)))
-					} else {
-						names = List.append(names, variant.name)
+				let nodes = provider.parse.nodes
+				for id in projectAstNodeAt(nodes, provider.parse.root).children {
+					let declaration = projectAstNodeAt(nodes, id)
+					if declaration.kind != "EnumDeclaration" || declaration.text != binding.importedName {
+						continue
 					}
+					for child in declaration.children {
+						let body = projectAstNodeAt(nodes, child)
+						if body.kind != "EnumBody" {
+							continue
+						}
+						for variantId in body.children {
+							let variant = projectAstNodeAt(nodes, variantId)
+							if hasFieldName(names, variant.text) {
+								let message = "Name " + variant.text + " is already defined"
+								conflicts = List.append(conflicts, sourceDiagnostic(owner, parserDiagnostic("L1005", message, variant.span)))
+							} else {
+								names = List.append(names, variant.text)
+							}
+						}
+					}
+					break
 				}
+				break
 			}
 		}
 	}
 	return conflicts
+}
+
+fn declaredTypeArity(modules: List<ProjectLinkModulePayload>, owner: String, name: String, kind: String) -> Int {
+	for provider in modules {
+		if provider.path == owner {
+			let nodes = provider.parse.nodes
+			for id in projectAstNodeAt(nodes, provider.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.kind == kind && declaration.text == name {
+					return List.length(declarationTypeParameterNames(nodes, declaration))
+				}
+			}
+			break
+		}
+	}
+	return -1
 }
 
 fn directImportedTypeArities(bindings: List<DirectImportedBinding>, frontendModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<(String, Int)> {
@@ -1991,17 +2019,9 @@ fn directImportedTypeArities(bindings: List<DirectImportedBinding>, frontendModu
 			if exported.modulePath != binding.targetPath || exported.name != binding.importedName || kind != "RecordDeclaration" && kind != "EnumDeclaration" {
 				continue
 			}
-			for target in frontendModules {
-				if target.path == binding.targetPath {
-					let nodes = target.parse.nodes
-					for id in projectAstNodeAt(nodes, target.parse.root).children {
-						let declaration = projectAstNodeAt(nodes, id)
-						if declaration.kind == kind && declaration.text == binding.importedName {
-							let count = List.length(declarationTypeParameterNames(nodes, declaration))
-							arities = List.append(arities, (binding.localName, count))
-						}
-					}
-				}
+			let count = declaredTypeArity(frontendModules, binding.targetPath, binding.importedName, kind)
+			if count >= 0 {
+				arities = List.append(arities, (binding.localName, count))
 			}
 		}
 	}
@@ -2016,6 +2036,13 @@ fn recordLiteralDiagnosticsFromTarget(projectModule: ProjectLinkModulePayload, e
 		Some(id) => recordEntryDiagnostics(projectModule, nodes, id, expression, localRecordParameterCount(nodes, declarations, recordName))
 		None => []
 	}
+}
+
+fn unknownRecordConstructor(projectModule: ProjectLinkModulePayload, expression: FrontendAstNode) -> ProjectCompilerDiagnosticV1 {
+	let start = legacyDiagnosticPosition(projectModule.source, expression.span.start, false)
+	let end = legacyDiagnosticPosition(projectModule.source, expression.span.end, true)
+	let error = parserDiagnostic("L2024", "Unknown record type " + expression.text, parserSpan(start, end))
+	return sourceDiagnostic(projectModule.path, error)
 }
 
 fn directImportedRecordLiteralDiagnostics(bindings: List<DirectImportedBinding>, projectModule: ProjectLinkModulePayload, frontendModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
@@ -2037,7 +2064,11 @@ fn directImportedRecordLiteralDiagnostics(bindings: List<DirectImportedBinding>,
 			if binding.localName != expression.text {
 				continue
 			}
-			if !hasRecordDeclaration(exports, binding.targetPath, binding.importedName) {
+			let kind = directProjectExportKind(exports, binding.targetPath, binding.importedName)
+			if kind == "EnumDeclaration" {
+				diagnostics = List.append(diagnostics, unknownRecordConstructor(projectModule, expression))
+			}
+			if kind != "RecordDeclaration" {
 				continue
 			}
 			for target in frontendModules {
@@ -3245,6 +3276,13 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 				imports = List.append(imports, binding)
 			}
 		}
+		// Explicit enum names resolve independently of which records use them.
+		// Generic applications keep their own arity and argument handling.
+		for binding in enumBindings {
+			if declaredTypeArity(modules, binding.owner, binding.name, "EnumDeclaration") == 0 {
+				imports = List.append(imports, binding)
+			}
+		}
 		candidates = List.concat(candidates, enumBindings)
 		for binding in candidates {
 			if hasFieldName(internalSignatureNames, binding.localName) && projectPackageScope(binding.owner) == projectPackageScope(binding.importer) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
@@ -3265,9 +3303,12 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 	let mut aliases: List<MvpLocalTypeAlias> = []
 	for binding in scope {
 		if binding.importer == path && binding.localName != "" {
+			// A second spelling of the same enum must resolve to the same
+			// declaration even when its variants conflict in the value namespace.
+			let canonical = if binding.key == binding.localName then importedTypeSpelling(binding.name, scope, path, binding.owner) else binding.key
 			aliases = List.append(aliases, MvpLocalTypeAlias {
 				name: binding.localName,
-				target: binding.key,
+				target: canonical,
 			})
 		}
 	}
@@ -3658,11 +3699,6 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				}
 				diagnostics = List.concat(diagnostics, arityErrors)
 			}
-			// A rejected type application takes precedence over imported values.
-			let conflicts = importedVariantConflicts(source, dependencies, frontendModules, exports)
-			if List.isNotEmpty(conflicts) {
-				return Ok(rejectedLowering(List.concat(diagnostics, conflicts)))
-			}
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
 		let signatures = match imported {
@@ -3746,6 +3782,13 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				continue
 			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
+		}
+		// An imported variant collision does not invalidate the declared
+		// types. Preserve independent body diagnostics before rejecting.
+		let conflicts = importedVariantConflicts(source, dependencies, frontendModules, exports)
+		if List.isNotEmpty(conflicts) {
+			diagnostics = List.concat(diagnostics, conflicts)
+			continue
 		}
 		if compilation.accepted {
 			if List.isNotEmpty(jsExports.diagnostics) {
@@ -5061,17 +5104,17 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	// Resolve constructor names before lowering rewrites annotation aliases.
-	// A renamed record import is a constructor, a type alias never is.
-	let mut aliases: List<String> = []
+	// A renamed record import is a constructor, aliases and enums are not.
+	let mut nonConstructors: List<String> = []
 	for binding in aliasImports {
 		if binding.importer == projectModule.path {
-			aliases = List.append(aliases, binding.name)
+			nonConstructors = List.append(nonConstructors, binding.name)
 		}
 	}
 	for id in declarations {
 		let item = projectAstNodeAt(nodes, id)
-		if item.kind == "TypeAliasDeclaration" {
-			aliases = List.append(aliases, item.text)
+		if item.kind == "TypeAliasDeclaration" || item.kind == "EnumDeclaration" {
+			nonConstructors = List.append(nonConstructors, item.text)
 		}
 	}
 	let mut scopedRecords: List<String> = []
@@ -5089,11 +5132,8 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<
 			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule.path, nodes, node))
 		} else {
 			if node.kind == "RecordExpression" {
-				if hasFieldName(aliases, node.text) {
-					let start = legacyDiagnosticPosition(projectModule.source, node.span.start, false)
-					let end = legacyDiagnosticPosition(projectModule.source, node.span.end, true)
-					let error = parserDiagnostic("L2024", "Unknown record type " + node.text, parserSpan(start, end))
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+				if hasFieldName(nonConstructors, node.text) {
+					diagnostics = List.append(diagnostics, unknownRecordConstructor(projectModule, node))
 					continue
 				}
 				let bodyId = localRecordBody(nodes, declarations, node.text)
@@ -5132,6 +5172,10 @@ fn projectRecordArity(arities: List<(String, Int)>, name: String) -> Int {
 }
 
 fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, reference: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+	return checkTypeReference(path, nodes, reference, visibleNames, recordArities, false)
+}
+
+fn checkTypeReference(path: String, nodes: List<FrontendAstNode>, reference: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>, declaredOnly: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	// Legacy attaches the optional marker to the type reference itself.
 	// Keep the wrapper span for its name, but visit type arguments separately.
@@ -5147,13 +5191,13 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, r
 			None => -1
 		}
 		let child = projectAstNodeAt(nodes, childId)
-		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames, recordArities))
+		diagnostics = List.concat(diagnostics, checkTypeReference(path, nodes, child, visibleNames, recordArities, declaredOnly))
 		index = index + 1
 	}
 	if !named {
 		return diagnostics
 	}
-	let builtinArity = builtinGenericTypeArity(typeNode.text)
+	let builtinArity = if declaredOnly then -1 else builtinGenericTypeArity(typeNode.text)
 	let actual = if typeNode.kind == "GenericTypeReference" then List.length(typeNode.children) - 1 else 0
 	let expected = if builtinArity >= 0 then builtinArity else if actual > 0 then projectRecordArity(recordArities, typeNode.text) else -1
 	if expected >= 0 && actual != expected {
@@ -5198,7 +5242,7 @@ fn moduleLocalRecordArities(projectModule: ProjectLinkModulePayload, importsReso
 		if !importsResolved && declaration.kind == "ImportDeclaration" {
 			return []
 		}
-		if declaration.kind == "RecordDeclaration" {
+		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" {
 			let count = List.length(declarationTypeParameterNames(nodes, declaration))
 			arities = List.append(arities, (declaration.text, count))
 		}
@@ -5257,6 +5301,20 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "FunctionDeclaration" && List.isNotEmpty(arities) {
+			// Builtin applications in signatures are checked by lowering.
+			// Nominal arguments require the declaration scope available here.
+			let visible = recordAritiesNotShadowedBy(arities, declarationTypeParameterNames(nodes, declaration))
+			for child in declaration.children {
+				let part = projectAstNodeAt(nodes, child)
+				if part.kind == "Parameters" || part.kind == "ReturnType" {
+					for issue in checkTypeReference(projectModule.path, nodes, part, None, visible, true) {
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
+					}
+				}
+			}
+			continue
+		}
 		if declaration.kind != "RecordDeclaration" && declaration.kind != "EnumDeclaration" {
 			continue
 		}
