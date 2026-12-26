@@ -323,9 +323,12 @@ test('Self-host restart accounting follows the configured entry, not the revisio
 	for (const mode of ['selfhost-checked', 'selfhost-parse-only']) {
 		await assert.rejects(run(mode, 'change-configured-entry', alternate.input, emitHit), /false emission reuse claim/u);
 		const reuse = { ...freshStats, parsedModules: 0, reusedParsedModules: 3 };
-		if (mode === 'selfhost-checked') Object.assign(reuse, { checkedModules: 0, reusedCheckedModules: 3 });
+		if (mode === 'selfhost-checked') Object.assign(reuse, {
+			checkedModules: 0, reusedCheckedModules: 3, emittedModules: 0, reusedEmittedModules: 3,
+		});
 		const rows = await run(mode, 'switch-entry', initial.input, reuse);
 		assert.equal(rows[1].stats.reusedParsedModules, 3);
+		assert.equal(rows[1].stats.reusedEmittedModules, mode === 'selfhost-checked' ? 3 : 0);
 	}
 });
 
@@ -365,6 +368,22 @@ test('identical accepted inputs require every available checker hit even after r
 			fresh: async () => ({ product, stats: counts }),
 		}), /missed checker reuse/u);
 	}
+});
+
+test('a checked repeat cannot silently regenerate the previous accepted output', async () => {
+	const product = { accepted: true };
+	const repeat = { ...counts, parsedModules: 0, reusedParsedModules: 2,
+		checkedModules: 0, reusedCheckedModules: 2 };
+	let cold = true;
+	await assert.rejects(measureRevisions({
+		mode: 'selfhost-checked', revisions: [base, { ...base, name: 'repeat' }],
+		incremental: async () => {
+			const stats = cold ? counts : repeat;
+			cold = false;
+			return { product, stats };
+		},
+		fresh: async () => ({ product, stats: counts }),
+	}), /missed final emission reuse/u);
 });
 
 test('Self-host final emission hits require the exact prior accepted snapshot', async () => {
