@@ -378,7 +378,7 @@ let frontendParserBuild: ReturnType<typeof buildProject> | undefined;
 
 async function loadFrontendParser(): Promise<{ readonly root: string; readonly module: FrontendParserModule }> {
 	// The inputs are unchanged; each test still writes, checks, and loads its own copy.
-	const result = await (frontendParserBuild ??= buildProject(mvpRoot, { write: false }));
+	const result = await (frontendParserBuild ??= buildProject(mvpRoot, { write: false, additionalEntries: ['src/frontend-parser.virune'] }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 
@@ -468,5 +468,39 @@ test('frontend distinguishes generic record construction from calls and comparis
 		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('standalone frontend parser consumes typed scanner output and reports source diagnostics', async () => {
+	const { root } = await loadFrontendParser();
+	try {
+		const standalone = await import(pathToFileURL(join(root, 'frontend-parser.js')).href) as {
+			parseFrontend(source: string): ViruneResult<string>;
+		};
+		const parse = (source: string): ParseResult => {
+			const result = standalone.parseFrontend(source);
+			assert.equal(result.$tag, 'Ok', JSON.stringify(result));
+			return JSON.parse(result.$values[0]) as ParseResult;
+		};
+		const empty = parse('');
+		assert.equal(empty.accepted, true);
+		assert.equal(empty.nodes[empty.root]?.kind, 'Module');
+		const source = '// hello\r\nfn value() -> Int => 42\r\n';
+		const parsed = parse(source);
+		assert.equal(parsed.accepted, true);
+		assert.deepEqual(parsed.diagnostics, []);
+		const fn = parsed.nodes.find(node => node.kind === 'FunctionDeclaration');
+		assert.equal(fn?.text, 'value');
+		assert.deepEqual(fn?.span.start, { offset: source.indexOf('fn'), line: 2, column: 1 });
+		for (const [text, code, start] of [['🚀', 'L0001', 0], ['fn broken(', 'L0002', 9]] as const) {
+			const rejected = parse(text);
+			assert.equal(rejected.accepted, false);
+			assert.equal(rejected.diagnostics[0]?.code, code);
+			assert.equal(rejected.diagnostics[0]?.span.start.offset, start);
+			assert.equal(rejected.diagnostics[0]?.span.end.offset, start + 1);
+		}
+		assert.deepEqual(parse(source), parsed);
+	} finally {
+		await rm(root, { recursive: true, force: true });
 	}
 });
