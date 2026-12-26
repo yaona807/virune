@@ -3900,29 +3900,50 @@ fn genericJsonFunctionType(qualifiedName: String, typeArgument: String) -> MvpTy
 // A complete shape ends at the final index. Failed resolution leaves the
 // original arena unchanged so consumers cannot observe partial descriptors.
 fn jsonApplicationShape(value: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, location: MvpSpan) -> List<MvpHirExpression> {
-	let item = listElementType(value)
-	let child = match item {
-		Some(element) => Some(element)
-		None => checkerOptionalElementType(value)
+	let name = typeName(value)
+	let base = namedBaseTypeName(name)
+	let mut kind = "jsonList"
+	let mut components: List<MvpType> = match listElementType(value) {
+		Some(element) => [element]
+		None => []
 	}
-	let inner = match child {
-		Some(element) => element
-		None => MvpType.ErrorType
-	}
-	if inner != MvpType.ErrorType {
-		let nested = jsonApplicationShape(inner, context, expressions, location)
-		if List.length(nested) == List.length(expressions) {
-			return expressions
+	if List.isEmpty(components) {
+		kind = "jsonOption"
+		components = match checkerOptionalElementType(value) {
+			Some(element) => [element]
+			None => []
 		}
-		let kind = match item {
-			Some(_) => "jsonList"
-			None => "jsonOption"
+	}
+	if List.isEmpty(components) && (base == "Map" || base == "Set" || base == "Result") {
+		kind = "json" + base
+		components = [typeFromName(typeArgumentName(name, 0))]
+		if base != "Set" {
+			components = List.append(components, typeFromName(typeArgumentName(name, 1)))
+		}
+	}
+	if List.isNotEmpty(components) {
+		let mut nested = expressions
+		let mut ids: List<Int> = []
+		for part in components {
+			let before = List.length(nested)
+			nested = jsonApplicationShape(part, context, nested, location)
+			if List.length(nested) == before {
+				return expressions
+			}
+			ids = List.append(ids, List.length(nested) - 1)
 		}
 		return List.append(nested, MvpHirExpression {
-			kind: kind, text: "", valueType: value, children: [List.length(nested) - 1], span: location,
+			kind: kind, text: "", valueType: value, children: ids, span: location,
 		})
 	}
-	let name = typeName(value)
+	if match boundaryDescriptor(value) {
+		Some(_) => true
+		None => false
+	} {
+		return List.append(expressions, MvpHirExpression {
+			kind: "jsonLeaf", text: "", valueType: value, children: [], span: location,
+		})
+	}
 	let mut arena = expressions
 	for declaration in context.declarations {
 		if declaration.name != name {

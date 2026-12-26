@@ -1,5 +1,5 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-import { genericArgument, typeFromName, MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 
 record MvpCheckTransport derives Json {
 	hirModule: MvpHirModule?
@@ -313,9 +313,23 @@ fn jsonLiteral(value: String) -> String {
 }
 
 fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext) -> String {
-	if recordInfo.kind == "jsonList" || recordInfo.kind == "jsonOption" {
+	if recordInfo.kind == "jsonLeaf" {
+		return match boundaryDescriptor(recordInfo.valueType) {
+			Some(shape) => shape
+			None => panic("Missing checked JSON leaf descriptor")
+		}
+	}
+	if recordInfo.kind == "jsonMap" || recordInfo.kind == "jsonResult" {
+		let first = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 0)), context)
+		let second = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 1)), context)
+		if recordInfo.kind == "jsonMap" {
+			return "{ kind: 'map', key: " + first + ", value: " + second + " }"
+		}
+		return "{ kind: 'result', value: " + first + ", error: " + second + " }"
+	}
+	if recordInfo.kind == "jsonList" || recordInfo.kind == "jsonOption" || recordInfo.kind == "jsonSet" {
 		let nested = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 0)), context)
-		let prefix = if recordInfo.kind == "jsonList" then "{ kind: 'list', item: " else "{ kind: 'option', value: "
+		let prefix = if recordInfo.kind == "jsonList" then "{ kind: 'list', item: " else if recordInfo.kind == "jsonSet" then "{ kind: 'set', item: " else "{ kind: 'option', value: "
 		return prefix + nested + " }"
 	}
 	let mut fields: List<String> = []
@@ -342,22 +356,12 @@ fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
 	}
-	if calleeExpression.kind == "function" && List.length(calleeExpression.children) == 1 && List.length(argumentValues) == 1 && (calleeExpression.text == "Json.decode" || calleeExpression.text == "Json.encode") {
+	if context.projectRuntimeVariants && calleeExpression.kind == "function" && List.length(calleeExpression.children) == 1 && List.length(argumentValues) == 1 && (calleeExpression.text == "Json.decode" || calleeExpression.text == "Json.encode") {
 		let info = expressionAt(context.expressions, childAt(calleeExpression, 0))
 		let operation = if calleeExpression.text == "Json.decode" then "decodeJsonValue" else "encodeJsonValue"
 		return operation + "(" + textAt(argumentValues, 0) + ", " + jsonApplicationDescriptor(info, context) + ")"
 	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
-		if context.projectRuntimeVariants {
-			let descriptor: String? = match genericArgument(typeName(expression.valueType), 0) {
-				Some(target) => boundaryDescriptor(typeFromName(target))
-				None => None
-			}
-			return match descriptor {
-				Some(shape) => "decodeJsonValue(" + textAt(argumentValues, 0) + ", " + shape + ")"
-				None => emitJsonDecode(textAt(argumentValues, 0))
-			}
-		}
 		return emitJsonDecode(textAt(argumentValues, 0))
 	}
 	if isProjectCompilerResultEncoder(calleeExpression) && List.length(argumentValues) == 1 {
