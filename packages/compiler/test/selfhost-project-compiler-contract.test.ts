@@ -121,6 +121,30 @@ test('generated compiler exposes deterministic integrated full-language capabili
 	});
 });
 
+test('call statements preserve emitted calls and require explicit discard for must-use results', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [declaration, statement, expected] of [
+			['fn step() -> Unit => Unit', 'step()', true],
+			['fn step() -> Int => 1', 'step()', true],
+			['fn step() -> Result<Int, String> => Ok(1)', 'step()', false],
+			['async fn step() -> Int => 1', 'step()', false],
+			['fn step() -> Result<Int, String> => Ok(1)', 'discard step()', true],
+			['fn step(x: Int) -> Int => x', 'step(true)', false],
+		] as const) {
+			const text = `${declaration}\npub fn main() -> Int {\n ${statement}\n return 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, expected, text);
+			assert.equal(result.accepted, expected, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(result.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code), text);
+		}
+	});
+});
+
 test('multi-line function bodies retain exact output across line batches', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

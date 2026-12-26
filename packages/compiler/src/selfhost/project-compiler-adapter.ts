@@ -55,6 +55,7 @@ export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosti
 	// Legacy CST spans include the last token offset but keep the column
 	// exclusive. Preserve the raw project's half-open ranges until this boundary.
 	const tokenRange = diagnostic.code === 'L2013'
+		|| diagnostic.code === 'L2097'
 		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
 	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
 		? span.end.offset - 1 : span.end.offset;
@@ -583,12 +584,14 @@ const parsedStatements: StatementLayouts = new Map([
 	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
 	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
 	['DiscardValue', [2, 0]],
+	['CallStatement', [2, 0]],
 ]);
 const checkedStatements: StatementLayouts = new Map([
 	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
 	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
 	['HirBreak', [1, null]], ['HirContinue', [1, null]],
 	['HirDiscard', [2, 0]],
+	['HirCallStatement', [2, 0]],
 ]);
 
 function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {

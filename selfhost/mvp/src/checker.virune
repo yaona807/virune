@@ -3587,7 +3587,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "ContinueValue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "ReturnValue" || variantName == "DiscardValue" {
+		if variantName == "ReturnValue" || variantName == "DiscardValue" || variantName == "CallStatement" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -3676,7 +3676,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "HirContinue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "HirReturn" || variantName == "HirDiscard" {
+		if variantName == "HirReturn" || variantName == "HirDiscard" || variantName == "HirCallStatement" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -6051,6 +6051,22 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 	}
 }
 
+fn checkUnusedCall(checked: CheckedExpression, valueSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let base = namedBaseTypeName(typeName(checked.valueType))
+	if base == "Result" || base == "Future" || base == "Stream" || base == "FileHandle" {
+		return Err([errorDiagnostic("L2097", "Value of type " + diagnosticTypeName(checked.valueType) + " must be used; bind it, return it, await it, handle it, or write discard", valueSpan)])
+	}
+	// Named declarations do not yet carry @mustUse across the MVP boundary.
+	let unresolved = match checked.valueType {
+		NamedType(_) => true
+		_ => false
+	}
+	if unresolved {
+		return Err([errorDiagnostic("L0002", "MVP cannot verify unused nominal call results", valueSpan)])
+	}
+	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirCallStatement(checked.expressionId, valueSpan)))
+}
+
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
@@ -6059,6 +6075,10 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
+		CallStatement(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
+			Err(diagnostic) => Err([diagnostic])
+			Ok(checked) => checkUnusedCall(checked, valueSpan, context, statements)
+		}
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
