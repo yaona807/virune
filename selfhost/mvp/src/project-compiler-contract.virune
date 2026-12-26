@@ -1546,7 +1546,7 @@ fn collectionAliasTarget(projectModule: ProjectLinkModulePayload, alias: Fronten
 	return closedCollectionComponent(projectModule.parse.nodes, target)
 }
 
-fn recordFieldAliases(projectModule: ProjectLinkModulePayload, declarations: List<Int>) -> List<MvpLocalTypeAlias> {
+fn recordFieldAliases(projectModule: ProjectLinkModulePayload, declarations: List<Int>, includePrivateScalars: Bool) -> List<MvpLocalTypeAlias> {
 	let nodes = projectModule.parse.nodes
 	// Field collection also runs for provider modules outside the current
 	// lowering scope. Resolve each chain against that provider's declarations.
@@ -1564,7 +1564,11 @@ fn recordFieldAliases(projectModule: ProjectLinkModulePayload, declarations: Lis
 	}
 	let mut aliases: List<MvpLocalTypeAlias> = []
 	for declaration in candidates {
-		let target = if hasFieldName(publicNames, declaration.text) then optionText(resolveScalarAlias(projectModule, declaration, publicNames)) else optionText(collectionAliasTarget(projectModule, declaration))
+		let exported = hasFieldName(publicNames, declaration.text)
+		let mut target = if exported || includePrivateScalars then optionText(resolveScalarAlias(projectModule, declaration, publicNames)) else ""
+		if target == "" && !exported {
+			target = optionText(collectionAliasTarget(projectModule, declaration))
+		}
 		if target != "" && target != "Unit" {
 			aliases = List.append(aliases, MvpLocalTypeAlias {
 				name: declaration.text,
@@ -1580,7 +1584,9 @@ fn supportsRecordAliasFields(projectModule: ProjectLinkModulePayload, declaratio
 	if declaration.kind != "RecordDeclaration" || List.isNotEmpty(declarationTypeParameterNames(nodes, declaration)) || List.isNotEmpty(recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))) {
 		return false
 	}
-	let aliases = recordFieldAliases(projectModule, declarations)
+	let start = declaration.span.start.offset
+	let exported = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
+	let aliases = recordFieldAliases(projectModule, declarations, !exported)
 	return match localRecordBody(nodes, declarations, declaration.text) {
 		Some(body) => List.isNotEmpty(localFieldsFromRecord(nodes, body, declaration.text, "", false, [], false, false, aliases))
 		None => false
@@ -4543,7 +4549,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	}
 	// All non-generic local record declarations are in scope for checking,
 	// even when the referenced record occurs later or has no supported fields.
-	let fieldAliases = recordFieldAliases(projectModule, declarations)
+	let fieldAliases = recordFieldAliases(projectModule, declarations, true)
 	let mut aliasNames: List<String> = []
 	for alias in fieldAliases {
 		aliasNames = List.append(aliasNames, alias.name)

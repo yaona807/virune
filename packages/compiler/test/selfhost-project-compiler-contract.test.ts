@@ -1384,6 +1384,16 @@ pub fn main() -> Int => value()
 		assert.equal(observed.returnValue, reference.returnValue);
 		assert.equal(observed.panic, null);
 
+		// Previously rejected as unsupported even though Legacy accepts this field.
+		const withField = source + '\nrecord Box { amount: Count }\n';
+		for (const text of [withField, withField + 'fn read(box: Box) -> Int => box.amount\n']) {
+			const project = request(text);
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, 42);
+			}
+		}
+
 		for (const [text, code] of [
 			[source.replace('result: Count = 42', 'result: Count = "wrong"'), 'L2043'],
 			[source.replace('type Count = Int', 'type Count = Int\ntype Count = Bool'), 'L1001'],
@@ -1392,7 +1402,7 @@ pub fn main() -> Int => value()
 			[source.replace('type Count = Int', 'type Count<T> = T'), 'L2040'],
 			[source.replace('type Count = Int', 'type Count = Count'), 'SHP3310'],
 			[source.replace('result: Count', 'result: Count<Int>'), 'L2041'],
-			[source + '\nrecord Box { amount: Count }\n', 'SHP3310'],
+			[withField + 'fn read(box: Box) -> Bool => box.amount\n', 'L2043'],
 			[source.replace('pub fn main() -> Int', 'pub fn main() -> Count'), 'SHP3310'],
 		]) {
 			const rejected = await kernel.compile(request(text!));
@@ -2392,6 +2402,15 @@ test('private collection aliases preserve nested arguments across fields and che
 		}
 		await compare('type Bad = Map<Int>\n', false);
 		await compare('type Bad = Set<Missing>\n', false);
+		for (const scalar of ['Int', 'Bool', 'String', 'Float', 'Int']) {
+			await compare(source(scalar, scalar), true);
+			await compare(source(scalar, 'List<Int>'), false);
+		}
+		const hidden = 'type Hidden = Int\npub record Box { items: Hidden }\n';
+		const invalid = session.compile({ ...input, entryPath, sources: [{ path: entryPath, text: hidden }] });
+		assert.equal(invalid.accepted, false);
+		assert.deepEqual(invalid.diagnostics.map(item => item.code).sort(), ['L4010', 'SHP3310']);
+		assert.deepEqual(invalid.emittedModules, []);
 		await compare('type Hidden = Set<String>\npub record Box { items: Hidden }\n', false);
 	});
 });
