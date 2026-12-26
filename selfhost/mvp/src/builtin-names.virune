@@ -29,3 +29,14 @@ pub fn isGlobalBuiltinValueName(name: String) -> Bool {
 	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || containsName(namedValueBindings, name)
 }
+
+pub fn builtinArity(name: String) -> Int {
+	let generic = builtinGenericTypeArity(name)
+	if generic >= 0 {
+		return generic
+	}
+	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Unknown" || name == "Never" || name == "JsError" || name == "JsonError" || name == "Duration" || name == "Byte" || name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64" || name == "Bytes" || name == "MutableBytes" {
+		return 0
+	}
+	return -1
+}
