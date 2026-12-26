@@ -1321,6 +1321,34 @@ test('empty List arguments preserve unresolved element types like Legacy', async
 	});
 });
 
+test('List transform calls retain independent argument and return diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, expression, count] of [
+			['Int', 'List.take([1], false)', 2],
+			['Int', 'List.take(List.append([1], true), 1)', 2],
+			['List<Int>', 'List.take([1], false)', 1],
+			['List<Int>', 'List.drop(1, false)', 2],
+			['Int', 'List.drop(1, false)', 3],
+			['List<Int>', 'List.append([], 1)', 2],
+			['List<Int>', 'List.append(1, false)', 2],
+			['List<Bool>', 'List.append(1, false)', 1],
+			['List<Int>', 'List.concat([], [1])', 2],
+			['Int', 'List.concat(1, false)', 3],
+		] as const) {
+			const text = `fn f() -> ${type} => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(legacy.diagnostics.length, count, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
 test('List slices preserve the input and clamp counts like Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
