@@ -229,6 +229,15 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	if name == "List.length" {
 		return Some("(" + textAt(values, 0) + ").length")
 	}
+	if name == "List.take" || name == "List.drop" {
+		let args = String.join(values, ", ")
+		if projectRuntime {
+			let helper = if name == "List.take" then "listTake" else "listDrop"
+			return Some(helper + "(" + args + ")")
+		}
+		let start = if name == "List.take" then "0, " else ""
+		return Some("((items, n) => items.slice(" + start + "n < 0 ? 0 : n))(" + args + ")")
+	}
 	if name == "List.concat" {
 		return Some("[..." + textAt(values, 0) + ", ..." + textAt(values, 1) + "]")
 	}

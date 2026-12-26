@@ -106,9 +106,13 @@ fn zeroSpan() -> MvpSpan {
 	return span(position, position)
 }
 
-// A type spelling can contain several module-local identities inside type arguments.
+// Scoped identities keep the owner and source spelling in separate segments.
+// A type can contain more than one identity, including nested arguments.
 fn diagnosticRecordNames(name: String) -> String {
-	let marker = "$ProjectRecord$"
+	return diagnosticScopedNames(diagnosticScopedNames(name, "$ProjectRecord$"), "$TypeParameter$")
+}
+
+fn diagnosticScopedNames(name: String, marker: String) -> String {
 	if !String.contains(name, marker) {
 		return name
 	}
@@ -4254,6 +4258,27 @@ fn checkListLengthCall(node: MvpExpression, context: CheckContext, expressions: 
 	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
 }
 
+fn checkListSliceCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if List.length(node.children) != 2 {
+		return Err(errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let sourceId = childAt(node, 0)?
+	let source = sourceExpressionAt(context, sourceId)?
+	// A generic List<T> supplies list context for [] without picking a
+	// concrete element type or binding a user declaration named T.
+	let empty = source.kind == "list" && List.isEmpty(source.children)
+	let expected = MvpType.NamedListType("$TypeParameter$List$T$")
+	let checked = if empty then checkExpectedExpression(sourceId, expected, context, expressions)? else checkExpression(sourceId, context, expressions)?
+	if match listElementType(checked.valueType) {
+		Some(_) => false
+		None => true
+	} {
+		return Err(typeMismatch(checked.valueType, MvpType.NamedType("List<T>"), source.span))
+	}
+	let count = checkInferredArgument(childAt(node, 1)?, MvpType.IntType, context, checked.expressions, false)?
+	return Ok(checkedBuiltinCall(node, checked.valueType, [checked.expressionId, count.expressionId], count.expressions))
+}
+
 fn checkListConcatCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 2 {
 		return Err(errorDiagnostic("L2012", "List.concat expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
@@ -4522,6 +4547,9 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	}
 	if node.text == "List.length" {
 		return checkListLengthCall(node, context, expressions)
+	}
+	if node.text == "List.take" || node.text == "List.drop" {
+		return checkListSliceCall(node, context, expressions)
 	}
 	if node.text == "List.concat" {
 		return checkListConcatCall(node, context, expressions)

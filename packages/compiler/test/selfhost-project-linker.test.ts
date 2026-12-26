@@ -150,6 +150,29 @@ test('project linker canonicalizes metadata and reachability independently of mo
 	}
 });
 
+test('project linker orders reverse and interleaved names and keeps one edge per target', async () => {
+	const loaded = await loadLinker();
+	try {
+		const names = Array.from({ length: 33 }, (_, i) => 'f' + String(i).padStart(2, '0'));
+		const modules = names.map(name => {
+			const source = `pub fn ${name}() -> Int => 1\n`;
+			return { path: `src/${name}.virune`, source, parse: parse(loaded.parser, source) };
+		});
+		for (const order of [[...names].reverse(), names.map((_, i) => names[(i * 7) % names.length])]) {
+			const source = order.map(name => `import { ${name} } from "./${name}.virune"\n`).join('')
+				+ 'import { f10 as again } from "./f10.virune"\n'
+				+ order.map(name => `pub fn use${name}() -> Int => ${name}()\n`).join('');
+			const path = 'src/main.virune';
+			const result = link(loaded, path, [{ path, source, parse: parse(loaded.parser, source) }, ...modules.slice().reverse()]);
+			assert.equal(result.accepted, true);
+			assert.deepEqual(result.dependencies.map(edge => edge.specifier), names.map(name => './' + name + '.virune'));
+			assert.deepEqual(result.exportedSymbols.map(symbol => symbol.name), [...names, ...names.map(name => 'use' + name)]);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('project linker reports cycles and missing targets once per dependency edge', async () => {
 	const loaded = await loadLinker();
 	try {

@@ -1296,6 +1296,50 @@ pub fn main() -> Int {
 	});
 });
 
+test('List slices preserve the input and clamp counts like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, expected] of [
+			['List.length(List.take([1, 2], -1))', 0],
+			['List.length(List.drop([1, 2], -1))', 2],
+			['List.length(List.take([1, 2], 9))', 2],
+			['List.length(List.drop([1, 2], 9))', 0],
+			['List.length(List.take([], 1))', 0],
+			['List.length(List.drop([], 1))', 0],
+			['List.length(List.take([Some(1)], 1))', 1],
+			['List.length(List.drop([1], false))', null],
+			['List.length(List.take(1, 1))', null],
+			['List.length(List.take([1]))', null],
+		] as const) {
+			const text = `pub fn main() -> Int => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, expected !== null, text);
+			assert.equal(preview.accepted, legacy.accepted, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			if (expected === null) {
+				assert.deepEqual(preview.emittedModules, []);
+			} else {
+				for (const output of [legacy, preview]) {
+					assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, expected);
+				}
+			}
+		}
+		// [] carries an unresolved element, even when the result is annotated.
+		for (const operation of ['take', 'drop']) {
+			const text = `fn values() -> List<Int> => List.${operation}([], 1)\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
 test('lists of tuples preserve checked element types and runtime values', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

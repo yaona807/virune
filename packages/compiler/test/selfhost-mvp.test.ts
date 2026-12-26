@@ -214,6 +214,23 @@ test('index access requires an Int index', async () => {
 	}
 });
 
+test('List slices keep order and leave the original standalone list intact', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const request = input(`pub fn main() -> Int {
+	let items = [10, 20, 30]
+	let middle = List.take(List.drop(items, 1), 1)
+	return List.length(items) + middle[0]
+}
+`);
+		const output = await createSelfhostMvpKernel(loaded.module).compile(request);
+		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+		assert.equal((await executeKernelOutputWithNode(request, output)).returnValue, 23);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('empty List literals require an inferable element type', async () => {
 	const loaded = await loadMvpModule();
 	try {
