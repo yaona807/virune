@@ -1156,7 +1156,10 @@ fn bindImportedRecordType(value: MvpType, scope: List<ProjectRecordImport>, impo
 // A provider-local alias alone does not establish a usable caller-side type.
 fn internalSignatureTypeInScope(value: MvpType, records: List<ProjectRecordImport>, importer: String) -> Bool {
 	let name = typeName(value)
-	if isMvpScalarType(name) {
+	if match value {
+		ListType(_) => true
+		_ => isMvpScalarType(name)
+	} {
 		return true
 	}
 	for scoped in records {

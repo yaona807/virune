@@ -5171,6 +5171,59 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('../node_modules/@scope/library/src/helper.virune'), internal, parent + '/src/main.virune', nested + '/src/helper.virune'), 'L4004');
 		await verify(project(invoke('./helper.virune'), internal, nested + '/src/main.virune', nested + '/src/helper.virune'), 42);
 
+		const listProvider = (element: string) => 'internal fn answer(value: List<' + element + '>) -> List<' + element + '> => value\n';
+		const listCaller = 'import { answer } from "./helper.virune"\npub fn main() -> Int => List.length(answer([1, 2]))\n';
+		await verify(project(listCaller, listProvider('Int')), 2);
+		const drift = project(listCaller, listProvider('String'));
+		const rejection = await verify(drift, 'L2043');
+		assert.deepEqual(projectCompilerResultToKernelOutput(rejection).diagnostics, (await compileWithLegacyKernel(drift)).diagnostics);
+		for (const [element, literal] of [
+			['String', '["one", "two"]'], ['Bool', '[true, false]'],
+			['Float', '[1.5, 2.5]'], ['Unit', '[Unit, Unit]'],
+		] as const) {
+			await verify(project(listCaller.replace('[1, 2]', literal), listProvider(element)), 2);
+		}
+		await verify(project(listCaller, listProvider('Int')), 2);
+		await verify(project(listCaller.replace('[1, 2]', '[]'), listProvider('Int')), 0);
+		await verify(project(listCaller.replace('./helper.virune', '../node_modules/library/src/helper.virune'),
+			listProvider('Int'), app, 'node_modules/library/src/helper.virune'), 'L4004');
+		await verify(project('pub import { answer } from "./helper.virune"\npub fn main() -> Int => 42\n', listProvider('Int')), 'L4018');
+
+		// A ListType contains exactly one scalar element; admitting it does not
+		// broaden the existing named/optional lowering or the type grammar.
+		for (const [annotation, code] of [
+			['List<Int, String>', 'L0002'],
+			['List<List<Int, String>>', 'L0002'],
+			['Option<List<Int, String>>', 'L0002'],
+			['Option<Int, String>', 'SHP3312'],
+			['List<List<Int>>', 'SHP3312'],
+			['List<Int>?', 'SHP3312'],
+			['Option<List<Int>>', 'SHP3312'],
+		] as const) {
+			const request = project('import { answer } from "./helper.virune"\npub fn main() -> Int => 42\n',
+				'internal fn answer(value: ' + annotation + ') -> Int => 0\n');
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(cold.accepted, false, annotation);
+			assert.deepEqual(cold.diagnostics.map(value => value.code), [code], annotation);
+			assert.deepEqual(cold.emittedModules, []);
+			const checked = sessions.get(request.entryPath)!;
+			assert.deepEqual(product(checked.compile(request)), product(cold));
+			assert.deepEqual(product(checked.compile(request)), product(cold));
+		}
+		await verify(project(listCaller, listProvider('Int')), 2);
+
+		// Scalar aliases in a provider's List signature retain no nominal
+		// dependency on that spelling. The caller need not import the alias.
+		const aliasList = project(listCaller, 'import { Count } from "./types.virune"\n' + listProvider('Count'));
+		const listAliasRequest = (type: string): ProjectInput => ({
+			...aliasList, sources: [...aliasList.sources, { path: 'src/types.virune', text: 'pub type Count = ' + type + '\n' }],
+		});
+		await verify(listAliasRequest('Int'), 2);
+		const aliasDrift = listAliasRequest('String');
+		const aliasRejection = await verify(aliasDrift, 'L2043');
+		assert.deepEqual(projectCompilerResultToKernelOutput(aliasRejection).diagnostics, (await compileWithLegacyKernel(aliasDrift)).diagnostics);
+		await verify(listAliasRequest('Int'), 2);
+
 		const typeModule = 'src/types.virune';
 		const scalarSource = 'pub type Count = Int\n';
 		const aliasProject = (consumer: string, provider: string, types = scalarSource): ProjectInput => {
