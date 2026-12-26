@@ -1,4 +1,4 @@
-import { Err, Ok, makeRecord, makeVariant, type Result } from './core.js';
+import { Err, Ok, makeVariant, type Result } from './core.js';
 import { ViruneMap, ViruneSet } from './collections.js';
 import { bytesFromBase64, bytesToBase64 } from './bytes.js';
 
@@ -51,7 +51,7 @@ export function decodeRecord<T extends Record<string, unknown>>(
 	return (value, path = '$') => {
 		if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, 'record', value);
 		const source = value as Record<string, unknown>;
-		const output: Record<string, unknown> = {};
+		const output: Record<string, unknown> = Object.create(null);
 		const errors: JsonError[] = [];
 		for (const [name, decoder] of Object.entries(fields)) {
 			const result = decoder(source[name], `${path}.${name}`);
@@ -62,7 +62,7 @@ export function decodeRecord<T extends Record<string, unknown>>(
 				if (!Object.hasOwn(fields, name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
 			}
 		}
-		return errors.length > 0 ? Err(errors) : Ok(makeRecord(output) as T);
+		return errors.length > 0 ? Err(errors) : Ok(output as T);
 	};
 }
 
@@ -127,7 +127,7 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 		}
 		case 'record': {
 			if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, descriptor.name, value);
-			const source = value as Record<string, unknown>; const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
+			const source = value as Record<string, unknown>; const output: Record<string, unknown> = Object.create(null); const errors: JsonError[] = [];
 			const acceptedNames = descriptor.strict === true ? new Set<string>() : undefined;
 			for (const [name, rawField] of Object.entries(descriptor.fields)) {
 				const mapped = 'type' in rawField;
@@ -139,7 +139,11 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 				if (decoded.$tag === 'Ok') output[name] = decoded.$values[0]; else errors.push(...decoded.$values[0]);
 			}
 			if (acceptedNames !== undefined) for (const name of Object.keys(source)) if (!acceptedNames.has(name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
-			return errors.length > 0 ? Err(errors) : Ok(makeRecord(output, descriptor.typeId ?? descriptor.name));
+			if (errors.length > 0) return Err(errors);
+			// The decoder owns this null-prototype record. Apply makeRecord's
+			// nominal metadata after field decoding without copying the fields.
+			Object.defineProperty(output, '$type', { value: descriptor.typeId ?? descriptor.name, enumerable: false });
+			return Ok(output);
 		}
 		case 'result': return decodeTagged(value, path, { Ok: [descriptor.value], Err: [descriptor.error] });
 		case 'enum': return decodeTagged(value, path, descriptor.variants, descriptor.typeId ?? descriptor.name);
