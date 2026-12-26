@@ -250,6 +250,48 @@ test('frontend parser preserves documented declarations across bounded token tra
 	}
 });
 
+test('frontend delegates preserve absolute cursors and child IDs across mixed declarations', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const groups = Array.from({ length: 4 }, (_, i) => [
+			`/// Déclaration ${i}`,
+			`pub record R${i} {`,
+			' field: List<Int>',
+			'}',
+			`pub fn f${i}(v: Option<Int>) -> Int {`,
+			' let inc = fn(n: Int) -> Int => n + 1',
+			' return match v {',
+			'  Some(x) => inc(x)',
+			'  None => 0',
+			' }',
+			'}',
+		]);
+		const parsed = parse(loaded.module, groups.flat().join('\r\n'));
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.equal(parsed.accepted, true);
+		for (const [i, lines] of groups.entries()) {
+			const start = i * lines.length;
+			const at = (kind: string, line: number) => {
+				const node = parsed.nodes.find(n => n.kind === kind && n.span.start.line === start + line);
+				assert.ok(node, `${kind} at line ${start + line}`);
+				return node;
+			};
+			assert.deepEqual(at('RecordDeclaration', 2).documentation, [`Déclaration ${i}`]);
+			assert.equal(at('GenericTypeReference', 5).text, 'Option');
+			assert.equal(at('LambdaExpression', 6).children[0], at('LambdaParameters', 6).id);
+			assert.deepEqual(at('VariantPattern', 8).children, [at('IdentifierPattern', 8).id]);
+			assert.equal(at('FunctionDeclaration', 5).text, `f${i}`);
+		}
+		const malformed = groups.flat().join('\r\n').replace('Some(x)', '1..=');
+		const recovered = parse(loaded.module, malformed);
+		assert.equal(recovered.accepted, false);
+		assert.deepEqual(recovered.diagnostics.map(d => [d.code, d.span.start.line]), [['L0002', 8]]);
+		assert.ok(recovered.nodes.some(node => node.kind === 'FunctionDeclaration' && node.text === 'f3'));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser preserves node IDs and attribute order across AST chunks', async () => {
 	const loaded = await loadFrontendParser();
 	try {
