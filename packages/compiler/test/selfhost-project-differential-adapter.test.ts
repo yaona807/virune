@@ -161,6 +161,27 @@ function loadDifferentialCorpus(): { readonly fixtures: readonly DifferentialCor
 	)) as { readonly fixtures: readonly DifferentialCorpusFixture[] };
 }
 
+test('accepted project replies must emit exactly one module per request source', async () => {
+	const valid = acceptedProjectResult();
+	const first = valid.emittedModules[0]!;
+	const project = input();
+	const helper = { path: 'src/util.virune', text: '' };
+	const request = { ...project, sources: [...project.sources, helper] };
+	const second = { ...first, sourcePath: helper.path, outputPath: '.selfhost-output/src/util.js' };
+	const compile = (emittedModules: typeof valid.emittedModules) => {
+		const stats = { ...valid.stats, parsedModules: 2, checkedModules: 2, emittedModules: emittedModules.length };
+		const reply = JSON.stringify({ ...valid, stats, emittedModules });
+		const module: SelfhostProjectCompilerModule = {
+			...acceptedProjectModule(),
+			compileProjectMvp: () => ({ $tag: 'Ok', $values: [reply] }),
+		};
+		return compileWithSelfhostProject(module, request);
+	};
+	assert.equal((await compile([first, second])).accepted, true);
+	await assert.rejects(compile([first]), /Accepted project lacks an emitted module for a request source/u);
+	await assert.rejects(compile([first, { ...second, sourcePath: first.sourcePath }]), /Duplicate emitted source/u);
+});
+
 test('project result conversion preserves the shared Kernel contract and omits null optionals', () => {
 	const output = projectCompilerResultToKernelOutput(acceptedProjectResult());
 	assert.equal(output.accepted, true);

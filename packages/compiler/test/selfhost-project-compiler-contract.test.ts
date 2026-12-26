@@ -4423,7 +4423,7 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 
 		await build(importEdit, 8);
 		corruptOutput = 'truncate';
-		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /lacks its current checker packet or emitted module/u);
+		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /Accepted project lacks an emitted module for a request source/u);
 		corruptOutput = 'duplicate';
 		assert.throws(() => session.compile(request(call('exposed', ' + 2'))), /Duplicate emitted source/u);
 		corruptOutput = undefined;

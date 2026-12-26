@@ -433,9 +433,6 @@ export function createCheckedProjectSession(
 				}
 				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
 				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
-				if (emittedSources.size !== result.emittedModules.length) {
-					throw new SelfhostMvpError('Duplicate emitted source in module body receipt response');
-				}
 				const nextBodies: BodyPacket[] = [];
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {
@@ -679,6 +676,15 @@ function validateProjectCompilerResult(
 	}
 	for (const module of emittedModules) {
 		assertRequestSource(module.sourcePath, sourceLengths, '$.emittedModules sourcePath');
+	}
+	if (record.accepted) {
+		const emittedPaths = new Set(emittedModules.map(item => item.sourcePath));
+		if (emittedPaths.size !== emittedModules.length) {
+			throw new SelfhostMvpError('Duplicate emitted source in accepted project result');
+		}
+		if (emittedPaths.size !== sourceLengths.size) {
+			throw new SelfhostMvpError('Accepted project lacks an emitted module for a request source');
+		}
 	}
 	const resolvedByLocation = new Map<string, string | null>();
 	for (const dependency of dependencies) {
