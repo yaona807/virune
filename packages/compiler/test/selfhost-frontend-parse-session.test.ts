@@ -424,3 +424,40 @@ test('empty diagnostic codes or messages cannot replace cached frontend packets'
 		assert.deepEqual(repeated.modules, previous.modules);
 	}
 });
+
+test('impossible parser positions never replace valid frontend packets', () => {
+	const start = { offset: 0, line: 1, column: 1 };
+	const end = { offset: 4, line: 2, column: 2 };
+	const changed = { ...helper, text: '🌿\r\nx' };
+	const valid = createFrontendParseSession('c'.repeat(64), () => {
+		const root = { id: 0, kind: 'Module', text: '', span: { start, end }, children: [], documentation: [] };
+		return { $tag: 'Ok', $values: [JSON.stringify({ accepted: true, root: 0, nodes: [root], diagnostics: [] })] };
+	}, () => {});
+	const request = input([{ ...entry, text: changed.text }]);
+	assert.equal(valid.parseRevision(request).parsedModules, 1);
+	assert.equal(valid.parseRevision(request).reusedParsedModules, 1);
+	for (const bad of [
+		{ start, end: { ...end, offset: 5, column: 3 } },
+		{ start, end: { offset: 2, line: 1, column: 3 } },
+		{ start, end: { ...end, column: 0 } },
+		{ start, end: { ...end, line: 0 } },
+		{ start, end: { ...end, column: 3 } },
+		{ start: end, end: start },
+	]) {
+		for (const accepted of [true, false]) {
+			const session = createFrontendParseSession('b'.repeat(64), source => {
+				const corrupt = source === changed.text;
+				const span = corrupt ? { start, end } : { start, end: start };
+				const root = { id: 0, kind: 'Module', text: '', span: corrupt && accepted ? bad : span, children: [], documentation: [] };
+				const diagnostics = corrupt && !accepted ? [{ code: 'L0002', severity: 'error', message: 'invalid', span: bad }] : [];
+				const packet = { accepted: diagnostics.length === 0, root: 0, nodes: [root], diagnostics };
+				return { $tag: 'Ok', $values: [JSON.stringify(packet)] };
+			}, () => {});
+			const before = session.parseRevision(input());
+			assert.throws(() => session.parseRevision(input([entry, changed])), /Malformed Self-host frontend parser/u);
+			const after = session.parseRevision(input());
+			assert.deepEqual(after.modules, before.modules);
+			assert.equal(after.reusedParsedModules, 2);
+		}
+	}
+});
