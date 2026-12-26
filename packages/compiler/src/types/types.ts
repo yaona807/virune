@@ -1,5 +1,6 @@
 import type { ForeignTypeRef, ForeignTypeSnapshot } from '../interop/types.js';
 import type { TypeId } from '../source.js';
+import { displayTypeNode } from './type-display.js';
 
 export type Type =
 	| { readonly kind: 'primitive'; readonly name: 'Bool' | 'Int' | 'Float' | 'BigInt' | 'String' | 'Unit' | 'Unknown' | 'Never' | 'InvalidType' }
@@ -60,23 +61,7 @@ export class TypeArena {
 		return id;
 	}
 
-	public display(id: TypeId): string {
-		const type = this.get(id);
-		switch (type.kind) {
-			case 'primitive': return type.name === 'InvalidType' ? '<invalid>' : type.name;
-			case 'named': return type.arguments.length === 0 ? type.name : `${type.name}<${type.arguments.map(item => this.display(item)).join(', ')}>`;
-			case 'function': return `fn(${type.parameters.map(item => this.display(item)).join(', ')}) -> ${this.display(type.result)}${type.effects.length === 0 ? '' : ` uses ${type.effects.join(', ')}`}`;
-			case 'list': return `List<${this.display(type.element)}>`;
-			case 'map': return `Map<${this.display(type.key)}, ${this.display(type.value)}>`;
-			case 'set': return `Set<${this.display(type.element)}>`;
-			case 'tuple': return `(${type.items.map(item => this.display(item)).join(', ')})`;
-			case 'option': return `Option<${this.display(type.value)}>`;
-			case 'result': return `Result<${this.display(type.value)}, ${this.display(type.error)}>`;
-			case 'future': return `Future<${this.display(type.value)}>`;
-			case 'typeVariable': return type.name;
-			case 'foreign': return `js ${type.snapshot.display}`;
-		}
-	}
+	public display(id: TypeId): string { return displayTypeNode(this.get(id), item => this.display(item)); }
 
 	public equals(left: TypeId, right: TypeId): boolean {
 		if (left === right) return true;
