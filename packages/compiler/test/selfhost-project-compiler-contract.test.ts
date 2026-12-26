@@ -1326,6 +1326,13 @@ test('List transform calls retain independent argument and return diagnostics', 
 		const kernel = createSelfhostProjectKernel(module);
 		const entryPath = 'src/main.virune';
 		for (const [type, expression, count] of [
+			['Int', 'List.length(List.take(1, false))', 2],
+			['Bool', 'List.isEmpty(List.drop(1, false))', 2],
+			['Int', 'List.length(List.drop(List.take(1, false), 1))', 2],
+			['List<Int>', 'List.concat([1], 1, 1)', 2],
+			['Int', 'List.take([1], false, 1)', 3],
+			['List<Int>', 'List.drop(1)', 2],
+			['Int', 'List.take([1])', 2],
 			['Int', 'List.take([1], false)', 2],
 			['Int', 'List.take(List.append([1], true), 1)', 2],
 			['List<Int>', 'List.take([1], false)', 1],

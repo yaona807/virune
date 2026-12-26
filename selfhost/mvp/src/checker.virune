@@ -78,6 +78,11 @@ record CheckedPattern {
 	expressions: List<MvpHirExpression>
 }
 
+record RecoveredListCall {
+	resultType: MvpType
+	errors: List<MvpDiagnostic>
+}
+
 record CheckedStatement {
 	statementId: Int
 	bindings: List<Binding>
@@ -4256,22 +4261,44 @@ fn preservesListType(name: String) -> Bool {
 	return name == "List.take" || name == "List.drop" || name == "List.append" || name == "List.concat"
 }
 
-fn checkListTransform(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
+fn listTransformArityError(node: MvpExpression) -> MvpDiagnostic {
+	return errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span)
+}
+
+fn checkListReceiver(sourceId: Int, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let checked = checkListArgument(sourceId, None, context, expressions)?
-	let element = match listElementType(checked.valueType) {
-		Some(value) => value
-		None => MvpType.ErrorType
-	}
-	if element == MvpType.ErrorType {
+	if match listElementType(checked.valueType) {
+		Some(_) => false
+		None => true
+	} {
 		let source = sourceExpressionAt(context, sourceId)?
 		return Err(typeMismatch(checked.valueType, MvpType.NamedType("List<T>"), source.span))
 	}
-	let otherId = childAt(node, 1)?
-	let other = if node.text == "List.append" then checkExpectedExpression(otherId, element, context, checked.expressions)? else if node.text == "List.concat" then checkListArgument(otherId, Some(checked.valueType), context, checked.expressions)? else checkInferredArgument(otherId, MvpType.IntType, context, checked.expressions, false)?
+	return Ok(checked)
+}
+
+fn checkListOperand(name: String, id: Int, receiver: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if name == "List.append" {
+		return match listElementType(receiver) {
+			Some(element) => checkExpectedExpression(id, element, context, expressions)
+			None => checkListArgument(id, None, context, expressions)
+		}
+	}
+	if name == "List.concat" {
+		if receiver == MvpType.ErrorType {
+			return checkListReceiver(id, context, expressions)
+		}
+		return checkListArgument(id, Some(receiver), context, expressions)
+	}
+	return checkInferredArgument(id, MvpType.IntType, context, expressions, false)
+}
+
+fn checkListTransform(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if List.length(node.children) != 2 {
+		return Err(listTransformArityError(node))
+	}
+	let checked = checkListReceiver(childAt(node, 0)?, context, expressions)?
+	let other = checkListOperand(node.text, childAt(node, 1)?, checked.valueType, context, checked.expressions)?
 	return Ok(checkedBuiltinCall(node, checked.valueType, [checked.expressionId, other.expressionId], other.expressions))
 }
 
@@ -5992,7 +6019,7 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if error.code != "L2043" {
+	if error.code != "L2043" && error.code != "L2013" {
 		return [error]
 	}
 	return match sourceExpressionAt(context, id) {
@@ -6008,112 +6035,115 @@ fn returnCallErrors(call: MvpExpression, context: CheckContext, resultType: MvpT
 	return List.concat([expectedValueMismatch(resultType, context.returnType, call.span, true)], errors)
 }
 
-fn firstListArgument(call: MvpExpression) -> Int {
-	return match childAt(call, 0) {
-		Ok(id) => id
-		Err(_) => -1
-	}
-}
-
-// Only recover on the diagnostic path. A failed second argument does not
-// erase the element type established by an independently valid first one.
-fn failedListTransform(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	let mut sourceId = firstListArgument(call)
-	let otherId = match childAt(call, 1) {
-		Ok(id) => id
-		Err(_) => -1
-	}
-	// Follow the type-preserving chain once, without replaying each call.
-	let mut nested = false
-	while sourceId >= 0 {
-		let next = match sourceExpressionAt(context, sourceId) {
-			Ok(node) => if node.kind == "call" && preservesListType(node.text) && List.length(node.children) == 2 then firstListArgument(node) else -1
-			Err(_) => -1
+// Follow the failed argument, preserving the outer return expectation only
+// along the first argument of calls that leave the list type unchanged.
+fn failedArgument(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> Int {
+	for id in call.children {
+		let contains = match sourceExpressionAt(context, id) {
+			Ok(node) => node.span.start.offset <= error.span.start.offset && node.span.end.offset >= error.span.end.offset
+			Err(_) => false
 		}
-		if next < 0 || next >= sourceId {
-			break
-		}
-		nested = true
-		sourceId = next
-	}
-	if sourceId < 0 || otherId < 0 {
-		return [error]
-	}
-	let receiver = match checkListArgument(sourceId, None, context, []) {
-		Ok(value) => value.valueType
-		Err(_) => MvpType.ErrorType
-	}
-	if receiver == MvpType.ErrorType {
-		return [error]
-	}
-	if match listElementType(receiver) {
-		Some(_) => true
-		None => false
-	} {
-		return returnCallErrors(call, context, receiver, [error])
-	}
-	if nested {
-		return [error]
-	}
-	// With no element type from the first argument, append and concat
-	// can still bind it from their second argument. A count cannot.
-	if call.text == "List.append" || call.text == "List.concat" {
-		return match checkListArgument(otherId, None, context, []) {
-			Ok(value) => recoverListElement(call, context, otherId, value.valueType, error)
-			Err(other) => unresolvedListErrors(call, context, [error, other])
+		if contains {
+			return id
 		}
 	}
-	let errors = match checkInferredArgument(otherId, MvpType.IntType, context, [], false) {
-		Ok(_) => [error]
-		Err(other) => [error, other]
-	}
-	return unresolvedListErrors(call, context, errors)
-}
-
-fn recoverListElement(call: MvpExpression, context: CheckContext, otherId: Int, valueType: MvpType, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if call.text == "List.append" {
-		return match listType(valueType) {
-			Some(resultType) => returnCallErrors(call, context, resultType, [error])
-			None => [error]
-		}
-	}
-	if match listElementType(valueType) {
-		Some(_) => true
-		None => false
-	} {
-		return returnCallErrors(call, context, valueType, [error])
-	}
-	let argumentSpan = match sourceExpressionAt(context, otherId) {
-		Ok(node) => node.span
-		Err(_) => call.span
-	}
-	return unresolvedListErrors(call, context, [error, typeMismatch(valueType, MvpType.NamedType("List<T>"), argumentSpan)])
-}
-
-fn unresolvedListErrors(call: MvpExpression, context: CheckContext, errors: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
-	return match listElementType(context.returnType) {
-		Some(_) => errors
-		None => returnCallErrors(call, context, MvpType.NamedListType("$TypeParameter$List$T$"), errors)
-	}
+	return -1
 }
 
 fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
+	if call.kind != "call" {
 		return [error]
+	}
+	let mut current = call
+	let mut returnsList = true
+	let mut previous = List.length(context.sourceExpressions)
+	let mut errors = [error]
+	while current.kind == "call" {
+		let id = failedArgument(current, context, error)
+		if preservesListType(current.text) {
+			let arity = error.code == "L2013" && current.span == error.span
+			if arity || id >= 0 {
+				let child = match sourceExpressionAt(context, id) {
+					Ok(node) => node.kind == "call" && preservesListType(node.text)
+					Err(_) => false
+				}
+				if !child {
+					let recovered = recoverListTransform(current, context)
+					if List.isNotEmpty(recovered.errors) {
+						errors = recovered.errors
+						if returnsList && recovered.resultType != MvpType.ErrorType {
+							return returnCallErrors(call, context, recovered.resultType, errors)
+						}
+					}
+					break
+				}
+			}
+		}
+		if id < 0 || id >= previous {
+			break
+		}
+		previous = id
+		returnsList = returnsList && preservesListType(current.text) && List.get(current.children, 0) == Some(id)
+		current = match sourceExpressionAt(context, id) {
+			Ok(node) => node
+			Err(_) => current
+		}
+	}
+	if error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
+		return errors
 	}
 	if match findBinding(context.bindings, call.text) {
 		Some(_) => true
 		None => false
 	} {
-		return [error]
-	}
-	if preservesListType(call.text) {
-		return failedListTransform(call, context, error)
+		return errors
 	}
 	return match findSignature(context.signatures, call.text) {
-		Some(signature) => returnCallErrors(call, context, signature.returnType, [error])
-		None => [error]
+		Some(signature) => returnCallErrors(call, context, signature.returnType, errors)
+		None => errors
 	}
+}
+
+fn recoverListTransform(call: MvpExpression, context: CheckContext) -> RecoveredListCall {
+	let mut errors: List<MvpDiagnostic> = []
+	if List.length(call.children) != 2 {
+		errors = [listTransformArityError(call)]
+	}
+	let mut resultType = MvpType.ErrorType
+	let mut index = 0
+	for id in call.children {
+		if index >= 2 {
+			break
+		}
+		let argument = if index == 0 then checkListReceiver(id, context, []) else checkListOperand(call.text, id, resultType, context, [])
+		errors = match argument {
+			Ok(_) => errors
+			Err(problem) => List.append(errors, problem)
+		}
+		if resultType == MvpType.ErrorType {
+			let inferred = match argument {
+				Ok(value) => value.valueType
+				Err(_) => MvpType.ErrorType
+			}
+			if index == 0 || call.text == "List.concat" {
+				resultType = inferred
+			}
+			if index == 1 && call.text == "List.append" && inferred != MvpType.ErrorType {
+				resultType = match listType(inferred) {
+					Some(value) => value
+					None => MvpType.ErrorType
+				}
+			}
+		}
+		index = index + 1
+	}
+	if resultType == MvpType.ErrorType && (match listElementType(context.returnType) {
+		Some(_) => false
+		None => true
+	}) {
+		resultType = MvpType.NamedListType("$TypeParameter$List$T$")
+	}
+	return RecoveredListCall { resultType: resultType, errors: errors }
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
