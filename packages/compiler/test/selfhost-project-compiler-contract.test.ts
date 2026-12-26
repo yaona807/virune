@@ -2478,6 +2478,20 @@ test('private collection aliases preserve nested arguments across fields and che
 		for (const file of ['type-alias-only', 'type-alias-followed-by-declarations']) {
 			await compare(await readFile(join(repositoryRoot, 'conformance', 'accepted', file + '.virune'), 'utf8'), true);
 		}
+		for (const [declarations, expression] of [
+			['type Count = Int', 'Set.size(Set.empty<Count>())'],
+			['type Count = String', 'Set.size(Set.empty<Count>())'],
+			['type Key = Bool\ntype Count = Float', 'Map.size(Map.empty<Key, List<Count>>())'],
+			['type Items = List<Int>', 'Map.size(Map.empty<String, Items>())'],
+			['type Pair = (Int, Bool)', 'Set.size(Set.empty<Pair>())'],
+		]) {
+			await compare(`${declarations}\npub fn main() -> Int => ${expression}\n`, true);
+		}
+		const insert = (target: string) =>
+			`type Item = ${target}\npub fn main() -> Int => Set.size(Set.add(Set.empty<Item>(), 1))\n`;
+		await compare(insert('Int'), true);
+		await compare(insert('Bool'), false);
+		await compare(insert('Int'), true);
 		const source = (target: string, result: string) =>
 			`record Box { value: Items }\ntype Items = ${target}\n`
 			+ `fn read(b: Box) -> Items => b.value\nfn keep(x: Items) -> ${result} => x\n`;
