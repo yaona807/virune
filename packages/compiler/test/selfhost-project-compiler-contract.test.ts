@@ -3619,6 +3619,9 @@ test('project boundary still rejects duplicate, unsorted, or conflicting depende
 		const deliver = (dependencies: readonly unknown[]) =>
 			compileWithProjectCompilerBoundary(compilerReturning(module, { ...valid, dependencies }), project);
 		assert.deepEqual(deliver([dependency, reexport, namedType]).dependencies, [dependency, reexport, namedType]);
+		assert.equal(valid.accepted, true);
+		assert.throws(() => deliver([{ ...dependency, resolvedPath: null }]), /unresolved Virune dependency/u);
+		assert.throws(() => deliver([{ ...namedType, resolvedPath: namedType.modulePath }]), /self-import/u);
 		assert.throws(() => deliver([dependency, dependency]), /dependencies must be unique/u);
 		assert.throws(() => deliver([namedType, dependency, namedType]), /dependencies must be unique/u);
 		assert.throws(() => deliver([namedType, dependency]), /dependencies must be sorted/u);

@@ -697,6 +697,14 @@ function validateProjectCompilerResult(
 		if (previousPath !== undefined && previousPath !== dependency.resolvedPath) {
 			throw new SelfhostMvpError('$.dependencies disagree on resolvedPath for the same import location');
 		}
+		if (record.accepted && dependency.sourceKind === 'virune') {
+			if (dependency.resolvedPath === null) {
+				throw new SelfhostMvpError('Accepted project has an unresolved Virune dependency');
+			}
+			if (dependency.modulePath === dependency.resolvedPath) {
+				throw new SelfhostMvpError('Accepted project has a Virune self-import');
+			}
+		}
 		resolvedByLocation.set(location, dependency.resolvedPath);
 	}
 	for (const symbol of exportedSymbols) {
