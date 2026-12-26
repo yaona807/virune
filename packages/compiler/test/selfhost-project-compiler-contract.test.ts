@@ -5727,7 +5727,18 @@ test('internal record signatures carry declaration identity and record facts thr
 			],
 		});
 		const readDependency = 'internal fn read(value: Int) -> Output => Output { value: value }\n';
+		const local = (provider: string): ProjectInput => ({
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/model.virune', text: provider },
+				{ path: 'src/main.virune', text: 'import { Token as Input } from "./model.virune"\ninternal fn read(token: Input) -> Int => token.span.start.offset\npub fn main() -> Int => 42\n' },
+			],
+		});
 		for (const [project, expected] of [
+			[local(model), 42],
+			[local(shapeEdit), 'L2043'],
+			[local(model), 42],
 			[fixture(batchCaller, batchLexer, batchModel), 42],
 			[fixture(batchCaller, batchLexer, batchModel.replace('value: Int', 'value: Bool')), 'L2043'],
 			[fixture(batchCaller, batchLexer, batchModel), 42],

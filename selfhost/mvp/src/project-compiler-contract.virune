@@ -3055,10 +3055,16 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 	let noScope: List<ProjectRecordImport> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
+		// An internal signature needs the same declaration identities even
+		// when no other module imports the function.
+		let mut internalSignatureNames: List<String> = []
 		let mut candidates: List<ProjectRecordImport> = []
 		let mut boundKeys: List<String> = []
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
+			if isInternalFunctionDeclaration(nodes, declaration) {
+				internalSignatureNames = List.concat(internalSignatureNames, collectFunctionSignatureUses(nodes, declaration, true))
+			}
 			if declaration.kind != "ImportDeclaration" {
 				continue
 			}
@@ -3161,6 +3167,15 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		for binding in candidates {
 			if hasFieldName(boundKeys, binding.key) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
 				imports = List.append(imports, binding)
+			}
+		}
+		for binding in candidates {
+			if hasFieldName(internalSignatureNames, binding.localName) && projectPackageScope(binding.owner) == projectPackageScope(binding.importer) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
+				let closure = ownedRecordClosure(modules, exports, binding.owner, binding.name)?
+				for name in closure {
+					let key = recordBindingKey(modules, binding.owner, name)
+					imports = selectRecordDependency(imports, candidates, binding.importer, binding.owner, name, key)
+				}
 			}
 		}
 		declaredBindings = List.concat(declaredBindings, candidates)
