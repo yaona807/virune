@@ -241,7 +241,15 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 
 export function validateFinalEmissionReuse(row, prior, size, mode) {
 	const { stats } = row;
-	if (stats.reusedEmittedModules === 0) return;
+	if (stats.reusedEmittedModules === 0) {
+		// The measured checked session enables unchanged-result replay. With
+		// all checker hits on an identical accepted repeat it must also replay output.
+		if (mode === 'selfhost-checked' && row.accepted && prior?.accepted
+			&& prior.sourceSha256 === row.sourceSha256 && stats.reusedCheckedModules === size) {
+			assert.fail(`${mode}/${row.revision}: missed final emission reuse`);
+		}
+		return;
+	}
 	// The checked Host currently reuses final output only by replaying
 	// the entire previous accepted result. Body receipts are not final output.
 	assert(mode === 'selfhost-checked' && row.accepted && prior?.accepted
