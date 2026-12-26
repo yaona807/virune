@@ -7464,6 +7464,29 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 	});
 });
 
+test('binding diagnostics preserve annotation and expression spans and independent errors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const text of [
+			'fn go(Url: String, List: Int) -> Bool {\n return true\n}\n',
+			'fn go(Url: String) -> Bool {\n return 12\n}\nfn other() -> Int {\n return false\n}\n',
+			'fn go(x: Int, x: String) -> Int {\n return x\n}\n',
+			'fn go() -> Bool {\n let s = "🌱"\n let Url = "🌱"\n return true\n}\n',
+			'fn go() -> Int {\n let Int: List<Int> = [1]\n return 1\n}\n',
+			'fn go() -> Bool {\n for Debug in [1, 2] {\n  discard Debug\n }\n return true\n}\n',
+		]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('local bindings honor the same predeclared values as project declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
