@@ -594,6 +594,13 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "unit" {
 		return "undefined"
 	}
+	if expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" {
+		let binding = if context.projectRuntimeVariants then expression.text else "$runtime." + expression.text
+		if expression.kind == "runtimeFunction" {
+			return binding
+		}
+		return binding + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+	}
 	if expression.kind == "function" {
 		if String.startsWith(expression.text, "Url.") {
 			return "$" + expression.text
@@ -734,12 +741,23 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 		}
 		nextNumber = nextNumber + List.length(matchIds)
 	}
+	let mut needsUrl = false
+	let mut needsRuntime = false
 	for function in moduleValue.functions {
 		for expression in function.expressions {
 			if (expression.kind == "call" || expression.kind == "function") && String.startsWith(expression.text, "Url.") {
-				return "import * as $Url from '@virune/stdlib/url';\n" + code
+				needsUrl = true
+			}
+			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall") {
+				needsRuntime = true
 			}
 		}
+	}
+	if needsUrl {
+		code = "import * as $Url from '@virune/stdlib/url';\n" + code
+	}
+	if needsRuntime {
+		code = "import * as $runtime from '@virune/runtime/v2/index.js';\n" + code
 	}
 	return code
 }

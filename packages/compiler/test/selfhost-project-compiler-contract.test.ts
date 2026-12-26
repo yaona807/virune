@@ -2322,6 +2322,67 @@ pub fn main() -> Int {
 	});
 });
 
+test('byte buffers and fixed-width conversions retain runtime bindings and nominal types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		for (const text of [
+			`fn modify() -> Result<String, BytesError> {
+	let encode = Bytes.toHex
+	let original = Bytes.fromHex("0000")?
+	let byte = Bytes.get(Bytes.fromUtf8("A"), 0)?
+	let mutable = MutableBytes.fromBytes(original)
+	discard MutableBytes.set(mutable, 0, byte)
+	return Ok(encode(original) + encode(MutableBytes.toBytes(mutable)))
+}
+
+pub fn main() -> Bool {
+	let text = match modify() { Ok(value) => value, Err(_) => "" }
+	let high = match UInt8.fromInt(255) { Ok(n) => UInt8.toInt(n), Err(_) => 0 }
+	let overflow = match Int8.fromInt(128) { Ok(_) => false, Err(_) => true }
+	let invalid = match Bytes.fromHex("zz") { Ok(_) => false, Err(_) => true }
+	return text == "00004100" && high == 255 && overflow && invalid
+}
+`,
+			`fn check() -> Result<String, BytesError> {
+	let original = Bytes.fromHex("01020304")?
+	let value = Bytes.readInt32(original, 0, ByteOrder.BigEndian)?
+	let reversed = Bytes.writeInt32(original, 0, value, ByteOrder.LittleEndian)?
+	return Ok(Bytes.toHex(reversed))
+}
+
+pub fn main() -> Bool {
+	return match check() { Ok(value) => value == "04030201", Err(_) => false }
+}
+`,
+		]) {
+			const source = project(text);
+			for (const result of [await compileWithLegacyKernel(source), await kernel.compile(source)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(source, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, true);
+			}
+		}
+		for (const text of [
+			'fn f(b: Bytes) -> Int => MutableBytes.length(b)',
+			'fn f(n: Int8) -> Int => UInt8.toInt(n)',
+			'fn f(b: Bytes) -> Result<Byte, BytesError> => Bytes.get(b)',
+			'fn f(n: Int) -> Result<Int64, IntegerRangeError> => Int64.fromBigInt(n)',
+			'fn f(b: Bytes) -> Result<Int32, BytesError> => Bytes.readInt32(b, 0, "BigEndian")',
+		]) {
+			const source = project(text + '\n');
+			const stable = await compileWithLegacyKernel(source);
+			const actual = await kernel.compile(source);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
 test('Url calls use the standard library and preserve decode failures', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
