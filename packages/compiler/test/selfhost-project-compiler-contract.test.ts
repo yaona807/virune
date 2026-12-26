@@ -7366,6 +7366,25 @@ test('Legacy interpolation escapes the binding root and keeps property spelling'
 	});
 });
 
+test('Legacy named imports retain provider enum values through escaped local aliases', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const name of ['Intl', 'intAdd', 'MyMood']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: entryPath, text: `import { Mood as ${name} } from "./mood.virune"\npub fn main() -> ${name} => ${name}.Happy\n` },
+					{ path: 'src/mood.virune', text: 'pub enum Mood { Happy }\n' },
+				],
+			};
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(request, result);
+			assert.equal(runtime.panic, null);
+			assert.deepEqual(runtime.returnValue, { $tag: 'Happy', $values: [] });
+		}
+	});
+});
+
 test('Legacy interpolation keeps builtin names alongside escaped local bindings', async () => {
 	await withGeneratedCompiler(async (_module, input) => {
 		const entryPath = 'src/main.virune';

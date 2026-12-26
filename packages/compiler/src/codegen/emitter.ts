@@ -62,8 +62,7 @@ export class JavaScriptEmitter {
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
 			const local = symbol.kind === 'parameter' || symbol.kind === 'variable';
-			const callable = symbol.kind === 'import' || symbol.kind === 'function';
-			this.#symbolNames.set(id, local ? localBinding(symbol.name) : callable ? moduleBinding(symbol.name) : safeName(symbol.name));
+			this.#symbolNames.set(id, local ? localBinding(symbol.name) : safeName(symbol.name));
 		}
 	}
 
@@ -115,6 +114,15 @@ export class JavaScriptEmitter {
 
 	private outputMapName(): string { return `${this.#outputFile.split(/[\\/]/u).at(-1) ?? 'module.js'}.map`; }
 
+	// Virune imports can retain the provider's symbol kind. Bind the actual
+	// local symbol at the same point where its JavaScript name is emitted.
+	private importBinding(name: string): string {
+		const local = moduleBinding(name);
+		const symbol = this.#semantic.globalScope.lookup(name);
+		if (symbol !== undefined) this.#symbolNames.set(symbol.id, local);
+		return local;
+	}
+
 	private emitImport(declaration: A.ImportDeclaration): void {
 		if (declaration.typeOnly) return;
 		const source = declaration.sourceKind === 'virune' && declaration.source.endsWith('.virune')
@@ -124,12 +132,12 @@ export class JavaScriptEmitter {
 				: declaration.source;
 		this.#writer.mark(declaration.span);
 		if (declaration.defaultImport !== undefined) {
-			this.#writer.line(`import ${moduleBinding(declaration.defaultImport)} from ${JSON.stringify(source)};`);
+			this.#writer.line(`import ${this.importBinding(declaration.defaultImport)} from ${JSON.stringify(source)};`);
 			if (declaration.public) this.#writer.line(`export { ${exportBinding(declaration.defaultImport)} };`);
 			return;
 		}
 		if (declaration.namespaceImport !== undefined) {
-			this.#writer.line(`import * as ${moduleBinding(declaration.namespaceImport)} from ${JSON.stringify(source)};`);
+			this.#writer.line(`import * as ${this.importBinding(declaration.namespaceImport)} from ${JSON.stringify(source)};`);
 			if (declaration.public) this.#writer.line(`export { ${exportBinding(declaration.namespaceImport)} };`);
 			return;
 		}
@@ -138,7 +146,7 @@ export class JavaScriptEmitter {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
 			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
-			const local = moduleBinding(item.local);
+			const local = this.importBinding(item.local);
 			return imported === local ? imported : `${imported} as ${local}`;
 		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
