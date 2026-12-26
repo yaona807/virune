@@ -61,7 +61,7 @@ export class JavaScriptEmitter {
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
-			const local = symbol.kind === 'parameter' || (symbol.kind === 'variable' && !symbol.public);
+			const local = symbol.kind === 'parameter' || symbol.kind === 'variable';
 			const callable = symbol.kind === 'import' || symbol.kind === 'function';
 			this.#symbolNames.set(id, local ? localBinding(symbol.name) : callable ? moduleBinding(symbol.name) : safeName(symbol.name));
 		}
@@ -165,7 +165,15 @@ export class JavaScriptEmitter {
 			case 'TypeAliasDeclaration': this.#writer.line(`// type ${declaration.name} is erased during JavaScript emission.`); break;
 			case 'ExternDeclaration': this.emitExternDeclaration(declaration); break;
 			case 'TestDeclaration': this.emitTest(declaration); break;
-			case 'TopLevelLetDeclaration': this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : this.exportPrefix(declaration.attributes)}const ${this.nameOf(declaration.symbolId, declaration.name)} = ${this.expression(declaration.value)};`); break;
+			case 'TopLevelLetDeclaration': {
+				const prefix = this.moduleExported(declaration) ? 'export ' : this.exportPrefix(declaration.attributes);
+				const name = this.nameOf(declaration.symbolId, declaration.name);
+				const visible = safeName(declaration.name);
+				const alias = prefix !== '' && name !== visible;
+				this.#writer.line(`${alias ? '' : prefix}const ${name} = ${this.expression(declaration.value)};`);
+				if (alias) this.#writer.line(`export { ${name} as ${visible} };`);
+				break;
+			}
 		}
 	}
 
@@ -461,9 +469,12 @@ export class JavaScriptEmitter {
 	}
 
 	private viewElement(element: A.ViewElement, contextName: string): string {
-		const tag = element.tag.join('.');
 		const root = element.tag[0];
-		const native = element.tag.length === 1 && root !== undefined && this.#semantic.globalScope.lookup(root)?.kind === 'component';
+		const symbol = root === undefined ? undefined : this.#semantic.globalScope.lookup(root);
+		const native = element.tag.length === 1 && symbol?.kind === 'component';
+		const tag = symbol?.kind === 'import'
+			? [this.nameOf(symbol.id, symbol.name), ...element.tag.slice(1)].join('.')
+			: element.tag.join('.');
 		const properties = element.properties.map((property, propertyIndex) => `${property.name}={${native ? this.nativeComponentPropertyValue(property.value, contextName) : this.frontendViewPropertyValue(element.id, propertyIndex, property, contextName)}}`);
 		if (native && element.children !== undefined) properties.push(`${nativeChildrenProperty}={() => ${this.viewBlockExpression(element.children, contextName)}}`);
 		const attributes = properties.length === 0 ? '' : ` ${properties.join(' ')}`;
@@ -670,7 +681,10 @@ export class JavaScriptEmitter {
 		let result = '`'; let cursor = 0;
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
-			const path = match[1]!.replace(/^[^.]+/u, localBinding);
+			const path = match[1]!.replace(/^[^.]+/u, root => {
+				const symbol = this.#semantic.globalScope.lookup(root);
+				return symbol?.kind === 'variable' || symbol?.kind === 'import' ? this.nameOf(symbol.id, root) : localBinding(root);
+			});
 			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
 		result += `${escapeTemplate(value.slice(cursor).replaceAll('{{', '{').replaceAll('}}', '}'))}\``;

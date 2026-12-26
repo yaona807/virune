@@ -7366,6 +7366,30 @@ test('Legacy interpolation escapes the binding root and keeps property spelling'
 	});
 });
 
+test('Legacy public and package constants retain export spelling and interpolation bindings', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const name of ['Intl', 'intAdd']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: `internal const ${name}: Int = 41\n` },
+					{ path: entryPath, text: [
+						`import { ${name} as value } from "./helper.virune"`,
+						`pub const ${name}: Int = 42`,
+						`pub fn main() -> String => "{value}/{${name}}"`,
+						'',
+					].join('\n') },
+				],
+			};
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.panic, null, JSON.stringify(execution.panic));
+			assert.equal(execution.returnValue, '41/42');
+		}
+	});
+});
+
 test('optional assignment is directional and leaves list and Result parameters invariant', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
