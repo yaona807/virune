@@ -269,19 +269,23 @@ fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDepen
 	if appendAtEnd {
 		return List.append(values, value)
 	}
-	let mut result: List<ProjectLinkDependency> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && dependencyLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
+	// Insert after equal keys to preserve source order. Rebuilding the
+	// prefix one List.append at a time copies it on every iteration.
+	let mut low = 0
+	let mut high = List.length(values)
+	while low < high {
+		let middle = low + (high - low) / 2
+		let current = match List.get(values, middle) {
+			Some(item) => item
+			None => panic("Invalid insertion range")
 		}
-		result = List.append(result, current)
+		if dependencyLessThan(value, current) {
+			high = middle
+		} else {
+			low = middle + 1
+		}
 	}
-	if !inserted {
-		result = List.append(result, value)
-	}
-	return result
+	return List.concat(List.append(List.take(values, low), value), List.drop(values, low))
 }
 
 fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
@@ -324,19 +328,23 @@ fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExpor
 	if appendAtEnd {
 		return List.append(values, value)
 	}
-	let mut result: List<ProjectLinkExport> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && exportedSymbolLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
+	// Insert after equal keys to preserve source order. Rebuilding the
+	// prefix one List.append at a time copies it on every iteration.
+	let mut low = 0
+	let mut high = List.length(values)
+	while low < high {
+		let middle = low + (high - low) / 2
+		let current = match List.get(values, middle) {
+			Some(item) => item
+			None => panic("Invalid insertion range")
 		}
-		result = List.append(result, current)
+		if exportedSymbolLessThan(value, current) {
+			high = middle
+		} else {
+			low = middle + 1
+		}
 	}
-	if !inserted {
-		result = List.append(result, value)
-	}
-	return result
+	return List.concat(List.append(List.take(values, low), value), List.drop(values, low))
 }
 
 fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {

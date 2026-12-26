@@ -1296,6 +1296,110 @@ pub fn main() -> Int {
 	});
 });
 
+test('empty List arguments preserve unresolved element types like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [body, accepted] of [
+			['Int => List.length([])', true],
+			['Bool => List.isEmpty([])', true],
+			['Bool => List.isNotEmpty([])', true],
+			['Int {\n let x = List.last([])\n return 1\n}', true],
+			['Int {\n let x = List.get([], 0)\n return 1\n}', true],
+			['Option<Int> => List.last([])', false],
+			['Option<Int> => List.get([], 0)', false],
+			['List<Int> => List.concat([1], [])', false],
+		] as const) {
+			const text = `fn f() -> ${body}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(preview.accepted, accepted, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
+test('List transform calls retain independent argument and return diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, expression, count] of [
+			['Int', 'List.length(List.take(1, false))', 2],
+			['Bool', 'List.isEmpty(List.drop(1, false))', 2],
+			['Int', 'List.length(List.drop(List.take(1, false), 1))', 2],
+			['List<Int>', 'List.concat([1], 1, 1)', 2],
+			['Int', 'List.take([1], false, 1)', 3],
+			['List<Int>', 'List.drop(1)', 2],
+			['Int', 'List.take([1])', 2],
+			['Int', 'List.take([1], false)', 2],
+			['Int', 'List.take(List.append([1], true), 1)', 2],
+			['List<Int>', 'List.take([1], false)', 1],
+			['List<Int>', 'List.drop(1, false)', 2],
+			['Int', 'List.drop(1, false)', 3],
+			['List<Int>', 'List.append([], 1)', 2],
+			['List<Int>', 'List.append(1, false)', 2],
+			['List<Bool>', 'List.append(1, false)', 1],
+			['List<Int>', 'List.concat([], [1])', 2],
+			['Int', 'List.concat(1, false)', 3],
+		] as const) {
+			const text = `fn f() -> ${type} => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(legacy.diagnostics.length, count, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
+test('List slices preserve the input and clamp counts like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, expected] of [
+			['List.length(List.take([1, 2], -1))', 0],
+			['List.length(List.drop([1, 2], -1))', 2],
+			['List.length(List.take([1, 2], 9))', 2],
+			['List.length(List.drop([1, 2], 9))', 0],
+			['List.length(List.take([], 1))', 0],
+			['List.length(List.drop([], 1))', 0],
+			['List.length(List.take([Some(1)], 1))', 1],
+			['List.length(List.drop([1], false))', null],
+			['List.length(List.take(1, 1))', null],
+			['List.length(List.take([1]))', null],
+		] as const) {
+			const text = `pub fn main() -> Int => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, expected !== null, text);
+			assert.equal(preview.accepted, legacy.accepted, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			if (expected === null) {
+				assert.deepEqual(preview.emittedModules, []);
+			} else {
+				for (const output of [legacy, preview]) {
+					assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, expected);
+				}
+			}
+		}
+		// [] carries an unresolved element, even when the result is annotated.
+		for (const operation of ['take', 'drop']) {
+			const text = `fn values() -> List<Int> => List.${operation}([], 1)\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
 test('lists of tuples preserve checked element types and runtime values', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
