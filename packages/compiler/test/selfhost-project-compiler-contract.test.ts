@@ -2438,7 +2438,13 @@ test('checked V2 and V3 preserve discard in fresh and reused module receipts', a
 				assert.equal(fresh.accepted, accepted, label);
 				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, label);
 				assert.deepEqual(candidate.diagnostics, stable.diagnostics, label);
-				assert.deepEqual(candidate.emittedModules, stable.emittedModules, label);
+				if (accepted) {
+					assert.deepEqual(candidate.emittedModules, stable.emittedModules, label);
+				} else {
+					// Rejection is atomic in Self-host; Legacy still emits the unaffected entry.
+					assert.deepEqual(candidate.emittedModules, [], label);
+					assert.deepEqual(stable.emittedModules.map(module => module.sourcePath), [entryPath], label);
+				}
 				if (index === 1) {
 					assert.equal(checked.stats.reusedParsedModules, 1, label);
 					assert.equal(checked.stats.reusedCheckedModules, 1, label);
