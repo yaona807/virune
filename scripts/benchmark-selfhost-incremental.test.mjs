@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { benchmarkRevisions, legacyProduct, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
+import { benchmarkRevisions, legacyProduct, measureBenchmarkWorkload, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
 
 const counts = {
 	parsedModules: 2, reusedParsedModules: 0, checkedModules: 2, reusedCheckedModules: 0,
@@ -447,4 +447,66 @@ test('a checked edit must account for the changed path as invalidated', async ()
 	});
 	await run(1);
 	for (const count of [0, 2]) await assert.rejects(run(count), /inconsistent checker invalidations/u);
+});
+
+test('checked Host replay uses canonical identity without rewriting raw evidence', async () => {
+	const { mkdir, rm } = await import('node:fs/promises');
+	const { fileURLToPath } = await import('node:url');
+	const { buildProject } = await import('../packages/compiler/dist/src/project/project.js');
+	const { snapshotProjectBuild } = await import('../packages/compiler/dist/src/selfhost/bootstrap-artifact-snapshot.js');
+	const { loadBootstrapCompilerCandidate, materializeBootstrapCompilerCandidate } =
+		await import('../packages/compiler/dist/src/selfhost/bootstrap-execution-probe.js');
+	const { createFrontendParseSession } = await import('../packages/compiler/dist/src/selfhost/frontend-parse-session.js');
+	const { compileWithProjectCompilerBoundary, createCheckedProjectSession } =
+		await import('../packages/compiler/dist/src/selfhost/project-compiler-adapter.js');
+	const build = await buildProject(fileURLToPath(new URL('../selfhost/mvp/', import.meta.url)), { write: false });
+	const artifact = snapshotProjectBuild(build, {
+		stage: 'stage0', compilerVersion: '1.0.0', runtimeAbi: '1', interopAbi: '1', seedSha256: 'e'.repeat(64),
+	});
+	const scratch = fileURLToPath(new URL('../.test-tmp/', import.meta.url));
+	await mkdir(scratch, { recursive: true });
+	const generated = await materializeBootstrapCompilerCandidate(artifact, scratch);
+	try {
+		const module = await loadBootstrapCompilerCandidate(generated, 'dist/main.js');
+		const open = () => createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), module.parseFrontendContract, () => undefined),
+			module.compileProjectCheckedV2, { reuseUnchangedResult: true, reuseLoweringParses: true },
+		);
+		const entry = { path: 'src/main.virune', text: 'pub fn main() -> Int => 1\n' };
+		const optional = { path: 'src/optional.virune', text: 'pub fn optional() -> Int => 2\n' };
+		const raw = { ...base.input, entryPath: entry.path, sources: [entry, optional] };
+		const spelling = 'src/./main.virune';
+		const alias = Object.fromEntries(Object.entries({
+			...raw, entryPath: spelling, sources: [optional, { ...entry, path: spelling }],
+		}).reverse());
+		const edited = { ...raw, sources: [{ ...entry, text: entry.text.replace('=> 1', '=> 3') }, optional] };
+		const run = input => compileWithProjectCompilerBoundary(module, input);
+		const rows = await measureBenchmarkWorkload({
+			mode: 'selfhost-checked', open, compileFresh: run,
+			revisions: [raw, alias, edited].map((input, i) => ({ name: ['cold', 'presentation-only', 'edit'][i], accepted: true, input })),
+		});
+		assert.notEqual(rows[0].sourceSha256, rows[1].sourceSha256);
+		assert.equal(rows[0].productSha256, rows[1].productSha256);
+		assert.deepEqual(rows.map(row => row.stats.reusedEmittedModules), [0, 2, 0]);
+		assert.deepEqual(rows.map(row => row.stats.reusedParsedModules), [0, 2, 1]);
+		assert.deepEqual(rows.map(row => row.stats.reusedCheckedModules), [0, 2, 1]);
+		assert.equal(rows[2].stats.invalidatedModules, 1);
+		assert.notEqual(rows[1].productSha256, rows[2].productSha256);
+	} finally {
+		await rm(generated, { recursive: true, force: true });
+	}
+});
+
+test('presentation alone cannot excuse missing output or checker reuse', async () => {
+	const reordered = { ...base, name: 'presentation-only', input: { ...base.input, sources: base.input.sources.toReversed() } };
+	const product = { accepted: true };
+	for (const [checkerHits, error] of [[2, /missed final emission reuse/u], [1, /missed checker reuse/u]]) {
+		const missing = { ...counts, parsedModules: 0, reusedParsedModules: 2, checkedModules: 2 - checkerHits,
+			reusedCheckedModules: checkerHits, invalidatedModules: 2 - checkerHits };
+		await assert.rejects(measureRevisions({
+			mode: 'selfhost-checked', revisions: [base, reordered],
+			incremental: async input => ({ product, stats: input === base.input ? counts : missing }),
+			fresh: async () => ({ product, stats: counts }),
+		}), error);
+	}
 });
