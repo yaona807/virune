@@ -263,7 +263,22 @@ fn sourceExports(moduleValue: MvpModule) -> List<MvpExport> {
 	return values
 }
 
+// Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid" {
+		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
+		return Some(Signature {
+			name: name,
+			parameters: [MvpType.StringType],
+			returnType: result,
+			isPublic: false,
+			span: zeroSpan(),
+		})
+	}
+	return findDeclaredSignature(signatures, name)
+}
+
+fn findDeclaredSignature(signatures: List<Signature>, name: String) -> Signature? {
 	for signature in signatures {
 		if signature.name == name {
 			return Some(signature)
@@ -6152,7 +6167,7 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		if standardConstructorName(externalValue.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
 		}
-		if match findSignature(signatures, externalValue.name) {
+		if match findDeclaredSignature(signatures, externalValue.name) {
 			Some(_) => true
 			None => false
 		} {
@@ -6170,7 +6185,7 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		if standardConstructorName(function.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
 		}
-		if match findSignature(signatures, function.name) {
+		if match findDeclaredSignature(signatures, function.name) {
 			Some(_) => true
 			None => false
 		} {
