@@ -137,6 +137,26 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
+		const firstChecks = materialized.openCheckedProjectSession();
+		const firstFresh = await materialized.compiler.compile(input());
+		assert.equal(firstFresh.accepted, true);
+		assert.deepEqual(firstChecks.compile(input()), firstFresh);
+		const firstWarm = firstChecks.compile(input());
+		assert.equal(firstWarm.stats.reusedCheckedModules, 2);
+		assert.equal(firstWarm.stats.reusedEmittedModules, 2);
+
+		// The same inputs must start cold under the replacement compiler, even
+		// with a live accepted snapshot and body receipts in the first session.
+		const independent = other.openCheckedProjectSession();
+		const independentFresh = await other.compiler.compile(input());
+		assert.deepEqual(independent.compile(input()), independentFresh);
+		const independentEdit = input([entry, edited]);
+		const changedFresh = await other.compiler.compile(independentEdit);
+		const changedWarm = independent.compile(independentEdit);
+		assert.deepEqual({ ...changedWarm, stats: changedFresh.stats }, changedFresh);
+		assert.equal(changedWarm.stats.reusedCheckedModules, 1);
+		assert.equal(changedWarm.stats.reusedEmittedModules, 0);
+
 		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value()\n}\n' };
 		// Warm one artifact before opening a checked session on the replacement.
 		// Identical source paths and contents must not transfer any receipts.
@@ -156,6 +176,8 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		await other.dispose();
 		assert.throws(() => replacement.compile(requestBeforeSwap), /compiler has been disposed/u);
 		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
+		assert.throws(() => independent.compile(independentEdit), /compiler has been disposed/u);
+		assert.deepEqual(firstChecks.compile(input()), firstWarm);
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();

@@ -140,7 +140,14 @@ export function compileWithProjectCompilerBoundary(
 		module.compileProjectMvp(JSON.stringify(projectCompilerRequest(input))),
 		'Virune project compiler request failed',
 	);
-	return validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+	const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+	// This one-shot boundary receives no session state, including on rejection.
+	const stats = result.stats;
+	if (stats.reusedParsedModules !== 0 || stats.reusedCheckedModules !== 0
+		|| stats.reusedEmittedModules !== 0 || stats.invalidatedModules !== 0) {
+		throw new SelfhostMvpError('Unexpected cache activity in fresh project compilation');
+	}
+	return result;
 }
 
 function projectCompilerRequest(input: KernelInputV1) {
