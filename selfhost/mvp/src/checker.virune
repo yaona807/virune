@@ -4633,6 +4633,10 @@ fn inferVariantArgument(node: MvpExpression, expected: MvpType, expectedPayload:
 	if compatible {
 		return Ok(checked)
 	}
+	if !returned {
+		let source = sourceExpressionAt(context, sourceId)?
+		return Err(typeMismatch(checked.valueType, expectedPayload, source.span))
+	}
 	// Report the inferred constructor at the assignment boundary, keeping
 	// the contextual type of the other Result parameter.
 	let payload = diagnosticTypeName(checked.valueType)
