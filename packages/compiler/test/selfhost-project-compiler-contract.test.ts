@@ -7517,6 +7517,143 @@ test('imported record edits report both initializer and return diagnostics at Le
 	});
 });
 
+test('Unicode normalization and grapheme boundaries agree with Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (body: string, type: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text: `pub fn main() -> ${type} => ${body}\n` }],
+		});
+		for (const [body, type, expected] of [
+			['String.join(String.split("a::b", ":"), "-")', 'String', 'a--b'],
+			['String.replace("ababa", "a", "x")', 'String', 'xbxbx'],
+			['match String.at("a😀b", 1) { Some(c) => c None => "" }', 'String', '😀'],
+			['match String.at("😀", 1) { Some(c) => c None => "missing" }', 'String', 'missing'],
+			['String.trim("　x　")', 'String', 'x'],
+			['String.trimStart(" x ")', 'String', 'x '],
+			['String.trimEnd(" x ")', 'String', ' x'],
+			['String.toUpperCase("straße")', 'String', 'STRASSE'],
+			['String.toLowerCase("ΟΣ")', 'String', 'ος'],
+			['String.isEmpty(String.trim(" "))', 'Bool', true],
+			['String.isNotEmpty("")', 'Bool', false],
+			['String.endsWith("a🇯🇵", "🇯🇵")', 'Bool', true],
+			['String.normalizeNfc("é")', 'String', 'é'],
+			['String.normalizeNfd("é")', 'String', 'é'],
+			['String.normalizeNfkc("Ａ")', 'String', 'A'],
+			['String.normalizeNfkd("ﬁ")', 'String', 'fi'],
+			['String.graphemeLength("é👩‍💻")', 'Int', 2],
+			['List.length(String.graphemes("🇯🇵é"))', 'Int', 2],
+		] as const) {
+			const project = request(body, type);
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, expected);
+			}
+		}
+		for (const [body, type] of [
+			['String.endsWith("a", 1)', 'Bool'],
+			['String.contains("a")', 'Bool'],
+			['String.startsWith(1, "a")', 'Bool'],
+			['String.split("x", 1)', 'List<String>'],
+			['String.at("a", "b")', 'String?'],
+			['String.replace("x", "y")', 'String'],
+			['String.join("a")', 'String'],
+			['String.replace(1, false)', 'String'],
+			['String.join(["a"])', 'String'],
+			['String.join("a", ",")', 'String'],
+			['String.slice("a", 0)', 'String'],
+			['String.trim(1)', 'String'],
+			['String.isEmpty()', 'Bool'],
+			['String.normalizeNfc(1)', 'String'],
+			['String.graphemes()', 'List<String>'],
+			['String.graphemeLength("a", "b")', 'Int'],
+			['String.length()', 'Int'],
+			['String.codePoints(1)', 'List<String>'],
+		] as const) {
+			const project = request(body, type);
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.equal(legacy.accepted, false);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
+test('arity errors preserve supplied argument diagnostics at statement boundaries', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const statement of [
+			'return pair(1)',
+			'let result = pair(1)\n\treturn "done"',
+			'let mut result = ""\n\tresult = pair(1)\n\treturn result',
+			'discard pair(1)\n\treturn "done"',
+		]) {
+			const text = 'fn pair(a: String, b: String) -> String => a + b\n'
+				+ `pub fn main() -> String {\n\t${statement}\n}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), ['L2013', 'L2043'], statement);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, statement);
+		}
+	});
+});
+
+test('arity failures retain independently known return types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expr of ['sum(one(), true)', 'sum(1, 2, 3)', 'sum(one(), one(1, 2))']) {
+			const text = 'fn sum(a: Int, b: Int) -> Int => a + b\nfn one(a: Int) -> Int => a\n'
+				+ `fn f() -> Bool => ${expr}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(result.accepted, false, text);
+			assert.equal(legacy.diagnostics[0]?.message, 'Int cannot be used as Bool', text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
+test('nested calls retain independent argument diagnostics without duplicating the first failure', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of [
+			'String.trim(String.join("a"))',
+			'String.trim(pair(1))',
+			'pair(pair(1), "x")',
+			'pair("x", pair(1))',
+			'pair(1, false)',
+			'pair(1, 2, 3)',
+			'String.join("a", 1)',
+			'String.trim(String.trim(2, 3), 4)',
+			'pair("x", missing, missing2)',
+			'pair(missing, missing2)',
+			'pair(1, missing2)',
+			'pair("😀", pair(1))',
+			'pair(pair(1), pair(false))',
+			'pair(String.join("x"), String.join("y"))',
+		]) {
+			const text = 'fn pair(a: String, b: String) -> String => a + b\n'
+				+ `pub fn main() -> String => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.ok(legacy.diagnostics.length >= 2, expression);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, expression);
+		}
+	});
+});
+
 test('local initializer mismatches retain the Legacy call span after Unicode text', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

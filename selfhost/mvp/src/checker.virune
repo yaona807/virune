@@ -4329,71 +4329,55 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
 }
 
-fn checkStringLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
+fn builtinSignature(node: MvpExpression, parameters: List<MvpType>, valueType: MvpType) -> Signature? {
+	return Some(Signature {
+		name: node.text,
+		parameters: parameters,
+		returnType: valueType,
+		isPublic: false,
+		span: node.span,
+	})
 }
 
-fn checkStringCodePointsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.codePoints expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
+fn stringSignature(node: MvpExpression) -> Signature? {
+	if node.text == "String.length" || node.text == "String.graphemeLength" {
+		return builtinSignature(node, [MvpType.StringType], MvpType.IntType)
 	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	let valueType = MvpType.ListType(MvpListElementType.StringElement)
-	return Ok(checkedBuiltinCall(node, valueType, [checked.expressionId], checked.expressions))
-}
-
-fn checkStringSliceCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 3 {
-		return Err(errorDiagnostic("L2012", "String.slice expects 3 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	if node.text == "String.codePoints" || node.text == "String.graphemes" {
+		return builtinSignature(node, [MvpType.StringType], MvpType.ListType(MvpListElementType.StringElement))
 	}
-	let valueSourceId = childAt(node, 0)?
-	let startSourceId = childAt(node, 1)?
-	let endSourceId = childAt(node, 2)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedStart = checkExpectedExpression(startSourceId, MvpType.IntType, context, checkedValue.expressions)?
-	let endType = MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
-	let checkedEnd = checkExpectedExpression(endSourceId, endType, context, checkedStart.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValue.expressionId, checkedStart.expressionId, checkedEnd.expressionId], checkedEnd.expressions))
-}
-
-fn checkStringContainsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.contains expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	if node.text == "String.normalizeNfc" || node.text == "String.normalizeNfd" || node.text == "String.normalizeNfkc" || node.text == "String.normalizeNfkd" {
+		return builtinSignature(node, [MvpType.StringType], MvpType.StringType)
 	}
-	let valueSourceId = childAt(node, 0)?
-	let searchSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedSearch = checkExpectedExpression(searchSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedSearch.expressionId], checkedSearch.expressions))
-}
-
-fn checkStringStartsWithCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.startsWith expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	if node.text == "String.slice" {
+		let endType = MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
+		return builtinSignature(node, [MvpType.StringType, MvpType.IntType, endType], MvpType.StringType)
 	}
-	let valueSourceId = childAt(node, 0)?
-	let prefixSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedPrefix = checkExpectedExpression(prefixSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedPrefix.expressionId], checkedPrefix.expressions))
-}
-
-fn checkStringJoinCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.join expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	if node.text == "String.at" {
+		let element = MvpType.OptionalType(MvpOptionalElementType.StringOptionalElement)
+		return builtinSignature(node, [MvpType.StringType, MvpType.IntType], element)
 	}
-	let valuesSourceId = childAt(node, 0)?
-	let separatorSourceId = childAt(node, 1)?
-	let valuesType = MvpType.ListType(MvpListElementType.StringElement)
-	let checkedValues = checkExpectedExpression(valuesSourceId, valuesType, context, expressions)?
-	let checkedSeparator = checkExpectedExpression(separatorSourceId, MvpType.StringType, context, checkedValues.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValues.expressionId, checkedSeparator.expressionId], checkedSeparator.expressions))
+	if node.text == "String.replace" {
+		return builtinSignature(node, [MvpType.StringType, MvpType.StringType, MvpType.StringType], MvpType.StringType)
+	}
+	if node.text == "String.split" {
+		let parts = MvpType.ListType(MvpListElementType.StringElement)
+		return builtinSignature(node, [MvpType.StringType, MvpType.StringType], parts)
+	}
+	if node.text == "String.contains" || node.text == "String.startsWith" || node.text == "String.endsWith" {
+		return builtinSignature(node, [MvpType.StringType, MvpType.StringType], MvpType.BoolType)
+	}
+	if node.text == "String.isEmpty" || node.text == "String.isNotEmpty" {
+		return builtinSignature(node, [MvpType.StringType], MvpType.BoolType)
+	}
+	if node.text == "String.trim" || node.text == "String.trimStart" || node.text == "String.trimEnd" || node.text == "String.toLowerCase" || node.text == "String.toUpperCase" {
+		return builtinSignature(node, [MvpType.StringType], MvpType.StringType)
+	}
+	if node.text == "String.join" {
+		let parts = MvpType.ListType(MvpListElementType.StringElement)
+		return builtinSignature(node, [parts, MvpType.StringType], MvpType.StringType)
+	}
+	return None
 }
 
 fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> MvpNominalDeclaration? {
@@ -4535,24 +4519,13 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
 	}
-	if node.text == "String.length" {
-		return checkStringLengthCall(node, context, expressions)
+	return match stringSignature(node) {
+		Some(signature) => checkKnownCall(node, signature, context, expressions)
+		None => checkRemainingCall(node, context, expressions)
 	}
-	if node.text == "String.codePoints" {
-		return checkStringCodePointsCall(node, context, expressions)
-	}
-	if node.text == "String.slice" {
-		return checkStringSliceCall(node, context, expressions)
-	}
-	if node.text == "String.contains" {
-		return checkStringContainsCall(node, context, expressions)
-	}
-	if node.text == "String.startsWith" {
-		return checkStringStartsWithCall(node, context, expressions)
-	}
-	if node.text == "String.join" {
-		return checkStringJoinCall(node, context, expressions)
-	}
+}
+
+fn checkRemainingCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if node.text == "Debug.format" {
 		return checkDebugFormatCall(node, context, expressions)
 	}
@@ -5988,31 +5961,94 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
-// A bad argument does not change a resolved callee's declared result.
-// Recover only for diagnostics, never to construct HIR or accept the call.
-fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if error.code != "L2043" {
-		return [error]
+// An arity error precedes argument checking. Otherwise resume at the
+// failing argument, preserving its error without rechecking the prefix.
+// Only descend through resolved calls in the same lexical scope.
+fn suppliedArgumentDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	let mut diagnostics: List<MvpDiagnostic> = []
+	if error.code == "L2013" && call.span == error.span {
+		diagnostics = [error]
 	}
+	let mut index = 0
+	for child in call.children {
+		if List.isEmpty(diagnostics) {
+			if match sourceExpressionAt(context, child) {
+				Ok(argument) => argument.span.start.offset <= error.span.start.offset && error.span.end.offset <= argument.span.end.offset
+				Err(_) => false
+			} {
+				diagnostics = argumentDiagnostics(child, context, error)
+			}
+		} else {
+			let arena: List<MvpHirExpression> = []
+			let checked = match List.get(signature.parameters, index) {
+				Some(expected) => checkExpectedExpression(child, expected, context, arena)
+				None => checkExpression(child, context, arena)
+			}
+			diagnostics = match checked {
+				Ok(_) => diagnostics
+				Err(problem) => List.concat(diagnostics, argumentDiagnostics(child, context, problem))
+			}
+		}
+		index = index + 1
+	}
+	return if List.isEmpty(diagnostics) then [error] else diagnostics
+}
+
+fn argumentDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	return match sourceExpressionAt(context, id) {
-		Ok(call) => failedCallDiagnostics(call, context, error)
+		Ok(call) => recoverCallArguments(call, context, error)
 		Err(_) => [error]
 	}
 }
 
-fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
-		return [error]
-	}
+fn unshadowedSignature(call: MvpExpression, context: CheckContext) -> Signature? {
 	if match findBinding(context.bindings, call.text) {
 		Some(_) => true
 		None => false
 	} {
+		return None
+	}
+	return findSignature(context.signatures, call.text)
+}
+
+fn recoverCallArguments(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if call.kind != "call" || (call.span == error.span && error.code != "L2013") {
 		return [error]
 	}
-	return match findSignature(context.signatures, call.text) {
-		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true), error]
+	let resolved = match stringSignature(call) {
+		Some(builtin) => Some(builtin)
+		None => unshadowedSignature(call, context)
+	}
+	return match resolved {
+		Some(signature) => suppliedArgumentDiagnostics(call, signature, context, error)
 		None => [error]
+	}
+}
+
+// A bad argument does not change a resolved callee's declared result.
+// Recover only for diagnostics, never to construct HIR or accept the call.
+fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	let diagnostics = argumentDiagnostics(id, context, error)
+	if error.code != "L2043" && error.code != "L2013" {
+		return diagnostics
+	}
+	return match sourceExpressionAt(context, id) {
+		Ok(call) => failedCallDiagnostics(call, context, error, diagnostics)
+		Err(_) => diagnostics
+	}
+}
+
+fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, diagnostics: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
+	if call.kind != "call" {
+		return diagnostics
+	}
+	let arity = error.code == "L2013" && call.span == error.span
+	if !arity && (error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset) {
+		return diagnostics
+	}
+	return match unshadowedSignature(call, context) {
+		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then diagnostics else List.concat([expectedValueMismatch(signature.returnType, context.returnType, call.span, true)], diagnostics)
+		None => diagnostics
 	}
 }
 
@@ -6037,6 +6073,13 @@ fn checkContinue(statementSpan: MvpSpan, context: CheckContext, statements: List
 	return Ok(addHirStatement(statements, expressions, context.bindings, MvpHirStatement.HirContinue(statementSpan)))
 }
 
+fn valueStatementDiagnostics(id: Int, context: CheckContext, result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match result {
+		Ok(value) => Ok(value)
+		Err(error) => Err(argumentDiagnostics(id, context, error))
+	}
+}
+
 fn statementDiagnostics(result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	return match result {
 		Ok(value) => Ok(value)
@@ -6054,8 +6097,8 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
-		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
-		AssignValue(name, expressionId, valueSpan) => statementDiagnostics(checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
+		LetValue(name, mutable, annotation, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
+		AssignValue(name, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
@@ -6063,7 +6106,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
-		Err(diagnostic) => Err([diagnostic])
+		Err(diagnostic) => Err(argumentDiagnostics(expressionId, context, diagnostic))
 	}
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}

@@ -323,3 +323,31 @@ async function loadMvpModule(): Promise<{ readonly root: string; readonly module
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as SelfhostMvpModule };
 }
+
+test('standalone Unicode calls preserve normalization forms and extended grapheme boundaries', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const compiler = createSelfhostMvpKernel(loaded.module);
+		for (const [expression, expected] of [
+			['match String.at("a😀b", 1) { Some(c) => String.length(c) None => 0 }', 1],
+			['List.length(String.split(String.replace("aaa", "a", ":"), ":"))', 4],
+			['String.length(String.toUpperCase(String.trim(" ß ")))', 2],
+			['if String.endsWith("abc", "bc") then 1 else 0', 1],
+			['String.length(String.normalizeNfc("é"))', 1],
+			['String.length(String.normalizeNfd("é"))', 2],
+			['String.length(String.normalizeNfkc("ﬁ"))', 2],
+			['String.length(String.normalizeNfkd("éﬁ"))', 4],
+			['String.graphemeLength("🇯🇵é")', 2],
+			['List.length(String.graphemes("👩‍💻"))', 1],
+		] as const) {
+			const request = input(`pub fn main() -> Int {\n\treturn ${expression}\n}\n`);
+			const output = await compiler.compile(request);
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			const runtime = await executeKernelOutputWithNode(request, output);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, expected);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
