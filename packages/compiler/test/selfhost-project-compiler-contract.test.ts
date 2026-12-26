@@ -2280,6 +2280,79 @@ test('private List aliases with primitive elements lower like direct List types'
 	});
 });
 
+test('collection calls infer operands and preserve the original maps and sets', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text: `
+pub fn main() -> Int {
+	let initial = Map.empty<String, Int>()
+	let first = Map.set(initial, "a", 1)
+	let merged = Map.merge(first, Map.set(initial, "a", 34))
+	let removed = Map.remove(merged, "a")
+	let values = Set.from([1, 2, 2])
+	let added = Set.add(Set.empty<Int>(), 3)
+	let both = Set.union(values, added)
+	let common = Set.intersection(values, both)
+	let other = Set.difference(both, values)
+	if Map.has(initial, "a") || Map.has(removed, "a") || Set.has(values, 3) {
+		return 0
+	}
+	let found = match Map.get(merged, "a") { Some(n) => n, None => 0 }
+	let count = Map.size(first) + List.length(Map.keys(first)) + List.length(Map.values(first)) + List.length(Map.entries(first))
+	return found + count + Set.size(common) + List.length(Set.toList(other)) + Set.size(Set.remove(values, 1))
+}
+` }] };
+		for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(project, result);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, 42);
+		}
+	});
+});
+
+test('collection calls diagnose type arguments, receivers and dependent operands at Legacy spans', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of [
+			'Map.size(Map.empty<Int>())',
+			'Set.size(Set.empty<String, Int>())',
+			'Map.size(Map.empty<String, Int>(1))',
+			'Map.size(Map.set(Map.empty<String, Int>(), 1, 1))',
+			'Map.size(Map.set(Map.empty<String, Int>(), "a", true))',
+			'Set.size(Set.add(Set.from([1]), "a"))',
+			'Map.size([1])',
+			'Set.size(Set.from([1]), 2)',
+		]) {
+			const text = `pub fn main() -> Int => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.emittedModules, []);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
+test('collection construction rejects nested list arity errors before type lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const value of ['List<Int, String>', 'List<List<Int, String>>', 'Missing']) {
+			const text = `pub fn main() -> Int => Map.size(Map.empty<String, ${value}>())\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			assert.equal((await compileWithLegacyKernel(project)).accepted, false, text);
+			const preview = await kernel.compile(project);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('private collection aliases preserve nested arguments across fields and checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const candidate = module as GeneratedCompiler & {

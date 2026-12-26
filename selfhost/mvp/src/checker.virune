@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { isGlobalBuiltinValueName } from "./builtin-names.virune"
-import { functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -3882,6 +3882,59 @@ fn sourceQualifiedName(expressionId: Int, context: CheckContext) -> Result<Strin
 	return Ok(missing)
 }
 
+// Named collection types preserve their arguments in the same canonical
+// spelling as annotations. Do not infer Hash from a nominal spelling.
+fn checkCollectionKey(key: MvpType, isMap: Bool, location: MvpSpan) -> Result<Unit, MvpDiagnostic> {
+	if key == MvpType.BoolType || key == MvpType.IntType || key == MvpType.StringType || key == MvpType.UnitType {
+		return Ok(Unit)
+	}
+	if key != MvpType.FloatType {
+		return Err(errorDiagnostic("SHP3310", "Collection key requires verified Eq and Hash support", location))
+	}
+	let prefix = if isMap then "Map key type " else "Set element type "
+	return Err(errorDiagnostic(if isMap then "L2109" else "L2110", prefix + typeName(key) + " must support structural Eq and Hash", location))
+}
+
+fn collectionValueSupported(name: String) -> Bool {
+	let value = typeFromName(name)
+	// Decoding a list consumes only its first argument. Validate each
+	// original application before discarding the source arguments.
+	if compactTypeName(typeName(value)) != compactTypeName(name) {
+		return false
+	}
+	return match listElementType(value) {
+		Some(_) => collectionValueSupported(typeArgumentName(name, 0))
+		None => value == MvpType.IntType || value == MvpType.BoolType || value == MvpType.StringType || value == MvpType.FloatType || value == MvpType.UnitType
+	}
+}
+
+fn checkEmptyCollection(node: MvpExpression, name: String, typeArguments: String, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let isMap = name == "Map.empty"
+	let base = if isMap then "Map" else "Set"
+	let parameters = splitTypeNames(typeArguments, 0)
+	let arity = builtinGenericTypeArity(base)
+	if List.length(parameters) != arity {
+		return Err(errorDiagnostic("L2046", "Expected " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(parameters)), node.span))
+	}
+	let target = base + "<" + String.join(parameters, ", ") + ">"
+	let key = typeFromName(typeArgumentName(target, 0))
+	let keyCheck = checkCollectionKey(key, isMap, node.span)?
+	if List.length(node.children) != 1 {
+		return Err(errorDiagnostic("L2013", "Expected 0 arguments, received " + Debug.format(List.length(node.children) - 1), node.span))
+	}
+	let valueType = typeFromName(target)
+	if isMap && !collectionValueSupported(typeArgumentName(target, 1)) {
+		return Err(errorDiagnostic("SHP3310", "Unsupported collection value type", node.span))
+	}
+	return Ok(addHir(expressions, MvpHirExpression {
+		kind: "call",
+		text: name,
+		valueType: valueType,
+		children: [],
+		span: node.span,
+	}, valueType))
+}
+
 fn genericJsonFunctionType(qualifiedName: String, typeArgument: String) -> MvpType? {
 	let argumentType = typeFromName(typeArgument)
 	if qualifiedName == "Json.decode" {
@@ -3981,6 +4034,70 @@ fn checkedBuiltinCall(node: MvpExpression, valueType: MvpType, childIds: List<In
 		children: childIds,
 		span: node.span,
 	}, valueType)
+}
+
+fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let name = node.text
+	let isMap = String.startsWith(name, "Map.")
+	let unary = name == "Map.size" || name == "Set.size" || name == "Set.from" || name == "Map.keys" || name == "Map.values" || name == "Map.entries" || name == "Set.toList"
+	let binary = name == "Map.has" || name == "Map.get" || name == "Map.remove" || name == "Set.has" || name == "Set.add" || name == "Set.remove"
+	let combines = name == "Map.merge" || name == "Set.union" || name == "Set.intersection" || name == "Set.difference"
+	if !unary && !binary && !combines && name != "Map.set" {
+		return Err(errorDiagnostic("L1010", "Unknown name " + name, node.span))
+	}
+	let arity = if unary then 1 else if name == "Map.set" then 3 else 2
+	if List.length(node.children) != arity {
+		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(arity) + " arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let sourceId = childAt(node, 0)?
+	let receiver = checkExpression(sourceId, context, expressions)?
+	let target = match receiver.valueType {
+		NamedType(text) => text
+		_ => match listElementType(receiver.valueType) {
+			Some(element) => "List<" + typeName(element) + ">"
+			None => ""
+		}
+	}
+	let base = if isMap then "Map" else if name == "Set.from" then "List" else "Set"
+	if !String.startsWith(target, base + "<") {
+		let source = sourceExpressionAt(context, sourceId)?
+		let expected = if isMap then "Map<T, U>" else base + "<T>"
+		return Err(typeMismatch(receiver.valueType, MvpType.NamedType(expected), source.span))
+	}
+	let key = typeFromName(typeArgumentName(target, 0))
+	let keyCheck = checkCollectionKey(key, isMap, node.span)?
+	let value = if isMap then typeFromName(typeArgumentName(target, 1)) else key
+	let mut result = receiver.valueType
+	if name == "Set.from" {
+		result = MvpType.NamedType("Set<" + typeName(key) + ">")
+	}
+	if name == "Map.size" || name == "Set.size" {
+		result = MvpType.IntType
+	}
+	if name == "Map.has" || name == "Set.has" {
+		result = MvpType.BoolType
+	}
+	if name == "Map.get" {
+		result = typeFromName(typeName(value) + "?")
+	}
+	if name == "Map.keys" || name == "Set.toList" || name == "Map.values" || name == "Map.entries" {
+		let item = if name == "Map.entries" then makeTupleType([key, value]) else if name == "Map.values" then value else key
+		result = typeFromName("List<" + typeName(item) + ">")
+	}
+	if result == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3310", "Unsupported collection result type", node.span))
+	}
+	let mut ids = [receiver.expressionId]
+	let mut arena = receiver.expressions
+	let mut index = 1
+	while index < arity {
+		let expected = if combines then receiver.valueType else if index == 1 then key else value
+		let checked = checkExpectedExpression(childAt(node, index)?, expected, context, arena)?
+		ids = List.append(ids, checked.expressionId)
+		arena = checked.expressions
+		index = index + 1
+	}
+	return Ok(checkedBuiltinCall(node, result, ids, arena))
 }
 
 fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4307,6 +4424,9 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
+		return checkCollectionCall(node, context, expressions)
+	}
 	if node.text == "List.get" {
 		return checkListGetCall(node, context, expressions)
 	}
@@ -4796,6 +4916,16 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 
 fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let calleeSourceId = childAt(node, 0)?
+	let applied = sourceExpressionAt(context, calleeSourceId)?
+	if applied.kind == "typeApply" {
+		let qualified = match sourceQualifiedName(childAt(applied, 0)?, context)? {
+			Some(value) => value
+			None => ""
+		}
+		if qualified == "Map.empty" || qualified == "Set.empty" {
+			return checkEmptyCollection(node, qualified, applied.text, expressions)
+		}
+	}
 	let callee = checkExpression(calleeSourceId, context, expressions)?
 	let encoded = functionTypeText(callee.valueType)
 	if match encoded {
