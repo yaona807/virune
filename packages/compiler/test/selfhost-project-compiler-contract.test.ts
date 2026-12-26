@@ -2328,6 +2328,8 @@ test('collection calls diagnose type arguments, receivers and dependent operands
 		const entryPath = 'src/main.virune';
 		for (const expression of [
 			'Map.size(Map.empty<Int>())',
+			'Map.size(Map.set(Map.empty<String, Int>(), "a", Some(1)))',
+			'Set.size(Set.add(Set.empty<Int?>(), "a"))',
 			'Set.size(Set.empty<String, Int>())',
 			'Map.size(Map.empty<String, Int>(1))',
 			'Map.size(Map.set(Map.empty<String, Int>(), 1, 1))',
@@ -2344,6 +2346,63 @@ test('collection calls diagnose type arguments, receivers and dependent operands
 			assert.equal(preview.accepted, false, text);
 			assert.deepEqual(preview.emittedModules, []);
 			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
+test('collection keys use structural equality through nested type arguments', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [key, first, next, found] of [
+			['List<Int>', '[1, 2]', '[1, 2]', true],
+			['List<Int>', '[1, 2]', '[2, 1]', false],
+			['List<List<Int>>', '[[1]]', '[[1]]', true],
+			['Option<Int>', 'Some(1)', 'Some(1)', true],
+			['(Int, Int)', '(1, 2)', '(1, 2)', true],
+			['Set<Int>', 'Set.from([1, 2])', 'Set.from([2, 1])', true],
+			['Map<String, Int>', 'Map.set(Map.empty<String, Int>(), "a", 1)', 'Map.set(Map.empty<String, Int>(), "a", 1)', true],
+		] as const) {
+			const text = `pub fn main() -> Bool {
+	let map = Map.set(Map.empty<${key}, Int>(), ${first}, 42)
+	let set = Set.add(Set.empty<${key}>(), ${first})
+	let inMap = Map.has(map, ${next})
+	let inSet = Set.has(set, ${next})
+	return inMap == ${found} && inSet == ${found}
+}
+`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, true, text);
+			}
+		}
+	});
+});
+
+test('collection calls validate nested key constraints and infer operands before unification', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, accepted] of [
+			['Map.size(Map.empty<Int, List<Float>>())', true],
+			['Map.size(Map.empty<Int, Map<Int, Float>>())', true],
+			['Map.size(Map.set(Map.empty<Int, (Int, Int)>(), 1, (2, 3)))', true],
+			['Map.size(Map.empty<List<Float>, Int>())', false],
+			['Set.size(Set.empty<Map<Int, Float>>())', false],
+			['Set.size(Set.empty<(Int, Float)>())', false],
+			['Set.size(Set.add(Set.empty<Int?>(), None))', false],
+			['Map.size(Map.set(Map.empty<String, Result<Int, String>>(), "a", Ok(1)))', false],
+			['Map.size(Map.empty<String, Map<Int, Int, String>>())', false],
+		] as const) {
+			const text = `pub fn main() -> Int => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, accepted, text + JSON.stringify(result.diagnostics));
+				if (!accepted) assert.deepEqual(result.emittedModules, []);
+			}
 		}
 	});
 });
