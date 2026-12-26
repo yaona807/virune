@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -328,28 +328,12 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 			if String.startsWith(alias.target, "$ProjectRecord$") {
 				return MvpType.NamedType(alias.target)
 			}
-			let length = String.length(alias.target)
-			if length > 0 && String.slice(alias.target, length - 1, None) == "?" {
-				let element = String.slice(alias.target, 0, Some(length - 1))
-				return match optionalType(mvpScalarType(element)) {
-					Some(value) => value
-					None => MvpType.ErrorType
-				}
-			}
-			if length > 6 && String.startsWith(alias.target, "List<") && String.slice(alias.target, length - 1, None) == ">" {
-				let element = String.slice(alias.target, 5, Some(length - 1))
-				return match listType(mvpScalarType(element)) {
-					Some(value) => value
-					None => MvpType.ErrorType
-				}
-			}
-			if length > 8 && String.startsWith(alias.target, "$Tuple<") && String.slice(alias.target, length - 1, None) == ">" {
-				return MvpType.TupleType(alias.target)
-			}
 			if String.startsWith(alias.target, "$LocalRecord$") {
 				return MvpType.NamedType(String.slice(alias.target, String.length("$LocalRecord$"), None))
 			}
-			return mvpScalarType(alias.target)
+			// Project lowering validates the target before installing a binding.
+			// Decode it exactly as the checker decodes record field types.
+			return typeFromName(alias.target)
 		}
 	}
 	return MvpType.ErrorType
@@ -998,11 +982,15 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
-				// Type applications must use the same declaration keys as annotations.
-				let spelling = if token.kind == MvpTokenKind.Identifier then match localAliasType(current.aliases, token.text) {
-					NamedType(name) => name
-					_ => token.text
-				} else token.text
+				// Use the same resolved type as an annotation, including aliases
+				// represented by scalar, list and tuple variants of MvpType.
+				let mut spelling = token.text
+				if token.kind == MvpTokenKind.Identifier {
+					let alias = localAliasType(current.aliases, token.text)
+					if alias != MvpType.ErrorType {
+						spelling = typeName(alias)
+					}
+				}
 				typeText = typeText + spelling
 				scan = advance(scan)
 			}

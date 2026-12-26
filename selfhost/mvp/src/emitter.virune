@@ -29,7 +29,7 @@ fn containsExport(names: List<String>, name: String) -> Bool {
 pub fn nativeJsExportBinding(name: String) -> String => "$virune_native_" + name
 
 fn emittedFunctionName(context: EmitContext, name: String) -> String {
-	return (if containsExport(context.jsExports, name) then "$impl_" else "") + safeName(name)
+	return if containsExport(context.jsExports, name) then "$impl_" + safeName(name) else moduleBindingName(name)
 }
 
 fn boundaryLiteral(value: MvpType) -> String {
@@ -57,7 +57,8 @@ fn emitJsExportWrapper(function: MvpHirFunction) -> String {
 	}
 	checked = List.append(checked, "rootTaskContext()")
 	let call = awaitPrefix + "$impl_" + name + "(" + String.join(checked, ", ") + ")"
-	return "export " + asyncPrefix + "function " + name + "(" + String.join(raw, ", ") + ") {\n" + validation + "\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
+	let binding = moduleBindingName(function.name)
+	return (if binding == name then "export " else "") + asyncPrefix + "function " + binding + "(" + String.join(raw, ", ") + ") {\n" + validation + "\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
 }
 
 fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
@@ -120,12 +121,25 @@ pub fn safeName(name: String) -> String {
 	return name
 }
 
+pub fn runtimeImportLine() -> String {
+	return "import { Err, None, Ok, Some, checkForeignBigInt, checkForeignBool, checkForeignFloat, checkForeignString, debugValue, decodeJsonValue, defensiveCopy, byteCreate, bytesConcat, bytesEmpty, bytesFromBase64, bytesFromHex, bytesFromUtf8, bytesGet, bytesLength, bytesReadInt32, bytesSet, bytesSlice, bytesToBase64, bytesToHex, bytesToUtf8, bytesWriteInt32, mutableBytesCreate, mutableBytesFill, mutableBytesFromBytes, mutableBytesGet, mutableBytesLength, mutableBytesSet, mutableBytesToBytes, durationHours, durationMilliseconds, durationMinutes, durationSeconds, durationToMilliseconds, encodeFfiValue, encodeJsonValue, floatToInt, int16Create, int16ToInt, int32Create, int32ToInt, int64Create, int64ToBigInt, int8Create, int8ToInt, intAdd, intDivide, intMultiply, intNegate, intRemainder, intSubtract, isPropagation, listAll, listAny, listAppend, listConcat, listDrop, listEnumerate, listFilter, listFind, listFirst, listFlatMap, listFold, listGet, listIsEmpty, listIsNotEmpty, listLast, listLength, listMap, listPrepend, listReverse, listTake, listUnique, listUniqueBy, listZip, makeRecord, makeVariant, mapEmpty, mapEntries, mapGet, mapHas, mapKeys, mapMapValues, mapMerge, mapRemove, mapSet, mapSize, mapValues, optionAndThen, optionCollect, optionFilter, optionMap, optionToResult, optionUnwrapOr, panic, parallel, parallelTry, parseJson, propagate, queueDequeue, queueEmpty, queueEnqueue, resultAndThen, resultCollect, resultCollectErrors, resultMap, resultMapError, resultOrElse, resultToOption, resultUnwrapOr, rootTaskContext, runDefers, runDefersAsync, safeCall, safeCallAsync, setAdd, setDifference, setEmpty, setFrom, setHas, setIntersection, setRemove, setSize, setToList, setUnion, stackEmpty, stackPop, stackPush, streamCollect, streamFilter, streamFromList, streamMap, streamTake, stringAt, stringCodePoints, stringContains, stringGraphemeLength, stringGraphemes, stringEndsWith, stringIsEmpty, stringIsNotEmpty, stringJoin, stringNormalizeNfc, stringNormalizeNfd, stringNormalizeNfkc, stringNormalizeNfkd, stringLength, stringReplace, stringSlice, stringSplit, stringStartsWith, stringToLowerCase, stringToUpperCase, stringTrim, stringTrimEnd, stringTrimStart, taskFirstOkBuiltin, taskMapParallelBuiltin, taskRaceBuiltin, taskRetryBuiltin, taskSleepBuiltin, taskSuperviseBuiltin, taskTimeoutBuiltin, uint16Create, uint16ToInt, uint32Create, uint32ToInt, uint64Create, uint64ToBigInt, uint8Create, uint8ToInt, updateRecord, valid, invalid, validationAndThen, validationCollect, validationMap, validateFfiValue, viruneEquals } from '@virune/runtime/v2/index.js';"
+}
+
 // Keep source keys and export names intact when escaping local bindings.
 fn localBindingName(name: String) -> String {
 	for reserved in ["arguments", "eval", "implements", "interface", "package", "private", "protected", "public", "enum"] {
 		if name == reserved {
 			return "$v_" + name
 		}
+	}
+	return moduleBindingName(name)
+}
+
+// Preserve the public spelling while keeping runtime helpers in scope.
+pub fn moduleBindingName(name: String) -> String {
+	let imports = runtimeImportLine()
+	if name == "Intl" || String.contains(imports, " " + name + ",") || String.contains(imports, " " + name + " }") {
+		return "$v_" + name
 	}
 	return safeName(name)
 }
@@ -260,9 +274,75 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	return None
 }
 
+fn emitCollectionCall(name: String, values: List<String>) -> String? {
+	if name == "Map.empty" {
+		return Some("mapEmpty()")
+	}
+	if name == "Set.empty" {
+		return Some("setEmpty()")
+	}
+	let callArguments = "(" + String.join(values, ", ") + ")"
+	if name == "Map.get" {
+		return Some("mapGet" + callArguments)
+	}
+	if name == "Map.set" {
+		return Some("mapSet" + callArguments)
+	}
+	if name == "Map.has" {
+		return Some("mapHas" + callArguments)
+	}
+	if name == "Map.remove" {
+		return Some("mapRemove" + callArguments)
+	}
+	if name == "Map.size" {
+		return Some("mapSize" + callArguments)
+	}
+	if name == "Map.keys" {
+		return Some("mapKeys" + callArguments)
+	}
+	if name == "Map.values" {
+		return Some("mapValues" + callArguments)
+	}
+	if name == "Map.entries" {
+		return Some("mapEntries" + callArguments)
+	}
+	if name == "Map.merge" {
+		return Some("mapMerge" + callArguments)
+	}
+	if name == "Set.from" {
+		return Some("setFrom" + callArguments)
+	}
+	if name == "Set.add" {
+		return Some("setAdd" + callArguments)
+	}
+	if name == "Set.has" {
+		return Some("setHas" + callArguments)
+	}
+	if name == "Set.remove" {
+		return Some("setRemove" + callArguments)
+	}
+	if name == "Set.size" {
+		return Some("setSize" + callArguments)
+	}
+	if name == "Set.toList" {
+		return Some("setToList" + callArguments)
+	}
+	if name == "Set.union" {
+		return Some("setUnion" + callArguments)
+	}
+	if name == "Set.intersection" {
+		return Some("setIntersection" + callArguments)
+	}
+	if name == "Set.difference" {
+		return Some("setDifference" + callArguments)
+	}
+	return None
+}
+
 fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
 	let values = emitArguments(expression.children, context)
-	let builtin = emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
+	let collection = String.startsWith(expression.text, "Map.") || String.startsWith(expression.text, "Set.")
+	let builtin = if collection then emitCollectionCall(expression.text, values) else emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
 	if match builtin {
 		Some(_) => true
 		None => false
@@ -612,10 +692,13 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
 	let jsExport = containsExport(context.jsExports, function.name)
-	let prefix = if function.isPublic && !jsExport then "export " else ""
+	let binding = moduleBindingName(function.name)
+	let visible = safeName(function.name)
+	let alias = (function.isPublic || jsExport) && binding != visible
+	let prefix = if function.isPublic && !jsExport && !alias then "export " else ""
 	let asyncPrefix = if function.isAsync then "async " else ""
 	let wrapper = if jsExport then emitJsExportWrapper(function) else ""
-	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitStatements(function.statementIds, function.statements, context, 2) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n")
+	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitStatements(function.statementIds, function.statements, context, 2) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n") + (if alias then "export { " + binding + " as " + visible + " };\n" else "")
 }
 
 fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
