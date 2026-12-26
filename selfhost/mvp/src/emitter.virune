@@ -285,7 +285,8 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 			body = success + " && f(" + payload + ") ? v : ({$tag: \"None\", $values: []})"
 		}
 		if name == "Option.map" || name == "Result.map" {
-			body = success + " ? ({$tag: v.$tag, $values: [f(" + payload + ")]}) : v"
+			let failure = if name == "Option.map" then "({$tag: \"None\", $values: []})" else "v"
+			body = success + " ? ({$tag: v.$tag, $values: [f(" + payload + ")]}) : " + failure
 		}
 		return Some("((v, f) => " + body + ")(" + args + ")")
 	}

@@ -211,6 +211,30 @@ pub fn main() -> Int => compute(Some(20), Ok(20)) + compute(None, Err("skip"))
 	}
 });
 
+test('standalone mapping canonicalizes Option absence and preserves the Result error', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const kernel = createSelfhostMvpKernel(loaded.module);
+		for (const [family, type, value, expected] of [
+			['Option', 'Int?', '7', { $tag: 'None', $values: [] }],
+			['Option', 'Int?', 'Some(7)', { $tag: 'Some', $values: [7] }],
+			['Option', 'Int?', 'None', { $tag: 'None', $values: [] }],
+			['Result', 'Result<Int, String>', 'Ok(7)', { $tag: 'Ok', $values: [7] }],
+			['Result', 'Result<Int, String>', 'Err("kept")', { $tag: 'Err', $values: ['kept'] }],
+		] as const) {
+			const request = input(`fn id(n: Int) -> Int => n\nfn run(x: ${type}) -> ${type} => ${family}.map(x, id)\npub fn main() -> ${type} => run(${value})\n`);
+			for (const output of [await legacyMvpKernel.compile(request), await kernel.compile(request)]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				const runtime = await executeKernelOutputWithNode(request, output);
+				assert.equal(runtime.panic, null, value);
+				assert.deepEqual(runtime.returnValue, expected, value);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('List literals reject heterogeneous element types', async () => {
 	const loaded = await loadMvpModule();
 	try {

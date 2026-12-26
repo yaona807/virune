@@ -4568,7 +4568,7 @@ fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: Lis
 		}
 		let filter = node.text == "Option.filter"
 		let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
-		if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !typesCompatible(parameter, item) || mapped == MvpType.ErrorType || (filter && mapped != MvpType.BoolType) {
+		if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || (filter && mapped != MvpType.BoolType) {
 			let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
 			let expected = "fn(" + typeName(item) + ")->" + resultName
 			return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))

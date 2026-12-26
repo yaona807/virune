@@ -7970,6 +7970,39 @@ pub fn main() -> String => mapped(Some(1), Ok(0)) + mapped(None, Err("skip"))
 	});
 });
 
+test('payload callbacks accept wider parameters but reject the inverse direction', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [operation, param, receiver, result, call, expected] of [
+			['Option.map', 'Int?', 'Int?', 'Int?', 'Option.unwrapOr(run(Some(5)), 99)', 7],
+			['Option.filter', 'Option<Int>', 'Int?', 'Int?', 'Option.unwrapOr(run(Some(5)), 99)', 5],
+			['Result.map', 'Int?', 'Result<Int, String>', 'Result<Int, String>', 'Result.unwrapOr(run(Ok(5)), 99)', 7],
+			['Option.map', 'Int', 'Option<Int?>', 'Int?', '0', null],
+			['Option.filter', 'Int', 'Option<Int?>', 'Option<Int?>', '0', null],
+			['Result.map', 'Int', 'Result<Int?, String>', 'Result<Int, String>', '0', null],
+		] as const) {
+			const callback = operation === 'Option.filter' ? 'Bool => true' : 'Int => 7';
+			const text = `fn callback(n: ${param}) -> ${callback}\nfn run(x: ${receiver}) -> ${result} => ${operation}(x, callback)\npub fn main() -> Int => ${call}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			for (const output of [legacy, preview]) {
+				assert.equal(output.accepted, expected !== null, text);
+				if (expected === null) {
+					assert.deepEqual(output.diagnostics.map(d => d.code), ['L2043'], text);
+					assert.deepEqual(output.emittedModules, [], text);
+				} else {
+					const runtime = await executeKernelOutputWithNode(project, output);
+					assert.equal(runtime.panic, null, text);
+					assert.equal(runtime.returnValue, expected, text);
+				}
+			}
+		}
+	});
+});
+
 test('hidden imported record field diagnostics keep declared source spelling across compilers', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
