@@ -4144,28 +4144,6 @@ fn checkStringSliceCall(node: MvpExpression, context: CheckContext, expressions:
 	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValue.expressionId, checkedStart.expressionId, checkedEnd.expressionId], checkedEnd.expressions))
 }
 
-fn checkStringContainsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.contains expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valueSourceId = childAt(node, 0)?
-	let searchSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedSearch = checkExpectedExpression(searchSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedSearch.expressionId], checkedSearch.expressions))
-}
-
-fn checkStringStartsWithCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.startsWith expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valueSourceId = childAt(node, 0)?
-	let prefixSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedPrefix = checkExpectedExpression(prefixSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedPrefix.expressionId], checkedPrefix.expressions))
-}
-
 fn checkStringJoinCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 2 {
 		return Err(errorDiagnostic("L2012", "String.join expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
@@ -4326,11 +4304,15 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "String.slice" {
 		return checkStringSliceCall(node, context, expressions)
 	}
-	if node.text == "String.contains" {
-		return checkStringContainsCall(node, context, expressions)
+	if node.text == "String.contains" || node.text == "String.startsWith" || node.text == "String.endsWith" {
+		let checked = checkArguments(node, [MvpType.StringType, MvpType.StringType], context, expressions)?
+		return Ok(checkedBuiltinCall(node, MvpType.BoolType, checked.expressionIds, checked.expressions))
 	}
-	if node.text == "String.startsWith" {
-		return checkStringStartsWithCall(node, context, expressions)
+	if node.text == "String.isEmpty" || node.text == "String.isNotEmpty" {
+		return checkUnaryStringCall(MvpType.BoolType, node, context, expressions)
+	}
+	if node.text == "String.trim" || node.text == "String.trimStart" || node.text == "String.trimEnd" || node.text == "String.toLowerCase" || node.text == "String.toUpperCase" {
+		return checkUnaryStringCall(MvpType.StringType, node, context, expressions)
 	}
 	if node.text == "String.join" {
 		return checkStringJoinCall(node, context, expressions)

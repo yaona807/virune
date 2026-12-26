@@ -7411,6 +7411,14 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			...input, entryPath, sources: [{ path: entryPath, text: `pub fn main() -> ${type} => ${body}\n` }],
 		});
 		for (const [body, type, expected] of [
+			['String.trim("　x　")', 'String', 'x'],
+			['String.trimStart(" x ")', 'String', 'x '],
+			['String.trimEnd(" x ")', 'String', ' x'],
+			['String.toUpperCase("straße")', 'String', 'STRASSE'],
+			['String.toLowerCase("ΟΣ")', 'String', 'ος'],
+			['String.isEmpty(String.trim(" "))', 'Bool', true],
+			['String.isNotEmpty("")', 'Bool', false],
+			['String.endsWith("a🇯🇵", "🇯🇵")', 'Bool', true],
 			['String.normalizeNfc("é")', 'String', 'é'],
 			['String.normalizeNfd("é")', 'String', 'é'],
 			['String.normalizeNfkc("Ａ")', 'String', 'A'],
@@ -7427,6 +7435,11 @@ test('Unicode normalization and grapheme boundaries agree with Legacy', async ()
 			}
 		}
 		for (const [body, type] of [
+			['String.endsWith("a", 1)', 'Bool'],
+			['String.contains("a")', 'Bool'],
+			['String.startsWith(1, "a")', 'Bool'],
+			['String.trim(1)', 'String'],
+			['String.isEmpty()', 'Bool'],
 			['String.normalizeNfc(1)', 'String'],
 			['String.graphemes()', 'List<String>'],
 			['String.graphemeLength("a", "b")', 'Int'],

@@ -272,6 +272,20 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	if name == "String.slice" {
 		return Some("((text, start, end) => [...text].slice(start, end?.$tag === \"Some\" ? end.$values[0] : undefined).join(\"\"))(" + textAt(values, 0) + ", " + textAt(values, 1) + ", " + textAt(values, 2) + ")")
 	}
+	if name == "String.trim" || name == "String.trimStart" || name == "String.trimEnd" {
+		return Some("(" + textAt(values, 0) + ")." + String.slice(name, String.length("String."), None) + "()")
+	}
+	if name == "String.toLowerCase" || name == "String.toUpperCase" {
+		let method = if name == "String.toLowerCase" then "toLocaleLowerCase" else "toLocaleUpperCase"
+		return Some("(" + textAt(values, 0) + ")." + method + "('und')")
+	}
+	if name == "String.isEmpty" || name == "String.isNotEmpty" {
+		let comparison = if name == "String.isEmpty" then " === 0" else " > 0"
+		return Some("((" + textAt(values, 0) + ").length" + comparison + ")")
+	}
+	if name == "String.endsWith" {
+		return Some("(" + textAt(values, 0) + ").endsWith(" + textAt(values, 1) + ")")
+	}
 	if name == "String.contains" {
 		return Some("(" + textAt(values, 0) + ").includes(" + textAt(values, 1) + ")")
 	}
