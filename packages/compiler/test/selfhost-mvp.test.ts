@@ -190,6 +190,27 @@ test('List literals and index access lower through checker, emitter, and Node ex
 	}
 });
 
+test('standalone payload operations preserve variants and only call the mapper on success', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const request = input(`fn increment(n: Int) -> Int => n + 1
+fn positive(n: Int) -> Bool => n > 0
+fn compute(x: Int?, r: Result<Int, String>) -> Int {
+	let selected = Option.filter(Option.map(x, increment), positive)
+	return Option.unwrapOr(selected, 0) + Result.unwrapOr(Result.map(r, increment), 0)
+}
+pub fn main() -> Int => compute(Some(20), Ok(20)) + compute(None, Err("skip"))
+`);
+		const output = await createSelfhostMvpKernel(loaded.module).compile(request);
+		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+		const runtime = await executeKernelOutputWithNode(request, output);
+		assert.equal(runtime.panic, null);
+		assert.equal(runtime.returnValue, 42);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('List literals reject heterogeneous element types', async () => {
 	const loaded = await loadMvpModule();
 	try {

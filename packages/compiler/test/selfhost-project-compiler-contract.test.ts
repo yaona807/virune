@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
@@ -7624,6 +7624,62 @@ test('optional assignment is directional and leaves list and Result parameters i
 			assert.equal(cached.accepted, false, text);
 			assert.deepEqual(cached.emittedModules, []);
 			assert.ok(cached.diagnostics.length > 0);
+		}
+	});
+});
+
+test('Option and Result payload operations check callbacks and execute both branches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const fixture = await readFile(join(repositoryRoot, 'conformance/stdlib/result-option-ok.virune'), 'utf8');
+		for (const [args, expected] of [
+			['Some(10), Ok(11)', 42],
+			['Some(-1), Err("failure")', 0],
+			['None, Ok(5)', 10],
+		] as const) {
+			const text = fixture + `\npub fn main() -> Int => useValues(${args})\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			for (const output of [legacy, preview]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, output);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, expected);
+			}
+		}
+		const convert = `fn show(n: Int) -> String => if n > 0 then "yes" else "no"
+fn mapped(x: Int?, r: Result<Int, String>) -> String {
+	let a: String? = Option.map(x, show)
+	let b: Result<String, String> = Result.map(r, show)
+	return Option.unwrapOr(a, "-") + Result.unwrapOr(b, "-")
+}
+pub fn main() -> String => mapped(Some(1), Ok(0)) + mapped(None, Err("skip"))
+`;
+		const converted = { ...input, entryPath, sources: [{ path: entryPath, text: convert }] };
+		for (const output of [await compileWithLegacyKernel(converted), await kernel.compile(converted)]) {
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(converted, output)).returnValue, 'yesno--');
+		}
+		for (const expression of [
+			'Option.map(x, wrong)',
+			'Option.filter(x, double)',
+			'Option.unwrapOr(x, false)',
+			'Result.map(r, wrong)',
+			'Result.unwrapOr(r, false)',
+			'Result.map(r)',
+			'Option.map(1, double)',
+		]) {
+			const text = fixture + '\nfn wrong(b: Bool) -> Int => 1\n'
+				+ `fn bad(x: Int?, r: Result<Int, String>) -> Int {\n let v = ${expression}\n return 0\n}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
 		}
 	});
 });
