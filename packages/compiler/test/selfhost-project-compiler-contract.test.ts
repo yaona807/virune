@@ -2322,6 +2322,41 @@ pub fn main() -> Int {
 	});
 });
 
+test('Url calls use the standard library and preserve decode failures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const valid = project(`
+pub fn main() -> Bool {
+	let validUrl = Url.isValid
+	let encoded = Url.encodeComponent("雪 /")
+	let decoded = match Url.decodeComponent(encoded) { Ok(value) => value, Err(_) => "" }
+	let failed = match Url.decodeComponent("%zz") { Ok(_) => false, Err(_) => true }
+	return encoded == "%E9%9B%AA%20%2F" && decoded == "雪 /" && failed && Url.isValid("https://example.com") && !validUrl("bad")
+}
+`);
+		for (const result of [await compileWithLegacyKernel(valid), await kernel.compile(valid)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(valid, result);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, true);
+		}
+		for (const [call, type] of [
+			['Url.encodeComponent(1)', 'String'],
+			['Url.encodeComponent(1)', 'Bool'],
+			['Url.decodeComponent()', 'Result<String, JsError>'],
+			['Url.isValid("", "")', 'Bool'],
+			['Url.isValid("ok")', 'String'],
+		]) {
+			const invalid = project(`fn check() -> ${type} {\n	return ${call}\n}\n`);
+			const legacy = await compileWithLegacyKernel(invalid);
+			assert.equal(legacy.accepted, false);
+			assert.deepEqual((await kernel.compile(invalid)).diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
 test('collection arguments preserve Option depth across equivalent spellings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
