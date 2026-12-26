@@ -263,8 +263,127 @@ fn sourceExports(moduleValue: MvpModule) -> List<MvpExport> {
 	return values
 }
 
+// A qualified runtime member has a source lookup key and a separate
+// runtime export. Store the resolved export in HIR for calls and values.
+fn runtimeSignature(binding: String, parameters: List<MvpType>, result: MvpType) -> Signature? {
+	return Some(Signature {
+		name: binding,
+		parameters: parameters,
+		returnType: result,
+		isPublic: false,
+		span: zeroSpan(),
+	})
+}
+
+fn byteSignature(name: String) -> Signature? {
+	let bytes = MvpType.NamedType("Bytes")
+	let mutableBytes = MvpType.NamedType("MutableBytes")
+	let byte = MvpType.NamedType("Byte")
+	let byteOrder = MvpType.NamedType("ByteOrder")
+	let int32 = MvpType.NamedType("Int32")
+	let bytesResult = MvpType.NamedType("Result<Bytes,BytesError>")
+	let byteResult = MvpType.NamedType("Result<Byte,BytesError>")
+	let unitResult = MvpType.NamedType("Result<Unit,BytesError>")
+	if name == "Bytes.empty" {
+		return runtimeSignature("bytesEmpty", [], bytes)
+	}
+	if name == "Bytes.length" {
+		return runtimeSignature("bytesLength", [bytes], MvpType.IntType)
+	}
+	if name == "Bytes.fromUtf8" {
+		return runtimeSignature("bytesFromUtf8", [MvpType.StringType], bytes)
+	}
+	if name == "Bytes.toUtf8" {
+		return runtimeSignature("bytesToUtf8", [bytes], MvpType.NamedType("Result<String,BytesError>"))
+	}
+	if name == "Bytes.fromHex" {
+		return runtimeSignature("bytesFromHex", [MvpType.StringType], bytesResult)
+	}
+	if name == "Bytes.toHex" {
+		return runtimeSignature("bytesToHex", [bytes], MvpType.StringType)
+	}
+	if name == "Bytes.fromBase64" {
+		return runtimeSignature("bytesFromBase64", [MvpType.StringType], bytesResult)
+	}
+	if name == "Bytes.toBase64" {
+		return runtimeSignature("bytesToBase64", [bytes], MvpType.StringType)
+	}
+	if name == "Bytes.concat" {
+		return runtimeSignature("bytesConcat", [bytes, bytes], bytes)
+	}
+	if name == "Bytes.slice" {
+		return runtimeSignature("bytesSlice", [bytes, MvpType.IntType, MvpType.IntType], bytes)
+	}
+	if name == "Bytes.get" {
+		return runtimeSignature("bytesGet", [bytes, MvpType.IntType], byteResult)
+	}
+	if name == "Bytes.set" {
+		return runtimeSignature("bytesSet", [bytes, MvpType.IntType, byte], bytesResult)
+	}
+	if name == "Bytes.readInt32" {
+		return runtimeSignature("bytesReadInt32", [bytes, MvpType.IntType, byteOrder], MvpType.NamedType("Result<Int32,BytesError>"))
+	}
+	if name == "Bytes.writeInt32" {
+		return runtimeSignature("bytesWriteInt32", [bytes, MvpType.IntType, int32, byteOrder], bytesResult)
+	}
+	if name == "MutableBytes.create" {
+		return runtimeSignature("mutableBytesCreate", [MvpType.IntType], MvpType.NamedType("Result<MutableBytes,BytesError>"))
+	}
+	if name == "MutableBytes.fromBytes" {
+		return runtimeSignature("mutableBytesFromBytes", [bytes], mutableBytes)
+	}
+	if name == "MutableBytes.toBytes" {
+		return runtimeSignature("mutableBytesToBytes", [mutableBytes], bytes)
+	}
+	if name == "MutableBytes.length" {
+		return runtimeSignature("mutableBytesLength", [mutableBytes], MvpType.IntType)
+	}
+	if name == "MutableBytes.get" {
+		return runtimeSignature("mutableBytesGet", [mutableBytes, MvpType.IntType], byteResult)
+	}
+	if name == "MutableBytes.set" {
+		return runtimeSignature("mutableBytesSet", [mutableBytes, MvpType.IntType, byte], unitResult)
+	}
+	if name == "MutableBytes.fill" {
+		return runtimeSignature("mutableBytesFill", [mutableBytes, byte], unitResult)
+	}
+	return None
+}
+
+fn fixedIntegerSignature(name: String) -> Signature? {
+	let parts = qualifiedSegments(name)
+	if List.length(parts) != 2 {
+		return None
+	}
+	let base = match List.get(parts, 0) {
+		Some(value) => value
+		None => ""
+	}
+	let signed = String.startsWith(base, "Int")
+	let width = String.slice(base, if signed then 3 else 4, None)
+	if width != "8" && width != "16" && width != "32" && width != "64" {
+		return None
+	}
+	let prefix = (if signed then "int" else "uint") + width
+	let scalar = if width == "64" then MvpType.NamedType("BigInt") else MvpType.IntType
+	let member = match List.get(parts, 1) {
+		Some(value) => value
+		None => ""
+	}
+	if member == "from" + typeName(scalar) {
+		return runtimeSignature(prefix + "Create", [scalar], MvpType.NamedType("Result<" + base + ",IntegerRangeError>"))
+	}
+	if member == "to" + typeName(scalar) {
+		return runtimeSignature(prefix + "To" + typeName(scalar), [MvpType.NamedType(base)], scalar)
+	}
+	return None
+}
+
 // Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if !String.contains(name, ".") {
+		return findDeclaredSignature(signatures, name)
+	}
 	if name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid" {
 		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
 		return Some(Signature {
@@ -274,6 +393,16 @@ fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
 			isPublic: false,
 			span: zeroSpan(),
 		})
+	}
+	if String.startsWith(name, "Bytes.") || String.startsWith(name, "MutableBytes.") {
+		return byteSignature(name)
+	}
+	if String.startsWith(name, "Int") || String.startsWith(name, "UInt") {
+		let integer = fixedIntegerSignature(name)
+		return match integer {
+			Some(value) => Some(value)
+			None => findDeclaredSignature(signatures, name)
+		}
 	}
 	return findDeclaredSignature(signatures, name)
 }
@@ -3772,10 +3901,10 @@ fn checkedLocal(node: MvpExpression, name: String, valueType: MvpType, expressio
 	}, valueType)
 }
 
-fn checkedFunction(node: MvpExpression, signature: Signature, expressions: List<MvpHirExpression>) -> CheckedExpression {
+fn checkedFunction(node: MvpExpression, name: String, signature: Signature, expressions: List<MvpHirExpression>) -> CheckedExpression {
 	let valueType = signatureType(signature)
 	return addHir(expressions, MvpHirExpression {
-		kind: "function",
+		kind: if name == signature.name then "function" else "runtimeFunction",
 		text: signature.name,
 		valueType: valueType,
 		children: [],
@@ -3787,7 +3916,7 @@ fn resolveSimpleName(node: MvpExpression, name: String, context: CheckContext, e
 	return match findBinding(context.bindings, name) {
 		Some(value) => Some(checkedLocal(node, name, value.valueType, expressions))
 		None => match findSignature(context.signatures, name) {
-		Some(signature) => Some(checkedFunction(node, signature, expressions))
+		Some(signature) => Some(checkedFunction(node, name, signature, expressions))
 		None => None
 	}
 	}
@@ -3861,6 +3990,16 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 }
 
 fn checkIdentifier(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if node.text == "ByteOrder.BigEndian" || node.text == "ByteOrder.LittleEndian" {
+		let order = MvpType.NamedType("ByteOrder")
+		return Ok(addHir(expressions, MvpHirExpression {
+			kind: "string",
+			text: Debug.format(qualifiedVariantName(qualifiedSegments(node.text))),
+			valueType: order,
+			children: [],
+			span: node.span,
+		}, order))
+	}
 	if node.text == "Json" {
 		return Ok(checkedLocal(node, node.text, MvpType.NamedType("JsonNamespace"), expressions))
 	}
@@ -4121,7 +4260,7 @@ fn checkArguments(node: MvpExpression, expected: List<MvpType>, context: CheckCo
 fn checkKnownCall(node: MvpExpression, signature: Signature, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let checkedArguments = checkArguments(node, signature.parameters, context, expressions)?
 	return Ok(addHir(checkedArguments.expressions, MvpHirExpression {
-		kind: "call",
+		kind: if node.text == signature.name then "call" else "runtimeCall",
 		text: signature.name,
 		valueType: signature.returnType,
 		children: checkedArguments.expressionIds,
