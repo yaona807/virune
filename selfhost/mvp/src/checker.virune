@@ -4191,13 +4191,29 @@ fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: 
 	return Ok(checkedBuiltinCall(node, result, ids, arena))
 }
 
+fn checkListArgument(sourceId: Int, expected: Option<MvpType>, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let source = sourceExpressionAt(context, sourceId)?
+	if source.kind == "list" && List.isEmpty(source.children) {
+		let generic = MvpType.NamedListType("$TypeParameter$List$T$")
+		let checked = checkExpectedExpression(sourceId, generic, context, expressions)?
+		return match expected {
+			Some(target) => if assignableValue(checked.valueType, target, false) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, target, source.span, false))
+			None => Ok(checked)
+		}
+	}
+	return match expected {
+		Some(target) => checkExpectedExpression(sourceId, target, context, expressions)
+		None => checkExpression(sourceId, context, expressions)
+	}
+}
+
 fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 2 {
 		return Err(errorDiagnostic("L2012", "List.get expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let listSourceId = childAt(node, 0)?
 	let indexSourceId = childAt(node, 1)?
-	let checkedList = checkExpression(listSourceId, context, expressions)?
+	let checkedList = checkListArgument(listSourceId, None, context, expressions)?
 	let elementValue = listElementType(checkedList.valueType)
 	if match elementValue {
 		Some(_) => false
@@ -4227,7 +4243,7 @@ fn checkListAppendCall(node: MvpExpression, context: CheckContext, expressions: 
 	}
 	let listSourceId = childAt(node, 0)?
 	let valueSourceId = childAt(node, 1)?
-	let checkedList = checkExpression(listSourceId, context, expressions)?
+	let checkedList = checkListArgument(listSourceId, None, context, expressions)?
 	let elementValue = listElementType(checkedList.valueType)
 	if match elementValue {
 		Some(_) => false
@@ -4248,7 +4264,7 @@ fn checkListLengthCall(node: MvpExpression, context: CheckContext, expressions: 
 		return Err(errorDiagnostic("L2012", "List.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
+	let checked = checkListArgument(sourceId, None, context, expressions)?
 	if match listElementType(checked.valueType) {
 		Some(_) => false
 		None => true
@@ -4263,16 +4279,12 @@ fn checkListSliceCall(node: MvpExpression, context: CheckContext, expressions: L
 		return Err(errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
-	let source = sourceExpressionAt(context, sourceId)?
-	// A generic List<T> supplies list context for [] without picking a
-	// concrete element type or binding a user declaration named T.
-	let empty = source.kind == "list" && List.isEmpty(source.children)
-	let expected = MvpType.NamedListType("$TypeParameter$List$T$")
-	let checked = if empty then checkExpectedExpression(sourceId, expected, context, expressions)? else checkExpression(sourceId, context, expressions)?
+	let checked = checkListArgument(sourceId, None, context, expressions)?
 	if match listElementType(checked.valueType) {
 		Some(_) => false
 		None => true
 	} {
+		let source = sourceExpressionAt(context, sourceId)?
 		return Err(typeMismatch(checked.valueType, MvpType.NamedType("List<T>"), source.span))
 	}
 	let count = checkInferredArgument(childAt(node, 1)?, MvpType.IntType, context, checked.expressions, false)?
@@ -4285,14 +4297,14 @@ fn checkListConcatCall(node: MvpExpression, context: CheckContext, expressions: 
 	}
 	let leftSourceId = childAt(node, 0)?
 	let rightSourceId = childAt(node, 1)?
-	let checkedLeft = checkExpression(leftSourceId, context, expressions)?
+	let checkedLeft = checkListArgument(leftSourceId, None, context, expressions)?
 	if match listElementType(checkedLeft.valueType) {
 		Some(_) => false
 		None => true
 	} {
 		return Err(errorDiagnostic("L2021", "List.concat requires a List, received " + typeName(checkedLeft.valueType), node.span))
 	}
-	let checkedRight = checkExpectedExpression(rightSourceId, checkedLeft.valueType, context, checkedLeft.expressions)?
+	let checkedRight = checkListArgument(rightSourceId, Some(checkedLeft.valueType), context, checkedLeft.expressions)?
 	return Ok(checkedBuiltinCall(node, checkedLeft.valueType, [checkedLeft.expressionId, checkedRight.expressionId], checkedRight.expressions))
 }
 
@@ -4301,7 +4313,7 @@ fn checkListIsNotEmptyCall(node: MvpExpression, context: CheckContext, expressio
 		return Err(errorDiagnostic("L2012", "List.isNotEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
+	let checked = checkListArgument(sourceId, None, context, expressions)?
 	if match listElementType(checked.valueType) {
 		Some(_) => false
 		None => true
@@ -4316,7 +4328,7 @@ fn checkListIsEmptyCall(node: MvpExpression, context: CheckContext, expressions:
 		return Err(errorDiagnostic("L2012", "List.isEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
+	let checked = checkListArgument(sourceId, None, context, expressions)?
 	if match listElementType(checked.valueType) {
 		Some(_) => false
 		None => true
@@ -4331,7 +4343,7 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 		return Err(errorDiagnostic("L2012", "List.last expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
+	let checked = checkListArgument(sourceId, None, context, expressions)?
 	let elementValue = listElementType(checked.valueType)
 	if match elementValue {
 		Some(_) => false

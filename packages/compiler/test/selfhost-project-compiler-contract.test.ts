@@ -1296,6 +1296,31 @@ pub fn main() -> Int {
 	});
 });
 
+test('empty List arguments preserve unresolved element types like Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [body, accepted] of [
+			['Int => List.length([])', true],
+			['Bool => List.isEmpty([])', true],
+			['Bool => List.isNotEmpty([])', true],
+			['Int {\n let x = List.last([])\n return 1\n}', true],
+			['Int {\n let x = List.get([], 0)\n return 1\n}', true],
+			['Option<Int> => List.last([])', false],
+			['Option<Int> => List.get([], 0)', false],
+			['List<Int> => List.concat([1], [])', false],
+		] as const) {
+			const text = `fn f() -> ${body}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(preview.accepted, accepted, text);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
 test('List slices preserve the input and clamp counts like Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
