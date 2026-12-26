@@ -363,6 +363,24 @@ test('ordinary comments break documentation association and documentation never 
 	assert.equal(withDocumentation.output?.code, withoutDocumentation.output?.code);
 });
 
+test('record fields and bindings cannot resolve inherited JavaScript properties as builtin members', () => {
+	for (const [binding, field] of [['constructor', 'name'], ['entry', 'constructor'], ['entry', 'toString'], ['entry', '__proto__']] as const) {
+		const declaration = 'record Entry { ' + field + ': String }\n';
+		const read = 'fn read(' + binding + ': Entry) -> String => ' + binding + '.' + field + '\n';
+		const result = compileSource(source(declaration + read), { emit: false });
+		assert.deepEqual(result.diagnostics, [], read);
+		const invalid = compileSource(source('record Entry { other: String }\n' + read), { emit: false });
+		assert.deepEqual(invalid.diagnostics.map(item => item.code), ['L2014'], read);
+	}
+});
+
+test('builtin namespaces expose only declared members', () => {
+	for (const field of ['constructor', '__proto__', 'toString']) {
+		const result = compileSource(source('fn read() -> String => String.' + field + '\n'), { emit: false });
+		assert.deepEqual(result.diagnostics.map(item => item.code), ['L2014'], field);
+	}
+});
+
 test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
 	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
 		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
