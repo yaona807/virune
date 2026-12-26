@@ -90,6 +90,109 @@ test('incremental build reuses unchanged parse, type-check, and emit results', a
 	});
 });
 
+test('changing the project root invalidates checked and emitted results at the same source path', async () => {
+	await withProject(async root => {
+		const nested = join(root, 'src', 'nested');
+		const source = join(nested, 'src', 'shared.virune');
+		await mkdir(join(nested, 'src'), { recursive: true });
+		// The project configs and the additional entry's absolute path and
+		// text are identical; only the interpretation of its root changes.
+		await writeFile(join(nested, 'virune.json'), await readFile(join(root, 'virune.json'), 'utf8'), 'utf8');
+		await writeFile(source, 'pub record Item { value: Int }\npub fn make() -> Item => Item { value: 42 }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const options = { write: false, includeConfigEntry: false, additionalEntries: [source] };
+
+		for (const [index, [projectRoot, sourcePath, outputPath, recheck]] of ([
+			[root, 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), true],
+			[root + '/.', 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), false],
+			[nested, 'src/shared.virune', join(nested, 'dist', 'shared.js'), true],
+			[nested + '/.', 'src/shared.virune', join(nested, 'dist', 'shared.js'), false],
+			[root, 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), true],
+		] as const).entries()) {
+			const cold = await buildProject(projectRoot, options);
+			const warm = await builder.build(projectRoot, options);
+			assert.deepEqual(cold.diagnostics, []);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.config, cold.config);
+			assert.equal(cold.modules.length, 1);
+			assert.equal(warm.modules.length, 1);
+			const fresh = cold.modules[0]!;
+			const cached = warm.modules[0]!;
+			assert.equal(fresh.source.path, source);
+			assert.deepEqual(cached.source, fresh.source);
+			assert.equal(fresh.outputPath, outputPath);
+			assert.equal(cached.outputPath, fresh.outputPath);
+			assert.ok(fresh.output);
+			assert.deepEqual(cached.output, fresh.output);
+			const map = JSON.parse(fresh.output.map) as { sources: string[] };
+			assert.deepEqual(map.sources, [sourcePath]);
+			for (const built of [fresh, cached]) {
+				const semantic = built.semantic;
+				assert.ok(semantic);
+				const typeId = semantic.namedTypes.get('Item');
+				assert.ok(typeId !== undefined);
+				const named = semantic.arena.get(typeId);
+				assert.equal(named.kind, 'named');
+				if (named.kind !== 'named') throw new Error('expected a nominal record');
+				assert.equal(named.definitionId, 'project:' + sourcePath + '#Item');
+			}
+			// Exact unchanged source text can still reuse its parsed AST.
+			// Root-specific checking and emission, however, must be rebuilt.
+			assert.deepEqual(warm.stats, {
+				parsedModules: index === 0 ? 1 : 0,
+				reusedParsedModules: index === 0 ? 0 : 1,
+				checkedModules: recheck ? 1 : 0,
+				reusedCheckedModules: recheck ? 0 : 1,
+				emittedModules: recheck ? 1 : 0,
+				reusedEmittedModules: recheck ? 0 : 1,
+				invalidatedModules: 0,
+			});
+		}
+	});
+});
+
+test('changing the root rechecks internal import visibility for identical resolved dependencies', async () => {
+	await withProject(async root => {
+		const nested = join(root, 'src', 'nested');
+		const caller = join(root, 'src', 'caller.virune');
+		const provider = join(nested, 'src', 'shared.virune');
+		await mkdir(join(nested, 'src'), { recursive: true });
+		await writeFile(join(nested, 'virune.json'), await readFile(join(root, 'virune.json'), 'utf8'), 'utf8');
+		await writeFile(caller, 'import { answer } from "./nested/src/shared.virune"\npub fn main() -> Int => answer()\n', 'utf8');
+		await writeFile(provider, 'internal fn answer() -> Int => 42\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const options = { write: false, includeConfigEntry: false, additionalEntries: [caller] };
+		// Same files and relative dependency, but the caller is outside the
+		// nested project's package. Rejection and its import diagnostics may
+		// only be reused inside the same normalized root.
+		for (const [index, [projectRoot, visible, recheck]] of ([
+			[root, true, true], [nested, false, true], [nested + '/.', false, false], [root, true, true],
+		] as const).entries()) {
+			const fresh = await buildProject(projectRoot, options);
+			const warm = await builder.build(projectRoot, options);
+			assert.equal(fresh.modules.length, 2);
+			if (visible) assert.deepEqual(fresh.diagnostics, []);
+			else assert.ok(fresh.diagnostics.some(diagnostic => diagnostic.code === 'L4004'));
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			const product = (result: typeof fresh) => result.modules.map(({ source, output, outputPath, diagnostics }) =>
+				({ source, output, outputPath, diagnostics }));
+			assert.deepEqual(product(warm), product(fresh));
+			assert.equal(warm.modules.filter(module => module.output !== undefined).length, visible ? 2 : 1);
+			assert.deepEqual(warm.stats, {
+				parsedModules: index === 0 ? 2 : 0,
+				reusedParsedModules: index === 0 ? 0 : 2,
+				checkedModules: recheck ? 2 : 0,
+				reusedCheckedModules: recheck ? 0 : 2,
+				emittedModules: recheck ? (visible ? 2 : 1) : 0,
+				reusedEmittedModules: recheck ? 0 : (visible ? 2 : 1),
+				invalidatedModules: 0,
+			});
+		}
+	});
+});
+
 test('implementation-only changes do not re-check dependent modules', async () => {
 	await withProject(async root => {
 		const entry = join(root, 'src/main.virune');
