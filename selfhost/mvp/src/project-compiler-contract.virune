@@ -3533,6 +3533,12 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		if !List.isEmpty(importErrors) {
 			return Ok(rejectedLowering(List.concat(diagnostics, importErrors)))
 		}
+		let noSignatures: List<ProjectExternalSignature> = []
+		let resolution = match imported {
+			Ok(value) => value
+			Err(_) => ImportedSignatures { values: noSignatures, diagnostics: noImportErrors }
+		}
+		diagnostics = List.concat(diagnostics, resolution.diagnostics)
 		let mut importedTypes: List<String> = []
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(recordScope) {
 			for frontendModule in frontendModules {
@@ -3611,12 +3617,6 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, arityErrors)
 			}
 		}
-		let noSignatures: List<ProjectExternalSignature> = []
-		let resolution = match imported {
-			Ok(value) => value
-			Err(_) => ImportedSignatures { values: noSignatures, diagnostics: noImportErrors }
-		}
-		diagnostics = List.concat(diagnostics, resolution.diagnostics)
 		let signatures = resolution.values
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(signatures)?
 		let recordAliases = recordScopeAliases(recordScope, source.path)

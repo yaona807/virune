@@ -8000,3 +8000,52 @@ test('mixed unavailable result and parameter preserve both import diagnostics in
 		}
 	});
 });
+
+test('recovered import diagnostics survive structural record validation', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const warm = createCheckedProjectSession(
+			createFrontendParseSession('unavailable-before-record', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const order of ['scan, Box', 'Box, scan']) {
+			for (const stage of ['missing', 'missing', 'arity', 'valid', 'missing']) {
+				const valid = stage === 'valid';
+				const suffix = stage === 'arity'
+					? 'record Holder { value: Box<Int> }\npub fn main() -> Int => 42\n'
+					: 'pub fn main() -> Int {\n let boxed = Box{' + (valid ? 'value:42' : '') + '}\n return boxed.value\n}\n';
+				const project = { ...input, entryPath, sources: [
+					{ path: 'src/lexer.virune', text: 'import { Token } from "./model.virune"\n' + (valid ? 'internal' : 'pub') + ' fn scan() -> Token => Token { value: 42 }\npub record Box { value: Int }\npub fn make() -> Box => Box { value: 42 }\n' },
+					{ path: entryPath, text: '//! 🎲\r\nimport { ' + order + ' } from "./lexer.virune"\r\n' + suffix },
+					{ path: 'src/model.virune', text: 'pub record Token { value: Int }\n' },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const out = projectCompilerResultToKernelOutput(fresh);
+				assert.deepEqual({ ...warm.compile(project), stats: fresh.stats }, fresh);
+				assert.equal(fresh.accepted, valid);
+				if (valid) {
+					assert.deepEqual(out.diagnostics, legacy.diagnostics);
+					assert.equal((await executeKernelOutputWithNode(project, out)).returnValue, 42);
+				} else {
+					const code = stage === 'arity' ? 'L2041' : 'L2027';
+					assert.deepEqual(out.diagnostics.map(d => d.code), ['L4011', code]);
+					assert.deepEqual(out.diagnostics[0], legacy.diagnostics[0]);
+					// Imported constructor diagnostics still differ in their existing L2027 start offset.
+					// This regression tests retaining L4011, not changing constructor spans.
+					if (stage === 'arity') {
+						assert.deepEqual(out.diagnostics, legacy.diagnostics);
+					} else {
+						assert.deepEqual(out.diagnostics.map(d => [d.code, d.message, d.sourcePath]), legacy.diagnostics.map(d => [d.code, d.message, d.sourcePath]));
+					}
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
