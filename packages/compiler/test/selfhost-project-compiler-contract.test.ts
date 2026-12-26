@@ -4304,6 +4304,60 @@ test('checker recovers through nested blocks without leaking their bindings', as
 	});
 });
 
+test('delta replies require exact prior packets in the same checked session', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		type Reply = {
+			checks: { checkedJson: string; externalJson: string }[];
+			loweringParses: { parsedJson: string; aliasesJson: string }[];
+		};
+		let mutate: ((reply: Reply) => void) | undefined;
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('same-verified-stage', compiler.parseFrontendContract, () => {}),
+			encoded => {
+				const raw = deltaReply ? compiler.compileProjectCheckedV4(encoded) : compiler.compileProjectCheckedV3(encoded);
+				assert.equal(raw.$tag, 'Ok');
+				const reply = JSON.parse(raw.$values[0] as string) as Reply;
+				mutate?.(reply);
+				return { ...raw, $values: [JSON.stringify(reply)] };
+			},
+			{ reuseModuleBodies: true, deltaReply },
+		);
+		const request = (value: number) => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [{ path: 'src/main.virune', text: 'pub fn main() -> Int => ' + value + '\n' }],
+		});
+		const before = request(42);
+		const legacyWire = open(false);
+		const delta = open(true);
+		for (const revision of [before, before, request(43), before]) {
+			assert.deepEqual(delta.compile(revision), legacyWire.compile(revision));
+		}
+		mutate = reply => {
+			assert.equal(reply.checks[0]!.checkedJson, '');
+			assert.equal(reply.loweringParses[0]!.parsedJson, '');
+		};
+		assert.equal(delta.compile(before).stats.reusedCheckedModules, 1);
+		for (const alter of [
+			(reply: Reply) => { reply.checks[0]!.checkedJson = ''; },
+			(reply: Reply) => { reply.loweringParses[0]!.parsedJson = ''; },
+		]) {
+			mutate = alter;
+			assert.throws(() => open(true).compile(before), /no matching prior packet/);
+			assert.throws(() => delta.compile(request(43)), /no matching prior packet/);
+			assert.throws(() => open(false).compile(before));
+		}
+		mutate = reply => { reply.checks[0]!.externalJson += ' '; };
+		assert.throws(() => delta.compile(before), /no matching prior packet/);
+		mutate = reply => { reply.loweringParses[0]!.aliasesJson += ' '; };
+		assert.throws(() => delta.compile(before), /no matching prior packet/);
+	});
+});
+
 test('checked body receipts reuse only exact emitter inputs and clear on failure', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {

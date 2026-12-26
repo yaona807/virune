@@ -289,9 +289,12 @@ export function createCheckedProjectSession(
 		readonly reuseUnchangedResult?: boolean;
 		readonly reuseLoweringParses?: boolean;
 		readonly reuseModuleBodies?: boolean;
+		/** V4 alone may refer to previously validated JSON by path, source and key. */
+		readonly deltaReply?: boolean;
 	} = {},
 ) {
 	const bodiesEnabled = options.reuseModuleBodies === true;
+	if (options.deltaReply && !bodiesEnabled) throw new SelfhostMvpError('Delta replies require a checked body session');
 	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
 	let previous: readonly CheckedPacket[] = [];
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
@@ -335,7 +338,7 @@ export function createCheckedProjectSession(
 				return previousCheck !== undefined && sources.get(packet.path) === previousCheck.text;
 			});
 			const request = {
-				schema: bodiesEnabled ? 'virune.selfhost.project-checked.v3'
+				schema: options.deltaReply ? 'virune.selfhost.project-checked.v4' : bodiesEnabled ? 'virune.selfhost.project-checked.v3'
 					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
 				frontend,
 				// Keep the complete prior map for invalidation accounting. The kernel
@@ -352,11 +355,12 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
+			const references = options.deltaReply ? new Set<string>() : undefined;
+			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index, references));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
-				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index))
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true))
 				: [];
 			if (loweringParses) {
 				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
@@ -398,6 +402,9 @@ export function createCheckedProjectSession(
 				const currentParse = currentParses.get(packet.path);
 				const sameLowering = !loweringParses || !result.accepted || (!publicAliases && oldParse === undefined) || (oldParse !== undefined && currentParse !== undefined
 					&& oldParse.text === currentParse.text && oldParse.aliasesJson === currentParse.aliasesJson);
+				if (!sameLowering && references?.has(packet.path)) {
+					throw new SelfhostMvpError('Referenced check has different lowering inputs');
+				}
 				if (freshV1AliasChecks || !sameLowering || cached.text !== packet.text || cached.externalJson !== packet.externalJson) {
 					invalidatedModules++;
 					continue;
@@ -414,7 +421,7 @@ export function createCheckedProjectSession(
 				reused = reusedCheckedModules;
 				invalidatedModules = priorCoverage - reused;
 			}
-			if (reused !== reusedCheckedModules
+			if ((references && references.size !== reusedCheckedModules) || reused !== reusedCheckedModules
 				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
 				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
@@ -518,6 +525,7 @@ function readLoweringParsePacket(
 	sources: ReadonlyMap<string, string>,
 	prior: ReadonlyMap<string, LoweringParsePacket>,
 	index: number,
+	deltaReply: boolean,
 ): LoweringParsePacket {
 	const at = `$.loweringParses[${index}]`;
 	const raw = object(value, at);
@@ -528,6 +536,10 @@ function readLoweringParsePacket(
 	const aliasesJson = string(raw.aliasesJson, `${at}.aliasesJson`);
 	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
 	const cached = prior.get(path);
+	if (deltaReply && parsedJson === '') {
+		if (cached?.text !== source || cached.aliasesJson !== aliasesJson) throw new SelfhostMvpError(`${at} has no matching prior packet`);
+		return cached;
+	}
 	// The envelope and current source were checked above. Only identical payloads
 	// already validated in this artifact-bound session can skip decoding again.
 	if (cached?.text === source && cached.aliasesJson === aliasesJson && cached.parsedJson === parsedJson) return cached;
@@ -561,6 +573,7 @@ function readCheckedPacket(
 	sources: ReadonlyMap<string, string>,
 	prior: ReadonlyMap<string, CheckedPacket>,
 	index: number,
+	references: Set<string> | undefined,
 ): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
@@ -571,6 +584,11 @@ function readCheckedPacket(
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
 	const cached = prior.get(path);
+	if (references && checkedJson === '') {
+		references.add(path);
+		if (cached?.text !== source || cached.externalJson !== externalJson) throw new SelfhostMvpError(`${at} has no matching prior packet`);
+		return cached;
+	}
 	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
