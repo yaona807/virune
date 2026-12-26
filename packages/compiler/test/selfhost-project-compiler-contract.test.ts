@@ -1474,9 +1474,9 @@ test('public alias chains follow provider declarations through edits and renamed
 		);
 		const entryPath = 'src/main.virune';
 		for (const reverse of [false, true]) {
-			// Reversing declarations changes Count's declaration ID. Swapping
-			// only its dependencies leaves the import identity and type intact.
-			for (const [type, swap, hits] of [['Int ', false, 0], ['Bool', false, 0], ['Int ', false, 0],
+			// Reversing declarations changes Count's AST ID but not its identity
+			// or resolved type. Both reorderings preserve the consumer's check.
+			for (const [type, swap, hits] of [['Int ', false, reverse ? 1 : 0], ['Bool', false, 0], ['Int ', false, 0],
 				['Int ', true, 1], ['Int ', true, 2]] as const) {
 				const declarations = ['pub type Count = Middle', 'pub type Middle = Base', 'pub type Base = ' + type];
 				if (swap) declarations.push(declarations.splice(1, 1)[0]!);
@@ -1496,6 +1496,148 @@ test('public alias chains follow provider declarations through edits and renamed
 				if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
 			}
 		}
+	});
+});
+
+test('checked sessions reuse imported aliases across unrelated declaration renumbering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/provider.virune';
+		const otherPath = 'src/other.virune';
+		const provider = (body: string, target = 'Int', name = 'Count', visible = true) =>
+			'fn earlier(value: Int) -> Int => ' + body + '\n' + (visible ? 'pub ' : '') + 'type ' + name + ' = ' + target + '\n';
+		const consumer = (path = './provider.virune', name = 'Count', shadow = '') =>
+			'import { ' + name + ' as Local } from "' + path + '"\n' + shadow
+			+ 'fn copy(value: Local) -> Local => value\npub fn main() -> Int => 42\n';
+		const initial = provider('value');
+		const edited = provider('value + 1 + 2');
+		const declarationId = (text: string, name = 'Count') => {
+			const parsed = compiler.parseFrontendContract(text);
+			const encoded = parsed.$values[0];
+			assert.equal(parsed.$tag, 'Ok');
+			assert.equal(typeof encoded, 'string');
+			if (typeof encoded !== 'string') throw new Error('missing frontend payload');
+			const packet = JSON.parse(encoded) as { accepted: boolean; nodes: { id: number; kind: string; text: string }[] };
+			assert.equal(packet.accepted, true);
+			const declaration = packet.nodes.find(node => node.kind === 'TypeAliasDeclaration' && node.text === name);
+			assert.ok(declaration);
+			return declaration.id;
+		};
+		// The positive case really changes the transient AST ID, not just text.
+		assert.notEqual(declarationId(initial), declarationId(edited));
+
+		let consumerAliases: string | undefined;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('imported-alias-renumbering', compiler.parseFrontendContract, () => undefined),
+			request => {
+				const reply = compiler.compileProjectCheckedV3(request);
+				const encoded = reply.$values[0];
+				assert.equal(reply.$tag, 'Ok');
+				assert.equal(typeof encoded, 'string');
+				if (typeof encoded !== 'string') throw new Error('missing checked payload');
+				const payload = JSON.parse(encoded) as { loweringParses: { path: string; aliasesJson: string }[] };
+				consumerAliases = payload.loweringParses.find(packet => packet.path === entryPath)?.aliasesJson;
+				return reply;
+			},
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		const step = async (
+			path: string, model: string, main: string, accepted: boolean,
+			expected: { parsedHits: number; checkerHits: number; invalidated?: number; rejectedCode?: string },
+		) => {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text: main }, { path, text: model }] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedParsedModules, expected.parsedHits);
+			assert.equal(warm.stats.reusedCheckedModules, expected.checkerHits);
+			if (expected.invalidated !== undefined) assert.equal(warm.stats.invalidatedModules, expected.invalidated);
+			if (!accepted) {
+				assert.deepEqual(warm.emittedModules, []);
+				assert.ok(expected.rejectedCode);
+				assert.ok(stable.diagnostics.some(item => item.code === expected.rejectedCode));
+				assert.ok(warm.diagnostics.some(item => item.code === expected.rejectedCode));
+				assert.equal(consumerAliases, undefined);
+			} else {
+				assert.equal(warm.stats.checkedModules + warm.stats.reusedCheckedModules, 2);
+				assert.ok(consumerAliases);
+				const execution = await executeKernelOutputWithNode(project, stable);
+				assert.equal(execution.returnValue, 42);
+				assert.deepEqual(await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm)), execution);
+			}
+			return consumerAliases;
+		};
+		const originalKey = await step(providerPath, initial, consumer(), true, { parsedHits: 0, checkerHits: 0, invalidated: 0 });
+		assert.equal(await step(providerPath, edited, consumer(), true, { parsedHits: 1, checkerHits: 1, invalidated: 1 }), originalKey);
+		const changedTargetModel = provider('value + 1 + 2', 'Bool');
+		const changedTarget = await step(providerPath, changedTargetModel, consumer(), true, { parsedHits: 1, checkerHits: 0, invalidated: 2 });
+		assert.notEqual(changedTarget, originalKey);
+		assert.equal(await step(providerPath, edited, consumer(), true, { parsedHits: 1, checkerHits: 0, invalidated: 2 }), originalKey);
+		// This edit also makes the old checker result observably invalid:
+		// the unchanged consumer returns an Int where the new alias needs Bool.
+		const constant = consumer().replace('fn copy(value: Local) -> Local => value', 'fn copy() -> Local => 42');
+		await step(providerPath, edited, constant, true, { parsedHits: 1, checkerHits: 1, invalidated: 1 });
+		await step(providerPath, changedTargetModel, constant, false, { parsedHits: 1, checkerHits: 0, rejectedCode: 'L2043' });
+		await step(providerPath, edited, constant, true, { parsedHits: 1, checkerHits: 0 });
+		assert.equal(await step(providerPath, edited, consumer(), true, { parsedHits: 1, checkerHits: 1, invalidated: 1 }), originalKey);
+		// A private alias no longer supplies import evidence. Do not revive a
+		// stale successful checker packet on rejection or during recovery.
+		await step(providerPath, provider('value + 1 + 2', 'Int', 'Count', false), consumer(), false, { parsedHits: 1, checkerHits: 0, rejectedCode: 'L4004' });
+		assert.equal(await step(providerPath, edited, consumer(), true, { parsedHits: 1, checkerHits: 0 }), originalKey);
+		// A malformed provider has no valid lowering receipt. Repair still
+		// reuses the caller's frontend parse, but never its old checked packet.
+		await step(providerPath, edited.replace('type Count = Int', 'type Count ='), consumer(), false, {
+			parsedHits: 1, checkerHits: 0, rejectedCode: 'L0002',
+		});
+		assert.equal(await step(providerPath, edited, consumer(), true, { parsedHits: 1, checkerHits: 0 }), originalKey);
+		// Changing the original declaration name or module preserves the
+		// resolved primitive but must change the declaration identity.
+		const renamedModel = provider('value + 1 + 2', 'Int', 'Total');
+		const renamed = await step(providerPath, renamedModel, consumer('./provider.virune', 'Total'), true, { parsedHits: 0, checkerHits: 0, invalidated: 2 });
+		assert.notEqual(renamed, originalKey);
+		const movedConsumer = consumer('./other.virune', 'Total');
+		const moved = await step(otherPath, renamedModel, movedConsumer, true, { parsedHits: 0, checkerHits: 0, invalidated: 1 });
+		assert.notEqual(moved, renamed);
+		await step(otherPath, renamedModel, consumer('./other.virune', 'Total', 'record Local { value: Int }\n'), false, { parsedHits: 1, checkerHits: 0, rejectedCode: 'L1001' });
+		assert.equal(await step(otherPath, renamedModel, movedConsumer, true, { parsedHits: 1, checkerHits: 0 }), moved);
+
+		// A used record-target alias has the same stable declaration key,
+		// while its field and trait witnesses independently govern checking.
+		const recordModel = (earlier: string, value = 'Int', spare = 'Bool', derivesEq = true) => [
+			'fn earlier(value: Int) -> Int => ' + earlier,
+			'pub record Token' + (derivesEq ? ' derives Eq' : '') + ' { value: ' + value + ', spare: ' + spare + ' }',
+			'pub type Part = Token',
+			'pub fn make() -> Part => Token { value: ' + (value === 'Int' ? '42' : '"bad"') +
+				', spare: ' + (spare === 'Bool' ? 'true' : '"extra"') + ' }',
+			'',
+		].join('\n');
+		const recordMain = 'import { Part as Local, make } from "./other.virune"\nfn read(item: Local) -> Int => item.value\nfn same(item: Local) -> Bool => item == item\npub fn main() -> Int => if same(make()) then read(make()) else 0\n';
+		const recordInitial = recordModel('value');
+		const recordEdited = recordModel('value + 1 + 2');
+		assert.notEqual(declarationId(recordInitial, 'Part'), declarationId(recordEdited, 'Part'));
+		const recordKey = await step(otherPath, recordInitial, recordMain, true, { parsedHits: 0, checkerHits: 0, invalidated: 2 });
+		assert.equal(await step(otherPath, recordEdited, recordMain, true, { parsedHits: 1, checkerHits: 1, invalidated: 1 }), recordKey);
+
+		// Even when the edited program is still valid, a changed layout must
+		// trigger a check; the lowering key alone does not prove checker reuse.
+		const changedSpare = recordModel('value + 1 + 2', 'Int', 'String');
+		assert.equal(await step(otherPath, changedSpare, recordMain, true, { parsedHits: 1, checkerHits: 0, invalidated: 2 }), recordKey);
+		assert.equal(await step(otherPath, recordEdited, recordMain, true, { parsedHits: 1, checkerHits: 0, invalidated: 2 }), recordKey);
+		await step(otherPath, recordModel('value + 1 + 2', 'String'), recordMain, false, {
+			parsedHits: 1, checkerHits: 0, rejectedCode: 'L2043',
+		});
+		assert.equal(await step(otherPath, recordEdited, recordMain, true, { parsedHits: 1, checkerHits: 0 }), recordKey);
+		await step(otherPath, recordModel('value + 1 + 2', 'Int', 'Bool', false), recordMain, false, {
+			parsedHits: 1, checkerHits: 0, rejectedCode: 'L2049',
+		});
+		assert.equal(await step(otherPath, recordEdited, recordMain, true, { parsedHits: 1, checkerHits: 0 }), recordKey);
 	});
 });
 

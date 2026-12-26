@@ -391,3 +391,39 @@ component Hidden() uses JavaScript {
 		assert.ok(thirdMain?.output?.code.includes('from "./helper.js";'));
 	});
 });
+
+test('project build uses the emitted native component import binding in JSX', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/helper.virune'), `internal fn label() -> String => "ok"
+
+internal component Card(title: String, count: Int, active: Bool) uses JavaScript {
+	return view {
+		div(title: title) {
+			{ title }
+		}
+	}
+}
+`, 'utf8');
+		await writeFile(join(root, 'src/main.virune'), `import { Card as Intl, label } from "./helper.virune"
+
+component Page() uses JavaScript {
+	let title = label()
+	return view {
+		Intl(title: title, count: 1, active: true)
+	}
+}
+`, 'utf8');
+		const result = await buildProject(root, { write: false, jsInteropProvider: jsxValidationProvider });
+		assert.deepEqual(errors(result), []);
+		const main = result.modules.find(module => module.source.path === resolve(root, 'src/main.virune'));
+		const helper = result.modules.find(module => module.source.path === resolve(root, 'src/helper.virune'));
+		assert.equal(main?.outputPath, resolve(root, 'dist/main.jsx'));
+		assert.equal(helper?.outputPath, resolve(root, 'dist/helper.jsx'));
+		assert.ok(main?.output);
+		const match = /import \{ Card as ([A-Za-z_$][A-Za-z0-9_$]*), label \} from "\.\/helper\.jsx";/u.exec(main.output.code);
+		assert.ok(match, main.output.code);
+		// The binding selected by the emitter, not the original local
+		// spelling, must be used by the JSX expression.
+		assert.ok(main.output.code.includes('<' + match[1] + ' '), main.output.code);
+	});
+});

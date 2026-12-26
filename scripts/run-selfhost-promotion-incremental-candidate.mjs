@@ -12,6 +12,7 @@ import { runFixedSeedBootstrap } from './run-selfhost-fixed-seed-bootstrap.mjs';
 
 // Separate, non-promotable evidence. The observation v1 reader/writer never uses it.
 const claim = 'required-selfhost-incremental-performance-candidate';
+const candidateSchemaVersion = 2;
 const root = fileURLToPath(new URL('..', import.meta.url));
 const outputDir = '.cache/selfhost-promotion-incremental-candidate';
 const implementations = ['legacy', 'selfhost'];
@@ -39,10 +40,12 @@ function sampleCount(value) {
 }
 
 // expected must come from a trusted matched bootstrap invocation, not this report.
+// legacyCompilerClosureSha256 binds the static Node ESM startup graph only;
+// it is not complete runtime code/data provenance or formal promotion evidence.
 export function validateCandidatePerformanceReport(report, expected) {
-	exact(report, ['schemaVersion', 'claim', 'productionEligible', 'stage3', 'benchmarkSha256', 'nodeVersion', 'platform',
+	exact(report, ['schemaVersion', 'claim', 'productionEligible', 'stage3', 'benchmarkSha256', 'legacyCompilerClosureSha256', 'nodeVersion', 'platform',
 		'rssScope', 'sizeScope', 'samplesPerImplementation', 'workloads'], 'candidate');
-	assert.equal(report.schemaVersion, 1, 'unknown incremental candidate schema');
+	assert.equal(report.schemaVersion, candidateSchemaVersion, 'unknown incremental candidate schema');
 	assert.equal(report.claim, claim, 'wrong incremental candidate claim');
 	assert.equal(report.productionEligible, false, 'candidate is never promotion evidence');
 	exact(expected?.stage3, stageKeys, 'expected matched Stage 3');
@@ -51,6 +54,8 @@ export function validateCandidatePerformanceReport(report, expected) {
 	assert.deepEqual(report.stage3, expected.stage3, 'stale or wrong Stage 3 identity');
 	assert(validSha(expected.benchmarkSha256), 'missing benchmark identity');
 	assert.equal(report.benchmarkSha256, expected.benchmarkSha256, 'stale benchmark identity');
+	assert(validSha(expected.legacyCompilerClosureSha256), 'missing verified Legacy compiler closure');
+	assert.equal(report.legacyCompilerClosureSha256, expected.legacyCompilerClosureSha256, 'stale or wrong Legacy compiler closure');
 	assert.equal(report.nodeVersion, expected.nodeVersion, 'worker Node version mismatch');
 	assert.equal(report.platform, expected.platform, 'worker platform mismatch');
 	assert.equal(report.rssScope, rssScope);
@@ -164,15 +169,18 @@ function validateCacheProgress(row, previous, implementation, sources, entryChan
 	}
 }
 
-function runWorker(implementation, workload, snapshot) {
-	const result = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--worker'], {
+function runWorker(implementation, workload, snapshot, execution) {
+	const result = spawnSync(execution.execPath, [fileURLToPath(import.meta.url), '--worker'], {
 		encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 90_000,
+		cwd: execution.cwd, env: execution.env,
 		input: JSON.stringify({ implementation, workload, snapshot }),
 	});
 	if (result.error || result.status !== 0) {
 		throw new Error('candidate worker ' + implementation + '/' + workload + ' failed: ' + (result.error?.message ?? result.stderr.trim()));
 	}
-	return JSON.parse(result.stdout);
+	const { invocation, ...measurement } = JSON.parse(result.stdout);
+	assert.deepEqual(invocation, execution.identity, 'candidate worker execution context mismatch');
+	return measurement;
 }
 
 async function measureWorker(request) {
@@ -204,10 +212,93 @@ async function measureWorker(request) {
 		const status = readFileSync('/proc/self/status', 'utf8');
 		const peakRssKb = Number(/^VmHWM:[ \t]+([0-9]+)[ \t]+kB$/mu.exec(status)?.[1]);
 		assert(Number.isSafeInteger(peakRssKb) && peakRssKb > 0, 'missing Linux worker peak RSS');
-		return { peakRssKb, revisions: rows };
+		return { peakRssKb, revisions: rows, invocation: workerIdentity() };
 	} finally {
 		await loaded?.dispose();
 	}
+}
+
+function workerIdentity() {
+	return {
+		nodeVersion: process.version, platform: process.platform + '-' + process.arch,
+		nodeOptionsSha256: sha(process.env.NODE_OPTIONS ?? ''), execArgv: process.execArgv,
+	};
+}
+
+// Do not alter inherited options. Fail closed rather than attest an ESM graph
+// after an unmodeled preload/loader may have executed. Explicitly support the
+// resolution options and a small set of ordinary non-executable Node flags.
+function assertSupportedNodeOptions(options) {
+	const tokens = options.trim() === '' ? [] : options.trim().split(/\s+/u);
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i];
+		if (token === '--no-addons' || token === '--enable-source-maps') continue;
+		const option = /^(--conditions|-C|--max-old-space-size|--max-semi-space-size)(?:=(.+))?$/u.exec(token);
+		assert(option, 'unsupported candidate NODE_OPTIONS: unverified execution flags');
+		const value = option[2] ?? tokens[++i] ?? '';
+		const valid = option[1] === '--conditions' || option[1] === '-C' ? /^[A-Za-z0-9][A-Za-z0-9_.-]*$/u : /^[0-9]+$/u;
+		assert(valid.test(value), 'unsupported candidate NODE_OPTIONS value');
+	}
+}
+
+function candidateExecution(env = process.env) {
+	const snapshot = { ...env };
+	assertSupportedNodeOptions(snapshot.NODE_OPTIONS ?? '');
+	return {
+		execPath: process.execPath, cwd: process.cwd(), env: snapshot,
+		identity: { ...workerIdentity(), nodeOptionsSha256: sha(snapshot.NODE_OPTIONS ?? ''), execArgv: [] },
+	};
+}
+
+const legacyClosureProbe = fileURLToPath(new URL('./selfhost-promotion-legacy-candidate-closure.mjs', import.meta.url));
+
+// The existing bundled closure is only an independent static-scope guard.
+// The identity covers the observed Node ESM startup graph (edges and source bytes).
+// It does not attest arbitrary runtime module loads, external inputs, or environment
+// state accessed when compiler functions run. It is not formal promotion evidence.
+// The probe runs in a separate, unmeasured process; worker RSS is unaffected.
+export async function hashLegacyCandidateCompiler(repositoryRoot = root, execution = candidateExecution()) {
+	assertSupportedNodeOptions(execution.env.NODE_OPTIONS ?? '');
+	const { hashBundledRuntimeClosure } = await import('./selfhost-promotion-host-contract.mjs');
+	const closure = await hashBundledRuntimeClosure({
+		repositoryRoot,
+		entryPoint: 'packages/compiler/dist/src/project/incremental.js',
+		claim: 'legacy-incremental-candidate-static-scope-v1',
+	});
+	assert(closure.manifest.inputs.every(file => file.imports.every(item => item.kind === 'import-statement')),
+		'candidate Legacy closure requires exclusively static ESM imports');
+	// createRequire can load an unenumerated payload through an ordinary
+	// function call. Exclude the module-loader builtin from this static scope.
+	assert(closure.manifest.inputs.every(file => file.imports.every(item => !item.external || (item.path !== 'node:module' && item.path !== 'module'))),
+		'unsupported Legacy module-loader builtin in static ESM scope');
+	const probe = spawnSync(execution.execPath, [legacyClosureProbe, resolve(repositoryRoot)], {
+		encoding: 'utf8', maxBuffer: 1024 * 1024, timeout: 90_000,
+		cwd: execution.cwd, env: execution.env,
+	});
+	if (probe.error || probe.status !== 0) {
+		throw new Error('candidate Legacy Node closure probe failed: ' + (probe.error?.message ?? probe.stderr.trim()));
+	}
+	const observed = JSON.parse(probe.stdout);
+	exact(observed, ['version', 'claim', 'entries', 'nodeVersion', 'platform', 'nodeOptionsSha256', 'files', 'edges'], 'Legacy Node closure');
+	assert.equal(observed.version, 1, 'unknown Legacy Node closure version');
+	assert.equal(observed.claim, 'legacy-incremental-candidate-static-node-esm-startup-v1', 'wrong Legacy Node closure claim');
+	assert.deepEqual(observed.entries, ['packages/compiler/dist/src/project/project.js', 'packages/compiler/dist/src/project/incremental.js'], 'wrong Legacy Node entry points');
+	assert(Array.isArray(observed.edges) && observed.edges.length >= observed.entries.length, 'missing Legacy Node resolution edges');
+	assert.equal(observed.nodeVersion, execution.identity.nodeVersion, 'Legacy closure Node version mismatch');
+	assert.equal(observed.platform, execution.identity.platform, 'Legacy closure platform mismatch');
+	assert.equal(observed.nodeOptionsSha256, execution.identity.nodeOptionsSha256, 'Legacy closure NODE_OPTIONS mismatch');
+	const fileIdentity = ({ path, bytes, sha256 }) => [path, bytes, sha256];
+	assert.deepEqual(observed.files.map(fileIdentity), closure.manifest.inputs.map(fileIdentity),
+		'Legacy Node execution closure differs from bundled static scope');
+	return digest(observed);
+}
+
+async function benchmarkIdentity() {
+	const sources = [
+		import.meta.url, './benchmark-selfhost-incremental.mjs', './selfhost-promotion-host-contract.mjs',
+		'./selfhost-promotion-legacy-candidate-closure.mjs', './run-selfhost-fixed-seed-bootstrap.mjs', './verify-selfhost-seed.mjs',
+	];
+	return digest(await Promise.all(sources.map(async path => sha(await readFile(new URL(path, import.meta.url))))));
 }
 
 export async function runIncrementalCandidateCommand(args) {
@@ -226,11 +317,11 @@ export async function runIncrementalCandidateCommand(args) {
 	await mkdir(directory, { recursive: true });
 	const temp = await mkdtemp(join(directory, 'run-'));
 	try {
-		const self = await readFile(new URL(import.meta.url));
-		const revisionRunner = await readFile(new URL('./benchmark-selfhost-incremental.mjs', import.meta.url));
+		const execution = candidateExecution();
 		const expected = {
-			benchmarkSha256: digest([sha(self), sha(revisionRunner)]),
-			nodeVersion: process.version, platform: process.platform + '-' + process.arch, samples,
+			benchmarkSha256: await benchmarkIdentity(),
+			legacyCompilerClosureSha256: await hashLegacyCandidateCompiler(root, execution),
+			nodeVersion: execution.identity.nodeVersion, platform: execution.identity.platform, samples,
 		};
 		let report;
 		const bootstrap = await runFixedSeedBootstrap({
@@ -245,20 +336,26 @@ export async function runIncrementalCandidateCommand(args) {
 					workload,
 					samples: Array.from({ length: samples }, (_, index) => {
 						const order = index % 2 === 0 ? implementations : [...implementations].reverse();
-						const measurements = Object.fromEntries(order.map(mode => [mode, runWorker(mode, workload, mode === 'selfhost' ? snapshot : null)]));
+						const measurements = Object.fromEntries(order.map(mode => [mode, runWorker(mode, workload, mode === 'selfhost' ? snapshot : null, execution)]));
 						const { legacy, selfhost } = measurements;
 						return { index, legacy, selfhost, comparison: compareCandidateScopes(legacy, selfhost) };
 					}),
 				}));
 				report = {
-					schemaVersion: 1, claim, productionEligible: false,
+					schemaVersion: candidateSchemaVersion, claim, productionEligible: false,
 					stage3: identity, benchmarkSha256: expected.benchmarkSha256,
+					legacyCompilerClosureSha256: expected.legacyCompilerClosureSha256,
 					nodeVersion: expected.nodeVersion, platform: expected.platform, rssScope, sizeScope,
 					samplesPerImplementation: samples, workloads,
 				};
 			},
 		});
 		assert(bootstrap.status === 'match' && report, 'missing verified matched Stage 3 candidate evidence');
+		// The Legacy startup graph must match before and after measurements.
+		// Measure in an isolated, immutable build; runtime inputs are not attested.
+		assert.equal(await hashLegacyCandidateCompiler(root, execution), expected.legacyCompilerClosureSha256,
+			'Legacy compiler closure changed during candidate measurement');
+		assert.equal(await benchmarkIdentity(), expected.benchmarkSha256, 'candidate benchmark sources changed during measurement');
 		validateCandidatePerformanceReport(report, expected);
 		const serialized = JSON.stringify(report);
 		const finished = join(temp, 'report.json');

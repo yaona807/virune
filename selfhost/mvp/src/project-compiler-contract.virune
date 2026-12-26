@@ -2132,6 +2132,7 @@ record ImportedScalarAlias {
 	name: String
 	target: String
 	owner: String
+	declarationName: String
 	declarationId: Int
 	bindingId: Int
 	typeOnly: Bool
@@ -2205,6 +2206,7 @@ fn directPublicAlias(modules: List<ProjectLinkModulePayload>, exports: List<Proj
 			name: localName,
 			target: importedAliasTarget(modules, moduleValue, value, exports),
 			owner: owner,
+			declarationName: name,
 			declarationId: value.id,
 			bindingId: bindingId,
 			typeOnly: typeOnly,
@@ -2489,9 +2491,9 @@ fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedSca
 		values = List.append(values, alias.target)
 	}
 	for binding in imported {
-		// The key's target identifies the resolved declaration and type;
-		// the parser itself receives only the canonical MVP type.
-		let owner = Json.encode<List<String>>([binding.owner, Debug.format(binding.declarationId), binding.target])?
+		// Bind the resolved declaration and type, not its position in an
+		// AST arena. Unrelated edits may renumber that declaration.
+		let owner = Json.encode<List<String>>([binding.owner, binding.declarationName, binding.target])?
 		values = List.append(values, binding.name)
 		values = List.append(values, owner)
 	}

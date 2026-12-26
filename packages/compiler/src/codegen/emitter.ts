@@ -480,7 +480,7 @@ export class JavaScriptEmitter {
 		const root = element.tag[0];
 		const symbol = root === undefined ? undefined : this.#semantic.globalScope.lookup(root);
 		const native = element.tag.length === 1 && symbol?.kind === 'component';
-		const tag = symbol?.kind === 'import'
+		const tag = symbol !== undefined && (symbol.kind === 'import' || native)
 			? [this.nameOf(symbol.id, symbol.name), ...element.tag.slice(1)].join('.')
 			: element.tag.join('.');
 		const properties = element.properties.map((property, propertyIndex) => `${property.name}={${native ? this.nativeComponentPropertyValue(property.value, contextName) : this.frontendViewPropertyValue(element.id, propertyIndex, property, contextName)}}`);
