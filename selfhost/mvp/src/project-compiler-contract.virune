@@ -1972,7 +1972,7 @@ fn directImportedRecordLiteralDiagnostics(bindings: List<DirectImportedBinding>,
 	return diagnostics
 }
 
-fn hiddenRecordDependencyNames(projectModule: ProjectLinkModulePayload, imports: List<DirectImportedBinding>, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>) -> List<String> {
+fn hiddenRecordDependencyNames(projectModule: ProjectLinkModulePayload, imports: List<DirectImportedBinding>, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, aliasNames: List<String>) -> List<String> {
 	let mut names: List<String> = []
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1980,7 +1980,8 @@ fn hiddenRecordDependencyNames(projectModule: ProjectLinkModulePayload, imports:
 		if binding.importer != projectModule.path || binding.localName != "" || binding.owner == binding.importer {
 			continue
 		}
-		let mut visible = false
+		// An explicit alias spelling is visible even if its target's name is hidden.
+		let mut visible = hasFieldName(aliasNames, binding.name)
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.text == binding.name && dataTypeDeclaration(declaration.kind) {
@@ -2030,8 +2031,8 @@ fn hiddenRecordUseDiagnostics(projectModule: ProjectLinkModulePayload, node: Fro
 	return diagnostics
 }
 
-fn hiddenRecordDependencyDiagnostics(projectModule: ProjectLinkModulePayload, imports: List<DirectImportedBinding>, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>) -> List<ProjectCompilerDiagnosticV1> {
-	let hidden = hiddenRecordDependencyNames(projectModule, imports, exports, scope)
+fn hiddenRecordDependencyDiagnostics(projectModule: ProjectLinkModulePayload, imports: List<DirectImportedBinding>, exports: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, aliasNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	let hidden = hiddenRecordDependencyNames(projectModule, imports, exports, scope, aliasNames)
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	if List.isEmpty(hidden) {
 		return diagnostics
@@ -2134,6 +2135,7 @@ record ImportedScalarAlias {
 	owner: String
 	declarationId: Int
 	bindingId: Int
+	typeOnly: Bool
 }
 
 fn hasPublicAlias(exports: List<ProjectLinkExport>, path: String, name: String) -> Bool {
@@ -2182,7 +2184,16 @@ fn importMatchesDependency(nodes: List<FrontendAstNode>, importNode: FrontendAst
 	return false
 }
 
-fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, importer: String, localName: String, bindingId: Int) -> ImportedScalarAlias? {
+fn importedAliasTarget(modules: List<ProjectLinkModulePayload>, provider: ProjectLinkModulePayload, declaration: FrontendAstNode, exports: List<ProjectLinkExport>) -> String {
+	let target = publicLocalAliasTarget(provider, declaration, exports)
+	if target == "" || isMvpScalarType(target) {
+		return target
+	}
+	// A checked public declaration supplies identity without importing its layout.
+	return recordBindingKey(modules, provider.path, target)
+}
+
+fn directPublicAlias(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String, importer: String, localName: String, bindingId: Int, typeOnly: Bool) -> ImportedScalarAlias? {
 	for moduleValue in modules {
 		if moduleValue.path != owner {
 			continue
@@ -2193,10 +2204,11 @@ fn directPublicScalarAlias(modules: List<ProjectLinkModulePayload>, exports: Lis
 			Some(value) => Some(ImportedScalarAlias {
 			importer: importer,
 			name: localName,
-			target: optionText(scalarAliasTarget(moduleValue, value, exports)),
+			target: importedAliasTarget(modules, moduleValue, value, exports),
 			owner: owner,
 			declarationId: value.id,
 			bindingId: bindingId,
+			typeOnly: typeOnly,
 		})
 			None => None
 		}
@@ -2358,7 +2370,7 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 							}
 							continue
 						}
-						let alias = directPublicScalarAlias(modules, exports, owner, exported.name, projectModule.path, local, binding.id)
+						let alias = directPublicAlias(modules, exports, owner, exported.name, projectModule.path, local, binding.id, String.contains(declaration.text, " type"))
 						let nextBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = match alias {
 							Some(value) => if differentAliasForSameDeclaration(declarationBindings, value) then Err(sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", "Type " + exported.name + " cannot be imported under multiple local names", binding.span))) else Ok(List.append(declarationBindings, value))
 							None => Ok(declarationBindings)
@@ -2391,6 +2403,13 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 	return Ok(values)
 }
 
+fn importedAliasReference(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, name: String) -> FrontendAstNode? {
+	if declaration.kind == "ImportDeclaration" || declaration.kind != "TypeAliasDeclaration" && hasFieldName(declarationTypeParameterNames(nodes, declaration), name) {
+		return None
+	}
+	return firstTypeReference(nodes, declaration, [name])
+}
+
 fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModulePayload>, bindings: List<ImportedScalarAlias>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
 	let mut values: List<ImportedScalarAlias> = []
 	if List.isEmpty(bindings) {
@@ -2409,12 +2428,9 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 			let mut used = false
 			for useId in declarations {
 				let use = projectAstNodeAt(nodes, useId)
-				if use.kind == "ImportDeclaration" || use.kind != "TypeAliasDeclaration" && hasFieldName(declarationTypeParameterNames(nodes, use), binding.name) {
-					continue
-				}
 				// Until declared data dependencies are lowered, don't substitute
 				// aliases into record/enum fields or into another alias body.
-				let found = firstTypeReference(nodes, use, [binding.name])
+				let found = importedAliasReference(nodes, use, binding.name)
 				let referenced = match found {
 					Some(_) => true
 					None => false
@@ -2440,6 +2456,31 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 		}
 	}
 	return Ok(values)
+}
+
+fn unusedTypeOnlyRecordAliases(sourcePath: String, bindings: List<ImportedScalarAlias>, used: List<ImportedScalarAlias>) -> List<MvpLocalTypeAlias> {
+	let mut aliases: List<MvpLocalTypeAlias> = []
+	for binding in bindings {
+		if binding.importer != sourcePath || !binding.typeOnly || !String.startsWith(binding.target, "$ProjectRecord$") {
+			continue
+		}
+		let mut referenced = false
+		for value in used {
+			if value.bindingId == binding.bindingId {
+				referenced = true
+				break
+			}
+		}
+		if !referenced {
+			// The type-only import parser needs a verified name and identity,
+			// not the provider's fields or a position-dependent declaration ID.
+			aliases = List.append(aliases, MvpLocalTypeAlias {
+				name: binding.name,
+				target: binding.target,
+			})
+		}
+	}
+	return aliases
 }
 
 fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedScalarAlias>) -> Result<String, List<JsonError>> {
@@ -2682,6 +2723,9 @@ fn signatureRecordNames(exports: List<ProjectLinkExport>, modules: List<ProjectL
 		let nodes = provider.parse.nodes
 		for declarationId in projectAstNodeAt(nodes, provider.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, declarationId)
+			if declaration.kind == "TypeAliasDeclaration" && declaration.text == name {
+				return [publicLocalAliasTarget(provider, declaration, exports)]
+			}
 			if declaration.kind != "FunctionDeclaration" || declaration.text != name {
 				continue
 			}
@@ -2862,6 +2906,18 @@ fn referencesRecordName(nodes: List<FrontendAstNode>, name: String) -> Bool {
 	return false
 }
 
+fn referencesAliasType(nodes: List<FrontendAstNode>, root: Int, name: String) -> Bool {
+	for id in projectAstNodeAt(nodes, root).children {
+		if match importedAliasReference(nodes, projectAstNodeAt(nodes, id), name) {
+			Some(_) => true
+			None => false
+		} {
+			return true
+		}
+	}
+	return false
+}
+
 // An imported spelling is a binding to the original declaration. Only public
 // declarations seed this closure. Unresolved cycles cannot mint an identity.
 record ForwardedRecord {
@@ -2976,7 +3032,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 					}
 					let providerPath = optionText(dependency.resolvedPath)
 					for definition in exports {
-						if definition.modulePath != providerPath || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" {
+						if definition.modulePath != providerPath || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" && definition.declarationKind != "TypeAliasDeclaration" {
 							continue
 						}
 						let prefix = definition.name + " as "
@@ -2985,9 +3041,18 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							continue
 						}
 						let mut owner = providerPath
-						if definition.declarationKind == "FunctionDeclaration" {
-							if String.contains(declaration.text, " type") {
+						if definition.declarationKind != "RecordDeclaration" {
+							let alias = definition.declarationKind == "TypeAliasDeclaration"
+							if !alias && String.contains(declaration.text, " type") {
 								continue
+							}
+							// An unused alias reserves its local name without requiring
+							// a field layout from the declaring module.
+							if alias {
+								let spelling = if keepsName then definition.name else String.slice(item.text, String.length(prefix), None)
+								if !referencesAliasType(nodes, projectModule.parse.root, spelling) {
+									continue
+								}
 							}
 							// Parameter and return wrappers carry provider identities even
 							// when the caller imports no type spelling.
@@ -3315,14 +3380,16 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let aliasesWithRecords = List.concat(aliases, recordAliases)
-		let mut checkedAliases = aliasesWithRecords
+		let validationAliases = unusedTypeOnlyRecordAliases(source.path, aliasImports, importedAliases)
+		let parserAliases = List.concat(aliasesWithRecords, validationAliases)
+		let mut checkedAliases = parserAliases
 		for binding in importedAliases {
 			checkedAliases = List.append(checkedAliases, MvpLocalTypeAlias {
 				name: binding.name,
 				target: binding.target,
 			})
 		}
-		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliasesWithRecords, importedAliases)? else ""
+		let aliasesJson = if cache.parseEnabled then loweringAliasKey(parserAliases, importedAliases)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
 		if match priorParse {
 			Some(_) => true
@@ -3395,12 +3462,19 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 						})
 					}
 				}
-				if List.isEmpty(bindings) && List.isEmpty(source.moduleValue.imports) {
+				let mut aliasNames: List<String> = []
+				for binding in aliasImports {
+					if binding.importer == source.path {
+						aliasNames = List.append(aliasNames, binding.name)
+					}
+				}
+				if List.isEmpty(bindings) && List.isEmpty(source.moduleValue.imports) && List.isEmpty(aliasNames) {
 					continue
 				}
 				// A signature dependency is usable through its value but
-				// does not bind its spelling in the consumer.
-				let hiddenErrors = hiddenRecordDependencyDiagnostics(frontendModule, bindings, exports, recordScope)
+				// does not bind its spelling in the consumer. Explicit alias
+				// names are visible independently of runtime imports.
+				let hiddenErrors = hiddenRecordDependencyDiagnostics(frontendModule, bindings, exports, recordScope, aliasNames)
 				if List.isNotEmpty(hiddenErrors) {
 					return Ok(rejectedLowering(List.concat(diagnostics, hiddenErrors)))
 				}
@@ -5157,16 +5231,11 @@ fn recordImportBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserv
 	return diagnostics
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, exports: List<ProjectLinkExport>, recordNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut dataValueNames = recordNames
+	let mut dataValueNames = importedNames
 	let mut valueNames: List<String> = []
-	for binding in aliasImports {
-		if binding.importer == projectModule.path {
-			dataValueNames = List.append(dataValueNames, binding.name)
-		}
-	}
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" || declaration.kind == "TypeAliasDeclaration" && hasPublicAlias(exports, projectModule.path, declaration.text) {
@@ -5438,11 +5507,17 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleRecordDiagnostics(projectModule, recordScope, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		let recordNames = recordImportValueNames(projectModule.path, recordScope)
-		for value in moduleValueBindingDiagnostics(projectModule, aliasImports, linked.exportedSymbols, recordNames) {
+		// A hidden dependency carries field identity, not the local alias spelling.
+		let mut importedNames = recordImportValueNames(projectModule.path, recordScope)
+		for binding in aliasImports {
+			if binding.importer == projectModule.path {
+				importedNames = List.append(importedNames, binding.name)
+			}
+		}
+		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		frontendDiagnostics = List.concat(frontendDiagnostics, recordImportBinderDiagnostics(projectModule, recordNames))
+		frontendDiagnostics = List.concat(frontendDiagnostics, recordImportBinderDiagnostics(projectModule, importedNames))
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
 	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {
