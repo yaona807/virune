@@ -7286,11 +7286,11 @@ test('optional record fields preserve nominal elements without depending on decl
 	});
 });
 
-test('strict module bindings keep source property keys while escaping local names', async () => {
+test('strict and runtime bindings keep source property keys while escaping local names', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
 		const entryPath = 'src/main.virune';
-		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
+		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'intAdd', 'viruneEquals']) {
 			const text = [
 				'record Item { ' + name + ': Int }',
 				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
@@ -7298,6 +7298,7 @@ test('strict module bindings keep source property keys while escaping local name
 				'pub fn main() -> Int {',
 				' let mut ' + name + ' = 41',
 				' ' + name + ' = ' + name + ' + 1',
+				' if ' + name + ' != 42 {', '  return 0', ' }',
 				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
 				'}',
 				'',

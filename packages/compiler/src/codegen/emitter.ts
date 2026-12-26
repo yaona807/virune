@@ -4,7 +4,7 @@ import type { NativeCallableBoundaryDescriptor, NativeCallablePrimitiveKind } fr
 import type { HirModule } from '../hir/lower.js';
 import type { SourceFile, SymbolId, TypeId } from '../source.js';
 import { escapeTemplate, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
-import { runtimeImportLines } from './runtime-imports.js';
+import { BASE_RUNTIME_IMPORT_LINE, runtimeImportLines } from './runtime-imports.js';
 import { SourceWriter } from './writer.js';
 
 export interface EmitResult { readonly code: string; readonly map: string; }
@@ -19,7 +19,11 @@ export interface EmitOptions {
 const nativeChildrenProperty = '$viruneChildren';
 
 // Strict-mode binding restrictions do not apply to record keys or exports.
-const strictBindings = new Set(['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
+// Keep local symbols distinct from generated references to base runtime imports.
+const runtimeBindings = BASE_RUNTIME_IMPORT_LINE.slice(
+	BASE_RUNTIME_IMPORT_LINE.indexOf('{') + 1, BASE_RUNTIME_IMPORT_LINE.indexOf('}'),
+).trim().split(', ');
+const reservedLocals = new Set([...runtimeBindings, 'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
 
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
@@ -45,7 +49,7 @@ export class JavaScriptEmitter {
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
 			const local = symbol.kind === 'parameter' || (symbol.kind === 'variable' && !symbol.public);
-			this.#symbolNames.set(id, local && strictBindings.has(symbol.name) ? `$v_${symbol.name}` : safeName(symbol.name));
+			this.#symbolNames.set(id, local && reservedLocals.has(symbol.name) ? `$v_${symbol.name}` : safeName(symbol.name));
 		}
 	}
 
