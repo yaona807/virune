@@ -194,7 +194,37 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		NamedType(name) => name
 		_ => ""
 	}
-	return actualName != "" && expectedName != "" && compactTypeName(actualName) == compactTypeName(expectedName)
+	let left = compactTypeName(actualName)
+	let right = compactTypeName(expectedName)
+	if left == "" || right == "" {
+		return false
+	}
+	if left == right {
+		return true
+	}
+	let base = namedBaseTypeName(left)
+	if (base != "Map" && base != "Set" && base != "Result") || namedBaseTypeName(right) != base {
+		return false
+	}
+	let arity = builtinGenericTypeArity(base)
+	let mut index = 0
+	while index < arity {
+		let a = typeFromName(typeArgumentName(left, index))
+		let b = typeFromName(typeArgumentName(right, index))
+		if a == MvpType.ErrorType || b == MvpType.ErrorType || !typesCompatible(a, b) {
+			return false
+		}
+		index = index + 1
+	}
+	for name in [left, right] {
+		if match genericArgument(name, arity) {
+			Some(_) => true
+			None => false
+		} {
+			return false
+		}
+	}
+	return arity > 0
 }
 
 fn preferredType(left: MvpType, right: MvpType) -> MvpType {

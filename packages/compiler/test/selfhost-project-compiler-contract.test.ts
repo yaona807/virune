@@ -2322,6 +2322,30 @@ pub fn main() -> Int {
 	});
 });
 
+test('collection arguments preserve Option depth across equivalent spellings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, accepted] of [
+			['Set.size(Set.union(Set.empty<Option<Int>>(), Set.from([Some(1)])))', true],
+			['Set.size(Set.intersection(Set.from([Some(1)]), Set.empty<Option<Int>>()))', true],
+			['Set.size(Set.union(Set.empty<Option<Int>>(), Set.empty<Int?>()))', true],
+			['Set.size(Set.union(Set.empty<Option<Int>>(), Set.from([Some(true)])))', false],
+			['Set.size(Set.union(Set.empty<Option<Int>>(), Set.from([Some(Some(1))])))', false],
+			['Map.size(Map.merge(Map.empty<String, Result<Option<Int>, Bool>>(), Map.empty<String, Result<Int?, Bool>>()))', true],
+			['Map.size(Map.merge(Map.empty<String, Int?>(), Map.empty<String, Bool?>()))', false],
+		] as const) {
+			const text = `pub fn main() -> Int => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = await kernel.compile(project);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(preview.accepted, accepted, text);
+			if (!accepted) assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('collection calls diagnose type arguments, receivers and dependent operands at Legacy spans', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
