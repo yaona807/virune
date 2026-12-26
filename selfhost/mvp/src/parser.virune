@@ -431,11 +431,24 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
 			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
-		bindings = List.append(bindings, MvpImportBinding {
-			importedName: imported.text,
-			localName: localName,
-			span: span(imported.span.start, bindingEnd),
-		})
+		// Only a resolved type binding may repeat within one import.
+		// Value imports and conflicting local names still reach validateImports.
+		let mut repeated = false
+		if localAliasType(cursor.aliases, localName) != MvpType.ErrorType {
+			for prior in bindings {
+				if prior.importedName == imported.text && prior.localName == localName {
+					repeated = true
+					break
+				}
+			}
+		}
+		if !repeated {
+			bindings = List.append(bindings, MvpImportBinding {
+				importedName: imported.text,
+				localName: localName,
+				span: span(imported.span.start, bindingEnd),
+			})
+		}
 		current = skipNewLines(current)
 		if tokenAt(current).text == "," {
 			current = skipNewLines(advance(current))

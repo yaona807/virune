@@ -1943,6 +1943,46 @@ fn directImportedBindings(source: ParsedMvpProjectSource, dependencies: List<Pro
 	return bindings
 }
 
+// An enum import binds its variants in the value namespace even when
+// only the enum type appears in a record field.
+fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut names: List<String> = []
+	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
+	for item in source.moduleValue.imports {
+		let owner = dependencyTargetPath(dependencies, source.path, item.specifier)
+		let mut imported: List<String> = []
+		let mut declarations: List<MvpNominalDeclaration> = []
+		for binding in item.bindings {
+			if directProjectExportKind(exports, owner, binding.importedName) != "EnumDeclaration" {
+				continue
+			}
+			// Exact repeats have already been coalesced by the parser.
+			if hasFieldName(imported, binding.importedName) {
+				let message = "Type " + binding.importedName + " cannot be imported under multiple local names"
+				return [mvpDiagnostic(source.path, errorDiagnostic("L4012", message, binding.span))]
+			}
+			if List.isEmpty(imported) {
+				declarations = localNominalDeclarations(modules, owner)
+			}
+			imported = List.append(imported, binding.importedName)
+			for declaration in declarations {
+				if declaration.name != binding.importedName {
+					continue
+				}
+				for variant in declaration.variants {
+					if hasFieldName(names, variant.name) {
+						let message = "Name " + variant.name + " is already defined"
+						conflicts = List.append(conflicts, mvpDiagnostic(source.path, errorDiagnostic("L1005", message, binding.span)))
+					} else {
+						names = List.append(names, variant.name)
+					}
+				}
+			}
+		}
+	}
+	return conflicts
+}
+
 fn directImportedTypeArities(bindings: List<DirectImportedBinding>, frontendModules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<(String, Int)> {
 	let mut arities: List<(String, Int)> = []
 	for binding in bindings {
@@ -2645,8 +2685,17 @@ fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, 
 		// Explicit imports establish the owner even when declaration order
 		// suppresses a runtime tag. Preserve the provider's actual layout.
 		if !isIntrinsicRecordField(rebound) && rebound == reference {
-			let empty: List<MvpLocalRecordField> = []
-			return empty
+			let mut resolved = false
+			for binding in scope {
+				if binding.importer == importer && binding.owner == owner && binding.name == nominalTypeName(typeFromName(reference)) {
+					resolved = true
+					break
+				}
+			}
+			if !resolved {
+				let empty: List<MvpLocalRecordField> = []
+				return empty
+			}
 		}
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
@@ -2805,6 +2854,17 @@ fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<Pro
 		let current = optionText(List.get(names, index))
 		index = index + 1
 		if !hasRecordDeclaration(exports, owner, recordConstructorName(current)) {
+			// Only a nested type may terminate the layout walk at an enum.
+			let mut terminal = false
+			for exported in exports {
+				if current != name && exported.modulePath == owner && exported.name == current && exported.declarationKind == "EnumDeclaration" {
+					terminal = true
+					break
+				}
+			}
+			if terminal {
+				continue
+			}
 			return Ok(emptyTextList())
 		}
 		let mut found = false
@@ -2826,8 +2886,7 @@ fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<Pro
 				names = List.append(names, referenced)
 			}
 		}
-		// Unrecognized or nonrecord leaves, including enums, are not
-		// silently treated as record declarations.
+		// Missing facts never establish an empty record layout.
 		if !found && declaredRecordFieldCount(modules, owner, current) != 0 {
 			return Ok(emptyTextList())
 		}
@@ -2839,7 +2898,7 @@ fn selectRecordDependency(values: List<ProjectRecordImport>, candidates: List<Pr
 	let mut result = values
 	let mut hasExplicitBinding = false
 	for candidate in candidates {
-		if candidate.importer == importer && candidate.key == key {
+		if candidate.importer == importer && candidate.owner == owner && (candidate.key == key || candidate.key == candidate.localName && candidate.name == name) {
 			result = selectScopedRecord(result, candidate)
 			hasExplicitBinding = true
 		}
@@ -3059,6 +3118,9 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		// when no other module imports the function.
 		let mut internalSignatureNames: List<String> = []
 		let mut candidates: List<ProjectRecordImport> = []
+		// Enum references keep their local spelling for variant expressions.
+		// Select them only as dependencies, never as record constructors.
+		let mut enumBindings: List<ProjectRecordImport> = []
 		let mut boundKeys: List<String> = []
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
@@ -3079,7 +3141,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 					}
 					let providerPath = optionText(dependency.resolvedPath)
 					for definition in exports {
-						if definition.modulePath != providerPath || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "FunctionDeclaration" && definition.declarationKind != "TypeAliasDeclaration" {
+						if definition.modulePath != providerPath || definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "EnumDeclaration" && definition.declarationKind != "FunctionDeclaration" && definition.declarationKind != "TypeAliasDeclaration" {
 							continue
 						}
 						let prefix = definition.name + " as "
@@ -3088,7 +3150,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							continue
 						}
 						let mut owner = providerPath
-						if definition.declarationKind != "RecordDeclaration" {
+						if definition.declarationKind != "RecordDeclaration" && definition.declarationKind != "EnumDeclaration" {
 							let alias = definition.declarationKind == "TypeAliasDeclaration"
 							if !alias && String.contains(declaration.text, " type") {
 								continue
@@ -3147,15 +3209,29 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 								boundKeys = List.append(boundKeys, key)
 							}
 						}
-						candidates = List.append(candidates, ProjectRecordImport {
+						let candidate = ProjectRecordImport {
 							importer: projectModule.path,
 							importId: declaration.id,
 							localName: local,
 							bindingId: itemId,
 							owner: owner,
 							name: declared,
-							key: key,
-						})
+							key: if definition.declarationKind == "EnumDeclaration" then local else key,
+						}
+						if definition.declarationKind == "EnumDeclaration" {
+							let mut repeated = false
+							for prior in enumBindings {
+								if prior.importId == declaration.id && prior.name == declared && prior.localName == local {
+									repeated = true
+									break
+								}
+							}
+							if !repeated {
+								enumBindings = List.append(enumBindings, candidate)
+							}
+						} else {
+							candidates = List.append(candidates, candidate)
+						}
 					}
 					break
 				}
@@ -3169,6 +3245,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 				imports = List.append(imports, binding)
 			}
 		}
+		candidates = List.concat(candidates, enumBindings)
 		for binding in candidates {
 			if hasFieldName(internalSignatureNames, binding.localName) && projectPackageScope(binding.owner) == projectPackageScope(binding.importer) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
 				let closure = ownedRecordClosure(modules, exports, binding.owner, binding.name)?
@@ -3199,7 +3276,7 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 
 // The checker and its cache key share one fact stream. An empty field
 // name cannot denote a source member and carries declaration traits only.
-// Require a parsed empty body so missing field facts never grant equality.
+// A hidden enum leaf carries its own traits. Records require a parsed empty body.
 fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>) -> List<MvpLocalRecordField> {
 	for provider in modules {
 		if provider.path != binding.owner {
@@ -3208,6 +3285,10 @@ fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModul
 		let nodes = provider.parse.nodes
 		for id in projectAstNodeAt(nodes, provider.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind == "EnumDeclaration" && declaration.text == binding.name {
+				let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+				return [fieldlessDeclaration(binding.key, binding.name, hasFieldName(traits, "Eq"))]
+			}
 			if declaration.kind != "RecordDeclaration" || declaration.text != recordConstructorName(binding.name) {
 				continue
 			}
@@ -3576,6 +3657,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					}
 				}
 				diagnostics = List.concat(diagnostics, arityErrors)
+			}
+			// A rejected type application takes precedence over imported values.
+			let conflicts = importedVariantConflicts(source, dependencies, frontendModules, exports)
+			if List.isNotEmpty(conflicts) {
+				return Ok(rejectedLowering(List.concat(diagnostics, conflicts)))
 			}
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
@@ -4536,12 +4622,12 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 
 // An empty field set is still a declaration. Without a scope entry,
 // member lookup would fall through to an unrelated bootstrap type.
-fn fieldlessDeclaration(name: String, declaresEq: Bool) -> MvpLocalRecordField {
+fn fieldlessDeclaration(name: String, diagnosticName: String, declaresEq: Bool) -> MvpLocalRecordField {
 	return MvpLocalRecordField {
 		recordName: name,
 		visibleName: "",
 		fieldName: "",
-		typeReference: name,
+		typeReference: diagnosticName,
 		identityLiteral: "",
 		declaresEq: declaresEq,
 	}
@@ -4568,7 +4654,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	let mut declaredRecords: List<String> = importedTypes
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind == "RecordDeclaration" && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
+		if (declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration") && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
 			declaredRecords = List.append(declaredRecords, declaration.text)
 		}
 	}
@@ -4578,7 +4664,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 		let declaration = projectAstNodeAt(nodes, id)
 		if uniqueNames && declaration.kind == "EnumDeclaration" {
 			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
-			fields = List.append(fields, fieldlessDeclaration(declaration.text, hasFieldName(traits, "Eq")))
+			fields = List.append(fields, fieldlessDeclaration(declaration.text, declaration.text, hasFieldName(traits, "Eq")))
 		}
 		if declaration.kind != "RecordDeclaration" {
 			emitIdentity = false
@@ -4609,7 +4695,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				Some(bodyId) => List.isEmpty(projectAstNodeAt(nodes, bodyId).children)
 				None => false
 			}) {
-				fields = List.append(fields, fieldlessDeclaration(declaration.text, declaresEq))
+				fields = List.append(fields, fieldlessDeclaration(declaration.text, declaration.text, declaresEq))
 				continue
 			}
 			let legacy: List<MvpLocalRecordField> = match body {
@@ -4880,7 +4966,7 @@ fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: L
 		let mut declared = false
 		for id in declarations {
 			let dependency = projectAstNodeAt(nodes, id)
-			if dependency.kind == "RecordDeclaration" && dependency.text == leaf {
+			if (dependency.kind == "RecordDeclaration" || dependency.kind == "EnumDeclaration") && dependency.text == leaf {
 				declared = hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait)
 				break
 			}
@@ -5224,7 +5310,7 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> List<String> {
 	let mut names: List<String> = []
 	for binding in records {
-		if binding.importer == path && binding.localName != "" {
+		if binding.importer == path && binding.localName != "" && binding.key != binding.localName {
 			names = List.append(names, binding.localName)
 		}
 	}
@@ -5415,7 +5501,7 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, alias
 		let span = projectAstNodeAt(nodes, binding.bindingId).span
 		let mut multipleNames = false
 		for prior in priorRecords {
-			if prior.importId == binding.importId && prior.key == binding.key && prior.localName != binding.localName {
+			if prior.importId == binding.importId && prior.owner == binding.owner && prior.name == binding.name && prior.localName != binding.localName {
 				multipleNames = true
 				break
 			}

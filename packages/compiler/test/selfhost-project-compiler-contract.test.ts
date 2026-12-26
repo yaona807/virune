@@ -5735,7 +5735,64 @@ test('internal record signatures carry declaration identity and record facts thr
 				{ path: 'src/main.virune', text: 'import { Token as Input } from "./model.virune"\ninternal fn read(token: Input) -> Int => token.span.start.offset\npub fn main() -> Int => 42\n' },
 			],
 		});
+		const enumFields = (field: string, eq: boolean, cross: boolean): ProjectInput => {
+			const provider = (name: string) =>
+				`pub enum Tag${eq ? ' derives Eq' : ''} { A, B }\npub record ${name} { value: ${field} }\n`;
+			return {
+				...input,
+				entryPath: 'src/main.virune',
+				sources: [
+					{ path: 'src/model.virune', text: provider('Box') },
+					{ path: 'src/other.virune', text: provider('Other') },
+					{ path: 'src/main.virune', text: [
+						'import { Box } from "./model.virune"',
+						'import { Other } from "./other.virune"',
+						`internal fn same(x: Box, y: ${cross ? 'Other' : 'Box'}) -> Bool => x.value == y.value`,
+						'pub fn main() -> Int => 42',
+						'',
+					].join('\n') },
+				],
+			};
+		};
+		const explicitEnum = (cross: boolean, extra = '', separate = ''): ProjectInput => {
+			const project = enumFields('Tag', true, cross);
+			return {
+				...project,
+				sources: project.sources.map(source => source.path === project.entryPath ? {
+					...source,
+					text: [
+						cross ? 'import { Box } from "./model.virune"' : `import { Box, Tag as Chosen${extra} } from "./model.virune"`,
+						cross ? 'import { Tag as Chosen } from "./other.virune"' : separate,
+						'internal fn read(x: Box) -> Bool => consume(x.value)',
+						'fn consume(value: Chosen) -> Bool => true',
+						'pub fn main() -> Int => 42',
+						'',
+					].join('\n'),
+				} : source),
+			};
+		};
+		const derivedEnum = (traits: string) => fixture(
+			'import { identity } from "./lexer.virune"\npub fn main() -> Int => 42\n',
+			'import { Box } from "./model.virune"\ninternal fn identity(x: Box) -> Box => x\n',
+			`pub enum Tag derives ${traits} { A, B }\npub record Box derives Eq, Json { value: Tag }\n`,
+		);
 		for (const [project, expected] of [
+			[explicitEnum(false), 42],
+			[explicitEnum(false, ', Tag as Chosen'), 42],
+			[explicitEnum(false, ', Tag as OtherName'), 'L4012'],
+			[explicitEnum(false, '', 'import { Tag as OtherName } from "./model.virune"'), 'L1005'],
+			[explicitEnum(true), 'L2043'],
+			[explicitEnum(false), 42],
+			[derivedEnum('Eq, Json'), 42],
+			[derivedEnum('Json'), 'L2061'],
+			[derivedEnum('Eq'), 'L2062'],
+			[derivedEnum('Eq, Json'), 42],
+			...['Tag', 'Tag?', 'List<Tag>'].flatMap(field => [
+				[enumFields(field, true, false), 42],
+				[enumFields(field, false, false), 'L2049'],
+				[enumFields(field, true, true), 'L2043'],
+				[enumFields(field, true, false), 42],
+			] as const),
 			[local(model), 42],
 			[local(shapeEdit), 'L2043'],
 			[local(model), 42],
