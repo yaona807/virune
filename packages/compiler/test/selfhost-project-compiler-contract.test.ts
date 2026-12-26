@@ -7489,3 +7489,35 @@ test('arity errors preserve supplied argument diagnostics at statement boundarie
 		}
 	});
 });
+
+test('nested calls retain independent argument diagnostics without duplicating the first failure', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of [
+			'String.trim(String.join("a"))',
+			'String.trim(pair(1))',
+			'pair(pair(1), "x")',
+			'pair("x", pair(1))',
+			'pair(1, false)',
+			'pair(1, 2, 3)',
+			'String.join("a", 1)',
+			'String.trim(String.trim(2, 3), 4)',
+			'pair("x", missing, missing2)',
+			'pair(missing, missing2)',
+			'pair(1, missing2)',
+			'pair("😀", pair(1))',
+			'pair(pair(1), pair(false))',
+			'pair(String.join("x"), String.join("y"))',
+		]) {
+			const text = 'fn pair(a: String, b: String) -> String => a + b\n'
+				+ `pub fn main() -> String => ${expression}\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.ok(legacy.diagnostics.length >= 2, expression);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, expression);
+		}
+	});
+});

@@ -5747,30 +5747,40 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
-// Arity failure precedes argument checking. Inspect the supplied arguments
-// independently for diagnostics only. No recovered HIR enters the caller.
+// An arity error precedes argument checking. Otherwise resume at the
+// failing argument, preserving its error without rechecking the prefix.
+// Only descend through resolved calls in the same lexical scope.
 fn suppliedArgumentDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	let mut diagnostics = [error]
+	let mut diagnostics: List<MvpDiagnostic> = []
+	if error.code == "L2013" && call.span == error.span {
+		diagnostics = [error]
+	}
 	let mut index = 0
 	for child in call.children {
-		let arena: List<MvpHirExpression> = []
-		let checked = match List.get(signature.parameters, index) {
-			Some(expected) => checkExpectedExpression(child, expected, context, arena)
-			None => checkExpression(child, context, arena)
-		}
-		diagnostics = match checked {
-			Ok(_) => diagnostics
-			Err(problem) => List.append(diagnostics, problem)
+		if List.isEmpty(diagnostics) {
+			if match sourceExpressionAt(context, child) {
+				Ok(argument) => argument.span.start.offset <= error.span.start.offset && error.span.end.offset <= argument.span.end.offset
+				Err(_) => false
+			} {
+				diagnostics = argumentDiagnostics(child, context, error)
+			}
+		} else {
+			let arena: List<MvpHirExpression> = []
+			let checked = match List.get(signature.parameters, index) {
+				Some(expected) => checkExpectedExpression(child, expected, context, arena)
+				None => checkExpression(child, context, arena)
+			}
+			diagnostics = match checked {
+				Ok(_) => diagnostics
+				Err(problem) => List.concat(diagnostics, argumentDiagnostics(child, context, problem))
+			}
 		}
 		index = index + 1
 	}
-	return diagnostics
+	return if List.isEmpty(diagnostics) then [error] else diagnostics
 }
 
-fn arityDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if error.code != "L2013" {
-		return [error]
-	}
+fn argumentDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	return match sourceExpressionAt(context, id) {
 		Ok(call) => recoverCallArguments(call, context, error)
 		Err(_) => [error]
@@ -5788,7 +5798,7 @@ fn unshadowedSignature(call: MvpExpression, context: CheckContext) -> Signature?
 }
 
 fn recoverCallArguments(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if call.kind != "call" || call.span != error.span {
+	if call.kind != "call" || (call.span == error.span && error.code != "L2013") {
 		return [error]
 	}
 	let resolved = match stringSignature(call) {
@@ -5804,22 +5814,23 @@ fn recoverCallArguments(call: MvpExpression, context: CheckContext, error: MvpDi
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	let diagnostics = argumentDiagnostics(id, context, error)
 	if error.code != "L2043" {
-		return arityDiagnostics(id, context, error)
+		return diagnostics
 	}
 	return match sourceExpressionAt(context, id) {
-		Ok(call) => failedCallDiagnostics(call, context, error)
-		Err(_) => [error]
+		Ok(call) => failedCallDiagnostics(call, context, error, diagnostics)
+		Err(_) => diagnostics
 	}
 }
 
-fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, diagnostics: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
 	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
-		return [error]
+		return diagnostics
 	}
 	return match unshadowedSignature(call, context) {
-		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true), error]
-		None => [error]
+		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then diagnostics else List.concat([expectedValueMismatch(signature.returnType, context.returnType, call.span, true)], diagnostics)
+		None => diagnostics
 	}
 }
 
@@ -5847,7 +5858,7 @@ fn checkContinue(statementSpan: MvpSpan, context: CheckContext, statements: List
 fn valueStatementDiagnostics(id: Int, context: CheckContext, result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	return match result {
 		Ok(value) => Ok(value)
-		Err(error) => Err(arityDiagnostics(id, context, error))
+		Err(error) => Err(argumentDiagnostics(id, context, error))
 	}
 }
 
@@ -5877,7 +5888,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
-		Err(diagnostic) => Err(arityDiagnostics(expressionId, context, diagnostic))
+		Err(diagnostic) => Err(argumentDiagnostics(expressionId, context, diagnostic))
 	}
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}
