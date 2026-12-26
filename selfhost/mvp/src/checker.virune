@@ -4345,7 +4345,9 @@ fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: Lis
 	let source = sourceExpressionAt(context, second)?
 	let mut output = item
 	if node.text == "Option.unwrapOr" || node.text == "Result.unwrapOr" {
-		if !typesCompatible(argument.valueType, item) {
+		// Generic arguments are inferred before unification. Preserve the
+		// directional optional conversion without contextualizing [] or None.
+		if !assignableValue(argument.valueType, item, true) {
 			return Err(typeMismatch(argument.valueType, item, source.span))
 		}
 	} else {

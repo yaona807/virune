@@ -7628,6 +7628,30 @@ test('optional assignment is directional and leaves list and Result parameters i
 	});
 });
 
+test('unwrap fallbacks infer before directional optional assignment', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [receiver, operation, fallback, target, accepted] of [
+			['Option<Int?>', 'Option', '1', 'Int?', true],
+			['Result<Int?, String>', 'Result', '1', 'Int?', true],
+			['Option<Int?>', 'Option', 'Some(1)', 'Int?', true],
+			['Result<Int?, String>', 'Result', 'Some(true)', 'Int?', false],
+			['List<Int>?', 'Option', '[]', 'List<Int>', false],
+			['Result<List<Int>, String>', 'Result', '[]', 'List<Int>', false],
+			['Option<Int?>', 'Option', 'None', 'Int?', false],
+			['Result<Int?, String>', 'Result', 'None', 'Int?', false],
+		] as const) {
+			const text = `fn values(x: ${receiver}) -> ${target} => ${operation}.unwrapOr(x, ${fallback})\n`;
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const output of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(output.accepted, accepted, text);
+				if (!accepted) assert.deepEqual(output.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('Option and Result payload operations check callbacks and execute both branches', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
