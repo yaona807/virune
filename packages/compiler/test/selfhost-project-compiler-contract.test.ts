@@ -5227,6 +5227,100 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 	});
 });
 
+test('repeated type imports are idempotent only for the same declaration and spelling', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const text of ['pub record Item { x: Int }\n', 'pub enum Item { A, B }\n', 'pub type Item = Int\n']) {
+			for (const [bindings, provider, accepted] of [
+				['Item as M, Item as M', '', true],
+				['Item as M', 'a', true],
+				['Item as M', 'b', false],
+				['Item as M, Item as N, Item as M', '', false],
+			] as const) {
+				const request = {
+					...input, entryPath, sources: [
+						{ path: 'src/a.virune', text }, { path: 'src/b.virune', text },
+						{ path: entryPath, text: `import type { ${bindings} } from "./a.virune"\n`
+							+ (provider ? `import type { Item as M } from "./${provider}.virune"\n` : '')
+							+ 'pub fn main() -> Int => 42\n' },
+					],
+				};
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = await kernel.compile(request);
+				assert.equal(stable.accepted, accepted, JSON.stringify(request.sources));
+				assert.equal(fresh.accepted, stable.accepted);
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+			}
+		}
+	});
+});
+
+test('fieldless record aliases share identity only within their declaring module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const text = 'pub record Model {}\n';
+		for (const owner of ['A', 'B']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/A.virune', text }, { path: 'src/B.virune', text },
+					{ path: entryPath, text: 'import type { Model as L } from "./A.virune"\n'
+						+ `import type { Model as R } from "./${owner}.virune"\n`
+						+ 'fn read(v: L) -> R => v\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = await kernel.compile(request);
+			assert.equal(stable.accepted, owner === 'A');
+			assert.equal(fresh.accepted, stable.accepted);
+			assert.deepEqual(fresh.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+		}
+	});
+});
+
+test('type-only imports validate declarations independently of lowered record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), api.parseFrontendContract, () => undefined),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, body, accepted] of [
+			['pub record Model { x: Int }', '', true],
+			['pub record Model {}', 'fn make() -> Model => Model {}', true],
+			['pub record Model {}', 'fn make() -> Model => Model { x: 1 }', false],
+			['pub record Model {}', 'fn read(v: Model<Int>) -> Int => 1', false],
+			['pub record Model<T> { x: T }', 'fn read(v: Model<Int>) -> Int => 1', true],
+			['pub record Model<T> { x: T }', 'fn read(v: Model<Int, Bool>) -> Int => 1', false],
+			['pub record Model<T> { x: T }', 'fn make() -> Model => Model { x: 1 }', false],
+			['record Model {}', '', false],
+			['pub record Other {}', '', false],
+			['pub record Model { x: Int }', '', true],
+		] as const) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/A.virune', text: 'pub type Key = Int\n' + declaration + '\n' },
+					{ path: entryPath, text: '//! 🌲\r\nimport type { Key, Model } from "./A.virune"\r\n'
+						+ body + '\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const { stats: _fresh, ...fresh } = await kernel.compile(request);
+			const { stats: _warm, ...warm } = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(warm, fresh);
+			assert.equal(stable.accepted, accepted, declaration + body);
+			assert.equal(fresh.accepted, accepted, declaration + body);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
 test('conditional branches join before checking the field alias or return type', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
