@@ -374,7 +374,7 @@ pub fn splitTypeNames(value: String, start: Int) -> List<String> {
 	return values
 }
 
-pub fn functionReturnName(value: String) -> String {
+fn functionResultText(value: String) -> String {
 	let marker = ")->"
 	let mut index = 3
 	let mut depth = 0
@@ -392,6 +392,66 @@ pub fn functionReturnName(value: String) -> String {
 		index = index + 1
 	}
 	return "<error>"
+}
+
+fn callbackQualifier(value: String) -> String {
+	let result = functionResultText(value)
+	if !String.startsWith(result, "!") {
+		return ""
+	}
+	let mut index = 1
+	while index < String.length(result) {
+		if String.slice(result, index, Some(index + 1)) == "!" {
+			return String.slice(result, 1, Some(index))
+		}
+		index = index + 1
+	}
+	return ""
+}
+
+// The compact call signature reserves !...! ahead of its result.
+// Separating the clause here keeps nested function returns unambiguous.
+pub fn callbackTypeName(names: List<String>, result: String, effects: List<String>) -> String {
+	let qualifier = if List.isEmpty(effects) then "" else "!" + String.join(effects, "+") + "!"
+	return "fn(" + String.join(names, ",") + ")->" + qualifier + result
+}
+
+pub fn insertCallbackEffect(values: List<String>, name: String) -> List<String> {
+	let mut ordered: List<String> = []
+	let mut inserted = false
+	for prior in values {
+		if prior == name {
+			return values
+		}
+		if !inserted && name < prior {
+			ordered = List.append(ordered, name)
+			inserted = true
+		}
+		ordered = List.append(ordered, prior)
+	}
+	return if inserted then ordered else List.append(ordered, name)
+}
+
+pub fn callbackEffects(value: String) -> List<String> {
+	let mut names: List<String> = []
+	let mut name = ""
+	for character in String.codePoints(callbackQualifier(value)) {
+		if character == "+" {
+			names = List.append(names, name)
+			name = ""
+		} else {
+			name = name + character
+		}
+	}
+	return if name == "" then names else List.append(names, name)
+}
+
+pub fn functionReturnName(value: String) -> String {
+	let result = functionResultText(value)
+	if !String.startsWith(result, "!") {
+		return result
+	}
+	return String.slice(result, String.length(callbackQualifier(value)) + 2, None)
 }
 
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {

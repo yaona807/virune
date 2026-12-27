@@ -321,6 +321,39 @@ test('data annotations use the same provider bindings as function signatures', a
 	});
 });
 
+test('callback annotations survive call, forwarding and assignment checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const check = async (declaration: string, ...codes: string[]) => {
+			const text = declaration + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, declaration);
+			assert.equal(candidate.accepted, stable.accepted, declaration);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, declaration);
+			if (codes.length > 0) assert.deepEqual(candidate.emittedModules, []);
+		};
+		const open = 'fn take(x: fn(Int) -> Int uses *) -> Int ';
+		const concrete = 'fn take(x: fn(Int) -> Int uses Console) -> Int ';
+		await check(open + '=> x(42)');
+		await check(concrete + '=> x(42)', 'L2076');
+		await check(concrete + '=> 42');
+		await check('fn take(x: fn(Int) -> Int uses File, Console) -> Int => x(42)', 'L2076', 'L2076');
+		for (const parameter of ['List<fn(Int) -> Int uses Console>', 'fn(fn(Int) -> Int uses Console) -> Int']) {
+			await check('fn take(x: ' + parameter + ') -> Int => 42');
+		}
+		for (const value of ['x', '[x]']) {
+			await check(open + '{\n let mut f = ' + value + '\n f = ' + value + '\n return 42\n}', 'L2113');
+		}
+		const forward = 'fn consume(f: fn(Int) -> Int uses File, Console) -> Int => 42\n';
+		await check(forward + concrete + '=> consume(x)', 'L2076');
+		await check(forward + 'fn take(x: fn(Int) -> Int) -> Int => consume(x)');
+		await check(forward + open + '=> consume(x)', 'L2043');
+	});
+});
+
 test('function types check effect names even in unused declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
 import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
-import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+import { callbackEffects, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -145,6 +145,22 @@ fn diagnosticRecordNames(name: String) -> String {
 }
 
 fn diagnosticTypeName(value: MvpType) -> String {
+	let text = typeName(value)
+	if String.startsWith(text, "fn(") {
+		let mut names: List<String> = []
+		for parameter in functionParameterNames(text) {
+			names = List.append(names, diagnosticTypeName(typeFromName(parameter)))
+		}
+		let effects = callbackEffects(text)
+		let suffix = if List.isEmpty(effects) then "" else " uses " + String.join(effects, ", ")
+		return "fn(" + String.join(names, ", ") + ") -> " + diagnosticTypeName(typeFromName(functionReturnName(text))) + suffix
+	}
+	if String.startsWith(text, "List<") && String.contains(text, "fn(") {
+		return match listElementType(value) {
+			Some(element) => "List<" + diagnosticTypeName(element) + ">"
+			None => diagnosticRecordNames(text)
+		}
+	}
 	return match optionalElementType(value) {
 		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
 		None => match value {
@@ -4099,6 +4115,14 @@ fn checkArguments(node: MvpExpression, expected: List<MvpType>, context: CheckCo
 		let sourceId = childAt(node, index)?
 		let expectedType = expectedAt(expected, index, node.span)?
 		let checked = checkExpectedExpression(sourceId, expectedType, context, arena)?
+		let callback = match functionTypeText(checked.valueType) {
+			Some(value) => value
+			None => ""
+		}
+		if callback != "" && requiresCallbackEffects(callback) {
+			let source = sourceExpressionAt(context, sourceId)?
+			return Err(errorDiagnostic("CallbackEffects", callback, source.span))
+		}
 		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
@@ -4504,6 +4528,9 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 	let mut parameters: List<MvpType> = []
 	for name in functionParameterNames(text) {
 		parameters = List.append(parameters, typeFromName(name))
+	}
+	if requiresCallbackEffects(text) {
+		return Err(errorDiagnostic("CallbackEffects", text, node.span))
 	}
 	let resultType = typeFromName(functionReturnName(text))
 	let checkedArguments = checkArguments(node, parameters, context, expressions)?
@@ -4943,8 +4970,44 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 // Assignment may introduce an optional layer at the destination. Do not
 // use this directional relation for equality or invariant collection elements.
 // The runtime preserves the original value, just like an explicit annotation.
+fn requiresCallbackEffects(value: String) -> Bool {
+	for effect in callbackEffects(value) {
+		if effect != "*" {
+			return true
+		}
+	}
+	return false
+}
+
+fn callbackAssignable(actual: String, expected: String) -> Bool {
+	let target = callbackEffects(expected)
+	for name in callbackEffects(actual) {
+		let mut allowed = false
+		for effect in target {
+			if effect == "*" || effect == name {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	return functionParameterNames(actual) == functionParameterNames(expected) && functionReturnName(actual) == functionReturnName(expected)
+}
+
 fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
 	if typesCompatible(actual, expected) {
+		return true
+	}
+	let callback = match functionTypeText(actual) {
+		Some(left) => match functionTypeText(expected) {
+			Some(right) => callbackAssignable(left, right)
+			None => false
+		}
+		None => false
+	}
+	if callback {
 		return true
 	}
 	if !allowOptional {
@@ -5061,6 +5124,17 @@ fn failedListDiagnostics(context: CheckContext, error: MvpDiagnostic) -> List<Mv
 fn statementErrors(context: CheckContext, errors: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for error in errors {
+		// Expression checking carries one failure. Expand the complete
+		// callback clause when the statement can report all requirements.
+		if error.code == "CallbackEffects" {
+			for effect in callbackEffects(error.message) {
+				if effect != "*" {
+					let message = "Effect " + effect + " is not declared by the enclosing function; add uses " + effect
+					diagnostics = List.append(diagnostics, errorDiagnostic("L2076", message, error.span))
+				}
+			}
+			continue
+		}
 		if error.code == "ListInference" || error.code == "ListAssignment" || error.code == "ListReturn" {
 			diagnostics = List.concat(diagnostics, failedListDiagnostics(context, error))
 		} else {
@@ -5174,6 +5248,9 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
+	}
+	if requiresCallbackEffects(text) {
+		return Err(errorDiagnostic("CallbackEffects", text, node.span))
 	}
 	let resultType = typeFromName(functionReturnName(text))
 	return Ok(addHir(arena, MvpHirExpression {
@@ -5928,6 +6005,12 @@ fn checkAssignment(name: String, sourceExpressionId: Int, statementSpan: MvpSpan
 		return Err(errorDiagnostic("L2010", "Cannot assign to immutable name " + name, statementSpan))
 	}
 	let checked = checkExpectedExpression(sourceExpressionId, binding.valueType, context, expressions)?
+	// The open effect sorts before named effects, including inside
+	// container types. Its non-escaping contract survives local aliases.
+	if String.contains(typeName(checked.valueType), ")->!*") {
+		let source = sourceExpressionAt(context, sourceExpressionId)?
+		return Err(errorDiagnostic("L2113", "uses * callbacks are non-escaping and cannot be assigned", source.span))
+	}
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirAssign(name, binding.valueType, checked.expressionId, statementSpan)))
 }
 

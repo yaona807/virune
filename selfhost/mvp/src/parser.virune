@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { callbackTypeName, insertCallbackEffect, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -300,9 +300,28 @@ fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagn
 		for element in elements {
 			names = List.append(names, typeName(element))
 		}
+		let mut end = result.cursor
+		let mut effects: List<String> = []
+		if tokenAt(end).text == "uses" {
+			while true {
+				let effect = tokenAt(advance(end))
+				if effect.kind != MvpTokenKind.Identifier && effect.text != "*" {
+					return Err(parseError("Expected effect name", effect))
+				}
+				effects = insertCallbackEffect(effects, effect.text)
+				end = advance(advance(end))
+				if tokenAt(end).text != "," {
+					break
+				}
+				let next = advance(end)
+				if tokenAt(advance(next)).text == ":" || tokenAt(next).kind != MvpTokenKind.Identifier {
+					break
+				}
+			}
+		}
 		return Ok(ParsedType {
-			cursor: result.cursor,
-			value: MvpType.NamedType("fn(" + String.join(names, ",") + ")->" + typeName(result.value)),
+			cursor: end,
+			value: MvpType.NamedType(callbackTypeName(names, typeName(result.value), effects)),
 		})
 	}
 	if List.length(elements) < 2 {

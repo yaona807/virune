@@ -11,7 +11,7 @@ import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
+import { callbackEffects, callbackTypeName, insertCallbackEffect, MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseProjectSourceJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -1319,7 +1319,7 @@ fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer
 			parameters = List.append(parameters, importedTypeSpelling(parameter, scope, importer, owner))
 		}
 		let result = importedTypeSpelling(functionReturnName(name), scope, importer, owner)
-		return "fn(" + String.join(parameters, ",") + ")->" + result
+		return callbackTypeName(parameters, result, callbackEffects(name))
 	}
 	let end = String.length(name) - 1
 	if end > 0 && String.slice(name, end, None) == "?" {
@@ -3196,7 +3196,7 @@ fn referenceSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> Str
 		}
 		return if inner == "" then "" else inner + "?"
 	}
-	if node.kind == "FunctionTypeReference" && node.text == "fn" && List.length(node.children) == 2 {
+	if node.kind == "FunctionTypeReference" && node.text == "fn" && (List.length(node.children) == 2 || List.length(node.children) == 3) {
 		let parameters = projectAstNodeAt(nodes, match List.get(node.children, 0) {
 			Some(value) => value
 			None => -1
@@ -3216,7 +3216,16 @@ fn referenceSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> Str
 			}
 			names = List.append(names, parameter)
 		}
-		return "fn(" + String.join(names, ",") + ")->" + result
+		let mut effects: List<String> = []
+		for childId in node.children {
+			let child = projectAstNodeAt(nodes, childId)
+			if child.kind == "UsesClause" {
+				for effectId in child.children {
+					effects = insertCallbackEffect(effects, projectAstNodeAt(nodes, effectId).text)
+				}
+			}
+		}
+		return callbackTypeName(names, result, effects)
 	}
 	let tuple = node.kind == "TupleTypeReference"
 	if !tuple && node.kind != "GenericTypeReference" || List.length(node.children) < 2 {
@@ -4223,7 +4232,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		for value in compilation.diagnostics {
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
-			if value.code == "L2014" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
+			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, value.code != "L2013")
@@ -5534,16 +5543,7 @@ fn deriveFunctionDisplay(nodes: List<FrontendAstNode>, node: FrontendAstNode, na
 	let mut effects: List<String> = []
 	for id in clause.children {
 		let name = projectAstNodeAt(nodes, id).text
-		let mut ordered: List<String> = []
-		let mut inserted = false
-		for prior in effects {
-			if !inserted && name < prior {
-				ordered = List.append(ordered, name)
-				inserted = true
-			}
-			ordered = List.append(ordered, prior)
-		}
-		effects = if inserted then ordered else List.append(ordered, name)
+		effects = insertCallbackEffect(effects, name)
 	}
 	return if List.isEmpty(effects) then signature else signature + " uses " + String.join(effects, ", ")
 }
