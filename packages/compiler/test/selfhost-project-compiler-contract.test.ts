@@ -5691,6 +5691,29 @@ test('function signatures resolve explicit arguments against local nominal decla
 	});
 });
 
+test('imported record fields retain Unit in nested argument positions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const field of ['List<Unit>', 'Result<Unit, String>', 'Result<String, Unit>', 'List<Result<Unit, String>>']) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/model.virune', text: `pub record Box { value: ${field} }\n` },
+				{ path: entryPath, text: [
+					'import { Box } from "./model.virune"',
+					'internal fn check(box: Box) -> Bool => consume(box.value)',
+					`fn consume(value: ${field}) -> Bool => true`,
+					'pub fn main() -> Int => 42',
+					'',
+				].join('\n') },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const preview = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(legacy.accepted, true, field);
+			assert.equal(preview.accepted, true, field);
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, field);
+		}
+	});
+});
+
 test('internal record signatures carry declaration identity and record facts through checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
@@ -5810,13 +5833,35 @@ test('internal record signatures carry declaration identity and record facts thr
 		const rejectedUse = { ...duplicate, sources: duplicate.sources.map(source => source.path === duplicate.entryPath
 			? { ...source, text: source.text.replace('value: Chosen', 'value: Rejected') }
 			: source) };
-		for (const [project, expected] of [[duplicate, 'L2043'], [rejectedUse, 'L2040'], [duplicate, 'L2043']] as const) {
+		const nestedUse = { ...rejectedUse, sources: rejectedUse.sources.map(source => ({
+			...source, text: source.text.replace('value: Rejected', 'value: List<Rejected>').replace('value: Tag', 'value: List<Tag>'),
+		})) };
+		for (const [project, expected] of [
+			[duplicate, ['L2043']],
+			[rejectedUse, ['L2040']],
+			[nestedUse, ['L2043', 'L2040']],
+			[duplicate, ['L2043']],
+		] as const) {
 			const legacy = await compileWithLegacyKernel(project);
 			const fresh = compileWithProjectCompilerBoundary(module, project);
-			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L4012', expected]);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L4012', ...expected]);
 			assert.deepEqual(fresh.diagnostics.map(item => item.code), legacy.diagnostics.map(item => item.code));
 			assert.deepEqual(fresh.emittedModules, []);
 			assert.deepEqual(session.compile(project).diagnostics, fresh.diagnostics);
+		}
+		for (const shape of ['Option<Tag>', 'List<Tag?>', 'List<List<Tag>>', 'Result<Tag, String>', 'Map<String, Tag>', 'Set<Tag>']) {
+			for (const cross of [false, true]) {
+				const original = explicitEnum(cross);
+				const project = { ...original, sources: original.sources.map(source => ({
+					...source, text: source.text.replace('value: Chosen', 'value: ' + shape.replace('Tag', 'Chosen')).replace('value: Tag', 'value: ' + shape),
+				})) };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(legacy.accepted, !cross, shape);
+				assert.equal(fresh.accepted, legacy.accepted, shape);
+				assert.deepEqual(fresh.diagnostics.map(item => item.code), legacy.diagnostics.map(item => item.code), shape);
+				assert.deepEqual(session.compile(project).diagnostics, fresh.diagnostics, shape);
+			}
 		}
 		const invalidConstructor = (imported: boolean, contents: string): ProjectInput => ({
 			...input,

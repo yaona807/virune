@@ -792,6 +792,37 @@ fn unavailableFunctionTypes(projectModule: ProjectLinkModulePayload, declaration
 	return diagnostics
 }
 
+fn containsMissingType(nodes: List<FrontendAstNode>, node: FrontendAstNode, missing: List<String>) -> Bool {
+	return match firstTypeReference(nodes, node, missing) {
+		Some(_) => true
+		None => false
+	}
+}
+
+// A parameter with a known generic head still participates in argument
+// checking. A missing head leaves no type against which to check a call.
+fn unresolvedOnlyInArguments(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, missing: List<String>, parameters: List<String>) -> Bool {
+	for id in declaration.children {
+		let child = projectAstNodeAt(nodes, id)
+		if child.kind == "ReturnType" && containsMissingType(nodes, child, missing) {
+			return false
+		}
+		if child.kind == "Parameters" {
+			for parameterId in child.children {
+				for typeId in projectAstNodeAt(nodes, parameterId).children {
+					let annotation = projectAstNodeAt(nodes, typeId)
+					// Option<T> and T? share the same optional assignment rules.
+					let invariant = annotation.kind == "GenericTypeReference" && annotation.text != "Option" && !unavailableTypeName(annotation, missing, parameters)
+					if !invariant && containsMissingType(nodes, annotation, missing) {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
 record PackageBindingScope {
 	links: List<PackageFunctionLink>
 	conflicts: List<ProjectCompilerDiagnosticV1>
@@ -805,6 +836,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		let nodes = projectModule.parse.nodes
 		let mut hasImports = false
 		let mut pendingBindings: List<String> = []
+		let mut rejectedAliases: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
@@ -840,6 +872,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						if kind == "EnumDeclaration" {
 							if hasFieldName(enumNames, imported) {
 								if !hasFieldName(enumLocals, binding.text) {
+									rejectedAliases = List.append(rejectedAliases, localName)
 									let message = "Type " + imported + " cannot be imported under multiple local names"
 									conflicts = List.append(conflicts, sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", message, binding.span)))
 								}
@@ -910,7 +943,17 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				if List.isNotEmpty(missing) {
 					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
 					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
-					diagnostics = List.concat(diagnostics, errors)
+					let mut recoverable = function
+					for name in missing {
+						if !hasFieldName(rejectedAliases, name) {
+							recoverable = false
+						}
+					}
+					if recoverable && unresolvedOnlyInArguments(nodes, declaration, missing, parameters) {
+						conflicts = List.concat(conflicts, errors)
+					} else {
+						diagnostics = List.concat(diagnostics, errors)
+					}
 				}
 			}
 		}
@@ -2666,6 +2709,31 @@ record ProjectRecordImport {
 	key: String
 }
 
+// Structural wrappers are not provider declarations. Collect the owner
+// dependencies at the leaves without erasing the field's original shape.
+fn fieldDeclarationNames(reference: String) -> List<String>? {
+	if isIntrinsicRecordField(reference) {
+		return Some(emptyTextList())
+	}
+	let end = String.length(reference) - 1
+	if end > 0 && String.slice(reference, end, None) == "?" {
+		return fieldDeclarationNames(String.slice(reference, 0, Some(end)))
+	}
+	let count = builtinGenericTypeArity(recordConstructorName(reference))
+	if count > 0 && String.contains(reference, "<") {
+		let mut leaves: List<String> = []
+		let mut index = 0
+		while index < count {
+			let argument = genericArgument(reference, index)?
+			leaves = List.concat(leaves, fieldDeclarationNames(argument)?)
+			index = index + 1
+		}
+		return Some(leaves)
+	}
+	let name = nominalTypeName(typeFromName(reference))
+	return if name == "" then None else Some([name])
+}
+
 fn isIntrinsicRecordField(reference: String) -> Bool {
 	if String.startsWith(reference, "$Tuple<") || String.startsWith(reference, "Result<") {
 		let mut index = 0
@@ -2735,22 +2803,31 @@ fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, 
 		// Do not infer runtime representation. A nested named field must
 		// already have a resolved owner key in the same closed scope.
 		let reference = field.typeReference
-		let rebound = if isIntrinsicRecordField(reference) then reference else typeName(bindImportedRecordType(typeFromName(reference), scope, importer, owner))
-		// Explicit imports establish the owner even when declaration order
-		// suppresses a runtime tag. Preserve the provider's actual layout.
-		if !isIntrinsicRecordField(rebound) && rebound == reference {
+		let dependencies = fieldDeclarationNames(reference)
+		let empty: List<MvpLocalRecordField> = []
+		if match dependencies {
+			Some(_) => false
+			None => true
+		} {
+			return empty
+		}
+		let names = match dependencies {
+			Some(values) => values
+			None => emptyTextList()
+		}
+		for dependencyName in names {
 			let mut resolved = false
 			for binding in scope {
-				if binding.importer == importer && binding.owner == owner && binding.name == nominalTypeName(typeFromName(reference)) {
+				if binding.importer == importer && binding.owner == owner && binding.name == dependencyName {
 					resolved = true
 					break
 				}
 			}
 			if !resolved {
-				let empty: List<MvpLocalRecordField> = []
 				return empty
 			}
 		}
+		let rebound = if List.isEmpty(names) then reference else importedTypeSpelling(reference, scope, importer, owner)
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
 			visibleName: visibleName,
@@ -2929,15 +3006,21 @@ fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<Pro
 			found = true
 			// A runtime tag is not required for a declaration dependency.
 			// Follow the element declaration while preserving the wrapper in field facts.
-			if isIntrinsicRecordField(field.typeReference) {
-				continue
-			}
-			let referenced = nominalTypeName(typeFromName(field.typeReference))
-			if referenced == "" {
+			let dependencies = fieldDeclarationNames(field.typeReference)
+			if match dependencies {
+				Some(_) => false
+				None => true
+			} {
 				return Ok(emptyTextList())
 			}
-			if !hasFieldName(names, referenced) {
-				names = List.append(names, referenced)
+			let references = match dependencies {
+				Some(values) => values
+				None => emptyTextList()
+			}
+			for referenced in references {
+				if !hasFieldName(names, referenced) {
+					names = List.append(names, referenced)
+				}
 			}
 		}
 		// Missing facts never establish an empty record layout.
@@ -4500,15 +4583,11 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 			}
 		}
 		let knownRecord = List.isEmpty(value.children) && hasFieldName(knownRecords, name)
-		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord then name else ""
+		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord || allowCompositeFields && isMvpScalarType(name) then name else ""
 	}
 	// Composite checking facts do not participate in the representation pass.
 	if allowCompositeFields && value.kind == "TupleTypeReference" {
 		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
-	}
-	if allowCompositeFields && value.kind == "GenericTypeReference" && value.text == "Result" && List.length(value.children) == 3 {
-		let argumentsText = optionText(scalarComponents(nodes, value, 1))
-		return if argumentsText == "" then "" else "Result<" + argumentsText + ">"
 	}
 	let explicitOption = allowExplicitOption && value.kind == "GenericTypeReference" && value.text == "Option" && List.length(value.children) == 2
 	if allowOptional && (value.kind == "OptionalTypeReference" || explicitOption) {
@@ -4518,21 +4597,30 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 		// Representation accepts direct scalar aliases, not aliases inside wrappers.
 		let elementAliases: List<MvpLocalTypeAlias> = if allowCompositeFields then aliases else []
 		let inner = match List.get(value.children, argument) {
-			Some(id) => supportedLocalFieldType(nodes, id, false, elementRecords, false, false, elementAliases)
+			Some(id) => supportedLocalFieldType(nodes, id, false, elementRecords, allowCompositeFields, allowExplicitOption, elementAliases)
 			None => ""
 		}
 		return if inner == "" then "" else inner + "?"
 	}
-	if allowCompositeFields && value.kind == "GenericTypeReference" && value.text == "List" {
-		let primitive = optionText(wrappedPrimitiveAliasTarget(nodes, value))
-		if primitive != "" || List.length(value.children) != 2 {
-			return primitive
+	if allowCompositeFields && value.kind == "GenericTypeReference" {
+		let count = builtinGenericTypeArity(value.text)
+		if count < 1 || List.length(value.children) != count + 1 {
+			return ""
 		}
-		let element = match List.get(value.children, 1) {
-			Some(id) => supportedLocalFieldType(nodes, id, false, knownRecords, false, false, aliases)
-			None => ""
+		let mut elements: List<String> = []
+		let mut index = 1
+		while index <= count {
+			let element = match List.get(value.children, index) {
+				Some(id) => supportedLocalFieldType(nodes, id, true, knownRecords, true, allowExplicitOption, aliases)
+				None => ""
+			}
+			if element == "" {
+				return ""
+			}
+			elements = List.append(elements, element)
+			index = index + 1
 		}
-		return if element == "" then "" else "List<" + element + ">"
+		return value.text + "<" + String.join(elements, ",") + ">"
 	}
 	return ""
 }
