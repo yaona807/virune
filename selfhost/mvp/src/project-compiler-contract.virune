@@ -5,13 +5,13 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectRecords } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
-import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { builtinSourceTypeArity, builtinSourceReferenceArity, builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, compactTypeName, decomposeMvpTypeSpelling, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName, splitTypeNames } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, isMvpScalarResultName, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -878,6 +878,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				localTypes = List.append(localTypes, declaration.text)
 			}
 		}
+		let validatesBodies = String.contains(projectModule.source, "Validation") && moduleUsesValidation(nodes)
 		for id in ids {
 			let declaration = projectAstNodeAt(nodes, id)
 			let function = declaration.kind == "FunctionDeclaration"
@@ -895,6 +896,26 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
 					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
 					diagnostics = List.concat(diagnostics, errors)
+				}
+			}
+			if function && validatesBodies {
+				// Use only types proved visible by the linker. A failed
+				// import cannot supply a type, and Stable reports both the
+				// failed binding and an unknown local type at its use.
+				let visible = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
+				for childId in declaration.children {
+					let child = projectAstNodeAt(nodes, childId)
+					// Signature names already have their own diagnostics above.
+					if child.kind == "Parameters" || child.kind == "ReturnType" || child.kind == "TypeParameters" {
+						continue
+					}
+					for error in validationTypeDiagnostics(projectModule.path, nodes, child, Some(visible), []) {
+						// This step proves visibility only. Arity checking below
+						// lowering uses the actual linked declaration facts.
+						if error.code == "L2040" {
+							diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+						}
+					}
 				}
 			}
 		}
@@ -1840,7 +1861,7 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 }
 
 // Check the declared spelling before lowering erases visibility.
-fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, validationOnly: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	let characters = modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -1874,6 +1895,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 		if !isFunction && owner.kind != "RecordDeclaration" && owner.kind != "EnumDeclaration" && owner.kind != "TypeAliasDeclaration" {
 			continue
 		}
+		if validationOnly && !standaloneValidationSignature(nodes, owner) {
+			continue
+		}
 		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
 		let restricted = if isPublic then nonPublic else privateTypes
 		let internalType = !isFunction && hasInternalModifier(characters, owner)
@@ -1885,7 +1909,10 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 		for name in names {
 			if hasFieldName(restricted, name) && !hasFieldName(reported, name) {
 				reported = List.append(reported, name)
-				let span = declarationDiagnosticSpan(projectModule.source, nodes, owner)
+				let span = if validationOnly then match declarationDiagnosticAnchor(nodes, owner) {
+					Some(location) => location
+					None => owner.span
+				} else declarationDiagnosticSpan(projectModule.source, nodes, owner)
 				if isPublic && !exposesAlias {
 					exposesAlias = match aliasDeclarationByName(nodes, declarations, name) {
 						Some(_) => true
@@ -1901,7 +1928,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	}
 	// Preserve the preview's alias support diagnostic when both the
 	// language visibility rule and the lowering boundary reject the alias.
-	if exposesAlias {
+	if exposesAlias && !validationOnly {
 		diagnostics = match moduleLocalTypeAliases(scope, projectModule, exports) {
 			Err(issue) => List.append(diagnostics, issue)
 			Ok(_) => diagnostics
@@ -2331,7 +2358,7 @@ fn differentAliasForSameDeclaration(bindings: List<ImportedScalarAlias>, candida
 
 // Stable anchors declaration diagnostics on the first syntax child, after
 // modifiers and attributes. Parameter and member lists use their inner range.
-fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan {
+fn declarationDiagnosticAnchor(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan? {
 	for childId in declaration.children {
 		let child = projectAstNodeAt(nodes, childId)
 		let group = child.kind == "Parameters" || child.kind == "RecordBody" || child.kind == "EnumBody"
@@ -2353,9 +2380,16 @@ fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, decla
 			}
 			span = parserSpan(projectAstNodeAt(nodes, first).span.start, projectAstNodeAt(nodes, last).span.end)
 		}
-		return parserSpan(legacyDiagnosticPosition(source, span.start, false), legacyDiagnosticPosition(source, span.end, true))
+		return Some(span)
 	}
-	return declaration.span
+	return None
+}
+
+fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan {
+	return match declarationDiagnosticAnchor(nodes, declaration) {
+		Some(location) => parserSpan(legacyDiagnosticPosition(source, location.start, false), legacyDiagnosticPosition(source, location.end, true))
+		None => declaration.span
+	}
 }
 
 // An explicit return is checked at both the value and the annotated function.
@@ -2399,12 +2433,20 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 					if explicitReturn {
 						return [annotated, value]
 					}
-					// An expression body is a direct child of the function. A
-					// nested argument failure must keep its own source span.
-					for bodyId in declaration.children {
+					// Only ReturnMismatch reaches this branch, so it is a final
+					// mismatch, not an ordinary diagnostic in a nested argument.
+					// The last child is the expression body or the block. Use its
+					// parser range, including syntax stripped during MVP lowering.
+					let bodyId = match List.last(declaration.children) {
+						Some(index) => index
+						None => -1
+					}
+					if bodyId >= 0 {
 						let body = projectAstNodeAt(nodes, bodyId)
-						if body.span.start.offset == item.span.start.offset && body.span.end.offset == item.span.end.offset {
-							return [annotated]
+						if body.kind != "Block" && body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
+							let bodyStart = legacyDiagnosticPosition(source.source, body.span.start, false)
+							let bodyEnd = legacyDiagnosticPosition(source.source, body.span.end, true)
+							return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(bodyStart, bodyEnd)))]
 						}
 					}
 				}
@@ -3421,8 +3463,92 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 	return facts
 }
 
-fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) && List.isEmpty(emptyApplications) {
+fn validationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String? {
+	let expression = List.get(expressions, id)?
+	if expression.kind == "identifier" {
+		return Some(expression.text)
+	}
+	if expression.kind == "field" {
+		let base = validationQualifiedName(expressions, List.get(expression.children, 0)?)?
+		return Some(base + "." + expression.text)
+	}
+	return None
+}
+
+// Extract only names present in the already parsed type applications. A
+// provider's unused type declaration must not invalidate a checked module.
+fn validationTypeNames(name: String) -> List<String> {
+	let spelling = decomposeMvpTypeSpelling(name)
+	let mut names: List<String> = if spelling.name == "" then [] else [spelling.name]
+	for part in spelling.components {
+		names = List.concat(names, validationTypeNames(part))
+	}
+	return names
+}
+
+fn validationTypeScopeReceipt(moduleValue: MvpModule, arities: List<(String, Int)>) -> List<(String, Int)> {
+	if List.isEmpty(arities) {
+		return []
+	}
+	let mut names: List<String> = []
+	for function in moduleValue.functions {
+		for node in function.expressions {
+			if node.kind != "typeApply" {
+				continue
+			}
+			let missing: String? = None
+			let qualified = match List.get(node.children, 0) {
+				Some(id) => validationQualifiedName(function.expressions, id)
+				None => missing
+			}
+			// If lowering supplied no recognizable callee receipt, keep the
+			// complete scope rather than guessing what the checker will use.
+			let name = match qualified {
+				Some(value) => value
+				None => ""
+			}
+			if name == "" {
+				return arities
+			}
+			if isValidationApplication(name) {
+				for argument in splitTypeNames(node.text, 0) {
+					names = List.concat(names, validationTypeNames(argument))
+				}
+			}
+		}
+	}
+	let mut receipt: List<(String, Int)> = []
+	for binding in arities {
+		let name = match binding {
+			(value, _) => value
+		}
+		let mut wanted = false
+		for value in names {
+			if name == value {
+				wanted = true
+				break
+			}
+		}
+		if wanted {
+			receipt = List.append(receipt, binding)
+		}
+	}
+	return receipt
+}
+
+fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity> {
+	let mut facts: List<MvpVisibleTypeArity> = []
+	for binding in arities {
+		let fact = match binding {
+			(name, arity) => MvpVisibleTypeArity { name: name, arity: arity }
+		}
+		facts = List.append(facts, fact)
+	}
+	return facts
+}
+
+fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>, validationTypeArities: List<(String, Int)>) -> Result<String, List<JsonError>> {
+	if List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(validationTypeArities) {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
@@ -3434,6 +3560,12 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	}
 	for field in fields {
 		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.identityLiteral, if field.declaresEq then "Eq" else ""])?)
+	}
+	for binding in validationTypeArities {
+		let witness = match binding {
+			(name, arity) => [name, Debug.format(arity)]
+		}
+		witnesses = List.append(witnesses, "type-scope:" + Json.encode<List<String>>(witness)?)
 	}
 	// A versioned receipt key only; the checker still receives the unchanged signature list.
 	return Json.encode<List<String>>(witnesses)
@@ -3509,7 +3641,13 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let parsed = Json.decode<MvpParseTransport>(raw)?
 		let hasParseDiagnostics = !List.isEmpty(parsed.diagnostics)
 		for value in parsed.diagnostics {
-			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
+			let issue = mvpDiagnostic(source.path, value)
+			if value.code == "L2041" && String.startsWith(value.message, "Validation expects ") {
+				let location = parserSpan(legacyDiagnosticPosition(source.text, issue.span.start, false), legacyDiagnosticPosition(source.text, issue.span.end, true))
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
+			} else {
+				diagnostics = List.append(diagnostics, issue)
+			}
 		}
 		let hasParsedModule = match parsed.parsedModule {
 			Some(_) => true
@@ -3557,6 +3695,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		}
 		diagnostics = List.concat(diagnostics, resolution.diagnostics)
+		let validationTypeArities = validationProjectTypeScope(source, frontendModules, dependencies, exports, recordScope)
+		let validationErrors = validationProjectTypeDiagnostics(source, frontendModules, validationTypeArities)
+		if List.isNotEmpty(validationErrors) {
+			return Ok(rejectedLowering(List.concat(diagnostics, validationErrors)))
+		}
 		let mut importedTypes: List<String> = []
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(recordScope) {
 			for frontendModule in frontendModules {
@@ -3648,7 +3791,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases)?
 		let fields = List.concat(importedFields, localFields)
 		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications)? else externalJson
+		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications, validationTypeScopeReceipt(source.moduleValue, validationTypeArities))? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
@@ -3667,7 +3810,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectRecords(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, true)?
+			None => checkProjectRecordsWithTypeArities(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, checkerTypeArities(validationTypeArities), true)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -5129,6 +5272,10 @@ fn projectRecordArity(arities: List<(String, Int)>, name: String) -> Int {
 }
 
 fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, reference: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+	return projectTypeReferenceDiagnosticsInScope(path, nodes, reference, visibleNames, recordArities, false)
+}
+
+fn projectTypeReferenceDiagnosticsInScope(path: String, nodes: List<FrontendAstNode>, reference: FrontendAstNode, visibleNames: List<String>?, recordArities: List<(String, Int)>, validation: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	// Legacy attaches the optional marker to the type reference itself.
 	// Keep the wrapper span for its name, but visit type arguments separately.
@@ -5144,13 +5291,13 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, r
 			None => -1
 		}
 		let child = projectAstNodeAt(nodes, childId)
-		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnostics(path, nodes, child, visibleNames, recordArities))
+		diagnostics = List.concat(diagnostics, projectTypeReferenceDiagnosticsInScope(path, nodes, child, visibleNames, recordArities, validation))
 		index = index + 1
 	}
 	if !named {
 		return diagnostics
 	}
-	let builtinArity = builtinGenericTypeArity(typeNode.text)
+	let builtinArity = if validation then builtinSourceReferenceArity(typeNode.text) else builtinGenericTypeArity(typeNode.text)
 	let actual = if typeNode.kind == "GenericTypeReference" then List.length(typeNode.children) - 1 else 0
 	let expected = if builtinArity >= 0 then builtinArity else if actual > 0 then projectRecordArity(recordArities, typeNode.text) else -1
 	if expected >= 0 && actual != expected {
@@ -5158,10 +5305,11 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, r
 		let error = parserDiagnostic("L2041", message, reference.span)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
 	} else {
-		if !isBuiltinDataTypeName(typeNode.text) {
+		let builtin = if validation then builtinSourceTypeArity(typeNode.text) >= 0 else isBuiltinDataTypeName(typeNode.text)
+		if !builtin {
 			if match visibleNames {
 				Some(names) => !hasFieldName(names, typeNode.text)
-				None => false
+				None => validation && isBuiltinDataTypeName(typeNode.text) && projectRecordArity(recordArities, typeNode.text) < 0
 			} {
 				let error = parserDiagnostic("L2040", "Unknown type " + typeNode.text, reference.span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
@@ -5169,6 +5317,233 @@ fn projectTypeReferenceDiagnostics(path: String, nodes: List<FrontendAstNode>, r
 		}
 	}
 	return diagnostics
+}
+
+// The standalone MVP intentionally elides data declarations from its compact
+// parse. A Validation constructor may now infer a nominal argument from a
+// return annotation, so establish that argument in the source declaration
+// scope before letting it reach the checker or emitter.
+fn standaloneValidationReference(nodes: List<FrontendAstNode>, reference: FrontendAstNode) -> Bool {
+	if reference.kind == "GenericTypeReference" && reference.text == "Validation" {
+		return true
+	}
+	if reference.kind == "GenericTypeReference" && reference.text == "Result" {
+		let failure = match List.get(reference.children, 2) {
+			Some(id) => projectAstNodeAt(nodes, id)
+			None => reference
+		}
+		return failure.kind == "GenericTypeReference" && failure.text == "List"
+	}
+	return false
+}
+
+fn containsStandaloneValidationReference(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> Bool {
+	if standaloneValidationReference(nodes, node) {
+		return true
+	}
+	for id in node.children {
+		if containsStandaloneValidationReference(nodes, projectAstNodeAt(nodes, id)) {
+			return true
+		}
+	}
+	return false
+}
+
+fn standaloneValidationSignature(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> Bool {
+	if declaration.kind != "FunctionDeclaration" {
+		return containsStandaloneValidationReference(nodes, declaration)
+	}
+	for id in declaration.children {
+		let child = projectAstNodeAt(nodes, id)
+		if (child.kind == "Parameters" || child.kind == "ReturnType") && containsStandaloneValidationReference(nodes, child) {
+			return true
+		}
+	}
+	return false
+}
+
+fn validationTypeDiagnostics(path: String, nodes: List<FrontendAstNode>, node: FrontendAstNode, names: List<String>?, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+	if standaloneValidationReference(nodes, node) {
+		return projectTypeReferenceDiagnosticsInScope(path, nodes, node, names, arities, true)
+	}
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for id in node.children {
+		diagnostics = List.concat(diagnostics, validationTypeDiagnostics(path, nodes, projectAstNodeAt(nodes, id), names, arities))
+	}
+	return diagnostics
+}
+
+fn standaloneMvpDiagnostic(code: String, message: String, location: ParserSpan) -> MvpDiagnostic {
+	let range = MvpSpan {
+		start: MvpPosition { offset: location.start.offset, line: location.start.line, column: location.start.column },
+		end: MvpPosition { offset: location.end.offset, line: location.end.line, column: location.end.column },
+	}
+	return errorDiagnostic(code, message, range)
+}
+
+fn moduleUsesValidation(nodes: List<FrontendAstNode>) -> Bool {
+	for node in nodes {
+		if node.text == "Validation" && (node.kind == "IdentifierExpression" || node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference" || dataTypeDeclaration(node.kind)) {
+			return true
+		}
+	}
+	return false
+}
+
+fn declaredValidationTypeArities(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<(String, Int)> {
+	let mut arities: List<(String, Int)> = []
+	for id in declarations {
+		let declaration = projectAstNodeAt(nodes, id)
+		if dataTypeDeclaration(declaration.kind) {
+			arities = List.append(arities, (declaration.text, List.length(declarationTypeParameterNames(nodes, declaration))))
+		}
+	}
+	return arities
+}
+
+fn validationProjectTypeScope(source: ParsedMvpProjectSource, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, recordScope: List<ProjectRecordImport>) -> List<(String, Int)> {
+	if !String.contains(source.text, "Validation") {
+		return []
+	}
+	for projectModule in frontendModules {
+		if projectModule.path != source.path || !moduleUsesValidation(projectModule.parse.nodes) {
+			continue
+		}
+		let nodes = projectModule.parse.nodes
+		let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+		let mut bindings = directImportedBindings(source, dependencies)
+		let mut providerKeys: List<(String, Int)> = []
+		for binding in recordScope {
+			if binding.importer != source.path || binding.localName == "" {
+				continue
+			}
+			// The compact parser may have already replaced a visible
+			// specialized record with its opaque provider identity.
+			providerKeys = List.append(providerKeys, (binding.key, 0))
+			if binding.importId >= 0 && String.contains(projectAstNodeAt(nodes, binding.importId).text, " type") {
+				bindings = List.append(bindings, DirectImportedBinding {
+					targetPath: binding.owner,
+					importedName: recordConstructorName(binding.name),
+					localName: recordConstructorName(binding.localName),
+				})
+			}
+		}
+		let mut importedNames: List<String> = []
+		for binding in bindings {
+			importedNames = List.append(importedNames, binding.localName)
+		}
+		let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
+		let localArities = declaredValidationTypeArities(nodes, declarations)
+		return List.concat(providerKeys, List.concat(importedArities, recordAritiesNotShadowedBy(localArities, importedNames)))
+	}
+	return []
+}
+
+fn validationProjectTypeDiagnostics(source: ParsedMvpProjectSource, frontendModules: List<ProjectLinkModulePayload>, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
+	if !String.contains(source.text, "Validation") {
+		return []
+	}
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for projectModule in frontendModules {
+		if projectModule.path != source.path || !moduleUsesValidation(projectModule.parse.nodes) {
+			continue
+		}
+		let nodes = projectModule.parse.nodes
+		let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
+		for id in declarations {
+			let declaration = projectAstNodeAt(nodes, id)
+			// Data declarations and unknown imported names already have their
+			// existing validation path. Here cover only function type uses
+			// introduced by the Validation/Result alias boundary.
+			if declaration.kind != "FunctionDeclaration" {
+				continue
+			}
+			let visibleArities = recordAritiesNotShadowedBy(arities, declarationTypeParameterNames(nodes, declaration))
+			for issue in validationTypeDiagnostics(projectModule.path, nodes, declaration, None, visibleArities) {
+				diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
+			}
+		}
+	}
+	return diagnostics
+}
+
+pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<String, List<JsonError>> {
+	// A spelling is only a cheap prefilter, never evidence of a type or a call.
+	if !String.contains(source, "Validation") {
+		return checkMvpJson(encoded)
+	}
+	let parsed = Json.decode<MvpParseTransport>(Json.parse(encoded)?)?
+	if List.isNotEmpty(parsed.diagnostics) {
+		return checkMvpJson(encoded)
+	}
+	let frontend = Json.decode<FrontendParseResult>(Json.parse(parseFrontendCore(source)?)?)?
+	let nodes = frontend.nodes
+	if !moduleUsesValidation(nodes) {
+		return checkMvpJson(encoded)
+	}
+	let mut errors: List<MvpDiagnostic> = []
+	let mut scope: List<(String, Int)> = []
+	if !frontend.accepted {
+		for issue in frontend.diagnostics {
+			errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, issue.span))
+		}
+	} else {
+		let declarations = projectAstNodeAt(nodes, frontend.root).children
+		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let mut names: List<String> = []
+		let arities = declaredValidationTypeArities(nodes, declarations)
+		scope = arities
+		// These declaration facts now justify generic type applications in
+		// the compact checker. Validate them with the same project rules,
+		// rather than granting a type merely because its name occurs.
+		let declarationErrors = List.concat(moduleDuplicateTypeDiagnostics(projectModule, [], []), moduleRecordDiagnostics(projectModule, [], []))
+		let typeErrors = if List.isEmpty(declarationErrors) then moduleAnnotationDiagnostics(projectModule, arities) else declarationErrors
+		for issue in typeErrors {
+			errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, issue.span))
+		}
+		for id in declarations {
+			let declaration = projectAstNodeAt(nodes, id)
+			if dataTypeDeclaration(declaration.kind) {
+				names = List.append(names, declaration.text)
+			}
+		}
+		for id in declarations {
+			let declaration = projectAstNodeAt(nodes, id)
+			let parameters = declarationTypeParameterNames(nodes, declaration)
+			let visible = List.concat(names, parameters)
+			let visibleArities = recordAritiesNotShadowedBy(arities, parameters)
+			for issue in validationTypeDiagnostics("", nodes, declaration, Some(visible), visibleArities) {
+				// Frontend positions count code points. The standalone Host
+				// converts exclusive end offsets, so supply UTF-16 offsets
+				// without subtracting the end marker a second time.
+				let start = legacyDiagnosticPosition(source, issue.span.start, false)
+				let end = legacyDiagnosticPosition(source, issue.span.end, false)
+				errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, parserSpan(start, end)))
+			}
+		}
+		if List.isEmpty(errors) {
+			let request = ProjectLinkRequestPayload { entryPath: projectModule.path, modules: linkerModules([projectModule]) }
+			let linked = Json.decode<ProjectLinkResult>(Json.parse(linkProjectJson(Json.encode<ProjectLinkRequestPayload>(request)?)?)?)?
+			for issue in localSignatureVisibilityDiagnostics([], [], projectModule, linked.exportedSymbols, true) {
+				errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, issue.span))
+			}
+		}
+	}
+	if List.isEmpty(errors) {
+		// Reuse the normal checked declaration and specialization facts;
+		// the standalone entry has no imported declarations to infer.
+		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let modules = [projectModule]
+		let fields = localRecordFieldsForPath(modules, projectModule.path, true, true, [], [])?
+		let declarations = localNominalDeclarations(modules, projectModule.path)
+		let emptyApplications = emptyRecordApplications(modules, projectModule.path, [])
+		return checkProjectRecordsWithTypeArities(encoded, "[]", fields, declarations, emptyApplications, checkerTypeArities(scope), false)
+	}
+	let rejected = Json.encode<MvpParseTransport>(MvpParseTransport {
+		parsedModule: None,
+		diagnostics: errors,
+	})?
+	return checkMvpJson(rejected)
 }
 
 fn moduleLocalTypeNames(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<String>? {
@@ -5695,7 +6070,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		let aliasError = moduleAliasDeclarationDiagnostic(projectModule)
 		aliasDiagnostics = match aliasError {
 			Some(value) => List.append(aliasDiagnostics, value)
-			None => List.concat(aliasDiagnostics, localSignatureVisibilityDiagnostics(records, recordScope, projectModule, linked.exportedSymbols))
+			None => List.concat(aliasDiagnostics, localSignatureVisibilityDiagnostics(records, recordScope, projectModule, linked.exportedSymbols, false))
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {

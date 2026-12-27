@@ -9,6 +9,47 @@ pub fn builtinGenericTypeArity(name: String) -> Int {
 	return -1
 }
 
+// The frontend and compact type checker share the declared type catalog.
+// Future is resolved as a special type application by the compact model.
+pub fn builtinDeclaredTypeArity(name: String) -> Int {
+	let generic = builtinGenericTypeArity(name)
+	if generic >= 0 {
+		return generic
+	}
+	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Unknown" || name == "Never" || name == "JsError" || name == "JsonError" || name == "Duration" || name == "Byte" || name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64" || name == "Bytes" || name == "MutableBytes" {
+		return 0
+	}
+	return -1
+}
+
+pub fn builtinTypeApplicationArity(name: String) -> Int {
+	let arity = builtinDeclaredTypeArity(name)
+	if arity >= 0 {
+		return arity
+	}
+	if name == "Future" {
+		return 1
+	}
+	if name == "TaskTimeoutError" || name == "SupervisorRestartLimitError" || name == "HttpResponse" || name == "HttpBody" || name == "FileHandle" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" {
+		return 0
+	}
+	return -1
+}
+
+// Future is an internal result representation, not a predeclared source
+// type. The frontend's representation catalog must not grant source access.
+pub fn builtinSourceTypeArity(name: String) -> Int {
+	return if name == "Future" then -1 else builtinTypeApplicationArity(name)
+}
+
+// Stable enforces declared arities on nominal builtins, not primitives.
+pub fn builtinSourceReferenceArity(name: String) -> Int {
+	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Unknown" || name == "Never" {
+		return -1
+	}
+	return builtinSourceTypeArity(name)
+}
+
 pub fn isBuiltinValueName(name: String) -> Bool {
 	// Keep the value-only bindings in sync with the stable checker's global namespace.
 	let valueOnly = ["expect", "panic", "Some", "Ok", "Err", "None", "Json", "Console", "Debug", "Task", "Queue", "Stack", "File", "Path", "Process", "Http", "Fetch", "Timer", "Storage", "Dom", "Crypto", "Url"]
@@ -33,4 +74,19 @@ pub fn isGlobalBuiltinValueName(name: String) -> Bool {
 // The Url namespace contains exactly these non-generic standard functions.
 pub fn isUrlMember(name: String) -> Bool {
 	return name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid"
+}
+
+
+// Only namespaces whose qualified values/calls this checker resolves.
+// These names already belong to the Stable global value scope.
+pub fn isFixedIntegerNamespace(name: String) -> Bool {
+	return name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64"
+}
+
+pub fn isSupportedQualifiedNamespace(name: String) -> Bool {
+	return name == "Url" || name == "Bytes" || name == "MutableBytes" || name == "ByteOrder" || name == "Validation" || isFixedIntegerNamespace(name)
+}
+
+pub fn isValidationApplication(name: String) -> Bool {
+	return name == "Validation.valid" || name == "Validation.invalid" || name == "Validation.map" || name == "Validation.andThen" || name == "Validation.collect"
 }
