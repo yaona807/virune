@@ -956,6 +956,24 @@ fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvp
 	return [item]
 }
 
+// An unexported type still participates in signature visibility checks.
+// Look in the provider's own declarations, without granting access.
+fn declaresProjectType(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> Bool {
+	for provider in modules {
+		if provider.path == owner {
+			let nodes = provider.parse.nodes
+			for id in projectAstNodeAt(nodes, provider.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.text == name && dataTypeDeclaration(declaration.kind) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<PackageBindingScope, List<ProjectCompilerDiagnosticV1>> {
 	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
 	let mut imports: List<ModuleImportScope> = []
@@ -1008,8 +1026,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let internalKind = if kind == "" then directProjectExportKind(definitions, owner, imported) else ""
 					let visible = internalKind != "" && samePackage
 					let resolved = if kind == "" && visible && !reexport then internalKind else kind
-					if typeOnly && kind == "" && !visible {
-						// A failed type import contributes no value binding. Retain
+					if kind == "" && internalKind == "" && !reexport && !declaresProjectType(modules, owner, imported) {
+						// Keep known declarations on the visibility path below.
+						// An unresolved import contributes no value binding. Retain
 						// the link error, omit just this item from the lowering
 						// import and let the checker resolve lexical uses normally.
 						let location = importedNameSpan(projectModule.source, binding.span.start, imported)

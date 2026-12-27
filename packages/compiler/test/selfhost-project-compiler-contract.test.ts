@@ -5396,7 +5396,7 @@ test('missing type imports leave lexical value resolution and invocation diagnos
 			createFrontendParseSession('missing-type-value-use', api.parseFrontendContract, () => undefined),
 			api.compileProjectCheckedV3, { reuseModuleBodies: true },
 		);
-		for (const [provider, body, codes] of [
+		for (const [provider, body, codes, mode = 'import type'] of [
 			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012']],
 			['pub fn moved() -> Int => 1', 'fn f() -> Int => Chosen', ['L4004', 'L1010']],
 			['pub fn moved() -> Int => 1', 'fn f(Chosen: Int) -> Int => Chosen', ['L4004']],
@@ -5405,10 +5405,15 @@ test('missing type imports leave lexical value resolution and invocation diagnos
 			['pub fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L1012']],
 			['pub fn item() -> Int => 1', 'fn f() -> Int => 7', []],
 			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012']],
+			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012'], 'import'],
+			['pub fn moved() -> Int => 1', 'fn f(Chosen: Int) -> Int => Chosen', ['L4004'], 'import'],
+			['pub fn moved() -> Int => 1', 'fn f(Chosen: Int) -> Int => Chosen()', ['L4004', 'L2012'], 'import'],
+			['pub fn item() -> Int => 1', 'fn f() -> Int => Chosen()', [], 'import'],
+			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012'], 'import'],
 		] as const) {
 			const request = { ...input, entryPath, sources: [
 				{ path: 'src/A.virune', text: provider + '\n' },
-				{ path: entryPath, text: '// 😀\r\nimport type { item as Chosen } from "./A.virune"\n' + body + '\npub fn main() -> Int => 42\n' },
+				{ path: entryPath, text: '// 😀\r\n' + mode + ' { item as Chosen } from "./A.virune"\n' + body + '\npub fn main() -> Int => 42\n' },
 			] };
 			const stable = await compileWithLegacyKernel(request);
 			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, body);
