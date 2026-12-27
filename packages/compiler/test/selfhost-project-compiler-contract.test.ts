@@ -4155,6 +4155,7 @@ test('delta replies require exact prior packets in the same checked session', as
 			createFrontendParseSession('same-verified-stage', compiler.parseFrontendContract, () => {}),
 			encoded => {
 				const sent = JSON.parse(encoded) as { checks: { path: string; checkedJson: string }[]; bodies: { path: string }[] };
+				assert.equal(encoded, JSON.stringify(sent), 'checked transport preserves canonical escaping and key order');
 				for (const check of sent.checks) {
 					assert.equal(check.checkedJson === '', deltaReply && sent.bodies.some(body => body.path === check.path));
 				}
@@ -4187,6 +4188,21 @@ test('delta replies require exact prior packets in the same checked session', as
 			assert.equal(output.accepted, true);
 			assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
 			assert.equal(output.stats.reusedCheckedModules, hits);
+		}
+		const quoted = open(true);
+		const withHelper = (value: number): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/helper.virune', text: '// "😀"\\path\r\npub fn answer() -> Int => ' + value + '\n' },
+				{ path: 'src/main.virune', text: 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer()\n' },
+			],
+		});
+		for (const revision of [withHelper(42), request(1), withHelper(43), withHelper(42)]) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			for (const output of [quoted.compile(revision), quoted.compile(revision)]) {
+				assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
+			}
 		}
 		const before = request(42);
 		const legacyWire = open(false);

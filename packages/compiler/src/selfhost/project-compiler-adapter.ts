@@ -227,6 +227,38 @@ interface BodyPacket {
 	readonly reused: boolean;
 }
 
+// Only immutable, session-local packets are retained. All user-controlled
+// values go through JSON.stringify, including strings containing JSON.
+function createDeltaEncoder() {
+	type Frontend = ReturnType<typeof prepareFrontend>;
+	type Packet = Frontend['packets'][number];
+	let previous = new Map<string, { packet: Packet; encoded: string }>();
+	const lowering = new WeakMap<LoweringParsePacket, string>();
+	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[]) => {
+		const current = new Map<string, { packet: Packet; encoded: string }>();
+		const packets = frontend.packets.map(packet => {
+			const prior = previous.get(packet.path);
+			const entry = prior && prior.packet.text === packet.text && prior.packet.parseJson === packet.parseJson
+				? prior : { packet, encoded: JSON.stringify(packet) };
+			current.set(packet.path, entry);
+			return entry.encoded;
+		});
+		// readLoweringParsePacket preserves object identity on exact hits.
+		const lowered = parses.map(packet => {
+			const cached = lowering.get(packet);
+			if (cached !== undefined) return cached;
+			const encoded = JSON.stringify(packet);
+			lowering.set(packet, encoded);
+			return encoded;
+		});
+		previous = current;
+		return '{"schema":"virune.selfhost.project-checked.v4","frontend":{"schema":' + JSON.stringify(frontend.schema)
+			+ ',"request":' + JSON.stringify(frontend.request) + ',"packets":[' + packets.join(',')
+			+ '],"parsedModules":' + JSON.stringify(frontend.parsedModules) + '},"checks":' + JSON.stringify(checks)
+			+ ',"loweringParses":[' + lowered.join(',') + '],"bodies":' + JSON.stringify(bodies) + '}';
+	};
+}
+
 /** The checked transport stays private to the Host session and its verified compiler module. */
 export function createCheckedProjectSession(
 	parseSession: FrontendParseSession,
@@ -239,6 +271,7 @@ export function createCheckedProjectSession(
 		readonly deltaReply?: boolean;
 	} = {},
 ) {
+	const encodeDelta = options.deltaReply ? createDeltaEncoder() : undefined;
 	const bodiesEnabled = options.reuseModuleBodies === true;
 	if (options.deltaReply && !bodiesEnabled) throw new SelfhostMvpError('Delta replies require a checked body session');
 	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
@@ -296,7 +329,10 @@ export function createCheckedProjectSession(
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
-			const encoded = unwrapResult(compileChecked(JSON.stringify(request)), 'Virune checked project build failed');
+			const wire = encodeDelta && request.loweringParses && request.bodies
+				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies)
+				: JSON.stringify(request);
+			const encoded = unwrapResult(compileChecked(wire), 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
 			exactKeys(reply, [
 				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
