@@ -6409,67 +6409,6 @@ test('adjacent record bindings keep generic applications separate from provider 
 	});
 });
 
-test('optional record fields preserve nominal elements without depending on declaration order', async () => {
-	await withGeneratedCompiler(async (module, input) => {
-		const entryPath = 'src/main.virune';
-		const leaf = 'record Leaf { value: Int }\nrecord Other { value: Int }\n';
-		for (const annotation of ['Leaf?', 'Option<Leaf>']) {
-			const wrapper = 'record Envelope { item: ' + annotation + ' }\n';
-			for (const declarations of [leaf + wrapper, wrapper + leaf]) {
-				for (const [item, field, expected] of [
-					['Some(Leaf { value: 42 })', 'value', 42],
-					['None', 'value', 0],
-					['Some(Other { value: 42 })', 'value', undefined],
-					['None', 'absent', undefined],
-				] as const) {
-					const text = declarations
-						+ 'fn read(box: Envelope) -> Int => match box.item { Some(x) => x.' + field + ', None => 0 }\n'
-						+ 'pub fn main() -> Int => read(Envelope { item: ' + item + ' })\n';
-					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
-					const stable = await compileWithLegacyKernel(project);
-					const candidate = compileWithProjectCompilerBoundary(module, project);
-					assert.equal(stable.accepted, expected !== undefined);
-					assert.equal(candidate.accepted, stable.accepted, JSON.stringify(candidate.diagnostics));
-					assert.deepEqual(candidate.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
-					if (expected === undefined) {
-						assert.deepEqual(candidate.emittedModules, []);
-					} else {
-						assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
-						assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, expected);
-					}
-				}
-			}
-		}
-	});
-});
-
-test('strict module bindings keep source property keys while escaping local names', async () => {
-	await withGeneratedCompiler(async (module, input) => {
-		const kernel = createSelfhostProjectKernel(module);
-		const entryPath = 'src/main.virune';
-		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
-			const text = [
-				'record Item { ' + name + ': Int }',
-				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
-				'fn unwrap(x: Int?) -> Int => match x { Some(' + name + ') => ' + name + ', None => 0 }',
-				'pub fn main() -> Int {',
-				' let mut ' + name + ' = 41',
-				' ' + name + ' = ' + name + ' + 1',
-				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
-				'}',
-				'',
-			].join('\n');
-			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
-			for (const result of [await compileWithLegacyKernel(request), await kernel.compile(request)]) {
-				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
-				const execution = await executeKernelOutputWithNode(request, result);
-				assert.equal(execution.panic, null, name);
-				assert.equal(execution.returnValue, 42, name);
-			}
-		}
-	});
-});
-
 test('project indexing requires a proven facet for each suffix, including nested index operands', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
@@ -6534,6 +6473,67 @@ test('index recovery uses each declaring source for Unicode diagnostic ranges', 
 			assert.deepEqual(candidate.diagnostics, stable.diagnostics);
 			assert.equal(candidate.accepted, false);
 			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
+
+test('optional record fields preserve nominal elements without depending on declaration order', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const leaf = 'record Leaf { value: Int }\nrecord Other { value: Int }\n';
+		for (const annotation of ['Leaf?', 'Option<Leaf>']) {
+			const wrapper = 'record Envelope { item: ' + annotation + ' }\n';
+			for (const declarations of [leaf + wrapper, wrapper + leaf]) {
+				for (const [item, field, expected] of [
+					['Some(Leaf { value: 42 })', 'value', 42],
+					['None', 'value', 0],
+					['Some(Other { value: 42 })', 'value', undefined],
+					['None', 'absent', undefined],
+				] as const) {
+					const text = declarations
+						+ 'fn read(box: Envelope) -> Int => match box.item { Some(x) => x.' + field + ', None => 0 }\n'
+						+ 'pub fn main() -> Int => read(Envelope { item: ' + item + ' })\n';
+					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(project);
+					const candidate = compileWithProjectCompilerBoundary(module, project);
+					assert.equal(stable.accepted, expected !== undefined);
+					assert.equal(candidate.accepted, stable.accepted, JSON.stringify(candidate.diagnostics));
+					assert.deepEqual(candidate.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+					if (expected === undefined) {
+						assert.deepEqual(candidate.emittedModules, []);
+					} else {
+						assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, expected);
+						assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(candidate))).returnValue, expected);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('strict module bindings keep source property keys while escaping local names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const name of ['arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public']) {
+			const text = [
+				'record Item { ' + name + ': Int }',
+				'fn read(' + name + ': Item) -> Int => ' + name + '.' + name,
+				'fn unwrap(x: Int?) -> Int => match x { Some(' + name + ') => ' + name + ', None => 0 }',
+				'pub fn main() -> Int {',
+				' let mut ' + name + ' = 41',
+				' ' + name + ' = ' + name + ' + 1',
+				' return unwrap(Some(read(Item { ' + name + ': ' + name + ' })))',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await kernel.compile(request)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, name);
+				assert.equal(execution.returnValue, 42, name);
+			}
 		}
 	});
 });
