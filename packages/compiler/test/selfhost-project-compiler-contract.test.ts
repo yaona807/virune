@@ -5385,6 +5385,44 @@ test('fieldless record aliases share identity only within their declaring module
 	});
 });
 
+test('missing type imports leave lexical value resolution and invocation diagnostics intact', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('missing-type-value-use', api.parseFrontendContract, () => undefined),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [provider, body, codes] of [
+			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012']],
+			['pub fn moved() -> Int => 1', 'fn f() -> Int => Chosen', ['L4004', 'L1010']],
+			['pub fn moved() -> Int => 1', 'fn f(Chosen: Int) -> Int => Chosen', ['L4004']],
+			['pub fn moved() -> Int => 1', 'fn f(Chosen: Int) -> Int => Chosen()', ['L4004', 'L2012']],
+			['pub fn moved() -> Int => 1', 'fn Chosen() -> Int => 7\nfn f() -> Int => Chosen()', ['L4004']],
+			['pub fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L1012']],
+			['pub fn item() -> Int => 1', 'fn f() -> Int => 7', []],
+			['fn item() -> Int => 1', 'fn f() -> Int => Chosen()', ['L4004', 'L1010', 'L2012']],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/A.virune', text: provider + '\n' },
+				{ path: entryPath, text: '// 😀\r\nimport type { item as Chosen } from "./A.virune"\n' + body + '\npub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, body);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const incremental = session.compile(request);
+			assert.deepEqual({ ...incremental, stats: fresh.stats }, fresh);
+			assert.equal(fresh.accepted, stable.accepted);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, body);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, stable.diagnostics, body);
+			if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
 test('type-only imports validate declarations independently of lowered record fields', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

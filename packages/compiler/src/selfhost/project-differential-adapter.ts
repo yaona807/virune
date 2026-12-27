@@ -2,6 +2,7 @@ import {
 	KERNEL_CONTRACT_VERSION,
 	KERNEL_LANGUAGE_VERSION,
 	validateKernelInput,
+	compareKernelDiagnostics,
 	validateKernelOutput,
 	type KernelDiagnosticV1,
 	type KernelInputV1,
@@ -44,7 +45,7 @@ export function projectCompilerResultToKernelOutput(result: ProjectCompilerResul
 		platform: result.platform,
 		entryPath: result.entryPath,
 		accepted: result.accepted,
-		diagnostics: result.diagnostics.map(toKernelDiagnostic),
+		diagnostics: result.diagnostics.map(toKernelDiagnostic).sort(compareKernelDiagnostics),
 		emittedModules: result.emittedModules.map(module => ({ ...module })),
 		dependencies: result.dependencies.map(dependency => ({
 			modulePath: dependency.modulePath,

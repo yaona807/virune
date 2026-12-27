@@ -12,6 +12,7 @@ import {
 	type InternalKernelCompiler,
 } from './compiler-facade.js';
 import {
+	compareKernelDiagnostics,
 	validateKernelOutput,
 	type KernelDiagnosticV1,
 	type KernelOutputV1,
@@ -84,7 +85,7 @@ export function projectCompilerResultToKernelOutput(
 		platform: result.platform,
 		entryPath: result.entryPath,
 		accepted: result.accepted,
-		diagnostics: result.diagnostics.map(toKernelDiagnostic),
+		diagnostics: result.diagnostics.map(toKernelDiagnostic).sort(compareKernelDiagnostics),
 		emittedModules: result.emittedModules.map(module => ({
 			sourcePath: module.sourcePath,
 			outputPath: module.outputPath,

@@ -920,6 +920,42 @@ fn directCallee(nodes: List<FrontendAstNode>, call: FrontendAstNode) -> Frontend
 	return current
 }
 
+// MVP calls cover the arguments too. Anchor name errors on the frontend
+// identifier and report failed invocation only for a direct callee.
+fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvpProjectSource, value: MvpDiagnostic) -> List<ProjectCompilerDiagnosticV1> {
+	for projectModule in modules {
+		if projectModule.path != source.path {
+			continue
+		}
+		let nodes = projectModule.parse.nodes
+		for node in nodes {
+			if node.kind != "CallExpression" || node.span.start.offset != value.span.start.offset {
+				continue
+			}
+			let callee = directCallee(nodes, node)
+			if callee.kind != "IdentifierExpression" {
+				continue
+			}
+			let span = importedNameSpan(source.text, callee.span.start, callee.text)
+			if value.code == "L1010" && value.message == "Unknown name " + callee.text {
+				let exclusive = parserSpan(span.start, legacyDiagnosticPosition(source.text, callee.span.end, false))
+				let missing = parserDiagnostic(value.code, value.message, exclusive)
+				let invalid = parserDiagnostic("L2012", "Value of type <invalid> is not callable", span)
+				return [sourceDiagnostic(source.path, missing), sourceDiagnostic(source.path, invalid)]
+			}
+			if value.code == "L2012" && String.endsWith(value.message, " is not callable") {
+				return [sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, span))]
+			}
+		}
+	}
+	let item = mvpDiagnostic(source.path, value)
+	if value.code == "L1010" && String.startsWith(value.message, "Unknown name ") {
+		let location = parserSpan(legacyDiagnosticPosition(source.text, item.span.start, false), legacyDiagnosticPosition(source.text, item.span.end, false))
+		return [sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location))]
+	}
+	return [item]
+}
+
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<PackageBindingScope, List<ProjectCompilerDiagnosticV1>> {
 	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
 	let mut imports: List<ModuleImportScope> = []
@@ -972,6 +1008,19 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let internalKind = if kind == "" then directProjectExportKind(definitions, owner, imported) else ""
 					let visible = internalKind != "" && samePackage
 					let resolved = if kind == "" && visible && !reexport then internalKind else kind
+					if typeOnly && kind == "" && !visible {
+						// A failed type import contributes no value binding. Retain
+						// the link error, omit just this item from the lowering
+						// import and let the checker resolve lexical uses normally.
+						let location = importedNameSpan(projectModule.source, binding.span.start, imported)
+						let message = "Module " + dependency.specifier + " does not export " + imported
+						conflicts = List.append(conflicts, sourceDiagnostic(projectModule.path, parserDiagnostic("L4004", message, location)))
+						signatures = List.append(signatures, SignatureOnlyBinding {
+							name: localName,
+							offset: binding.span.start.offset,
+						})
+						continue
+					}
 					if typeOnly && dataTypeDeclaration(resolved) {
 						typeOnlyData = List.append(typeOnlyData, localName)
 					}
@@ -4363,6 +4412,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "L1010" || value.code == "L2012" && String.endsWith(value.message, " is not callable") {
+				diagnostics = List.concat(diagnostics, nameUseDiagnostics(frontendModules, source, value))
+				continue
+			}
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
 			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
