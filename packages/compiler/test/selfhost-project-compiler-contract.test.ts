@@ -5790,6 +5790,10 @@ test('imported variants share scope with other imports and validate all enum pay
 			assert.equal(cold.accepted, stable.accepted, source);
 			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
 			if (codes.includes('L4012')) assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
+			if (codes.includes('L2061') || codes.includes('L2062')) {
+				assert.deepEqual(cold.diagnostics.map(d => [d.sourcePath, d.message, d.span]),
+					stable.diagnostics.map(d => [d.sourcePath, d.message, d.span]), model);
+			}
 		};
 		const model = 'pub enum Tag { A, B }\npub record Box { value: Tag }\n';
 		const direct = 'import { Box, Tag as Chosen } from "./model.virune"\n';
@@ -5819,10 +5823,14 @@ test('imported variants share scope with other imports and validate all enum pay
 				: 'internal fn same(x: Box) -> Bool => x == x\n');
 			const declaration = 'pub record Inner<T> { value: T }\n' +
 				'pub record Good<T> derives ' + trait + ' { value: Int }\n';
-			for (const payload of ['fn(Int) -> Int', 'List<fn(Int) -> Bool>', 'Inner<Int>', 'List<Inner<Int>>', 'Good<Float>']) {
+			for (const payload of [
+				'fn(Int) -> Int', 'List<fn(Int) -> Bool>', 'Inner<Int>', 'List<Inner<Int>>',
+				'fn(Unknown) -> Int', 'fn(Int) -> JsonError', 'List<fn(Unknown) -> Int>', 'Inner<Unknown>',
+				'fn(UInt64) -> Int', 'Inner<UInt64>', 'Good<Float>', 'Good<Unknown>', 'Good<fn(Int) -> Unknown>',
+			]) {
 				const supplier = declaration + 'pub enum Tag derives ' + trait + ' { A(' + payload +
 					'), B }\npub record Box derives ' + trait + ' { value: Tag }\n';
-				await check(supplier, consumer, payload === 'Good<Float>' ? [] : [trait === 'Json' ? 'L2062' : 'L2061']);
+				await check(supplier, consumer, payload.startsWith('Good<') ? [] : [trait === 'Json' ? 'L2062' : 'L2061']);
 			}
 		}
 		const hiddenValue = 'import type { item as Chosen } from "./other.virune"\n';

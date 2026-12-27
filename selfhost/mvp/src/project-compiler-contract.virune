@@ -5189,20 +5189,42 @@ fn nominalDeriveSupport(nodes: List<FrontendAstNode>, declarations: List<Int>, n
 	return None
 }
 
-fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, trait: String) -> (String, Bool) {
+// Unknown support belongs to name resolution. A known unsupported
+// constructor stays unsupported even when a child cannot be resolved.
+record DeriveComponent {
+	display: String
+	support: Bool?
+	stringKey: Bool
+}
+
+fn deriveFact(display: String, support: Bool?, stringKey: Bool) -> DeriveComponent {
+	return DeriveComponent {
+		display: display,
+		support: support,
+		stringKey: stringKey,
+	}
+}
+
+fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, aliases: List<MvpLocalTypeAlias>, trait: String) -> DeriveComponent {
 	let node = projectAstNodeAt(nodes, id)
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
-		let leaf = node.text
+		let mut leaf = node.text
 		if hasFieldName(parameters, leaf) {
-			return (leaf, false)
+			return deriveFact(leaf, Some(false), false)
+		}
+		for alias in aliases {
+			if alias.name == leaf && isMvpScalarType(alias.target) {
+				leaf = alias.target
+				break
+			}
+		}
+		if leaf == "Unknown" || leaf == "JsonError" {
+			return deriveFact(leaf, Some(trait == "Json"), false)
 		}
 		if isMvpScalarType(leaf) || leaf == "BigInt" {
-			return (leaf, if trait == "Json" then leaf != "BigInt" else leaf != "Float")
+			return deriveFact(leaf, Some(if trait == "Json" then leaf != "BigInt" else leaf != "Float"), leaf == "String")
 		}
-		return match nominalDeriveSupport(nodes, declarations, leaf, trait) {
-			Some(valid) => (leaf, valid)
-			None => ("", false)
-		}
+		return deriveFact(leaf, nominalDeriveSupport(nodes, declarations, leaf, trait), false)
 	}
 	let callable = node.kind == "FunctionTypeReference"
 	let optional = node.kind == "OptionalTypeReference"
@@ -5210,16 +5232,20 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 	let wrapper = if optional then "Option" else node.text
 	let first = if optional || tuple || callable then 0 else 1
 	let builtin = builtinGenericTypeArity(wrapper)
-	let nominal: Bool? = if node.kind == "GenericTypeReference" && builtin < 0 then nominalDeriveSupport(nodes, declarations, wrapper, trait) else None
+	let mut nominal: Bool? = None
+	if node.kind == "GenericTypeReference" && builtin < 0 {
+		nominal = nominalDeriveSupport(nodes, declarations, wrapper, trait)
+	}
 	let structural = tuple || optional || node.kind == "GenericTypeReference" && builtin > 0
 	let supportedHead = match nominal {
 		Some(_) => true
 		None => structural || callable
 	}
 	if !supportedHead || callable && List.length(node.children) < 2 || first == 1 && builtin > 0 && List.length(node.children) != first + builtin {
-		return ("", false)
+		return deriveFact(if wrapper == "" then "<invalid>" else wrapper, None, false)
 	}
 	let mut supported = tuple || wrapper == "Option" || wrapper == "List" || wrapper == "Set" || wrapper == "Result" || wrapper == "Map"
+	let mut unresolved = false
 	let mut names: List<String> = []
 	let mut index = first
 	while index < List.length(node.children) && (!callable || index < 2) {
@@ -5227,48 +5253,52 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 			Some(value) => value
 			None => -1
 		}
-		let part = deriveComponent(nodes, child, declarations, parameters, trait)
-		let name = match part {
-			(value, _) => value
+		let part = deriveComponent(nodes, child, declarations, parameters, aliases, trait)
+		let valid = match part.support {
+			Some(value) => value && (trait != "Json" || wrapper != "Map" || index != first || part.stringKey)
+			None => true
 		}
-		if name == "" {
-			return ("", false)
-		}
-		let valid = match part {
-			(_, value) => value
-		}
-		if !valid || trait == "Json" && wrapper == "Map" && index == first && name != "String" {
+		if !valid {
 			supported = false
 		}
-		names = List.append(names, name)
+		if match part.support {
+			Some(_) => false
+			None => true
+		} {
+			unresolved = true
+		}
+		names = List.append(names, part.display)
 		index = index + 1
 	}
 	if callable {
 		let prefix = if node.text == "async fn" then node.text else "fn"
-		return (prefix + String.join(names, " -> "), false)
-	}
-	supported = match nominal {
-		Some(valid) => valid
-		None => supported
+		return deriveFact(prefix + String.join(names, " -> "), Some(false), false)
 	}
 	let argumentText = String.join(names, ", ")
 	let display = if tuple then "(" + argumentText + ")" else wrapper + "<" + argumentText + ">"
-	return (display, supported)
+	if !structural {
+		return deriveFact(display, nominal, false)
+	}
+	if supported && unresolved {
+		return deriveFact(display, None, false)
+	}
+	return deriveFact(display, Some(supported), false)
 }
 
-fn firstUnsupportedDeriveComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<Int>, parameters: List<String>, trait: String) -> String {
+fn firstUnsupportedDeriveComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<Int>, parameters: List<String>, aliases: List<MvpLocalTypeAlias>, trait: String) -> String? {
 	for id in components {
-		let missing = match deriveComponent(nodes, id, declarations, parameters, trait) {
-			(name, valid) => if valid then "" else name
-		}
-		if missing != "" {
-			return missing
+		let part = deriveComponent(nodes, id, declarations, parameters, aliases, trait)
+		if match part.support {
+			Some(valid) => !valid
+			None => false
+		} {
+			return Some(part.display)
 		}
 	}
-	return ""
+	return None
 }
 
-fn declarationDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+fn declarationDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let clause = recordDeriveClause(nodes, declaration)
 	let traits = recordDerivedTraits(nodes, clause)
@@ -5308,24 +5338,24 @@ fn declarationDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declara
 	let eq = hasFieldName(seen, "Eq")
 	let hash = hasFieldName(seen, "Hash")
 	if eq {
-		let missing = firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, "Eq")
-		if missing != "" {
-			pending = List.append(pending, ("L2061", declaration.text + " cannot derive Eq because " + missing + " does not support derived equality"))
+		pending = match firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, aliases, "Eq") {
+			Some(missing) => List.append(pending, ("L2061", declaration.text + " cannot derive Eq because " + missing + " does not support derived equality"))
+			None => pending
 		}
 	}
 	if hash {
 		if !eq {
 			pending = List.append(pending, ("L2092", declaration.text + " must derive Eq before Hash"))
 		}
-		let missing = firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, "Hash")
-		if missing != "" {
-			pending = List.append(pending, ("L2093", declaration.text + " cannot derive Hash because " + missing + " is not hashable"))
+		pending = match firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, aliases, "Hash") {
+			Some(missing) => List.append(pending, ("L2093", declaration.text + " cannot derive Hash because " + missing + " is not hashable"))
+			None => pending
 		}
 	}
 	if hasFieldName(seen, "Json") {
-		let missing = firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, "Json")
-		if missing != "" {
-			pending = List.append(pending, ("L2062", declaration.text + " cannot derive Json because " + missing + " is not JSON-compatible"))
+		pending = match firstUnsupportedDeriveComponent(nodes, declarations, components, parameters, aliases, "Json") {
+			Some(missing) => List.append(pending, ("L2062", declaration.text + " cannot derive Json because " + missing + " is not JSON-compatible"))
+			None => pending
 		}
 	}
 	// Converting code point offsets to UTF-16 scans the source. Only diagnostics need it.
@@ -5371,9 +5401,10 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports
 			nonConstructors = List.append(nonConstructors, item.text)
 		}
 	}
+	let aliases = recordFieldAliases(projectModule, declarations, true)
 	for node in nodes {
 		if node.kind == "RecordDeclaration" || node.kind == "EnumDeclaration" {
-			diagnostics = List.concat(diagnostics, declarationDeriveDiagnostics(projectModule, declarations, node))
+			diagnostics = List.concat(diagnostics, declarationDeriveDiagnostics(projectModule, declarations, node, aliases))
 			continue
 		}
 		if node.kind == "RecordBody" {
