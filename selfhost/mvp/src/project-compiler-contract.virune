@@ -931,11 +931,11 @@ fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvp
 		}
 		let nodes = projectModule.parse.nodes
 		for node in nodes {
-			if node.kind != "CallExpression" || node.span.start.offset != value.span.start.offset {
+			if node.kind != "CallExpression" || node.span.start.offset > value.span.start.offset || node.span.end.offset < value.span.start.offset {
 				continue
 			}
 			let callee = directCallee(nodes, node)
-			if callee.kind != "IdentifierExpression" {
+			if callee.kind != "IdentifierExpression" || callee.span.start.offset != value.span.start.offset {
 				continue
 			}
 			let span = importedNameSpan(source.text, callee.span.start, callee.text)

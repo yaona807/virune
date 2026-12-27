@@ -6282,7 +6282,7 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if error.code != "L2043" && error.code != "ListAssignment" && !(context.projectDiagnostics && (error.code == "L2013" || error.code == "L1010")) {
+	if error.code != "L2043" && error.code != "ListAssignment" && !(context.projectDiagnostics && (error.code == "L2013" || error.code == "L1010" || error.code == "L2012")) {
 		return [error]
 	}
 	return match sourceExpressionAt(context, id) {
@@ -6300,6 +6300,15 @@ fn invokedFunctionType(call: MvpExpression, context: CheckContext) -> Result<Str
 }
 
 fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
+	// Resolution can fail before argument checking starts. No parameter
+	// types are available, but each supplied expression still needs checking.
+	if context.projectDiagnostics && (call.kind == "call" || call.kind == "invoke") && error.span.start.offset == call.span.start.offset {
+		if error.code == "L1010" || error.code == "L2012" && String.startsWith(error.message, "Value of type ") {
+			let parameters: List<MvpType> = []
+			let diagnostics: List<MvpDiagnostic> = []
+			return recoverCallArguments(call, parameters, context, error, true, diagnostics)
+		}
+	}
 	let arity = error.code == "L2013" && error.span.start.offset == call.span.start.offset && error.span.end.offset == call.span.end.offset
 	let argument = error.span.start.offset > call.span.start.offset && error.span.end.offset < call.span.end.offset
 	if !arity && !argument {
@@ -6350,10 +6359,14 @@ fn resolvedCallDiagnostics(call: MvpExpression, parameters: List<MvpType>, resul
 	if !context.projectDiagnostics {
 		return List.append(diagnostics, error)
 	}
-	// Arity failed before checking any argument. Otherwise reuse the first
-	// failure and resume after its argument, without rechecking the prefix.
-	let mut resume = arity
-	if arity {
+	return recoverCallArguments(call, parameters, context, error, arity, diagnostics)
+}
+
+fn recoverCallArguments(call: MvpExpression, parameters: List<MvpType>, context: CheckContext, error: MvpDiagnostic, unchecked: Bool, initial: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
+	// Reuse a failing argument's diagnostic and resume after its subtree.
+	let mut diagnostics = initial
+	let mut resume = unchecked
+	if unchecked {
 		diagnostics = List.append(diagnostics, error)
 	}
 	let mut skipCallee = call.kind == "invoke"

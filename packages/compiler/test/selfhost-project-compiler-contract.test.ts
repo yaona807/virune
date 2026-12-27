@@ -127,6 +127,22 @@ test('callback calls retain explicit return ranges and independent argument diag
 	});
 });
 
+test('failed callees keep identifier ranges and independent argument errors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const call of ['f(Other)', '((f))()', '(f)(Other, Side)', '(f)((f)(), Other)', 'absent(Other)', '(absent)(Other)']) {
+			const text = '// 😀\r\nfn run(f: Int) -> Int => ' + call + '\npub fn main() -> Int => 0\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			assert.ok(stable.diagnostics.some(d => d.code === 'L2012'), call);
+			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, call);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
