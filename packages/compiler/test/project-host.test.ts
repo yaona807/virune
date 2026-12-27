@@ -90,6 +90,122 @@ test('incremental build reuses unchanged parse, type-check, and emit results', a
 	});
 });
 
+test('an unchanged dependency reuses a check only if the checker actually ran', async () => {
+	const root = resolve('virtual-legacy-check-reuse');
+	const entry = join(root, 'src/main.virune');
+	const dependency = join(root, 'src/value.virune');
+	const files = new Map([
+		[join(root, 'virune.json'), JSON.stringify({
+			languageVersion: '1.0',
+			platform: 'node',
+			sourceDir: 'src',
+			outDir: 'dist',
+			entry: 'src/main.virune',
+			target: 'es2022',
+			sourceMap: false,
+			sourcesContent: true,
+		})],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const content = files.get(path);
+		if (content === undefined) throw new Error('missing ' + path);
+		return content;
+	} };
+	const source = 'import { value } from "./value.virune"\npub fn main() -> Int => value() + ';
+	const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+	for (const [body, hasCheck, diagnosticCode] of [
+		['pub fn value( -> Int {\n', false, 'L0002'],
+		['pub fn value() -> Int => "wrong"\n', true, 'L2043'],
+		['pub fn value() -> Int => 5\n', true, undefined],
+	] as const) {
+		const builder = new IncrementalProjectBuilder();
+		files.set(dependency, body);
+		files.set(entry, source + '1\n');
+		const initial = await builder.build(root, { write: false, host });
+		const initialDependency = initial.modules.find(module => module.source.path === dependency);
+		assert.ok(initialDependency);
+		assert.equal(initialDependency.semantic !== undefined, hasCheck);
+		assert.ok(diagnosticCode
+			? initial.diagnostics.some(diagnostic => diagnostic.code === diagnosticCode)
+			: initial.diagnostics.length === 0);
+		files.set(entry, source + '2\n');
+		const fresh = await buildProject(root, { write: false, host });
+		const edited = await builder.build(root, { write: false, host });
+		assert.deepEqual(edited.diagnostics, fresh.diagnostics);
+		assert.deepEqual(edited.modules.map(module => module.output), fresh.modules.map(module => module.output));
+		assert.equal(edited.stats.reusedParsedModules, 1);
+		assert.equal(edited.stats.reusedCheckedModules, Number(hasCheck));
+		assert.equal(edited.stats.checkedModules + edited.stats.reusedCheckedModules, fresh.stats.checkedModules);
+	}
+});
+
+test('cached imported diagnostics follow provider source positions through re-exports', async () => {
+	const root = resolve('virtual-legacy-diagnostic-position-reuse');
+	const a = join(root, 'src/a.virune');
+	const b = join(root, 'src/b.virune');
+	const bridge = join(root, 'src/bridge.virune');
+	const helper = join(root, 'src/helper.virune');
+	const entry = join(root, 'src/main.virune');
+	const aText = 'pub record Box { value: List<Int, String> }\n';
+	const bText = 'pub record Other { value: Int, value: Bool }\n';
+	const helperText = 'pub fn value() -> Int => 1\n';
+	const sources = new Map([
+		[join(root, 'virune.json'), JSON.stringify({
+			languageVersion: '1.0',
+			platform: 'node',
+			sourceDir: '.',
+			outDir: 'dist',
+			entry: 'src/main.virune',
+			target: 'es2022',
+			sourceMap: false,
+			sourcesContent: true,
+		})],
+		[a, aText], [b, bText], [helper, helperText],
+		[bridge, 'pub import type {Box} from "./a.virune"\npub import type {Other} from "./b.virune"\n'],
+		[entry, 'import type {Box, Other} from "./bridge.virune"\nimport { value } from "./helper.virune"\npub fn main() -> Int => value()\n'],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const text = sources.get(resolve(path));
+		if (text === undefined) throw Object.assign(new Error('Virtual source not found'), { code: 'ENOENT' });
+		return text;
+	} };
+	const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+	const builder = new IncrementalProjectBuilder();
+	for (const [label, changed, text, parsed, checked, emitted, aLine, bLine] of [
+		['cold', null, null, 5, 5, 1, 1, 1],
+		['unchanged', null, null, 0, 0, 0, 1, 1],
+		['shift provider a', a, '// shifted 😀\r\n' + aText, 1, 3, 0, 2, 1],
+		['unchanged shifted a', null, null, 0, 0, 0, 2, 1],
+		['edit unrelated helper body', helper, helperText.replace('=> 1', '=> 42'), 1, 1, 1, 2, 1],
+		['shift provider b', b, '// changed 🧪\r\n' + bText, 1, 3, 0, 2, 2],
+	] as const) {
+		if (changed !== null && text !== null) sources.set(changed, text);
+		const options = { write: false, host };
+		const warm = await builder.build(root, options);
+		const fresh = await buildProject(root, options);
+		assert.deepEqual(warm.diagnostics, fresh.diagnostics, label);
+		const products = (build: typeof fresh) => build.modules.map(module => [module.source.path, module.diagnostics, module.outputPath, module.output]);
+		assert.deepEqual(products(warm), products(fresh), label);
+		assert.deepEqual(warm.stats, {
+			parsedModules: parsed,
+			reusedParsedModules: 5 - parsed,
+			checkedModules: checked,
+			reusedCheckedModules: 5 - checked,
+			emittedModules: emitted,
+			reusedEmittedModules: 1 - emitted,
+			invalidatedModules: 0,
+		}, label);
+		const paths = new Map(warm.modules.map(module => [module.source.id, module.source.path]));
+		for (const consumer of [bridge, entry]) {
+			const module = warm.modules.find(module => module.source.path === consumer);
+			assert.ok(module);
+			assert.deepEqual(module.diagnostics.map(diagnostic => [
+				diagnostic.code, paths.get(diagnostic.span.fileId), diagnostic.span.start.line, diagnostic.span.end.line,
+			]), [['L2041', a, aLine, aLine], ['L1003', b, bLine, bLine]], label);
+		}
+	}
+});
+
 test('changing the project root invalidates checked and emitted results at the same source path', async () => {
 	await withProject(async root => {
 		const nested = join(root, 'src', 'nested');

@@ -19,7 +19,7 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
-import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
+import { recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
@@ -1868,7 +1868,10 @@ export class TypeChecker {
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
-			if (!this.isAssignable(argumentType, substituted)) this.typeMismatch(argumentType, substituted, argument.span);
+			if (!this.isAssignable(argumentType, substituted)) {
+				const span = argument.kind === 'RecordExpression' ? recordConstructorSpanOf(argument) : argument.span;
+				this.typeMismatch(argumentType, substituted, span);
+			}
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});

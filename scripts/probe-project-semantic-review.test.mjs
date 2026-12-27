@@ -50,6 +50,32 @@ test('body-only changes are visible through a checked cross-module alias without
 	assert.deepEqual(result.coverage.head.unresolvedCallSites, { parameter: 1 });
 });
 
+test('an unimported public addition stays outside the declared entry closure', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	await writeFile(join(after, 'src', 'detached.virune'), 'pub fn other() -> Int => 1\n');
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.equal(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.added, []);
+	assert.deepEqual(result.publicFunctionMembershipChanged, []);
+	assert.deepEqual(result.headPaths, []);
+	assert.match(result.scope, /configured entry and its import closure/u);
+	assert.match(result.scope, /Public functions in modules outside that closure are not compared/u);
+	assert.match(result.scope, /A missing path is not proof of no impact/u);
+});
+
+test('an unimported public sibling is compared when its module is in the entry closure', async t => {
+	const before = await project(t, helper(1), application);
+	const after = await project(t, helper(1) + 'pub fn unreferenced() -> Int => 1\n', application);
+	const result = await compareExperimentalProjectReview(before, after);
+	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.added, ['src/helper.virune#unreferenced']);
+	assert.deepEqual(result.publicFunctionMembershipChanged, ['src/helper.virune#unreferenced']);
+	assert.deepEqual(result.basePaths, []);
+	assert.deepEqual(result.headPaths, [['src/helper.virune#unreferenced']]);
+});
+
 test('a same-source control does not depend on the project directory', async t => {
 	const before = await project(t, helper(1), application);
 	const after = await project(t, helper(1), application);

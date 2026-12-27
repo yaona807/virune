@@ -1,5 +1,5 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace } from "./builtin-names.virune"
 import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
@@ -147,9 +147,9 @@ fn diagnosticTypeName(value: MvpType) -> String {
 	return match optionalElementType(value) {
 		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
 		None => match value {
-			TupleType(_) => tupleDiagnosticName(value)
-			_ => diagnosticRecordNames(typeName(value))
-		}
+		TupleType(_) => tupleDiagnosticName(value)
+		_ => diagnosticRecordNames(typeName(value))
+	}
 	}
 }
 
@@ -205,7 +205,7 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		return true
 	}
 	let base = namedBaseTypeName(left)
-	if (base != "Map" && base != "Set" && base != "Result" && base != "$Tuple") || namedBaseTypeName(right) != base {
+	if base != "Map" && base != "Set" && base != "Result" && base != "$Tuple" || namedBaseTypeName(right) != base {
 		return false
 	}
 	// Tuples have variable arity. Walk both applications together so an
@@ -359,11 +359,11 @@ fn fixedIntegerSignature(name: String) -> Signature? {
 		Some(value) => value
 		None => ""
 	}
-	let signed = String.startsWith(base, "Int")
-	let width = String.slice(base, if signed then 3 else 4, None)
-	if width != "8" && width != "16" && width != "32" && width != "64" {
+	if !isFixedIntegerNamespace(base) {
 		return None
 	}
+	let signed = String.startsWith(base, "Int")
+	let width = String.slice(base, if signed then 3 else 4, None)
 	let prefix = (if signed then "int" else "uint") + width
 	let scalar = if width == "64" then MvpType.NamedType("BigInt") else MvpType.IntType
 	let member = match List.get(parts, 1) {
@@ -379,32 +379,30 @@ fn fixedIntegerSignature(name: String) -> Signature? {
 	return None
 }
 
-// Call checking and recovery need the same result even if an argument fails.
-fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
-	if !String.contains(name, ".") {
-		return findDeclaredSignature(signatures, name)
-	}
-	if name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid" {
+// Resolve only actual built-in members, never a user-declared name prefix.
+fn builtinQualifiedSignature(name: String) -> Signature? {
+	if isUrlMember(name) {
 		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
-		return Some(Signature {
-			name: name,
-			parameters: [MvpType.StringType],
-			returnType: result,
-			isPublic: false,
-			span: zeroSpan(),
-		})
+		return runtimeSignature(name, [MvpType.StringType], result)
 	}
 	if String.startsWith(name, "Bytes.") || String.startsWith(name, "MutableBytes.") {
 		return byteSignature(name)
 	}
 	if String.startsWith(name, "Int") || String.startsWith(name, "UInt") {
-		let integer = fixedIntegerSignature(name)
-		return match integer {
-			Some(value) => Some(value)
-			None => findDeclaredSignature(signatures, name)
-		}
+		return fixedIntegerSignature(name)
 	}
-	return findDeclaredSignature(signatures, name)
+	return None
+}
+
+// Call checking and recovery need the same result even if an argument fails.
+fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if !String.contains(name, ".") {
+		return findDeclaredSignature(signatures, name)
+	}
+	return match builtinQualifiedSignature(name) {
+		Some(value) => Some(value)
+		None => findDeclaredSignature(signatures, name)
+	}
 }
 
 fn findDeclaredSignature(signatures: List<Signature>, name: String) -> Signature? {
@@ -3973,8 +3971,9 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		NamedType(name) => scopedRecordFieldType(name, fieldName, context.localRecordFields)
 		_ => MvpType.ErrorType
 	}
-	if fieldType == MvpType.ErrorType && target.valueType != MvpType.ErrorType {
-		return Err(errorDiagnostic("L2014", "Type " + diagnosticTypeName(target.valueType) + " has no field " + fieldName, node.span))
+	if fieldType == MvpType.ErrorType {
+		let owner = if target.valueType == MvpType.ErrorType then "<invalid>" else diagnosticTypeName(target.valueType)
+		return Err(errorDiagnostic("L2014", "Type " + owner + " has no field " + fieldName, node.span))
 	}
 	let hasLocalIdentity = match target.valueType {
 		NamedType(name) => localRecordIdentity(name, context.localRecordFields) != ""
@@ -4097,7 +4096,7 @@ fn checkCollectionKey(name: String, isMap: Bool, location: MvpSpan) -> Result<Mv
 // all components, including the values of a Map used as a key.
 fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 	let text = compactTypeName(name)
-	if text == "Bool" || text == "String" || text == "Int" || text == "Unit" || (text == "Float" && !requireHash) {
+	if text == "Bool" || text == "String" || text == "Int" || text == "Unit" || text == "Float" && !requireHash {
 		return Some(typeFromName(text))
 	}
 	let end = String.length(text) - 1
@@ -4114,7 +4113,7 @@ fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 		return None
 	}
 	for base in ["List", "Set", "Map", "Option", "Result", "$Tuple"] {
-		if (tuple && base == "$Tuple") || String.startsWith(text, base + "<") {
+		if tuple && base == "$Tuple" || String.startsWith(text, base + "<") {
 			let start = if tuple then 1 else String.length(base) + 1
 			let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
 			if base == "$Tuple" {
@@ -4133,7 +4132,7 @@ fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
 			}
 			let mut names: List<String> = []
 			for part in parts {
-				let key = base == "Set" || (base == "Map" && List.isEmpty(names))
+				let key = base == "Set" || base == "Map" && List.isEmpty(names)
 				let nested = collectionComponent(part, requireHash || key)?
 				names = List.append(names, typeName(nested))
 			}
@@ -4296,9 +4295,9 @@ fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: 
 	let target = match receiver.valueType {
 		NamedType(text) => text
 		_ => match listElementType(receiver.valueType) {
-			Some(element) => "List<" + typeName(element) + ">"
-			None => ""
-		}
+		Some(element) => "List<" + typeName(element) + ">"
+		None => ""
+	}
 	}
 	let base = if isMap then "Map" else if name == "Set.from" then "List" else "Set"
 	if !String.startsWith(target, base + "<") {
@@ -4665,6 +4664,12 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if isSupportedQualifiedNamespace(node.text) {
+		let start = node.span.start
+		let width = String.length(node.text)
+		let end = MvpPosition { offset: start.offset + width, line: start.line, column: start.column + width }
+		return Err(errorDiagnostic("L2012", "Value of type Unknown is not callable", span(start, end)))
+	}
 	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
 		return checkCollectionCall(node, context, expressions)
 	}
@@ -5163,6 +5168,12 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			Some(value) => value
 			None => ""
 		}
+		if match builtinQualifiedSignature(qualified) {
+			Some(_) => true
+			None => false
+		} {
+			return Err(errorDiagnostic("L2046", "Expected 0 type arguments, received " + Debug.format(List.length(splitTypeNames(applied.text, 0))), node.span))
+		}
 		if qualified == "Map.empty" || qualified == "Set.empty" {
 			return checkEmptyCollection(node, qualified, applied.text, expressions)
 		}
@@ -5492,6 +5503,16 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		return Ok(checkedPatternNode(node, targetType, children, bindings, arena))
 	}
 	if node.kind == "patternVariant" {
+		// The Stable checker exposes these opaque values, not source enum
+		// constructors. Treating them as tagged variants would emit a
+		// non-exhaustive match for a string/number/buffer at runtime.
+		let opaque = match targetType {
+			NamedType(name) => isSupportedQualifiedNamespace(name) || name == "Byte"
+			_ => false
+		}
+		if opaque {
+			return Err(errorDiagnostic("L2031", "Variant " + node.text + " does not belong to " + diagnosticTypeName(targetType), node.span))
+		}
 		let mut childIds: List<Int> = []
 		let mut bindings = context.bindings
 		let mut arena = expressions
@@ -6303,6 +6324,10 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExternalSignature>) -> Result<List<Signature>, MvpDiagnostic> {
 	let mut signatures: List<Signature> = []
 	for externalValue in externalValues {
+		if isSupportedQualifiedNamespace(externalValue.name) {
+			// Reservation errors are collected alongside body diagnostics below.
+			continue
+		}
 		if standardConstructorName(externalValue.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
 		}
@@ -6321,6 +6346,9 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		})
 	}
 	for function in functions {
+		if isSupportedQualifiedNamespace(function.name) {
+			continue
+		}
 		if standardConstructorName(function.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
 		}
@@ -6341,9 +6369,9 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
-	let mut diagnostics: List<MvpDiagnostic> = []
+	let mut diagnostics = bindingDiagnostics
 	for function in functions {
 		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications)
 		checkedFunctions = match checked {
@@ -6366,11 +6394,22 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 
 fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
+	let mut bindingDiagnostics: List<MvpDiagnostic> = []
+	for externalValue in externalSignatures {
+		if isSupportedQualifiedNamespace(externalValue.name) {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
+		}
+	}
+	for function in moduleValue.functions {
+		if isSupportedQualifiedNamespace(function.name) {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
+		}
+	}
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports, bindingDiagnostics)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
-		diagnostics: [error],
+		diagnostics: List.append(bindingDiagnostics, error),
 		exports: exports,
 	}
 	}

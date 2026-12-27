@@ -29,3 +29,19 @@ pub fn isGlobalBuiltinValueName(name: String) -> Bool {
 	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || containsName(namedValueBindings, name)
 }
+
+// The Url namespace contains exactly these non-generic standard functions.
+pub fn isUrlMember(name: String) -> Bool {
+	return name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid"
+}
+
+
+// Only namespaces whose qualified values/calls this checker resolves.
+// These names already belong to the Stable global value scope.
+pub fn isFixedIntegerNamespace(name: String) -> Bool {
+	return name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64"
+}
+
+pub fn isSupportedQualifiedNamespace(name: String) -> Bool {
+	return name == "Url" || name == "Bytes" || name == "MutableBytes" || name == "ByteOrder" || isFixedIntegerNamespace(name)
+}
