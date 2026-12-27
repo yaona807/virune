@@ -25,13 +25,14 @@ import { checkFrontendTypeOperationsJson } from "./frontend-type-operations.viru
 import { lexMvpJson } from "./lexer.virune"
 import { parseMvpJson } from "./parser.virune"
 import { compileProjectCheckedCanonicalJson, compileProjectCheckedCanonicalJsonV2, compileProjectCheckedCanonicalJsonV3, compileProjectFrontendCanonicalJson, compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
-import { projectCompilerCapabilityJson } from "./project-compiler-contract.virune"
+import { projectCompilerCapabilityJson, validateStandaloneValidationJson } from "./project-compiler-contract.virune"
 
 @jsExport
 pub fn compileMvp(source: String) -> Result<String, List<JsonError>> {
 	let lexed = lexMvpJson(source)?
 	let parsed = parseMvpJson(lexed)?
-	let checked = checkMvpJson(parsed)?
+	let validated = validateStandaloneValidationJson(source, parsed)?
+	let checked = checkMvpJson(validated)?
 	return emitMvpJson(checked)
 }
 

@@ -452,6 +452,23 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 	return None
 }
 
+fn validationArgumentName(value: MvpType) -> String {
+	return match optionalElementType(value) {
+		Some(element) => "Option<" + validationArgumentName(element) + ">"
+		None => match listElementType(value) {
+			Some(element) => "List<" + validationArgumentName(element) + ">"
+			None => typeName(value)
+		}
+	}
+}
+
+pub fn validationResultType(item: MvpType, failure: MvpType) -> MvpType {
+	if item == MvpType.ErrorType || failure == MvpType.ErrorType {
+		return MvpType.ErrorType
+	}
+	return MvpType.NamedType("Result<" + validationArgumentName(item) + ", List<" + validationArgumentName(failure) + ">>")
+}
+
 pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
 	// Parentheses distinguish an optional callable from an optional return.
@@ -470,20 +487,27 @@ pub fn typeFromName(value: String) -> MvpType {
 		}
 	}
 	// Validation is the standard alias for a Result accumulating errors.
+	if compact == "Validation" {
+		return MvpType.ErrorType
+	}
 	if String.startsWith(compact, "Validation<") {
-		let parts = splitTypeNames(String.slice(compact, String.length("Validation<"), Some(String.length(compact) - 1)), 0)
+		let end = String.length(compact) - 1
+		if String.slice(compact, end, None) != ">" {
+			return MvpType.ErrorType
+		}
+		let parts = splitTypeNames(String.slice(compact, String.length("Validation<"), Some(end)), 0)
 		if List.length(parts) != 2 {
 			return MvpType.ErrorType
 		}
 		let item = match List.get(parts, 0) {
-			Some(text) => typeFromName(text)
+			Some(text) => if text == "" || text == "<error>" then MvpType.ErrorType else typeFromName(text)
 			None => MvpType.ErrorType
 		}
 		let failure = match List.get(parts, 1) {
-			Some(text) => typeFromName(text)
+			Some(text) => if text == "" || text == "<error>" then MvpType.ErrorType else typeFromName(text)
 			None => MvpType.ErrorType
 		}
-		return MvpType.NamedType("Result<" + typeName(item) + ", List<" + typeName(failure) + ">>")
+		return validationResultType(item, failure)
 	}
 	if compact == "Bool" {
 		return MvpType.BoolType
@@ -908,6 +932,12 @@ fn joinMvpTokenChunks(chunks: List<MvpLexTransport>, start: Int, end: Int) -> Li
 	return List.concat(left, right)
 }
 
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// Keep the compact lexer independently buildable from the frontend model.
+fn isStringEscapeCharacter(value: String) -> Bool {
+	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
+}
+
 pub fn lexMvp(source: String) -> MvpLexTransport {
 	let chars = String.codePoints(lowerTypeOnlyDeclarations(source))
 	let mut index = 0
@@ -1007,6 +1037,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 		if value == "\"" {
 			let mut text = "\""
 			let mut escaped = false
+			let mut escapeStart = start
 			let mut closed = false
 			index = index + 1
 			column = column + 1
@@ -1015,8 +1046,12 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					Some(item) => item
 					None => ""
 				}
-				if character == "\n" {
+				if character == "\n" || character == "\r" {
 					break
+				}
+				let startsEscape = character == "\\" && !escaped
+				if startsEscape {
+					escapeStart = lexerPosition(index, line, column)
 				}
 				text = text + character
 				index = index + 1
@@ -1025,7 +1060,10 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					closed = true
 					break
 				}
-				if character == "\\" && !escaped {
+				if escaped && !isStringEscapeCharacter(character) {
+					diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Invalid string escape", span(escapeStart, lexerPosition(index, line, column))))
+				}
+				if startsEscape {
 					escaped = true
 				} else {
 					escaped = false
