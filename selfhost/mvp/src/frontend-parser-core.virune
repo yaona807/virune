@@ -1556,7 +1556,7 @@ fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, bounda
 // the cursor. With both tokens present, even a diagnostic is final. A
 // window ending at the real EOF is already the entire remaining input.
 fn completeParserWindow(start: Int, count: Int, total: Int, nextIndex: Int) -> Bool {
-	return start + count == total || nextIndex + 1 < count
+	return nextIndex > 0 && nextIndex < count && (start + count == total || nextIndex + 1 < count)
 }
 
 // Keep the optional suffix and two lookahead tokens. This is only a

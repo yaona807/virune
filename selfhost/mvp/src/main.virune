@@ -6,7 +6,6 @@
 //! operations, symbol scopes, module visibility, pattern coverage, local
 //! must-use analysis, effect requirements, control-flow termination, defer,
 //! async／await, parallel, and FFI validation cross module boundaries only as JSON.
-import { checkMvpJson } from "./checker.virune"
 import { emitMvpJson } from "./emitter.virune"
 import { checkFrontendAsyncAwaitJson } from "./frontend-async-await.virune"
 import { checkFrontendControlFlowJson } from "./frontend-control-flow.virune"
@@ -25,13 +24,13 @@ import { checkFrontendTypeOperationsJson } from "./frontend-type-operations.viru
 import { lexMvpJson } from "./lexer.virune"
 import { parseMvpJson } from "./parser.virune"
 import { compileProjectCheckedCanonicalJson, compileProjectCheckedCanonicalJsonV2, compileProjectCheckedCanonicalJsonV3, compileProjectFrontendCanonicalJson, compileProjectMvpCanonicalJson } from "./project-compiler-canonical.virune"
-import { projectCompilerCapabilityJson } from "./project-compiler-contract.virune"
+import { projectCompilerCapabilityJson, checkStandaloneValidationJson } from "./project-compiler-contract.virune"
 
 @jsExport
 pub fn compileMvp(source: String) -> Result<String, List<JsonError>> {
 	let lexed = lexMvpJson(source)?
 	let parsed = parseMvpJson(lexed)?
-	let checked = checkMvpJson(parsed)?
+	let checked = checkStandaloneValidationJson(source, parsed)?
 	return emitMvpJson(checked)
 }
 

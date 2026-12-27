@@ -1,5 +1,5 @@
 //! Canonical data-type semantic registration and type-reference resolution.
-import { builtinGenericTypeArity } from "./builtin-names.virune"
+import { builtinDeclaredTypeArity, builtinTypeApplicationArity } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
@@ -313,18 +313,11 @@ fn replaceDeclaration(state: SemanticState, replacement: SemanticDeclaration) ->
 }
 
 fn builtinArity(name: String) -> Int {
-	let generic = builtinGenericTypeArity(name)
-	if generic >= 0 {
-		return generic
-	}
-	if name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Unknown" || name == "Never" || name == "JsError" || name == "JsonError" || name == "Duration" || name == "Byte" || name == "Int8" || name == "UInt8" || name == "Int16" || name == "UInt16" || name == "Int32" || name == "UInt32" || name == "Int64" || name == "UInt64" || name == "Bytes" || name == "MutableBytes" {
-		return 0
-	}
-	return -1
+	return builtinDeclaredTypeArity(name)
 }
 
 pub fn isBuiltinDataTypeName(name: String) -> Bool {
-	return builtinArity(name) >= 0 || name == "Future" || name == "TaskTimeoutError" || name == "SupervisorRestartLimitError" || name == "HttpResponse" || name == "HttpBody" || name == "FileHandle" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError"
+	return builtinTypeApplicationArity(name) >= 0
 }
 
 fn expectedArity(name: String, declaration: SemanticDeclaration, state: SemanticState) -> Int {
