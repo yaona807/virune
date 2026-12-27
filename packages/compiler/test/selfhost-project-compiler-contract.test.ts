@@ -334,6 +334,7 @@ test('function types check effect names even in unused declarations', async () =
 			'record Container { callback: fn() -> Int uses * }',
 			'record Container { callback: List<fn() -> Int uses *> }',
 			'enum Container { Wrap(fn() -> Int uses *) }',
+			'enum Container derives Eq { Wrap(fn() -> Int uses *) }',
 			'enum Container { Wrap(Int, List<fn() -> Int uses *>) }',
 			'enum Container { Wrap(List<fn() -> Int uses *>, List<fn() -> Int uses *>) }',
 			'enum Container { Wrap(fn() -> Int uses Console) }',
@@ -342,7 +343,7 @@ test('function types check effect names even in unused declarations', async () =
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
 			const stable = await compileWithLegacyKernel(request);
 			const candidate = await kernel.compile(request);
-			const expected = declaration.includes('Unknown') ? ['L2085'] : declaration.includes('uses *') ? ['L2113'] : [];
+			const expected = declaration.includes('derives Eq') ? ['L2061', 'L2113'] : declaration.includes('Unknown') ? ['L2085'] : declaration.includes('uses *') ? ['L2113'] : [];
 			assert.equal(stable.accepted, expected.length === 0, declaration);
 			assert.equal(candidate.accepted, stable.accepted, declaration);
 			assert.deepEqual(candidate.diagnostics, stable.diagnostics, declaration);
@@ -350,6 +351,32 @@ test('function types check effect names even in unused declarations', async () =
 				assert.deepEqual(candidate.diagnostics.map(item => item.code), expected);
 				assert.deepEqual(candidate.emittedModules, []);
 			}
+		}
+		for (const parameter of ['List<fn(Int) -> Int uses *>', 'fn(fn(Int) -> Int uses *) -> Int', 'Box']) {
+			const local = parameter === 'Box' ? 'enum Tag { A(fn(Int) -> Int uses *), B }\nrecord Box { value: Tag }\n' : '';
+			const text = local + 'fn take(x: ' + parameter + ') -> Int => 42\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(stable.accepted, false);
+			assert.deepEqual(result.diagnostics, stable.diagnostics, parameter);
+			assert.deepEqual(result.emittedModules, []);
+		}
+		// Renamed records from different providers have distinct escape properties.
+		const imports = 'import { Box as Left } from "./a.virune"\nimport { Box as Right } from "./b.virune"\n';
+		for (const parameter of ['Right', 'Left', 'List<Left>', 'Option<Right>']) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/a.virune', text: 'pub enum Tag { A(fn(Int) -> Int uses *), B }\npub record Box { value: Tag }\n' },
+				{ path: 'src/b.virune', text: 'pub record Box { value: Int }\n' },
+				{ path: entryPath, text: imports + 'fn take(x: ' + parameter + ') -> Int => 42\npub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			const consumer = stable.diagnostics.filter(d => d.sourcePath === entryPath);
+			assert.equal(consumer.length, parameter.includes('Left') ? 1 : 0);
+			assert.deepEqual(result.diagnostics.filter(d => d.sourcePath === entryPath), consumer);
+			assert.deepEqual(result.diagnostics.map(d => d.code), parameter.includes('Left') ? ['L2113', 'L2113'] : ['L2113']);
+			assert.deepEqual(result.emittedModules, []);
 		}
 	});
 });
@@ -5850,6 +5877,7 @@ test('imported variants share scope with other imports and validate all enum pay
 			for (const payload of [
 				'fn(Int) -> Int', 'List<fn(Int) -> Bool>', 'Inner<Int>', 'List<Inner<Int>>',
 				'fn(Unknown) -> Int', 'fn(Int) -> JsonError', 'List<fn(Unknown) -> Int>', 'Inner<Unknown>',
+				'async fn(Unknown) -> Int', 'fn(Int) -> Int uses Console', 'async fn(Unknown) -> Int uses Timer, Console',
 				'fn(UInt64) -> Int', 'Inner<UInt64>', 'Good<Float>', 'Good<Unknown>', 'Good<fn(Int) -> Unknown>',
 			]) {
 				const supplier = declaration + 'pub enum Tag derives ' + trait + ' { A(' + payload +

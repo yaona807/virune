@@ -4687,6 +4687,34 @@ fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
 	for node in nodes {
+		// Escaping an open callback is invalid regardless of whether
+		// the containing declaration also fails a derive check.
+		if node.kind == "EnumVariant" || node.kind == "RecordField" {
+			let member = node
+			let mut openPayload = false
+			for annotationId in member.children {
+				let annotation = projectAstNodeAt(nodes, annotationId)
+				if member.kind == "EnumVariant" && containsOpenCallback(nodes, annotation) {
+					openPayload = true
+				}
+				if member.kind == "RecordField" && containsOpenCallback(nodes, annotation) {
+					let message = "uses * callbacks are non-escaping and cannot be stored in record fields"
+					let span = parserSpan(legacyDiagnosticPosition(projectModule.source, annotation.span.start, false), legacyDiagnosticPosition(projectModule.source, annotation.span.end, true))
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span)))
+				}
+			}
+			if openPayload {
+				let message = "uses * callbacks are non-escaping and cannot be stored in enum payloads"
+				// Stable anchors the variant diagnostic at its first payload type.
+				let span = match List.get(member.children, 0) {
+					Some(firstPayloadId) => projectAstNodeAt(nodes, firstPayloadId).span
+					None => member.span
+				}
+				let error = sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span))
+				diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+			}
+			continue
+		}
 		if node.kind != "FunctionTypeReference" {
 			continue
 		}
@@ -5371,6 +5399,34 @@ fn deriveFact(display: String, support: Bool?, stringKey: Bool) -> DeriveCompone
 	}
 }
 
+// Legacy displays function types without the async modifier and orders
+// effect names independently of the order in the source clause.
+fn deriveFunctionDisplay(nodes: List<FrontendAstNode>, node: FrontendAstNode, names: List<String>) -> String {
+	let signature = "fn" + String.join(names, " -> ")
+	let clause = match List.get(node.children, 2) {
+		Some(id) => projectAstNodeAt(nodes, id)
+		None => node
+	}
+	if clause.kind != "UsesClause" {
+		return signature
+	}
+	let mut effects: List<String> = []
+	for id in clause.children {
+		let name = projectAstNodeAt(nodes, id).text
+		let mut ordered: List<String> = []
+		let mut inserted = false
+		for prior in effects {
+			if !inserted && name < prior {
+				ordered = List.append(ordered, name)
+				inserted = true
+			}
+			ordered = List.append(ordered, prior)
+		}
+		effects = if inserted then ordered else List.append(ordered, name)
+	}
+	return if List.isEmpty(effects) then signature else signature + " uses " + String.join(effects, ", ")
+}
+
 fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, aliases: List<MvpLocalTypeAlias>, scope: DeriveScope, trait: String) -> DeriveComponent {
 	let node = projectAstNodeAt(nodes, id)
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
@@ -5437,8 +5493,7 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 		index = index + 1
 	}
 	if callable {
-		let prefix = if node.text == "async fn" then node.text else "fn"
-		return deriveFact(prefix + String.join(names, " -> "), Some(false), false)
+		return deriveFact(deriveFunctionDisplay(nodes, node, names), Some(false), false)
 	}
 	let argumentText = String.join(names, ", ")
 	let display = if tuple then "(" + argumentText + ")" else wrapper + "<" + argumentText + ">"
@@ -5739,6 +5794,116 @@ fn containsOpenCallback(nodes: List<FrontendAstNode>, annotation: FrontendAstNod
 	return false
 }
 
+// Only projects with an open effect need transitive escape checks.
+// Preserve declaration identity across renamed imports and cycles.
+record OpenEffectType {
+	path: String
+	name: String
+}
+
+fn hasOpenType(types: List<OpenEffectType>, path: String, name: String) -> Bool {
+	for item in types {
+		if item.path == path && item.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn openTypeUse(nodes: List<FrontendAstNode>, node: FrontendAstNode, parameters: List<String>, types: List<OpenEffectType>, path: String) -> Bool {
+	if containsOpenCallback(nodes, node) {
+		return true
+	}
+	for name in signatureTypeUses(nodes, node, parameters) {
+		if hasOpenType(types, path, name) {
+			return true
+		}
+	}
+	return false
+}
+
+fn projectOpenTypes(modules: List<ProjectLinkModulePayload>, scopes: List<ModuleImportScope>) -> List<OpenEffectType> {
+	let mut types: List<OpenEffectType> = []
+	let mut changed = true
+	while changed {
+		changed = false
+		for source in modules {
+			let nodes = source.parse.nodes
+			for id in projectAstNodeAt(nodes, source.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if !dataTypeDeclaration(declaration.kind) || hasOpenType(types, source.path, declaration.text) {
+					continue
+				}
+				if openTypeUse(nodes, declaration, declarationTypeParameterNames(nodes, declaration), types, source.path) {
+					types = List.append(types, OpenEffectType { path: source.path, name: declaration.text })
+					changed = true
+				}
+			}
+		}
+		for scope in scopes {
+			for binding in scope.nominals {
+				if hasOpenType(types, binding.owner, binding.name) && !hasOpenType(types, scope.path, binding.localName) {
+					types = List.append(types, OpenEffectType { path: scope.path, name: binding.localName })
+					changed = true
+				}
+			}
+		}
+	}
+	return types
+}
+
+fn directOpenCallback(nodes: List<FrontendAstNode>, annotation: FrontendAstNode) -> Bool {
+	if annotation.kind == "FunctionTypeReference" {
+		for id in annotation.children {
+			let child = projectAstNodeAt(nodes, id)
+			if child.kind == "UsesClause" && containsOpenCallback(nodes, child) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn signatureEscapeDiagnostics(modules: List<ProjectLinkModulePayload>, scopes: List<ModuleImportScope>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let types = projectOpenTypes(modules, scopes)
+	for source in modules {
+		let nodes = source.parse.nodes
+		for id in projectAstNodeAt(nodes, source.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "FunctionDeclaration" {
+				continue
+			}
+			let parameters = declarationTypeParameterNames(nodes, declaration)
+			for partId in declaration.children {
+				let part = projectAstNodeAt(nodes, partId)
+				if part.kind != "Parameters" && part.kind != "ReturnType" {
+					continue
+				}
+				for itemId in part.children {
+					let item = projectAstNodeAt(nodes, itemId)
+					let mut annotation = item
+					if part.kind == "Parameters" {
+						annotation = match List.get(item.children, 0) {
+							Some(child) => projectAstNodeAt(nodes, child)
+							None => item
+						}
+						if directOpenCallback(nodes, annotation) {
+							continue
+						}
+					}
+					if openTypeUse(nodes, annotation, parameters, types, source.path) {
+						let message = if part.kind == "Parameters" then "uses * is allowed only on a direct non-escaping callback parameter" else "uses * callbacks are non-escaping and cannot be returned"
+						let error = sourceDiagnostic(source.path, parserDiagnostic("L2113", message, annotation.span))
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(source, error))
+					}
+				}
+			}
+		}
+	}
+	return diagnostics
+}
+
 fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities: List<(String, Int)>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -5779,30 +5944,11 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 			}
 			for memberId in body.children {
 				let member = projectAstNodeAt(nodes, memberId)
-				let mut openPayload = false
 				for annotationId in member.children {
 					let annotation = projectAstNodeAt(nodes, annotationId)
 					for issue in projectTypeReferenceDiagnostics(projectModule.path, nodes, annotation, visibleNames, visibleRecords) {
 						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
 					}
-					if member.kind == "EnumVariant" && containsOpenCallback(nodes, annotation) {
-						openPayload = true
-					}
-					if member.kind == "RecordField" && containsOpenCallback(nodes, annotation) {
-						let message = "uses * callbacks are non-escaping and cannot be stored in record fields"
-						let span = parserSpan(legacyDiagnosticPosition(projectModule.source, annotation.span.start, false), legacyDiagnosticPosition(projectModule.source, annotation.span.end, true))
-						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span)))
-					}
-				}
-				if openPayload {
-					let message = "uses * callbacks are non-escaping and cannot be stored in enum payloads"
-					// Stable anchors the variant diagnostic at its first payload type.
-					let span = match List.get(member.children, 0) {
-						Some(firstPayloadId) => projectAstNodeAt(nodes, firstPayloadId).span
-						None => member.span
-					}
-					let error = sourceDiagnostic(projectModule.path, parserDiagnostic("L2113", message, span))
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
 				}
 			}
 		}
@@ -6207,6 +6353,12 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		}
+	}
+	for source in parsed.modules {
+		if String.contains(source.source, "*") && containsOpenCallback(source.parse.nodes, projectAstNodeAt(source.parse.nodes, source.parse.root)) {
+			frontendDiagnostics = List.concat(frontendDiagnostics, signatureEscapeDiagnostics(parsed.modules, importScopes))
+			break
 		}
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
