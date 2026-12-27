@@ -206,14 +206,27 @@ fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 			return None
 		}
 	}
-	while String.startsWith(rest, "../") {
-		if String.length(base) == 0 {
-			return None
+	if String.startsWith(rest, "../") {
+		// Walk the two prefixes once. Repeatedly slicing the remaining
+		// specifier and parent directory copies both paths at every level.
+		let prefix = String.codePoints(rest)
+		let directoryPoints = String.codePoints(base)
+		let mut end = List.length(directoryPoints)
+		let mut consumed = 0
+		while optionText(List.get(prefix, consumed)) == "." && optionText(List.get(prefix, consumed + 1)) == "." && optionText(List.get(prefix, consumed + 2)) == "/" {
+			if end == 0 {
+				return None
+			}
+			end = end - 1
+			while end > 0 && optionText(List.get(directoryPoints, end)) != "/" {
+				end = end - 1
+			}
+			consumed = consumed + 3
 		}
-		base = parentDirectory(base)
-		rest = String.slice(rest, 3, None)
+		base = String.slice(base, 0, Some(end))
+		rest = String.slice(rest, consumed, None)
 	}
-	if String.length(rest) == 0 {
+	if rest == "" {
 		return None
 	}
 	if canResolveAdditionalDotSegments(rest, specifier) {
