@@ -1,4 +1,5 @@
 import {
+	orderConvertedDiagnostics,
 	KERNEL_CONTRACT_VERSION,
 	KERNEL_LANGUAGE_VERSION,
 	validateKernelInput,
@@ -44,7 +45,7 @@ export function projectCompilerResultToKernelOutput(result: ProjectCompilerResul
 		platform: result.platform,
 		entryPath: result.entryPath,
 		accepted: result.accepted,
-		diagnostics: result.diagnostics.map(toKernelDiagnostic),
+		diagnostics: orderConvertedDiagnostics(result.diagnostics.map(toKernelDiagnostic)),
 		emittedModules: result.emittedModules.map(module => ({ ...module })),
 		dependencies: result.dependencies.map(dependency => ({
 			modulePath: dependency.modulePath,

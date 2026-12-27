@@ -1351,6 +1351,8 @@ test('List transform calls retain independent argument and return diagnostics', 
 			assert.equal(legacy.accepted, false, text);
 			assert.equal(legacy.diagnostics.length, count, text);
 			assert.equal(preview.accepted, false, text);
+			const raw = compileWithProjectCompilerBoundary(module, project);
+			assert.deepEqual(stageKernelOutput(raw).diagnostics, legacy.diagnostics, text);
 			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
 		}
 	});
