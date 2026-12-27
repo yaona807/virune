@@ -5526,8 +5526,17 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut supplied: List<String> = []
+	// A missing field points at the first constructor suffix. Explicit
+	// arguments are adjacent to the name by construction in parsePrimary.
+	let mut argumentsSpan: ParserSpan? = None
 	for blockId in expression.children {
 		let block = projectAstNodeAt(nodes, blockId)
+		if block.kind == "GenericTypeReference" {
+			argumentsSpan = match List.get(block.children, 0) {
+				Some(id) => Some(parserSpan(projectAstNodeAt(nodes, id).span.end, block.span.end))
+				None => None
+			}
+		}
 		// Constructor type arguments use L2046, distinct from annotations.
 		if block.kind == "GenericTypeReference" && List.length(block.children) != arity + 1 {
 			let message = "Expected " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(block.children) - 1)
@@ -5545,10 +5554,12 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 					}
 					let valueSpan = value.span
 					if hasFieldName(supplied, entry.text) {
-						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, valueSpan)))
+						let issue = sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, valueSpan))
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
 					}
 					if !hasFieldName(required, entry.text) {
-						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan)))
+						let issue = sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan))
+						diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
 					} else {
 						if arity == 0 {
 							let actual = directRecordLiteralType(value)
@@ -5567,7 +5578,12 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 			}
 			for name in required {
 				if !hasFieldName(supplied, name) {
-					diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2027", "Missing record field " + name, block.span)))
+					let location = match argumentsSpan {
+						Some(span) => span
+						None => block.span
+					}
+					let issue = sourceDiagnostic(path, parserDiagnostic("L2027", "Missing record field " + name, location))
+					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, issue))
 				}
 			}
 		}
@@ -6649,7 +6665,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Ok(_) => List.concat(visible, records)
 		Err(_) => linked.exportedSymbols
 	}
-	let importConflicts: List<ProjectCompilerDiagnosticV1> = match packageLinks {
+	let mut recoverable: List<ProjectCompilerDiagnosticV1> = match packageLinks {
 		Ok(scope) => scope.conflicts
 		Err(_) => []
 	}
@@ -6694,7 +6710,13 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		frontendDiagnostics = List.concat(frontendDiagnostics, nominalImportDiagnostics(projectModule, parsed.modules, importScopes, bindings))
 		let deriveScope = DeriveScope { unresolved: bindings.unresolvedData, modules: parsed.modules, imports: bindings.nominals }
 		for value in moduleRecordDiagnostics(projectModule, aliasImports, deriveScope) {
-			frontendDiagnostics = List.append(frontendDiagnostics, value)
+			// Missing fields invalidate construction, not the record identity.
+			// Check its uses and reject before publishing any module.
+			if value.code == "L2027" {
+				recoverable = List.append(recoverable, value)
+			} else {
+				frontendDiagnostics = List.append(frontendDiagnostics, value)
+			}
 		}
 		frontendDiagnostics = List.concat(frontendDiagnostics, bindings.dataDiagnostics)
 		// A hidden dependency carries field identity, not the local alias spelling.
@@ -6716,7 +6738,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
 	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {
-		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(recoverable, semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
@@ -6731,7 +6753,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				frontendDiagnostics = List.concat(frontendDiagnostics, independentDeclarationArityDiagnostics(projectModule, moduleImportScope(importScopes, projectModule.path)))
 			}
 		}
-		return checkedReply(rejectedResult(request, List.concat(importConflicts, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(recoverable, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let mut aliasDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
@@ -6742,11 +6764,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {
-		return checkedReply(rejectedResult(request, List.concat(importConflicts, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(recoverable, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, importScopes, cache)?
-	if List.isNotEmpty(importConflicts) || List.isNotEmpty(lowered.diagnostics) {
-		return checkedReply(rejectedResult(request, List.concat(importConflicts, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
+	if List.isNotEmpty(recoverable) || List.isNotEmpty(lowered.diagnostics) {
+		return checkedReply(rejectedResult(request, List.concat(recoverable, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
 	let emitted: ProjectEmitterResult = emitProject(ProjectEmitterRequest {
 		entryPath: request.entryPath,

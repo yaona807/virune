@@ -718,6 +718,54 @@ test('project rejects incomplete or invalid fields on locally declared record li
 	});
 });
 
+test('record field diagnostics preserve constructor suffixes and UTF-16 positions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-suffix', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseUnchangedResult: false, reuseModuleBodies: true },
+		);
+		for (const [declaration, name] of [
+			['record Token { value: Int }', 'Token'],
+			['record Box<T> { value: T }', 'Box<Int>'],
+		] as const) {
+			for (const fields of ['{}', '  { }', '{ extra: "🌱" }', '{ value: 1, value: 2 }', '{ value: 42 }']) {
+				const text = '// 🎲\r\n' + declaration + '\nfn make() -> ' + name + ' => ' + name + ' ' + fields
+					+ '\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const cold = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.accepted, fields === '{ value: 42 }');
+				assert.equal(cold.accepted, stable.accepted);
+				assert.deepEqual(cold.diagnostics.map(d => [d.code, d.message, d.sourcePath, d.span]),
+					stable.diagnostics.map(d => [d.code, d.message, d.sourcePath, d.span]), text);
+			}
+			for (const [fields, parameter, codes] of [
+				['{}', 'String', ['L2043', 'L2027']],
+				['{ value: 42 }', 'String', ['L2043']],
+				['{ value: 42 }', name, []],
+				['  {}', 'String', ['L2043', 'L2027']],
+			] as const) {
+				const text = '// 🎲\r\n' + declaration + '\nfn take(x: ' + parameter + ') -> Int => 42\n'
+					+ 'pub fn main() -> Int => take(' + name + ' ' + fields + ')\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const cold = compileWithProjectCompilerBoundary(module, request);
+				assert.deepEqual(stable.diagnostics.map(d => d.code), codes);
+				assert.equal(cold.accepted, stable.accepted);
+				assert.deepEqual(cold.diagnostics.map(d => [d.code, d.message, d.sourcePath, d.span]),
+					stable.diagnostics.map(d => [d.code, d.message, d.sourcePath, d.span]), text);
+				assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+				if (codes.length) assert.deepEqual(cold.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('local record literals reject definite String and Bool field type mismatches like Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';
@@ -5385,6 +5433,9 @@ test('conditional branches join before checking the field alias or return type',
 		const entryPath = 'src/main.virune';
 		const model = 'import type { Item as Field } from "./A.virune"\nrecord Box { value: Field }\n';
 		for (const [body, codes] of [
+			['fn take(x: String) -> Int => 1\nfn f() -> Int => take(if true then Box { value: true } else Box { value: false })', ['L2043']],
+			['record Other { value: Bool }\nfn take(x: String) -> Int => 1\nfn f() -> Int => take(if true then Box { value: true } else Other { value: false })', ['L2042']],
+			['record G<T> { item: T }\nfn take(x: G<Int>) -> Int => 1\nfn f() -> Int => take(if true then G { item: 42 } else G<Int> { item: 0 })', []],
 			['fn make() -> Box => Box { value: if true then 1 else 2 }', ['L2043']],
 			['fn make() -> Box => Box { value: if true then true else 2 }', ['L2042']],
 			['fn read() -> Int => if true then false else true', ['L2043']],
