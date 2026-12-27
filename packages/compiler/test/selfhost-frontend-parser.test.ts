@@ -156,6 +156,15 @@ test('frontend parser preserves deeply nested type nodes and missing closers acr
 			assert.equal(generic.at(-1)?.span.end.offset, source.indexOf(type) + type.length);
 			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
 		}
+		for (const type of ['Int?', 'Option<Int>?', 'Result<Option<Int>, String>?', 'List<\r\nInt>?']) {
+			const source = `pub fn f() -> Int {\n\tlet value: ${type} = 0\n\tlet next: Int = 1\n\treturn next\n}`;
+			const parsed = parse(loaded.module, source);
+			assert.deepEqual(parsed.diagnostics, [], type);
+			const optional = parsed.nodes.find(node => node.kind === 'OptionalTypeReference');
+			assert.equal(optional?.span.start.offset, source.indexOf(type));
+			assert.equal(optional?.span.end.offset, source.indexOf(type) + type.length);
+			assert.ok(parsed.nodes.some(node => node.span.start.offset === source.indexOf('return next')));
+		}
 		const malformed = 'pub fn f() -> Int {\n\tlet value: ' + 'Option< '.repeat(14) + 'Int\n}';
 		const rejected = parse(loaded.module, malformed);
 		assert.equal(rejected.accepted, false);

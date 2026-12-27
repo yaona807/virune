@@ -1559,9 +1559,41 @@ fn completeParserWindow(start: Int, count: Int, total: Int, nextIndex: Int) -> B
 	return start + count == total || nextIndex + 1 < count
 }
 
+// Keep the optional suffix and two lookahead tokens. This is only a
+// transport bound. The delegate still owns syntax and incomplete windows retry.
+fn typeWindowLimit(tokens: List<FrontendToken>, start: Int) -> Int {
+	let limit = 24
+	if tokenAt(tokens, start).kind != FrontendTokenKind.Identifier {
+		return limit
+	}
+	let next = tokenAt(tokens, start + 1).text
+	if next == "?" {
+		return 4
+	}
+	if next != "<" {
+		return limit
+	}
+	let mut depth = 1
+	let mut offset = 2
+	while offset + 4 < limit && start + offset < List.length(tokens) {
+		let text = tokenAt(tokens, start + offset).text
+		if text == "<" {
+			depth = depth + 1
+		}
+		if text == ">" {
+			depth = depth - 1
+			if depth == 0 {
+				return offset + 4
+			}
+		}
+		offset = offset + 1
+	}
+	return limit
+}
+
 fn loadTypeReference(state: CoreState, tokens: List<FrontendToken>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24, "")
+	let window = parserTokenWindow(tokens, state.index, typeWindowLimit(tokens, state.index), "")
 	let bounded = decodeTypeReference(window, 0, baseId)
 	let hit: DetailedDeclarationTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
