@@ -33,3 +33,18 @@ test('whole-usage resolution preserves the existing CommonJS default-import sema
 	});
 	assert.ok(resolution, 'a valid existing CommonJS default import must remain callable in the whole-usage Program');
 });
+
+test('corpus resolves typed CommonJS subpath imports through @types', () => {
+	const provider = new TypeScriptInteropProvider({ projectRoot: repositoryRoot });
+	for (const name of ['conforms', 'stubArray', 'stubObject', 'stubString']) {
+		const item = provider.resolveImport({ containingFile, moduleSpecifier: `lodash/${name}.js`, kind: 'default', platform: 'node' });
+		assert.equal(item.witness.packageName, 'lodash');
+		assert.equal(item.witness.packageVersion, '4.18.1');
+		assert.equal(item.witness.declarationPackageName, '@types/lodash');
+		assert.equal(item.witness.declarationPackageVersion, '4.17.25');
+		assert.equal(item.witness.runtimeFormat, 'commonjs');
+		assert.equal(item.witness.runtimeEntry, `${name}.js`);
+		assert.equal(item.witness.declarationEntry, `${name}.d.ts`);
+		assert.equal(item.type?.category, 'function');
+	}
+});

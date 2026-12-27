@@ -6,15 +6,18 @@ import { fileURLToPath } from 'node:url';
 const repositoryRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const documentationFiles = new Set([
 	'CODE_OF_CONDUCT.md',
+	'CODE_OF_CONDUCT_ja.md',
+	'COMPATIBILITY.md',
+	'COMPATIBILITY_ja.md',
 	'CONTRIBUTING.md',
+	'CONTRIBUTING_ja.md',
 	'README.md',
 	'README_ja.md',
 	'SECURITY.md',
+	'SECURITY_ja.md',
 ]);
 const documentationDirectories = Object.freeze([
 	'.github/PULL_REQUEST_TEMPLATE/',
-	'.github/self-hosting-operations/',
-	'docs/',
 ]);
 const selfhostInventoryFiles = new Set([
 	'package.json',
@@ -76,7 +79,7 @@ const selfhostRequiredGateDirectories = Object.freeze([
 ]);
 
 export function classifyChangedPaths(paths) {
-	const normalized = [...new Set(paths.map(path => path.trim().replaceAll('\\', '/')).filter(Boolean))].sort();
+	const normalized = [...new Set(paths.filter(path => path.length > 0))].sort();
 	const documentationOnly = normalized.length > 0 && normalized.every(isDocumentationPath);
 	const selfhostInventoryRequired = normalized.length === 0
 		|| normalized.some(isSelfhostInventoryPath);

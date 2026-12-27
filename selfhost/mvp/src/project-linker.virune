@@ -1,9 +1,5 @@
 //! Module declaration, import, export, and graph collection for the self-host compiler.
-
-import {
-	FrontendAstNode,
-	FrontendParseResult,
-} from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult } from "./frontend-parser-model.virune"
 
 pub record ProjectLinkModule derives Eq, Debug, Json {
 	path: String
@@ -73,6 +69,13 @@ fn emptyTextList() -> List<String> {
 }
 
 fn insertText(values: List<String>, value: String) -> List<String> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !(value < last)
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<String> = []
 	let mut inserted = false
 	for current in values {
@@ -140,14 +143,67 @@ fn unquote(value: String) -> String {
 	return value
 }
 
-fn resolveViruneImport(modulePath: String, specifierValue: String) -> String? {
-	let specifier = unquote(specifierValue)
+fn normalizeInteriorDotSegments(path: String) -> String {
+	if !String.contains(path, "/./") {
+		return path
+	}
+	let length = String.length(path)
+	let mut normalized = ""
+	let mut index = 0
+	while index < length {
+		if index + 2 < length && String.slice(path, index, Some(index + 3)) == "/./" {
+			// Keep the succeeding slash so adjacent dot segments can also be collapsed.
+			index = index + 2
+		} else {
+			normalized = normalized + charAt(path, index)
+			index = index + 1
+		}
+	}
+	return normalized
+}
+
+fn resolveAdditionalDotSegments(base: String, rest: String) -> String? {
+	let mut normalized = base
+	let mut segment = ""
+	for character in String.codePoints(rest) {
+		if character != "/" {
+			segment = segment + character
+			continue
+		}
+		if segment == ".." {
+			if normalized == "" {
+				return None
+			}
+			normalized = parentDirectory(normalized)
+		} else {
+			if segment != "." {
+				normalized = joinPath(normalized, segment)
+			}
+		}
+		segment = ""
+	}
+	return Some(joinPath(normalized, segment))
+}
+
+fn canResolveAdditionalDotSegments(rest: String, specifier: String) -> Bool {
+	if !String.startsWith(rest, "./") && !String.contains(rest, "/../") {
+		return false
+	}
+	let suffix = String.length(rest) - 7
+	// These spellings are ordinary file imports. Do not normalize additional
+	// syntax for paths that the JavaScript import could interpret differently.
+	return suffix > 0 && String.slice(rest, suffix, None) == ".virune" && String.slice(rest, suffix - 1, Some(suffix)) != "/" && !String.contains(specifier, "//") && !String.contains(specifier, "\\") && !String.contains(specifier, "%") && !String.contains(specifier, "?") && !String.contains(specifier, "#")
+}
+
+fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 	let mut base = directory(modulePath)
 	let mut rest = specifier
 	if String.startsWith(rest, "./") {
 		rest = String.slice(rest, 2, None)
-	} else if !String.startsWith(rest, "../") {
-		return None
+	} else {
+		if !String.startsWith(rest, "../") {
+			return None
+		}
 	}
 	while String.startsWith(rest, "../") {
 		if String.length(base) == 0 {
@@ -159,7 +215,16 @@ fn resolveViruneImport(modulePath: String, specifierValue: String) -> String? {
 	if String.length(rest) == 0 {
 		return None
 	}
-	return Some(joinPath(base, rest))
+	if canResolveAdditionalDotSegments(rest, specifier) {
+		let resolved = resolveAdditionalDotSegments(base, rest)
+		if match resolved {
+			Some(_) => true
+			None => false
+		} {
+			return resolved
+		}
+	}
+	return Some(joinPath(base, normalizeInteriorDotSegments(rest)))
 }
 
 fn optionText(value: String?) -> String {
@@ -180,19 +245,30 @@ fn importSourceText(node: FrontendAstNode, nodes: List<FrontendAstNode>) -> Stri
 	return ""
 }
 
-fn boolText(value: Bool) -> String {
-	return if value then "1" else "0"
-}
-
-fn dependencyKey(value: ProjectLinkDependency) -> String {
-	return value.modulePath + "|" + value.sourceKind + "|" + value.specifier + "|" + optionText(value.resolvedPath) + "|" + boolText(value.typeOnly) + "|" + boolText(value.public)
-}
-
 fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency) -> Bool {
-	return dependencyKey(left) < dependencyKey(right)
+	if left.modulePath != right.modulePath {
+		return left.modulePath < right.modulePath
+	}
+	if left.sourceKind != right.sourceKind {
+		return left.sourceKind < right.sourceKind
+	}
+	if left.specifier != right.specifier {
+		return left.specifier < right.specifier
+	}
+	if left.typeOnly != right.typeOnly {
+		return !left.typeOnly
+	}
+	return !left.public && right.public
 }
 
 fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !dependencyLessThan(value, last)
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<ProjectLinkDependency> = []
 	let mut inserted = false
 	for current in values {
@@ -208,10 +284,24 @@ fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDepen
 	return result
 }
 
-fn sortDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
-	let mut result: List<ProjectLinkDependency> = []
+fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
+	let mut ordered: List<ProjectLinkDependency> = []
 	for value in values {
-		result = insertDependency(result, value)
+		ordered = insertDependency(ordered, value)
+	}
+	// The graph records edges. Import declarations and bindings are checked
+	// separately in the original source AST.
+	let mut result: List<ProjectLinkDependency> = []
+	let mut previous: ProjectLinkDependency? = None
+	for value in ordered {
+		let duplicate = match previous {
+			Some(edge) => edge == value
+			None => false
+		}
+		if !duplicate {
+			result = List.append(result, value)
+		}
+		previous = Some(value)
 	}
 	return result
 }
@@ -227,6 +317,13 @@ fn exportedSymbolLessThan(left: ProjectLinkExport, right: ProjectLinkExport) -> 
 }
 
 fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExport) -> List<ProjectLinkExport> {
+	let appendAtEnd = match List.last(values) {
+		Some(last) => !exportedSymbolLessThan(value, last)
+		None => true
+	}
+	if appendAtEnd {
+		return List.append(values, value)
+	}
 	let mut result: List<ProjectLinkExport> = []
 	let mut inserted = false
 	for current in values {
@@ -250,7 +347,7 @@ fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {
 	return result
 }
 
-fn collectDependencies(projectModule: ProjectLinkModule) -> List<ProjectLinkDependency> {
+fn collectDependencies(projectModule: ProjectLinkModule, modules: List<ProjectLinkModule>) -> List<ProjectLinkDependency> {
 	let mut dependencies: List<ProjectLinkDependency> = []
 	for node in projectModule.parse.nodes {
 		if node.kind == "ImportDeclaration" {
@@ -262,7 +359,7 @@ fn collectDependencies(projectModule: ProjectLinkModule) -> List<ProjectLinkDepe
 					modulePath: projectModule.path,
 					sourceKind: sourceKind,
 					specifier: specifier,
-					resolvedPath: if sourceKind == "virune" then resolveViruneImport(projectModule.path, rawSpecifier) else None,
+					resolvedPath: if sourceKind == "virune" then resolveViruneImport(projectModule.path, specifier, modules) else None,
 					typeOnly: String.contains(node.text, " type"),
 					public: String.contains(node.text, " public"),
 				})
@@ -276,19 +373,27 @@ fn declarationKind(kind: String) -> Bool {
 	return kind == "FunctionDeclaration" || kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" || kind == "ExternDeclaration" || kind == "TopLevelValueDeclaration"
 }
 
-fn sourceSlice(source: String, node: FrontendAstNode) -> String {
+fn hasPublicPrefix(characters: List<String>, node: FrontendAstNode) -> Bool {
 	let start = node.span.start.offset
 	let end = node.span.end.offset
-	if start < 0 || end < start || end > String.length(source) {
-		return ""
+	if start < 0 || end < start || end > List.length(characters) || end - start < 4 {
+		return false
 	}
-	return String.slice(source, start, Some(end))
+	if optionText(List.get(characters, start)) != "p" || optionText(List.get(characters, start + 1)) != "u" || optionText(List.get(characters, start + 2)) != "b" {
+		return false
+	}
+	let separator = optionText(List.get(characters, start + 3))
+	return separator == " " || separator == "\t"
 }
 
 fn collectExports(projectModule: ProjectLinkModule) -> List<ProjectLinkExport> {
 	let mut exports: List<ProjectLinkExport> = []
+	let characters = String.codePoints(projectModule.source)
 	for node in projectModule.parse.nodes {
-		if declarationKind(node.kind) && String.startsWith(sourceSlice(projectModule.source, node), "pub ") {
+		if !declarationKind(node.kind) {
+			continue
+		}
+		if hasPublicPrefix(characters, node) {
 			exports = List.append(exports, ProjectLinkExport {
 				modulePath: projectModule.path,
 				name: node.text,
@@ -308,6 +413,13 @@ fn moduleExists(modules: List<ProjectLinkModule>, path: String) -> Bool {
 	return false
 }
 
+fn resolveViruneImport(modulePath: String, specifier: String, modules: List<ProjectLinkModule>) -> String? {
+	return match candidateViruneImportPath(modulePath, specifier) {
+		Some(path) => if moduleExists(modules, path) then Some(path) else None
+		None => None
+	}
+}
+
 fn dependencyTarget(value: ProjectLinkDependency) -> String {
 	if value.sourceKind != "virune" {
 		return ""
@@ -315,21 +427,31 @@ fn dependencyTarget(value: ProjectLinkDependency) -> String {
 	return optionText(value.resolvedPath)
 }
 
-fn reachable(dependencies: List<ProjectLinkDependency>, current: String, target: String, visited: List<String>) -> Bool {
+fn reachable(dependencies: List<ProjectLinkDependency>, current: String, target: String) -> Bool {
 	if current == target {
 		return true
 	}
-	if containsText(visited, current) {
-		return false
-	}
-	let nextVisited = List.append(visited, current)
-	for dependency in dependencies {
-		if dependency.modulePath == current {
-			let nextPath = dependencyTarget(dependency)
-			if String.length(nextPath) > 0 && reachable(dependencies, nextPath, target, nextVisited) {
-				return true
+	// The caller only needs to know whether the target has a reverse path.
+	// Keep one visited worklist per search, not one copy per path: shared
+	// descendants are expanded once, without treating convergence as a cycle.
+	let mut visited: List<String> = [current]
+	let mut index = 0
+	while index < List.length(visited) {
+		let path = optionText(List.get(visited, index))
+		for dependency in dependencies {
+			if dependency.modulePath == path {
+				let nextPath = dependencyTarget(dependency)
+				if String.length(nextPath) > 0 {
+					if nextPath == target {
+						return true
+					}
+					if !containsText(visited, nextPath) {
+						visited = List.append(visited, nextPath)
+					}
+				}
 			}
 		}
+		index = index + 1
 	}
 	return false
 }
@@ -352,27 +474,32 @@ fn collectReachable(dependencies: List<ProjectLinkDependency>, current: String, 
 
 fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkDependency>) -> List<ProjectLinkDiagnostic> {
 	let mut diagnostics: List<ProjectLinkDiagnostic> = []
-	let mut seenDependencies: List<String> = []
 	if !moduleExists(request.modules, request.entryPath) {
 		diagnostics = List.append(diagnostics, linkDiagnostic("SHP2101", "Project entry module does not exist", Some(request.entryPath), None))
 	}
 	for dependency in dependencies {
-		let key = dependencyKey(dependency)
-		if containsText(seenDependencies, key) {
-			diagnostics = List.append(diagnostics, linkDiagnostic("SHP2102", "Duplicate module import " + dependency.specifier, Some(dependency.modulePath), Some(dependency.specifier)))
-		} else {
-			seenDependencies = List.append(seenDependencies, key)
-		}
 		if dependency.sourceKind == "virune" {
 			let targetPath = optionText(dependency.resolvedPath)
 			if String.length(targetPath) == 0 {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2106", "Virune import specifier must be a resolvable relative path", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if targetPath == dependency.modulePath {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2103", "Module cannot import itself", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if !moduleExists(request.modules, targetPath) {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
-			} else if reachable(dependencies, targetPath, dependency.modulePath, emptyTextList()) {
-				diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
+				// An unresolved import may have a valid path with no project module.
+				let candidatePath = candidateViruneImportPath(dependency.modulePath, dependency.specifier)
+				let missing = match candidatePath {
+					Some(_) => true
+					None => false
+				}
+				if missing {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2104", "Imported Virune module does not exist", Some(dependency.modulePath), Some(dependency.specifier)))
+				} else {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2106", "Virune import specifier must be a resolvable relative path", Some(dependency.modulePath), Some(dependency.specifier)))
+				}
+			} else {
+				if targetPath == dependency.modulePath {
+					diagnostics = List.append(diagnostics, linkDiagnostic("SHP2103", "Module cannot import itself", Some(dependency.modulePath), Some(dependency.specifier)))
+				} else {
+					if reachable(dependencies, targetPath, dependency.modulePath) {
+						diagnostics = List.append(diagnostics, linkDiagnostic("SHP2105", "Virune import cycle detected", Some(dependency.modulePath), Some(dependency.specifier)))
+					}
+				}
 			}
 		}
 	}
@@ -390,14 +517,14 @@ pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
 		} else {
 			seenModules = List.append(seenModules, projectModule.path)
 		}
-		for dependency in collectDependencies(projectModule) {
+		for dependency in collectDependencies(projectModule, request.modules) {
 			dependencies = List.append(dependencies, dependency)
 		}
 		for exported in collectExports(projectModule) {
 			exportedSymbols = List.append(exportedSymbols, exported)
 		}
 	}
-	let sortedDependencies = sortDependencies(dependencies)
+	let sortedDependencies = canonicalDependencies(dependencies)
 	for diagnostic in graphDiagnostics(request, sortedDependencies) {
 		diagnostics = List.append(diagnostics, diagnostic)
 	}

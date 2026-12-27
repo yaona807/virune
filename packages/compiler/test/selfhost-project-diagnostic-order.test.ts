@@ -13,8 +13,8 @@ const input: KernelInputV1 = {
 	platform: 'node',
 	entryPath: 'src/main.virune',
 	sources: [
-		{ path: 'src/a.virune', text: '' },
-		{ path: 'src/main.virune', text: '' },
+		{ path: 'src/a.virune', text: '\n?' },
+		{ path: 'src/main.virune', text: '\n\n?' },
 	],
 	interopManifest: { version: '1', modules: [] },
 	emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
@@ -114,5 +114,15 @@ test('project compiler boundary rejects duplicate diagnostic witnesses', () => {
 			input,
 		),
 		/\$\.diagnostics must be unique/u,
+	);
+});
+
+test('diagnostic bounds use the named source even when the entry is longer', () => {
+	assert.throws(
+		() => compileWithProjectCompilerBoundary(
+			compilerReturning(result([diagnostic('L1000', 'src/a.virune', 2)])),
+			input,
+		),
+		/diagnostic span exceeds/u,
 	);
 });

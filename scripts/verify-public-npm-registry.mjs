@@ -31,6 +31,7 @@ export async function verifyPublicNpmRegistry({
 	runCommand = execute,
 	platform = process.platform,
 	baseEnv = process.env,
+	bindPublicReleaseReport = false,
 } = {}) {
 	if (outputPath !== null) await rm(outputPath, { force: true });
 	const exactCommit = fullCommitSha(reviewedCommit, '$.reviewedCommit');
@@ -76,9 +77,17 @@ export async function verifyPublicNpmRegistry({
 		installation,
 		passed: true,
 	};
+	let boundReleaseReport;
+	if (bindPublicReleaseReport) {
+		assert(publicReleaseReport === undefined, '$.bindPublicReleaseReport', 'binding requires the report loaded from publicReleaseReportPath');
+		boundReleaseReport = bindPublicNpmRegistryEvidence(releaseReport, report);
+	}
 	if (outputPath !== null) {
 		await mkdir(dirname(outputPath), { recursive: true });
 		await writeFile(outputPath, `${JSON.stringify(report, null, '\t')}\n`, 'utf8');
+	}
+	if (boundReleaseReport !== undefined) {
+		await writeFile(publicReleaseReportPath, `${JSON.stringify(boundReleaseReport, null, '\t')}\n`, 'utf8');
 	}
 	return report;
 }
@@ -127,6 +136,79 @@ export function validatePublicReleaseBinding(report, { reviewedCommit, publicati
 	return { publicationManifestSha256: actualSha256, publicationManifestBytes: bytes.byteLength };
 }
 
+export function bindPublicNpmRegistryEvidence(publicReleaseReport, registryReport) {
+	const document = record(publicReleaseReport, '$.publicReleaseReport');
+	assert(document.schemaVersion === 1, '$.publicReleaseReport.schemaVersion', 'expected 1');
+	assert(document.passed === true, '$.publicReleaseReport.passed', 'public release prerequisites must have passed');
+	assert(document.npmRegistry === undefined, '$.publicReleaseReport.npmRegistry', 'stale npm Registry evidence must not already be present');
+	const publication = record(document.npmPublication, '$.publicReleaseReport.npmPublication');
+	assertExactKeys(publication, ['distTag', 'registryVersionEligible'], '$.publicReleaseReport.npmPublication');
+	assert(typeof publication.registryVersionEligible === 'boolean', '$.publicReleaseReport.npmPublication.registryVersionEligible', 'expected boolean');
+	const version = nonEmptyString(document.version, '$.publicReleaseReport.version');
+	const reviewedCommit = fullCommitSha(document.tagCommit, '$.publicReleaseReport.tagCommit');
+	assert(document.expectedCommit === reviewedCommit, '$.publicReleaseReport.expectedCommit', `expected ${reviewedCommit}`);
+
+	if (publication.registryVersionEligible === false) {
+		assert(publication.distTag === null, '$.publicReleaseReport.npmPublication.distTag', 'Registry-ineligible release must not have a dist-tag');
+		assert(registryReport === undefined || registryReport === null, '$.publicNpmRegistryReport', 'Registry-ineligible release must not bind Registry verification output');
+		return { ...document, npmRegistry: { required: false }, passed: true };
+	}
+
+	assert(publication.distTag === 'latest' || publication.distTag === 'next', '$.publicReleaseReport.npmPublication.distTag', 'expected latest or next');
+	const registryDocument = record(registryReport, '$.publicNpmRegistryReport');
+	assert(registryDocument.schemaVersion === 1, '$.publicNpmRegistryReport.schemaVersion', 'expected 1');
+	assert(registryDocument.passed === true, '$.publicNpmRegistryReport.passed', 'public npm Registry verification must have passed');
+	assert(registryDocument.registry === PUBLIC_REGISTRY, '$.publicNpmRegistryReport.registry', `expected ${PUBLIC_REGISTRY}`);
+	assert(registryDocument.version === version, '$.publicNpmRegistryReport.version', `expected ${version}`);
+	assert(registryDocument.githubReleaseTag === `v${version}`, '$.publicNpmRegistryReport.githubReleaseTag', `expected v${version}`);
+	assert(registryDocument.reviewedCommit === reviewedCommit, '$.publicNpmRegistryReport.reviewedCommit', `expected ${reviewedCommit}`);
+	assert(registryDocument.distTag === publication.distTag, '$.publicNpmRegistryReport.distTag', `expected ${publication.distTag}`);
+	const packages = array(registryDocument.packages, '$.publicNpmRegistryReport.packages');
+	assert(packages.length > 0, '$.publicNpmRegistryReport.packages', 'expected verified Registry packages');
+	const names = [];
+	for (const [index, value] of packages.entries()) {
+		const pkg = record(value, `$.publicNpmRegistryReport.packages[${index}]`);
+		const name = nonEmptyString(pkg.registryName, `$.publicNpmRegistryReport.packages[${index}].registryName`);
+		assert(pkg.version === version, `$.publicNpmRegistryReport.packages[${index}].version`, `expected ${version}`);
+		assert(pkg.distTag === publication.distTag, `$.publicNpmRegistryReport.packages[${index}].distTag`, `expected ${publication.distTag}`);
+		names.push(name);
+	}
+	assertUnique(names, '$.publicNpmRegistryReport.packages', 'registryName');
+	const installation = record(registryDocument.installation, '$.publicNpmRegistryReport.installation');
+	assert(installation.package === `@virune/cli@${version}`, '$.publicNpmRegistryReport.installation.package', `expected @virune/cli@${version}`);
+	assert(installation.registry === PUBLIC_REGISTRY, '$.publicNpmRegistryReport.installation.registry', `expected ${PUBLIC_REGISTRY}`);
+	assert(installation.versionOutput === `virune ${version}`, '$.publicNpmRegistryReport.installation.versionOutput', `expected virune ${version}`);
+	const generatedProject = record(installation.generatedProject, '$.publicNpmRegistryReport.installation.generatedProject');
+	assert(
+		JSON.stringify(generatedProject.commands) === JSON.stringify(['npm install', 'npm run check', 'npm run build', 'npm run start']),
+		'$.publicNpmRegistryReport.installation.generatedProject.commands',
+		'expected canonical generated-project consumer commands',
+	);
+	const npx = record(installation.npx, '$.publicNpmRegistryReport.installation.npx');
+	assert(npx.package === `@virune/cli@${version}`, '$.publicNpmRegistryReport.installation.npx.package', `expected @virune/cli@${version}`);
+	assert(npx.registry === PUBLIC_REGISTRY, '$.publicNpmRegistryReport.installation.npx.registry', `expected ${PUBLIC_REGISTRY}`);
+	assert(npx.acquisition === 'npm-exec', '$.publicNpmRegistryReport.installation.npx.acquisition', 'expected npm-exec');
+	assert(npx.nonInteractive === true, '$.publicNpmRegistryReport.installation.npx.nonInteractive', 'expected true');
+	const reportBytes = Buffer.from(`${JSON.stringify(registryDocument, null, '\t')}\n`, 'utf8');
+	return {
+		...document,
+		npmRegistry: {
+			required: true,
+			passed: true,
+			registry: PUBLIC_REGISTRY,
+			version,
+			reviewedCommit,
+			distTag: publication.distTag,
+			packageCount: packages.length,
+			reportSha256: createHash('sha256').update(reportBytes).digest('hex'),
+			globalCli: 'passed',
+			generatedProject: 'passed',
+			npmExec: 'passed',
+		},
+		passed: true,
+	};
+}
+
 export function validateReviewedPublicationManifest(manifest, plan) {
 	const document = record(manifest, '$.publicationManifest');
 	assertExactKeys(document, [
@@ -138,10 +220,14 @@ export function validateReviewedPublicationManifest(manifest, plan) {
 	assert(document.githubReleaseTag === `v${version}`, '$.publicationManifest.githubReleaseTag', `expected v${version}`);
 	assert(document.publishSource === 'reviewed-release-registry-candidate-tarball', '$.publicationManifest.publishSource', 'unexpected publication source');
 	assert(document.bundledCliReleaseAsset === bundledCliReleaseAssetName(version), '$.publicationManifest.bundledCliReleaseAsset', 'bundled CLI release asset drift');
-	assert(document.publicationReady === true, '$.publicationManifest.publicationReady', 'public Registry verification requires a reviewed publication-ready candidate');
+	const policy = record(plan, '$.publicationPlan');
+	if (policy.stage === 'bootstrap-candidate') {
+		assert(document.publicationReady === false, '$.publicationManifest.publicationReady', 'bootstrap public Registry verification requires the reviewed non-ready bootstrap candidate');
+	} else {
+		assert(document.publicationReady === true, '$.publicationManifest.publicationReady', 'public Registry verification requires a reviewed publication-ready candidate');
+	}
 	assert(document.registryVersionEligible === true, '$.publicationManifest.registryVersionEligible', 'public Registry verification requires a Registry-eligible version');
 
-	const policy = record(plan, '$.publicationPlan');
 	const registryPolicy = registryPolicyForVersion(
 		version,
 		nonEmptyString(policy.firstStableRegistryRelease, '$.publicationPlan.firstStableRegistryRelease'),
@@ -180,6 +266,12 @@ export function validateReviewedPublicationManifest(manifest, plan) {
 	};
 }
 
+export class RegistryTarballNotFound extends Error {
+	constructor(registryName, version) {
+		super(`Public npm Registry tarball request failed for ${registryName}@${version}: HTTP 404`);
+	}
+}
+
 export async function verifyRegistryPackage(reviewed, version, distTag, { fetchImpl = fetch } = {}) {
 	const packageUrl = registryPackageUrl(reviewed.registryName);
 	const versionUrl = `${packageUrl}/${encodeURIComponent(version)}`;
@@ -204,6 +296,7 @@ export async function verifyRegistryPackage(reviewed, version, distTag, { fetchI
 	assert(/^[0-9a-f]{40}$/u.test(shasum), `$.registry.${reviewed.registryName}.dist.shasum`, 'expected lowercase SHA-1');
 
 	const response = await fetchImpl(tarballUrl, { cache: 'no-store' });
+	if (response?.status === 404) throw new RegistryTarballNotFound(reviewed.registryName, version);
 	if (!response?.ok) throw new Error(`Public npm Registry tarball request failed for ${reviewed.registryName}@${version}: HTTP ${response?.status ?? 'unknown'}`);
 	const bytes = Buffer.from(await response.arrayBuffer());
 	const actualIntegrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
@@ -247,7 +340,7 @@ export async function verifyCleanGlobalCliInstall(version, {
 		]);
 		const env = cleanNpmEnvironment({ root, npmrc, globalNpmrc, cache, baseEnv });
 		runCommand('npm', [
-			'install', '--global', `virune@${version}`, `--prefix=${prefix}`,
+			'install', '--global', `@virune/cli@${version}`, `--prefix=${prefix}`,
 			`--registry=${PUBLIC_REGISTRY}`, `--userconfig=${npmrc}`,
 			'--replace-registry-host=never', '--no-audit', '--no-fund',
 		], { cwd: root, env });
@@ -281,7 +374,7 @@ export async function verifyCleanGlobalCliInstall(version, {
 		const npxEnv = { ...env, NPM_CONFIG_CACHE: npxCache };
 		runCommand('npm', [
 			'exec', '--yes', `--registry=${PUBLIC_REGISTRY}`, `--userconfig=${npmrc}`,
-			'--replace-registry-host=never', '--', `virune@${version}`, 'init', npxProjectRoot,
+			'--replace-registry-host=never', '--', `@virune/cli@${version}`, 'init', npxProjectRoot,
 		], { cwd: root, env: npxEnv, capture: true });
 		const npxPackageJsonPath = resolve(npxProjectRoot, 'package.json');
 		const npxPackageJsonBytes = await readFile(npxPackageJsonPath);
@@ -296,7 +389,7 @@ export async function verifyCleanGlobalCliInstall(version, {
 		assert(npxPackageJsonAfter.equals(npxPackageJsonBytes), '$.installation.npx.packageJson', 'npm exec generated package.json changed during verification');
 
 		return {
-			package: `virune@${version}`,
+			package: `@virune/cli@${version}`,
 			registry: PUBLIC_REGISTRY,
 			versionOutput,
 			generatedProject: {
@@ -304,7 +397,7 @@ export async function verifyCleanGlobalCliInstall(version, {
 				commands: ['npm install', 'npm run check', 'npm run build', 'npm run start'],
 			},
 			npx: {
-				package: `virune@${version}`,
+				package: `@virune/cli@${version}`,
 				registry: PUBLIC_REGISTRY,
 				acquisition: 'npm-exec',
 				nonInteractive: true,
@@ -316,7 +409,7 @@ export async function verifyCleanGlobalCliInstall(version, {
 	}
 }
 
-function validateGeneratedProjectManifest(manifest, version) {
+export function validateGeneratedProjectManifest(manifest, version) {
 	const path = '$.installation.generatedProject.packageJson';
 	const document = record(manifest, path);
 	assertExactKeys(document, ['dependencies', 'devDependencies', 'name', 'private', 'scripts', 'type'], path);
@@ -338,14 +431,14 @@ function validateGeneratedProjectManifest(manifest, version) {
 	const dependencies = record(document.dependencies, `${path}.dependencies`);
 	const devDependencies = record(document.devDependencies, `${path}.devDependencies`);
 	assertExactKeys(dependencies, ['@virune/runtime', '@virune/stdlib'], `${path}.dependencies`);
-	assertExactKeys(devDependencies, ['virune'], `${path}.devDependencies`);
+	assertExactKeys(devDependencies, ['@virune/cli'], `${path}.devDependencies`);
 	assert(dependencies['@virune/runtime'] === version, `${path}.dependencies.@virune/runtime`, `expected ${version}`);
 	assert(dependencies['@virune/stdlib'] === version, `${path}.dependencies.@virune/stdlib`, `expected ${version}`);
-	assert(devDependencies.virune === version, `${path}.devDependencies.virune`, `expected ${version}`);
+	assert(devDependencies['@virune/cli'] === version, `${path}.devDependencies.@virune/cli`, `expected ${version}`);
 	return {
 		scripts: expectedScripts,
 		dependencies: { '@virune/runtime': version, '@virune/stdlib': version },
-		devDependencies: { virune: version },
+		devDependencies: { '@virune/cli': version },
 	};
 }
 
@@ -454,11 +547,13 @@ if (entry === fileURLToPath(import.meta.url)) {
 	const publicationManifestPath = process.argv.find(argument => argument.startsWith('--publication-manifest='))?.slice('--publication-manifest='.length);
 	const publicReleaseReportPath = process.argv.find(argument => argument.startsWith('--public-release-report='))?.slice('--public-release-report='.length);
 	const outputPath = process.argv.find(argument => argument.startsWith('--output='))?.slice('--output='.length);
+	const bindPublicReleaseReport = process.argv.includes('--bind-public-release-report');
 	const report = await verifyPublicNpmRegistry({
 		reviewedCommit,
 		...(publicationManifestPath === undefined ? {} : { publicationManifestPath: resolve(publicationManifestPath) }),
 		...(publicReleaseReportPath === undefined ? {} : { publicReleaseReportPath: resolve(publicReleaseReportPath) }),
 		...(outputPath === undefined ? {} : { outputPath: resolve(outputPath) }),
+		bindPublicReleaseReport,
 	});
 	process.stdout.write(`Verified ${report.packages.length} public npm Registry packages for ${report.version}.\n`);
 }

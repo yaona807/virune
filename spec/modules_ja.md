@@ -1,25 +1,41 @@
-# ModuleとPackage
+# モジュールとパッケージ
 
-[English](modules.md) | [日本語](modules_ja.md)
+[英語版](modules.md)
 
-## `[module.file]` File module
-各`.virune`ファイルが1つのmoduleです。相対importは`.virune`拡張子を含み、完全一致で解決します。directory indexや拡張子推論は行いません。
+## `[module.file]` ファイルモジュール
+各`.virune`ファイルは1つのモジュールです。相対`import`には`.virune`拡張子を書きます。解決時は完全一致で探し、ディレクトリのインデックスを探したり拡張子を補ったりはしません。
 
 ## `[module.visibility]` 可視性
-宣言はデフォルトでprivateです。`pub`でmodule外へ公開します。公開signatureにprivate nominal typeを含められません。
+宣言は、何も指定しなければモジュール内だけで利用できます。`internal`を付けると、同じパッケージまたはアプリケーション内の別モジュールから参照できます。`pub`を付けると、公開APIになります。
 
-## `[module.import]` Import
-Importはnamed importです。`import type`は生成JavaScriptから消えます。`pub import`はimportした同一性をre-exportします。default importとwildcard namespace importは1.0に含みません。
+可視性の順序は次のとおりです。
 
-## `[module.cycle]` Cycle
-Type-onlyを含むmodule dependency cycleを拒否します。
+```text
+private < internal < public
+```
 
-## `[module.package]` npm package
-package解決では`package.json`と、source declaration用`virune`条件を持つ`exports`を使用します。生成JavaScriptは通常のESM import条件を使用します。platform制約はコンパイル時に検査します。
+宣言のシグネチャに、その宣言より可視性の低い名前的型を含めることはできません。`pub`シグネチャが参照できるのはpublicな名前的型だけです。`internal`シグネチャはinternalまたはpublicな名前的型を参照できます。privateなシグネチャにはモジュール可視性によるこの制約を課しません。
 
-## `[module.api]` 公開API snapshot
-`virune api`は決定的な公開interface snapshotを生成します。`virune api --check`はdriftを拒否します。source、Runtime ABI、behavior、formatter互換性は別々に管理します。
+ルートプロジェクト内のモジュールは、同じアプリケーション／パッケージのスコープに属します。インストール済みnpmパッケージのモジュールは、それぞれが属するパッケージのスコープを共有します。
 
-## Platform実行
+依存パッケージの`internal`宣言を利用側から参照することはできません。スコープが不明なパスや範囲外のパスを`internal`として扱ってはいけません。
 
-`[platform.browser-runtime]` `platform: "browser"`のprojectはbrowserで読み込めるES2022 ESMを出力し、browser標準adapterを利用できます。Node専用importは拒否します。リリース適合試験では実Chromiumで生成moduleを実行し、Runtime ABI import、DOM、非同期module loading、binary valueを確認します。
+`internal`を付けられるのは宣言だけです。`internal import`や、`internal`な再エクスポートは定義しません。
+
+同じパッケージ内のモジュール同士を実行時に接続するため、`internal`宣言をJavaScriptのESMエクスポートとして出力する場合があります。ただし、JavaScript側にエクスポートされても、Viruneの公開APIにはなりません。
+
+## `[module.import]` インポート
+通常のインポートは名前付きで行います。`import type`で指定したものは、生成するJavaScriptには含めません。`pub import`は、インポート元と同じ型や宣言の同一性を保って再エクスポートします。`internal`宣言を`pub import`で公開APIへ変えることはできません。
+
+## `[module.cycle]` 循環依存
+型だけの依存関係を含め、モジュール間の循環依存は拒否します。
+
+## `[module.package]` npmパッケージ
+パッケージ解決では`package.json`と、ソース宣言用の`virune`条件を持つ`exports`エントリを使用します。生成するJavaScriptは通常のESMインポート条件を使用します。プラットフォームの制約はコンパイル時に検査します。
+
+## `[module.javascript-target]` JavaScriptターゲット
+Virune 1.0のプロジェクトが生成するJavaScriptのターゲットはES2022で、`target: "es2022"`で指定します。それ以外のターゲット値は拒否します。
+
+## プラットフォームでの実行
+
+`[platform.browser-runtime]` `platform: "browser"`を指定したプロジェクトは、ブラウザで読み込めるES2022 ESMを出力し、ブラウザ向けの標準ライブラリアダプターを利用できます。Node.js専用のインポートは拒否します。

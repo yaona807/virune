@@ -5,256 +5,93 @@
 <h1 align="center">Virune</h1>
 
 <p align="center">
-  JavaScriptエコシステムのための静的型付きプログラミング言語。<br>
-  読みやすいES2022モジュールへコンパイルし、値の不在、エラー、副作用、並行処理、JavaScript境界を明示します。
+  JavaScriptにコンパイルする静的型付きプログラミング言語です。<br>
+  npmのライブラリを使いながら、値の有無や失敗を型で表し、副作用を明示できます。
 </p>
 
 <p align="center">
   <a href="https://github.com/yaona807/virune/actions/workflows/ci.yml"><img src="https://github.com/yaona807/virune/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <img src="https://img.shields.io/badge/version-1.0.0-5A54E8" alt="Version 1.0.0">
-  <img src="https://img.shields.io/badge/Node.js-%3E%3D24-339933?logo=nodedotjs&logoColor=white" alt="Node.js 24以上">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache License 2.0"></a>
+  <a href="https://www.npmjs.com/package/@virune/cli"><img src="https://img.shields.io/npm/v/@virune/cli/latest?logo=npm&amp;label=npm%20%40latest" alt="npmのlatestタグが指すバージョン"></a>
+  <a href="https://www.npmjs.com/package/@virune/cli?activeTab=versions"><img src="https://img.shields.io/npm/v/@virune/cli/next?label=npm%20%40next" alt="npmのプレリリース版バージョン"></a>
+  <a href="https://github.com/yaona807/virune/releases"><img src="https://img.shields.io/github/v/release/yaona807/virune?display_name=tag&sort=semver" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/yaona807/virune" alt="License"></a>
 </p>
 
 <p align="center">
   <a href="#クイックスタート">クイックスタート</a> ·
-  <a href="docs/application-guide_ja.md">アプリケーションガイド</a> ·
-  <a href="docs/language-guide_ja.md">言語ガイド</a> ·
-  <a href="docs/cli-reference_ja.md">CLIリファレンス</a> ·
-  <a href="docs/vscode_ja.md">VS Code</a> ·
+  <a href="#vs-code拡張機能">VS Code</a> ·
   <a href="spec/README_ja.md">言語仕様</a> ·
+  <a href="CONTRIBUTING_ja.md">コントリビューションガイド</a> ·
+  <a href="COMPATIBILITY_ja.md">互換性方針</a> ·
+  <a href="SECURITY_ja.md">セキュリティポリシー</a> ·
   <a href="README.md">English</a>
 </p>
 
-> [!IMPORTANT]
-> **配布方針:** Viruneはnpm Registryへ公開しません。Stable版v1.0.0のCLI、Runtime、標準ライブラリ、VS Code用VSIXは、バージョン固定された成果物として[GitHub Releases](https://github.com/yaona807/virune/releases/tag/v1.0.0)から配布します。生成プロジェクトはすべてのVirune依存を同一の不変なReleaseへ固定し、toolchainとRuntimeの組み合わせを一致させます。
+## Viruneでできること
 
-## Viruneが解決する課題
-
-JavaScriptには成熟した実行環境と巨大なパッケージエコシステムがあり、TypeScriptは開発時の多くの誤りを検出できます。一方、TypeScriptの型は実行時には存在しないため、外部データやJavaScriptパッケージとの境界では、別途検証を設計する必要があります。
-
-より強い安全性を持つ言語の多くは、独自のRuntime、パッケージマネージャー、配布方式を伴います。Viruneは対象を絞り、Node.js、browser、ESM、npmのエコシステムを維持しながら、アプリケーション開発で問題になりやすい要素を、明示的な言語機能と検証可能な境界へ移します。
-
-Viruneの設計原則は次の4点です。
-
-- **標準で読みやすい** — 予測可能な構文と、決定的で確認しやすいES2022出力。
-- **失敗を明示する** — `Option`、`Result`、`Validation`、網羅的matchを使用し、暗黙のnullable値を持たない。
-- **副作用を制御する** — 関数は`uses`で組み込みeffectを宣言し、リソースは`defer`で確実に解放する。
-- **相互運用を保守的に扱う** — JavaScript／TypeScript境界を検証し、対応できない型を推測せず`Unknown`へ退避する。
-
-## Viruneの主要機能
-
-| 課題 | Viruneの扱い |
-|---|---|
-| 値の不在 | 暗黙の`null`／`undefined`ではなく`Option<T>` |
-| 回復可能なエラー | `Result<T, E>`、`Validation<T, E>`、postfix `?`による伝播 |
-| データモデル | 名前的な`record`、`enum`、`newtype`と、透過的な`type` alias |
-| 制御構文 | guardを含む網羅的pattern matchingと構造化されたloop |
-| 副作用 | `uses`による固定の組み込みeffect宣言と、`uses *`による高階関数への転送 |
-| 並行処理 | 構造化された`async`、`await`、`parallel`、`parallel try` |
-| リソース寿命 | `defer`による決定的なLIFO cleanup |
-| JavaScript連携 | 明示的な`import js`、Runtime検証、TypeScript binding生成、Adapter |
-| ツールチェーン | CLI、Formatter、Source Map、LSP、VS Code拡張、適合性試験、Fuzz、リリース検証 |
-
-Viruneは意図的に、class、継承、macro、operator overload、ユーザー定義protocol、ユーザー定義capability名、暗黙nullable、通常コードでのunchecked cast、独自VM、独自パッケージマネージャーを持ちません。
-
-## 言語例
-
-```virune
-pub newtype UserId = Int
-
-pub record User derives Eq, Hash, Debug, Json {
-	id: UserId
-	name: String
-	nickname: String?
-}
-
-pub enum UserError derives Eq, Debug, Json {
-	NotFound(UserId)
-	InvalidName(String)
-}
-
-fn display(user: User) -> String {
-	let nickname = match user.nickname {
-		Some(value) => value
-		None => "未設定"
-	}
-	return "{user.name} ({nickname})"
-}
-
-pub fn main(args: List<String>) -> Result<Unit, UserError> uses Console {
-	let user = User {
-		id: UserId.create(1),
-		name: "Alice",
-		nickname: None,
-	}
-	let argumentCount = List.length(args)
-	Console.print(display(user))
-	Console.print("引数の数: {argumentCount}")
-	return Ok(Unit)
-}
-```
+- **Node.jsでスクリプトやツールを書く。** Viruneのコードを型チェックし、ES2022のJavaScriptにコンパイルして実行できます。
+- **既存のnpmライブラリを使う。** TypeScriptの型宣言をもとに検証できるAPIは、`import js`で呼び出せます。
+- **ブラウザ向けのコードを書く。** ブラウザ用にJavaScriptを出力できます。`component`と`view`で書いたUIは、既存のフレームワークやツールで描画します。
 
 ## クイックスタート
 
-### 必要環境
+Node.js 24以降が必要です。ターミナルで[npmのCLI](https://www.npmjs.com/package/@virune/cli)を入れ、サンプルプロジェクトを作って実行します。
 
-- Node.js 24以上
-- Node.jsに同梱されるnpm
-
-### GitHub Releasesからインストールする
-
-Stable版v1.0.0のCLIをRelease tarballから直接インストールします。
+以下はv1.1.0以降の安定版向けです。上の `npm @latest` バッジに `-rc` が付いている場合は、最初のコマンドを `npm install --global @virune/cli@next` に置き換えて、プレリリース版を試せます。
 
 ```bash
-npm install --global https://github.com/yaona807/virune/releases/download/v1.0.0/virune-1.0.0.tgz
+npm install --global @virune/cli
 virune --version
-```
 
-このtarballにはCLIの依存関係一式が含まれます。`virune`および内部の`@virune/*` packageはnpm Registryへ公開しません。GitHub Releasesでバージョン付き・整合性検証済みの成果物を配布することで、生成プロジェクトのCLI、Runtime、標準ライブラリを同じ検証済みReleaseへ固定できます。
-
-### プロジェクトを作成する
-
-```bash
-virune init hello
-cd hello
+virune init hello-virune
+cd hello-virune
 npm install
-npm run check
-npm run start
+virune run
 ```
 
-`virune init`はプロジェクト用READMEを生成し、次に実行するcommandを表示します。また、CLI、Runtime、標準ライブラリを同じGitHub Releaseの成果物へ固定します。プロジェクト内で`npm install`を実行すると、生成されたES moduleから利用する`@virune/runtime`と`@virune/stdlib`がプロジェクトへ導入され、単独で実行できる状態になります。
-
-プログラム引数は`--`の後ろへ指定します。
-
-```bash
-npm run start -- Alice Bob
-```
-
-### ソースからビルドして実行する
-
-Viruneの開発へ参加する場合、または最新の`main`を評価する場合は次の手順を使用します。
-
-```bash
-git clone https://github.com/yaona807/virune.git
-cd virune
-npm run bootstrap
-npm run build
-npm run virune -- --version
-npm run example
-```
-
-次の出力が含まれます。
-
-```text
-virune 1.0.0
-Hello from Virune
-```
-
-`npm run bootstrap`は、lockfileに固定された第三者依存関係を公開npm Registryからインストールします。Virune packageをnpm Registryへ公開または同Registryからインストールする処理ではありません。レジストリ設定や環境構築の詳細は[クローン後の導入手順](docs/getting-started-from-clone_ja.md)を参照してください。
-
-## JavaScript／TypeScript連携
-
-Virune moduleとJavaScript moduleは、import構文の時点で明確に区別します。
+最後に `Hello from Virune` と表示されます。`virune init`が作る `src/main.virune` は次のとおりです。
 
 ```virune
-import { User } from "./user.virune"
-import js { nanoid } from "nanoid"
-import js axios from "axios"
-import js * as fs from "node:fs/promises"
-import js "./polyfill.js"
+pub fn main() -> Unit uses Console {
+	Console.print("Hello from Virune")
+}
 ```
 
-Safe FFIが受け入れるのは、Runtimeで完全に検証できる値だけです。対応していないcallback、未解決generic、再帰aggregate、TypeScriptの`Record<K, V>`、objectをkeyに持つidentity-sensitiveなMap／Setは、`Unknown`へ退避するかTypeScript Adapterを要求します。
+表示する文字列を変えて、もう一度 `virune run` を実行してみてください。`uses Console` は、この関数がコンソール出力を使うという宣言です。
 
-詳細は[JavaScript／TypeScript連携](docs/js-interop_ja.md)、[binding対応範囲](docs/ffi-coverage_ja.md)、[規範FFI仕様](spec/js-interop_ja.md)を参照してください。
+- `virune check`：JavaScriptを生成せず、型とプロジェクトの設定を確認します。
+- `virune build`：ES2022のJavaScriptを生成します。
+- `npm run fmt`：ソースコードを整形します。テストを追加したら `npm test` で実行できます。
 
-## VS Code対応
+### VS Code拡張機能
 
-リポジトリから拡張機能を生成し、直接インストールできます。
+npmのCLIに拡張機能は含まれていません。[GitHubの最新安定版](https://github.com/yaona807/virune/releases/latest)から `.vsix` をダウンロードし、VS Codeのコマンドパレットで **Extensions: Install from VSIX...** を選びます。拡張機能を入れると、`.virune` ファイルの色分け、入力補完、型情報の表示、整形などを使えます。
 
-```bash
-npm run pack:vscode
-code --install-extension release/virune-vscode-1.0.0.vsix
-```
+プレリリース版を使う場合は、[リリース一覧](https://github.com/yaona807/virune/releases)からCLIと同じバージョンの `.vsix` を選んでください。
 
-拡張機能には、構文・Semantic Highlight、診断、Formatter、Hover、プロジェクト横断の定義・参照追跡、Call Hierarchy、Rename、CodeLens、Auto Import、JavaScript／TypeScript定義ジャンプ、Quick Fix、Virune Language Serverが含まれます。詳細は[VS Code対応](docs/vscode_ja.md)を参照してください。
+## Viruneらしい書き方
 
-## ドキュメント
+値がない場合は `Option`、処理が失敗しうる場合は `Result` で表します。ネットワークやコンソール出力などの副作用は、関数の `uses` に書きます。並行処理のスコープやキャンセルの扱いは[タスク仕様](spec/tasks_ja.md)で確認できます。
 
-| ドキュメント | 内容 |
-|---|---|
-| [導入手順](docs/getting-started-from-clone_ja.md) | Clone、install、build、run、トラブルシューティング |
-| [アプリケーションガイド](docs/application-guide_ja.md) | Domain modeling、effect、structured concurrency、interop、Node/browser構成を実際のapplication順に説明 |
-| [言語ガイド](docs/language-guide_ja.md) | Viruneの構文と意味論の実用的な解説 |
-| [CLIリファレンス](docs/cli-reference_ja.md) | Command、option、終了動作 |
-| [標準ライブラリ](docs/standard-library_ja.md) | Node.js／browser adapter |
-| [VS Code対応](docs/vscode_ja.md) | 拡張機能の導入方法と提供機能 |
-| [JavaScript連携](docs/js-interop_ja.md) | FFI、binding生成、Adapter |
-| [Compiler API](docs/compiler-api_ja.md) | Stable APIとexperimental API |
-| [Runtime ABI v2](docs/runtime-abi_ja.md) | 生成コードとRuntime間の契約 |
-| [規範言語仕様](spec/README_ja.md) | Virune 1.0の厳密な動作 |
+JavaScriptから受け取った値を、無条件にVirune固有の型として扱うことはありません。通常の `import js` では `any` を拒否し、`unknown` は型を絞り込まずに扱います。直接扱えないAPIにはTypeScript側にアダプターを書けます。外部ライブラリの実装が型宣言どおりに動くことまで保証するわけではありません。
 
-英語版ドキュメントには`_ja.md`のないファイル名を使用します。
+現行の言語仕様にはクラスや継承がなく、データは `record` や `enum`、振る舞いは関数で表します。同じことを既存の機能の組み合わせで明確に書けるなら、新しい構文は増やさない方針です。
 
-## 開発と検証
+## 次に読む
 
-ローカルの品質ゲートをすべて実行します。
+- [言語仕様](spec/README_ja.md)：型、式、標準ライブラリなどを調べる。
+- [JavaScript・TypeScriptとの相互運用](spec/js-interop_ja.md)：npmパッケージを使う条件を確認する。
+- [フロントエンドの書き方](spec/frontend_ja.md)：`component` と `view` を使う。
+- [互換性方針](COMPATIBILITY_ja.md)：バージョンを上げるときに何が変わり得るかを確認する。
 
-```bash
-npm run verify
-```
+## 開発に参加する
 
-このコマンドは、Node.js baseline、レジストリ設定、release channel、Compiler API互換性、TypeScript build、unit／integration test、binding corpus、fuzz smoke、VS Code／LSP、conformance fixture、Formatter、規範仕様の網羅性、grammar、clean clone、release package、clean install後の実行を検証します。
+IssueやPull Requestを歓迎します。開発環境の準備、テスト、仕様やAPIを変更するときの進め方は[コントリビューションガイド](CONTRIBUTING_ja.md)を参照してください。脆弱性は公開Issueではなく、[セキュリティポリシー](SECURITY_ja.md)に沿って非公開で報告してください。
 
-ローカルのリリース成果物は次のコマンドで生成します。
+Viruneは [`@yaona807`](https://github.com/yaona807) がメンテナンスしています。提案は原則としてIssueやPull Requestで公開し、最終判断はメンテナーが行います。
 
-```bash
-npm run pack:virune
-npm run pack:vscode
-```
+## リリースとライセンス
 
-npm tarball、VSIX、SHA-256 manifestなどの成果物は`release/`へ出力されます。CLI tarballには依存関係一式を同梱し、リリース前にoffline clean installを検証します。
+v1.1.0以降のCLIの標準の配布先はnpmです。[GitHub Releases](https://github.com/yaona807/virune/releases)ではVS Code拡張機能、配布アーカイブ、検証用の成果物を公開しています。v1.0.xのCLIも引き続きGitHub Releasesから入手できます。公開済みの成果物は異なる内容に差し替えません。
 
-## リポジトリ構成
-
-| Path | 内容 |
-|---|---|
-| `packages/compiler` | Lexer、Parser、Checker、project graph、Emitter、Evaluator、公開Compiler API |
-| `packages/runtime` | Runtime ABI v2とNative値操作 |
-| `packages/stdlib` | Node.js／browser adapter |
-| `packages/formatter` | Canonical Formatter |
-| `packages/language-server` | Language Server Protocol実装 |
-| `packages/vscode` | Syntax定義、extension client、同梱server |
-| `packages/js-interop` | TypeScriptベースのbinding・Adapter検証 |
-| `packages/cli` | Project、build、run、format、test、binding、conformance command |
-| `spec` | Virune 1.0の規範言語仕様 |
-| `conformance` | 受理・拒否するコードと厳密な診断結果 |
-| `corpus` | JavaScript／TypeScript相互運用corpus |
-| `fuzz-regressions` | 再現可能なcrash・regression入力 |
-
-## 安定性と互換性
-
-Viruneは、公開済みのstable APIと規範言語仕様にSemantic Versioningを適用します。Virune 1.0ではRuntime ABI v2とInterop ABI v2を正規ABIとします。Compiler内部APIと明示的なexperimental APIはstable互換性保証の対象外です。
-
-詳細は[release channel](docs/release-channels_ja.md)、[Compiler APIの互換性方針](docs/compiler-api_ja.md)、[stable release gate](docs/stable-release-gate_ja.md)を参照してください。
-
-## コントリビューション
-
-不具合報告、ドキュメント修正、相互運用の検証ケース、対象を絞ったPull Requestは[GitHub Issues](https://github.com/yaona807/virune/issues)から受け付けます。
-
-言語機能を変更する場合は、実装前にIssueを作成してください。構文、意味論、互換性への影響、仕様更新、適合性試験をまとめて確認します。Pull Requestでは英語版と日本語版のドキュメントを同期し、`npm run verify`を通してください。
-
-Repository workflowとContributor rights方針は[CONTRIBUTING_ja.md](CONTRIBUTING_ja.md)を参照してください。英語版は[CONTRIBUTING.md](CONTRIBUTING.md)です。
-
-Viruneは現在、[Yaona](https://github.com/yaona807)がメンテナンスしています。
-
-## セキュリティと保証範囲
-
-Viruneはセキュリティサンドボックスではありません。JavaScript実行と`unsafe`な相互運用は、Viruneの静的安全保証の対象外です。また、現時点では独立したセキュリティ監査を受けていません。
-
-## ライセンス
-
-現在のVirune repository snapshotは[Apache License 2.0](LICENSE)で提供します。著作権表示は[NOTICE](NOTICE)に記載し、第三者ライセンスは[THIRD_PARTY_NOTICES_ja.md](THIRD_PARTY_NOTICES_ja.md)を参照してください。
-
-過去の`v1.0.0` ReleaseおよびMIT条件で既に配布されたcopyは、その配布時に付与されたMIT条件で引き続き利用できます。このライセンス移行によって既存の許諾を取り消すことはありません。
+Viruneは[Apache License 2.0](LICENSE)で公開しています。依存ライブラリのライセンスは[第三者ソフトウェアのライセンス情報](THIRD_PARTY_NOTICES.md)を参照してください。

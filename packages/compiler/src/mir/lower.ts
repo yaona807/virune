@@ -51,6 +51,12 @@ class MirBuilder {
 				this.push(current, statement, 'let', statement.value.inferredTypeId);
 				return current;
 			case 'AssignmentStatement':
+				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached MIR lowering');
+				this.push(current, statement, 'assign', statement.value.inferredTypeId);
+				return current;
+			case 'MemberAssignmentStatement':
+			case 'IndexAssignmentStatement':
+				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached MIR lowering');
 				this.push(current, statement, 'assign', statement.value.inferredTypeId);
 				return current;
 			case 'ExpressionStatement':

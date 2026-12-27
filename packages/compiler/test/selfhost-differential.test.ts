@@ -85,6 +85,29 @@ test('Legacy kernel preserves source maps only when requested', async () => {
 	}
 });
 
+test('legacy compiler preserves carriage returns in string interpolation', async () => {
+	for (const [pattern, expected] of [
+		['before\r{name}', 'before\r世界'],
+		['{name}\r\nafter', '世界\r\nafter'],
+		['one\n{name}\ntwo', 'one\n世界\ntwo'],
+		['one\\r{name}\\r\ntwo', 'one\\r世界\\r\ntwo'],
+		['\r\nno interpolation\r', '\r\nno interpolation\r'],
+	] as const) {
+		const text = [
+			'fn greet(name: String) -> String => ' + JSON.stringify(pattern),
+			'pub fn main() -> String => greet("世界")',
+			'',
+		].join('\n');
+		const request = { ...input(), sources: [{ path: 'src/main.virune', text }] };
+		const compiled = await compileWithLegacyKernel(request);
+		assert.equal(compiled.accepted, true, JSON.stringify(compiled.diagnostics));
+		const runtime = await executeKernelOutputWithNode(request, compiled);
+		assert.equal(runtime.panic, null, pattern);
+		assert.equal(runtime.exitCode, 0, pattern);
+		assert.equal(runtime.returnValue, expected, pattern);
+	}
+});
+
 test('canonical ordering and source-map key order do not create differences', async () => {
 	const left = { name: 'left', async compile() { return output(); } } satisfies DifferentialKernelV1;
 	const right = {
