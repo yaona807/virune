@@ -3151,6 +3151,7 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, fields: L
 			visibleName: visibleName,
 			fieldName: field.fieldName,
 			typeReference: rebound,
+			declaredAlias: field.declaredAlias,
 			identityLiteral: field.identityLiteral,
 			declaresEq: field.declaresEq,
 		})
@@ -3789,6 +3790,7 @@ fn emptyRecordFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModul
 						visibleName: binding.localName,
 						fieldName: "",
 						typeReference: binding.localName,
+						declaredAlias: "",
 						identityLiteral: "",
 						declaresEq: hasFieldName(traits, "Eq"),
 					}]
@@ -5069,11 +5071,14 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 		if typeReference == "" || typeFromName(typeReference) == MvpType.ErrorType {
 			return []
 		}
+		let annotation = projectAstNodeAt(nodes, annotationId)
+		let declaredAlias = if annotation.kind == "NamedTypeReference" && List.isEmpty(annotation.children) && annotation.text != typeReference && isMvpScalarType(typeReference) then annotation.text else ""
 		fields = List.append(fields, MvpLocalRecordField {
 			recordName: name,
 			visibleName: "",
 			fieldName: field.text,
 			typeReference: typeReference,
+			declaredAlias: declaredAlias,
 			identityLiteral: identityLiteral,
 			declaresEq: declaresEq,
 		})
@@ -5174,6 +5179,7 @@ fn fieldlessDeclaration(name: String, diagnosticName: String, declaresEq: Bool) 
 		visibleName: "",
 		fieldName: "",
 		typeReference: diagnosticName,
+		declaredAlias: "",
 		identityLiteral: "",
 		declaresEq: declaresEq,
 	}

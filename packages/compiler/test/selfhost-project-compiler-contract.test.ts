@@ -5227,6 +5227,37 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 	});
 });
 
+test('record assignments retain scalar alias spelling only for the field mismatch', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [provider, consumer, name] of [
+			['pub type Item = Int\n', 'import type { Item as Field } from "./A.virune"\nrecord Box { value: Field }\n', 'Field'],
+			['pub type Item = Int\npub record Box { value: Item }\n', 'import { Box } from "./A.virune"\n', 'Item'],
+		] as const) {
+			for (const [expression, messages] of [
+				['true', [`Bool cannot be used as ${name}`]],
+				['bad(1)', ['Int cannot be used as Bool']],
+				['42', []],
+			] as const) {
+				const request = {
+					...input, entryPath, sources: [
+						{ path: 'src/A.virune', text: provider },
+						{ path: entryPath, text: consumer + 'fn bad(value: Bool) -> Int => 1\n'
+							+ `fn make() -> Box => Box { value: ${expression} }\npub fn main() -> Int => 42\n` },
+					],
+				};
+				const stable = await compileWithLegacyKernel(request);
+				const candidate = await kernel.compile(request);
+				assert.deepEqual(stable.diagnostics.map(d => d.message), messages);
+				assert.equal(candidate.accepted, stable.accepted);
+				assert.deepEqual(candidate.diagnostics.map(d => ({ notes: [], ...d })),
+					stable.diagnostics.map(d => ({ notes: [], ...d })));
+			}
+		}
+	});
+});
+
 test('duplicate imported types point to the original signature across aliases and line endings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
