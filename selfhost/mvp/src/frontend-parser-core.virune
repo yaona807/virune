@@ -1503,12 +1503,30 @@ fn decodeTypeReference(tokens: List<FrontendToken>, index: Int, baseId: Int) -> 
 	return Json.decode<DetailedDeclarationTransport>(raw)
 }
 
+// Scan without copying. Extend the initial window only when the closing
+// brace and the required lookahead fit within the wider bound.
+fn wideDeclarationEnd(tokens: List<FrontendToken>, start: Int, fallback: Int) -> Int {
+	let limit = start + 512
+	let mut index = fallback
+	while index < limit && index < List.length(tokens) {
+		if tokenAt(tokens, index).text == "}" {
+			index = index + 1
+			while index < limit && index < List.length(tokens) && tokenAt(tokens, index).kind == FrontendTokenKind.NewLine {
+				index = index + 1
+			}
+			return if index + 2 <= limit || List.length(tokens) <= limit then limit else fallback
+		}
+		index = index + 1
+	}
+	return fallback
+}
+
 // A lambda header or a pattern normally ends at =>. Keep the arrow
 // and the following token for lookahead. A truncated parse is retried.
 fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, boundary: String) -> List<FrontendToken> {
 	let mut window: List<FrontendToken> = []
 	let mut index = start
-	let end = start + limit
+	let mut end = start + limit
 	while index < end && index < List.length(tokens) {
 		let token = tokenAt(tokens, index)
 		window = List.append(window, token)
@@ -1526,6 +1544,9 @@ fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, bounda
 				}
 			}
 			return window
+		}
+		if index == end && end == start + limit && boundary == "}" {
+			end = wideDeclarationEnd(tokens, start, end)
 		}
 	}
 	return window

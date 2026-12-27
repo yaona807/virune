@@ -223,7 +223,7 @@ test('frontend parser preserves lambda headers on both sides of the transport wi
 test('frontend parser preserves documented declarations across bounded token transport', async () => {
 	const loaded = await loadFrontendParser();
 	try {
-		for (const count of [2, 14, 15, 16, 35]) {
+		for (const count of [2, 14, 15, 16, 35, 125, 126, 127, 132]) {
 			const fields = Array.from({ length: count }, (_, index) => `\tfield${index}: Int`);
 			const source = ['//! 😀', '/// Record docs', 'pub record R {', ...fields, '}', '', 'pub fn tail() -> Int { return 42 }'].join('\r\n');
 			const missingEnd = parse(loaded.module, source);
@@ -240,6 +240,16 @@ test('frontend parser preserves documented declarations across bounded token tra
 			assert.equal(body?.children.length, count);
 			assert.ok(parsed.nodes.some(node => node.text === 'tail'));
 			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+		const variants = Array.from({ length: 40 }, (_, i) => `V${i}(Int)`).join(', ');
+		for (const gap of [1, 512]) {
+			const source = `pub enum Wide { ${variants} }` + '\r\n'.repeat(gap) + '/// tail docs\r\npub fn tail() -> Int => 42';
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true);
+			assert.deepEqual(parsed.diagnostics, []);
+			const tail = parsed.nodes.find(node => node.kind === 'FunctionDeclaration' && node.text === 'tail');
+			assert.equal(tail?.span.start.line, gap + 2);
+			assert.deepEqual(tail?.documentation, ['tail docs']);
 		}
 		const rejected = parse(loaded.module, '/// Alias docs\ntype Alias = Option<)\npub fn tail() -> Int { return 42 }');
 		assert.equal(rejected.accepted, false);
