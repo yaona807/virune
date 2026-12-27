@@ -1,14 +1,14 @@
 import { validateKernelInput } from './contract.js';
 import type { ViruneResultValue } from './mvp-adapter.js';
 
-const SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
+export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
 
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
 }
 
 interface FrontendParseRevision {
-	readonly schema: typeof SESSION_VERSION;
+	readonly schema: typeof FRONTEND_PARSE_SESSION_VERSION;
 	readonly artifactSha256: string;
 	readonly modules: ReadonlyArray<{ readonly path: string; readonly parseJson: string }>;
 	readonly parsedModules: number;
@@ -57,7 +57,7 @@ export function createFrontendParseSession(
 					reusedParsedModules++;
 					continue;
 				}
-				const parseJson = validatedParserJson(parseFrontend(source.text));
+				const parseJson = validatedParserJson(parseFrontend(source.text), source.text);
 				current.set(source.path, { text: source.text, parseJson });
 				parsedModules++;
 			}
@@ -66,7 +66,7 @@ export function createFrontendParseSession(
 			previous = current;
 			projectIdentity = identity;
 			return {
-				schema: SESSION_VERSION,
+				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
 				modules: Array.from(current, ([path, source]) => ({ path, parseJson: source.parseJson })),
 				parsedModules,
@@ -76,7 +76,7 @@ export function createFrontendParseSession(
 	};
 }
 
-function validatedParserJson(result: ViruneResultValue<string>): string {
+function validatedParserJson(result: ViruneResultValue<string>, source: string): string {
 	if (result?.$tag !== 'Ok' || !Array.isArray(result.$values)
 		|| result.$values.length !== 1 || typeof result.$values[0] !== 'string') {
 		throw new Error('Self-host frontend parser did not return one JSON packet');
@@ -88,6 +88,7 @@ function validatedParserJson(result: ViruneResultValue<string>): string {
 		|| !Array.isArray(record.nodes) || !Array.isArray(record.diagnostics)) {
 		throw new Error('Malformed Self-host frontend parser packet');
 	}
+	const validateSpan = spanValidator(source);
 	const nodes: readonly unknown[] = record.nodes;
 	if (nodes.length === 0 || record.root !== nodes.length - 1) {
 		throw new Error('Malformed Self-host frontend AST root');
@@ -123,14 +124,38 @@ function validChildren(children: readonly unknown[], nodeIndex: number, accepted
 	return children.every(child => (integer(child) && child < nodeIndex) || (!accepted && child === -1));
 }
 
-function validateSpan(value: unknown): void {
-	const span = exactRecord(value, ['start', 'end']);
-	for (const point of [span.start, span.end]) {
-		const position = exactRecord(point, ['offset', 'line', 'column']);
-		if (!integer(position.offset) || !integer(position.line) || !integer(position.column)) {
+// Frontend offsets count code points. CRLF consumes two positions but starts
+// one new line. A token boundary cannot fall between its two characters.
+function spanValidator(source: string): (value: unknown) => void {
+	const starts = [0];
+	const ends: number[] = [];
+	let offset = 0;
+	let previousCR = false;
+	for (const character of source) {
+		if (character === '\n' && previousCR) {
+			starts[starts.length - 1] = offset + 1;
+		} else if (character === '\r' || character === '\n') {
+			ends.push(offset);
+			starts.push(offset + 1);
+		}
+		previousCR = character === '\r';
+		offset++;
+	}
+	ends.push(offset);
+
+	function position(value: unknown): number {
+		const point = exactRecord(value, ['offset', 'line', 'column']);
+		if (!integer(point.offset) || !integer(point.line) || !integer(point.column)
+			|| point.line < 1 || point.line > starts.length || point.column < 1
+			|| point.offset !== starts[point.line - 1]! + point.column - 1 || point.offset > ends[point.line - 1]!) {
 			throw new Error('Malformed Self-host frontend parser position');
 		}
+		return point.offset;
 	}
+	return value => {
+		const span = exactRecord(value, ['start', 'end']);
+		if (position(span.start) > position(span.end)) throw new Error('Malformed Self-host frontend parser span');
+	};
 }
 
 function exactRecord(value: unknown, keys: readonly string[]): Record<string, unknown> {

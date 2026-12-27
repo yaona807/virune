@@ -216,7 +216,9 @@ test('internal signatures keep the origin of types imported through different pa
 		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2040'));
 
 		await writeFile(entry, imports + 'import { Token } from "./other.virune"\npub fn run() -> Int => use(Token { value: 42 })\n', 'utf8');
-		assert.ok(errorCodes(await buildProject(root, { write: false })).includes('L2043'));
+		const mismatch = await buildProject(root, { write: false });
+		assert.deepEqual(errorCodes(mismatch), ['L2043']);
+		assert.equal(mismatch.diagnostics.find(item => item.code === 'L2043')?.message, 'Token cannot be used as Token');
 
 		await writeFile(entry, imports + 'import type { Token } from "./model.virune"\npub fn run() -> Int {\n let value: Token = read()\n return use(value)\n}\n', 'utf8');
 		assert.deepEqual(errorCodes(await buildProject(root, { write: false })), []);
@@ -527,6 +529,94 @@ test('incremental re-export checks invalidate downstream enum uses when only typ
 			assert.deepEqual(errorCodes(fresh), typeOnly ? ['L1012'] : []);
 			assert.deepEqual(checked.diagnostics, fresh.diagnostics);
 			assert.deepEqual(checked.modules.map(m => [m.outputPath, m.output]), fresh.modules.map(m => [m.outputPath, m.output]));
+		}
+	});
+});
+
+test('Virune named imports use the emitted name at each forwarding edge', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub fn value() -> Int => 42\npub record Token { value: Int }\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import { value as class, Token as default } from "./model.virune"\n');
+		await writeFile(join(root, 'src/public.virune'), 'pub import { class, default as Item } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), 'import { class as answer, Item } from "./public.virune"\n@jsExport\npub fn run() -> Int => Item { value: answer() }.value\n');
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+		const loaded = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(loaded.run(), 42);
+	});
+});
+
+test('internal signature diagnostics render declared names inside wrappers and preserve explicit aliases', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (const [annotation, display] of [['List<Token>', 'List<Token>'], ['Token?', 'Option<Token>'], ['List<Token>?', 'Option<List<Token>>']] as const) {
+			await writeFile(join(root, 'src/consumer.virune'), `import { Token } from "./model.virune"\ninternal fn consume(value: ${annotation}) -> Int => 42\n`, 'utf8');
+			for (const alias of ['', 'Input']) {
+				const prefix = alias ? 'import type { Token as Input } from "./model.virune"\n' : '';
+				await writeFile(join(root, 'src/main.virune'), prefix + 'import { consume } from "./consumer.virune"\npub fn run() -> Int => consume(42)\n', 'utf8');
+				const fresh = await buildProject(root, { write: false });
+				assert.deepEqual(errorCodes(fresh), ['L2043']);
+				assert.equal(fresh.diagnostics.find(item => item.code === 'L2043')?.message, 'Int cannot be used as ' + display.replace('Token', alias || 'Token'));
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const warm = await builder.build(root, { write: false });
+					assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+				}
+			}
+		}
+	});
+});
+
+test('hidden nominal types with the same declared name remain distinct in nested L2043 diagnostics', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/other.virune'), 'pub record Token { value: Int }\n', 'utf8');
+		await writeFile(join(root, 'src/consumer.virune'), 'import { Token } from "./model.virune"\ninternal fn consume(value: List<Token>) -> Int => 42\n', 'utf8');
+		const producer = join(root, 'src/producer.virune');
+		const source = (path: string) => `import { Token } from "${path}"\ninternal fn produce() -> List<Token> => [Token { value: 7 }]\n`;
+		await writeFile(producer, source('./other.virune'), 'utf8');
+		await writeFile(join(root, 'src/main.virune'), 'import { consume } from "./consumer.virune"\nimport { produce } from "./producer.virune"\npub fn run() -> Int => consume(produce())\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const rejected = await buildProject(root, { write: false });
+		assert.deepEqual(errorCodes(rejected), ['L2043']);
+		// The source spellings coincide, but distinct declarations still reject.
+		assert.equal(rejected.diagnostics.find(item => item.code === 'L2043')?.message, 'List<Token> cannot be used as List<Token>');
+		for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual((await builder.build(root, { write: false })).diagnostics, rejected.diagnostics);
+		await writeFile(producer, source('./model.virune'), 'utf8');
+		const repaired = await buildProject(root, { write: false });
+		assert.deepEqual(errorCodes(repaired), []);
+		for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual((await builder.build(root, { write: false })).diagnostics, repaired.diagnostics);
+	});
+});
+
+test('field and variant diagnostics use the declared spelling through hidden internal return types', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Kind { Active, Idle(Int) }\npub record Item { kind: Kind, kinds: List<Kind> }\n', 'utf8');
+		await writeFile(join(root, 'src/provider.virune'), 'import { Item, Kind } from "./model.virune"\ninternal fn read() -> Item => Item { kind: Kind.Active, kinds: [Kind.Active] }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const main = join(root, 'src/main.virune');
+		for (const alias of ['', 'Input', '']) {
+			const name = alias || 'Kind';
+			const prefix = alias ? 'import type { Kind as Input } from "./model.virune"\n' : '';
+			const source = (expression: string) => prefix + 'import { read } from "./provider.virune"\npub fn run() -> Int => ' + expression + '\n';
+			for (const [expression, code, message] of [
+				['match read().kind { Unknown(n) => 0, _ => 0 }', 'L2031', `Variant Unknown does not belong to ${name}`],
+				['read().kind.missing', 'L2014', `Type ${name} has no field missing`],
+				['read().kinds.missing', 'L2014', `Type List<${name}> has no field missing`],
+			] as const) {
+				await writeFile(main, source(expression), 'utf8');
+				const fresh = await buildProject(root, { write: false });
+				assert.deepEqual(errorCodes(fresh), [code]);
+				assert.equal(fresh.diagnostics.find(item => item.code === code)?.message, message);
+				for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual((await builder.build(root, { write: false })).diagnostics, fresh.diagnostics);
+			}
+			await writeFile(main, source('match read().kind { Active => 42, Idle(n) => n }'), 'utf8');
+			const accepted = await buildProject(root, { write: false });
+			assert.deepEqual(errorCodes(accepted), []);
+			for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual((await builder.build(root, { write: false })).diagnostics, accepted.diagnostics);
 		}
 	});
 });

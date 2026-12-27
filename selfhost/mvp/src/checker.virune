@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { isGlobalBuiltinValueName } from "./builtin-names.virune"
-import { functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
+import { builtinSourceTypeArity, builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
+import { decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -49,8 +49,16 @@ pub record MvpNominalDeclaration {
 	variants: List<MvpDeclaredVariant>
 }
 
+// The fixed Seed and compact checker both recognize declared record facts.
+// Keep visible type arities in that representation throughout checking.
+pub record MvpVisibleTypeArity {
+	name: String
+	arity: Int
+}
+
 record CheckContext {
 	declarations: List<MvpNominalDeclaration>
+	validationTypeArities: List<MvpVisibleTypeArity>
 	isAsync: Bool
 	localRecordFields: List<MvpLocalRecordField>
 	signatures: List<Signature>
@@ -144,12 +152,16 @@ fn diagnosticRecordNames(name: String) -> String {
 }
 
 fn diagnosticTypeName(value: MvpType) -> String {
-	if match value {
-		TupleType(_) => false
-		_ => true
-	} {
-		return diagnosticRecordNames(typeName(value))
+	return match optionalElementType(value) {
+		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
+		None => match value {
+		TupleType(_) => tupleDiagnosticName(value)
+		_ => diagnosticRecordNames(typeName(value))
 	}
+	}
+}
+
+fn tupleDiagnosticName(value: MvpType) -> String {
 	let mut names: List<String> = []
 	for element in tupleElementTypes(value) {
 		names = List.append(names, diagnosticTypeName(element))
@@ -184,13 +196,51 @@ fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	let actualName = match actual {
 		NamedType(name) => name
+		TupleType(shape) => shape
 		_ => ""
 	}
 	let expectedName = match expected {
 		NamedType(name) => name
+		TupleType(shape) => shape
 		_ => ""
 	}
-	return actualName != "" && expectedName != "" && compactTypeName(actualName) == compactTypeName(expectedName)
+	let left = compactTypeName(actualName)
+	let right = compactTypeName(expectedName)
+	if left == "" || right == "" {
+		return false
+	}
+	if left == right {
+		return true
+	}
+	let base = namedBaseTypeName(left)
+	if base != "Map" && base != "Set" && base != "Result" && base != "$Tuple" || namedBaseTypeName(right) != base {
+		return false
+	}
+	// Tuples have variable arity. Walk both applications together so an
+	// extra component cannot disappear behind an equivalent prefix.
+	let mut index = 0
+	while true {
+		let a = genericArgument(left, index)
+		let b = genericArgument(right, index)
+		let leftName = match a {
+			Some(name) => name
+			None => ""
+		}
+		let rightName = match b {
+			Some(name) => name
+			None => ""
+		}
+		if leftName == "" || rightName == "" {
+			return a == b && (if base == "$Tuple" then index >= 2 else index == builtinGenericTypeArity(base))
+		}
+		let x = typeFromName(leftName)
+		let y = typeFromName(rightName)
+		if x == MvpType.ErrorType || y == MvpType.ErrorType || !typesCompatible(x, y) {
+			return false
+		}
+		index = index + 1
+	}
+	return false
 }
 
 fn preferredType(left: MvpType, right: MvpType) -> MvpType {
@@ -221,7 +271,149 @@ fn sourceExports(moduleValue: MvpModule) -> List<MvpExport> {
 	return values
 }
 
+// A qualified runtime member has a source lookup key and a separate
+// runtime export. Store the resolved export in HIR for calls and values.
+fn runtimeSignature(binding: String, parameters: List<MvpType>, result: MvpType) -> Signature? {
+	return Some(Signature {
+		name: binding,
+		parameters: parameters,
+		returnType: result,
+		isPublic: false,
+		span: zeroSpan(),
+	})
+}
+
+fn byteSignature(name: String) -> Signature? {
+	let bytes = MvpType.NamedType("Bytes")
+	let mutableBytes = MvpType.NamedType("MutableBytes")
+	let byte = MvpType.NamedType("Byte")
+	let byteOrder = MvpType.NamedType("ByteOrder")
+	let int32 = MvpType.NamedType("Int32")
+	let bytesResult = MvpType.NamedType("Result<Bytes,BytesError>")
+	let byteResult = MvpType.NamedType("Result<Byte,BytesError>")
+	let unitResult = MvpType.NamedType("Result<Unit,BytesError>")
+	if name == "Bytes.empty" {
+		return runtimeSignature("bytesEmpty", [], bytes)
+	}
+	if name == "Bytes.length" {
+		return runtimeSignature("bytesLength", [bytes], MvpType.IntType)
+	}
+	if name == "Bytes.fromUtf8" {
+		return runtimeSignature("bytesFromUtf8", [MvpType.StringType], bytes)
+	}
+	if name == "Bytes.toUtf8" {
+		return runtimeSignature("bytesToUtf8", [bytes], MvpType.NamedType("Result<String,BytesError>"))
+	}
+	if name == "Bytes.fromHex" {
+		return runtimeSignature("bytesFromHex", [MvpType.StringType], bytesResult)
+	}
+	if name == "Bytes.toHex" {
+		return runtimeSignature("bytesToHex", [bytes], MvpType.StringType)
+	}
+	if name == "Bytes.fromBase64" {
+		return runtimeSignature("bytesFromBase64", [MvpType.StringType], bytesResult)
+	}
+	if name == "Bytes.toBase64" {
+		return runtimeSignature("bytesToBase64", [bytes], MvpType.StringType)
+	}
+	if name == "Bytes.concat" {
+		return runtimeSignature("bytesConcat", [bytes, bytes], bytes)
+	}
+	if name == "Bytes.slice" {
+		return runtimeSignature("bytesSlice", [bytes, MvpType.IntType, MvpType.IntType], bytes)
+	}
+	if name == "Bytes.get" {
+		return runtimeSignature("bytesGet", [bytes, MvpType.IntType], byteResult)
+	}
+	if name == "Bytes.set" {
+		return runtimeSignature("bytesSet", [bytes, MvpType.IntType, byte], bytesResult)
+	}
+	if name == "Bytes.readInt32" {
+		return runtimeSignature("bytesReadInt32", [bytes, MvpType.IntType, byteOrder], MvpType.NamedType("Result<Int32,BytesError>"))
+	}
+	if name == "Bytes.writeInt32" {
+		return runtimeSignature("bytesWriteInt32", [bytes, MvpType.IntType, int32, byteOrder], bytesResult)
+	}
+	if name == "MutableBytes.create" {
+		return runtimeSignature("mutableBytesCreate", [MvpType.IntType], MvpType.NamedType("Result<MutableBytes,BytesError>"))
+	}
+	if name == "MutableBytes.fromBytes" {
+		return runtimeSignature("mutableBytesFromBytes", [bytes], mutableBytes)
+	}
+	if name == "MutableBytes.toBytes" {
+		return runtimeSignature("mutableBytesToBytes", [mutableBytes], bytes)
+	}
+	if name == "MutableBytes.length" {
+		return runtimeSignature("mutableBytesLength", [mutableBytes], MvpType.IntType)
+	}
+	if name == "MutableBytes.get" {
+		return runtimeSignature("mutableBytesGet", [mutableBytes, MvpType.IntType], byteResult)
+	}
+	if name == "MutableBytes.set" {
+		return runtimeSignature("mutableBytesSet", [mutableBytes, MvpType.IntType, byte], unitResult)
+	}
+	if name == "MutableBytes.fill" {
+		return runtimeSignature("mutableBytesFill", [mutableBytes, byte], unitResult)
+	}
+	return None
+}
+
+fn fixedIntegerSignature(name: String) -> Signature? {
+	let parts = qualifiedSegments(name)
+	if List.length(parts) != 2 {
+		return None
+	}
+	let base = match List.get(parts, 0) {
+		Some(value) => value
+		None => ""
+	}
+	if !isFixedIntegerNamespace(base) {
+		return None
+	}
+	let signed = String.startsWith(base, "Int")
+	let width = String.slice(base, if signed then 3 else 4, None)
+	let prefix = (if signed then "int" else "uint") + width
+	let scalar = if width == "64" then MvpType.NamedType("BigInt") else MvpType.IntType
+	let member = match List.get(parts, 1) {
+		Some(value) => value
+		None => ""
+	}
+	if member == "from" + typeName(scalar) {
+		return runtimeSignature(prefix + "Create", [scalar], MvpType.NamedType("Result<" + base + ",IntegerRangeError>"))
+	}
+	if member == "to" + typeName(scalar) {
+		return runtimeSignature(prefix + "To" + typeName(scalar), [MvpType.NamedType(base)], scalar)
+	}
+	return None
+}
+
+// Resolve only actual built-in members, never a user-declared name prefix.
+fn builtinQualifiedSignature(name: String) -> Signature? {
+	if isUrlMember(name) {
+		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
+		return runtimeSignature(name, [MvpType.StringType], result)
+	}
+	if String.startsWith(name, "Bytes.") || String.startsWith(name, "MutableBytes.") {
+		return byteSignature(name)
+	}
+	if String.startsWith(name, "Int") || String.startsWith(name, "UInt") {
+		return fixedIntegerSignature(name)
+	}
+	return None
+}
+
+// Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if !String.contains(name, ".") {
+		return findDeclaredSignature(signatures, name)
+	}
+	return match builtinQualifiedSignature(name) {
+		Some(value) => Some(value)
+		None => findDeclaredSignature(signatures, name)
+	}
+}
+
+fn findDeclaredSignature(signatures: List<Signature>, name: String) -> Signature? {
 	for signature in signatures {
 		if signature.name == name {
 			return Some(signature)
@@ -3545,7 +3737,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "ContinueValue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "ReturnValue" {
+		if variantName == "ReturnValue" || variantName == "DiscardValue" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -3634,7 +3826,7 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 		if variantName == "HirContinue" && index == 0 {
 			return typeFromName("MvpSpan")
 		}
-		if variantName == "HirReturn" {
+		if variantName == "HirReturn" || variantName == "HirDiscard" {
 			if index == 0 {
 				return typeFromName("Int")
 			}
@@ -3715,10 +3907,10 @@ fn checkedLocal(node: MvpExpression, name: String, valueType: MvpType, expressio
 	}, valueType)
 }
 
-fn checkedFunction(node: MvpExpression, signature: Signature, expressions: List<MvpHirExpression>) -> CheckedExpression {
+fn checkedFunction(node: MvpExpression, name: String, signature: Signature, expressions: List<MvpHirExpression>) -> CheckedExpression {
 	let valueType = signatureType(signature)
 	return addHir(expressions, MvpHirExpression {
-		kind: "function",
+		kind: if name == signature.name then "function" else "runtimeFunction",
 		text: signature.name,
 		valueType: valueType,
 		children: [],
@@ -3730,7 +3922,7 @@ fn resolveSimpleName(node: MvpExpression, name: String, context: CheckContext, e
 	return match findBinding(context.bindings, name) {
 		Some(value) => Some(checkedLocal(node, name, value.valueType, expressions))
 		None => match findSignature(context.signatures, name) {
-		Some(signature) => Some(checkedFunction(node, signature, expressions))
+		Some(signature) => Some(checkedFunction(node, name, signature, expressions))
 		None => None
 	}
 	}
@@ -3787,8 +3979,9 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		NamedType(name) => scopedRecordFieldType(name, fieldName, context.localRecordFields)
 		_ => MvpType.ErrorType
 	}
-	if fieldType == MvpType.ErrorType && target.valueType != MvpType.ErrorType {
-		return Err(errorDiagnostic("L2014", "Type " + diagnosticTypeName(target.valueType) + " has no field " + fieldName, node.span))
+	if fieldType == MvpType.ErrorType {
+		let owner = if target.valueType == MvpType.ErrorType then "<invalid>" else diagnosticTypeName(target.valueType)
+		return Err(errorDiagnostic("L2014", "Type " + owner + " has no field " + fieldName, node.span))
 	}
 	let hasLocalIdentity = match target.valueType {
 		NamedType(name) => localRecordIdentity(name, context.localRecordFields) != ""
@@ -3804,6 +3997,16 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 }
 
 fn checkIdentifier(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if node.text == "ByteOrder.BigEndian" || node.text == "ByteOrder.LittleEndian" {
+		let order = MvpType.NamedType("ByteOrder")
+		return Ok(addHir(expressions, MvpHirExpression {
+			kind: "string",
+			text: Debug.format(qualifiedVariantName(qualifiedSegments(node.text))),
+			valueType: order,
+			children: [],
+			span: node.span,
+		}, order))
+	}
 	if node.text == "Json" {
 		return Ok(checkedLocal(node, node.text, MvpType.NamedType("JsonNamespace"), expressions))
 	}
@@ -3880,6 +4083,105 @@ fn sourceQualifiedName(expressionId: Int, context: CheckContext) -> Result<Strin
 		}
 	}
 	return Ok(missing)
+}
+
+// Named collection types preserve their arguments in the same canonical
+// spelling as annotations. Do not infer Hash from a nominal spelling.
+fn checkCollectionKey(name: String, isMap: Bool, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+	let key = collectionComponent(name, true)
+	if typeFromName(name) == MvpType.FloatType {
+		let prefix = if isMap then "Map key type " else "Set element type "
+		return Err(errorDiagnostic(if isMap then "L2109" else "L2110", prefix + "Float must support structural Eq and Hash", location))
+	}
+	return match key {
+		Some(value) => Ok(value)
+		None => Err(errorDiagnostic("SHP3310", "Collection key requires verified Eq and Hash support", location))
+	}
+}
+
+// Validate each application before decoding it. Lowering List<T> directly
+// would discard extra arguments. Structural keys require Eq and Hash through
+// all components, including the values of a Map used as a key.
+fn collectionComponent(name: String, requireHash: Bool) -> MvpType? {
+	let text = compactTypeName(name)
+	if text == "Bool" || text == "String" || text == "Int" || text == "Unit" || text == "Float" && !requireHash {
+		return Some(typeFromName(text))
+	}
+	let end = String.length(text) - 1
+	if end < 1 {
+		return None
+	}
+	let suffix = String.slice(text, end, None)
+	if suffix == "?" {
+		let inner = collectionComponent(String.slice(text, 0, Some(end)), requireHash)?
+		return optionalType(inner)
+	}
+	let tuple = String.startsWith(text, "(") && suffix == ")"
+	if !tuple && suffix != ">" {
+		return None
+	}
+	for base in ["List", "Set", "Map", "Option", "Result", "Validation", "$Tuple"] {
+		if tuple && base == "$Tuple" || String.startsWith(text, base + "<") {
+			let start = if tuple then 1 else String.length(base) + 1
+			let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
+			if base == "$Tuple" {
+				if List.length(parts) < 2 {
+					return None
+				}
+				let mut elements: List<MvpType> = []
+				for part in parts {
+					let element = collectionComponent(part, requireHash)?
+					elements = List.append(elements, element)
+				}
+				return Some(makeTupleType(elements))
+			}
+			if List.length(parts) != builtinGenericTypeArity(base) {
+				return None
+			}
+			let mut names: List<String> = []
+			for part in parts {
+				let key = base == "Set" || base == "Map" && List.isEmpty(names)
+				let nested = collectionComponent(part, requireHash || key)?
+				names = List.append(names, typeName(nested))
+			}
+			return Some(typeFromName(base + "<" + String.join(names, ", ") + ">"))
+		}
+	}
+	return None
+}
+
+fn checkEmptyCollection(node: MvpExpression, name: String, typeArguments: String, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let isMap = name == "Map.empty"
+	let base = if isMap then "Map" else "Set"
+	let parameters = splitTypeNames(typeArguments, 0)
+	let arity = builtinGenericTypeArity(base)
+	if List.length(parameters) != arity {
+		return Err(errorDiagnostic("L2046", "Expected " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(parameters)), node.span))
+	}
+	let target = base + "<" + String.join(parameters, ", ") + ">"
+	let key = checkCollectionKey(typeArgumentName(target, 0), isMap, node.span)?
+	if List.length(node.children) != 1 {
+		return Err(errorDiagnostic("L2013", "Expected 0 arguments, received " + Debug.format(List.length(node.children) - 1), node.span))
+	}
+	let mut names = [typeName(key)]
+	if isMap {
+		let item = match collectionComponent(typeArgumentName(target, 1), false) {
+			Some(value) => value
+			None => MvpType.ErrorType
+		}
+		if item == MvpType.ErrorType {
+			return Err(errorDiagnostic("SHP3310", "Unsupported collection value type", node.span))
+		}
+		names = List.append(names, typeName(item))
+	}
+	let valueType = typeFromName(base + "<" + String.join(names, ", ") + ">")
+	return Ok(addHir(expressions, MvpHirExpression {
+		kind: "call",
+		text: name,
+		valueType: valueType,
+		children: [],
+		span: node.span,
+	}, valueType))
 }
 
 fn genericJsonFunctionType(qualifiedName: String, typeArgument: String) -> MvpType? {
@@ -3964,8 +4266,12 @@ fn checkArguments(node: MvpExpression, expected: List<MvpType>, context: CheckCo
 
 fn checkKnownCall(node: MvpExpression, signature: Signature, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let checkedArguments = checkArguments(node, signature.parameters, context, expressions)?
+	return finishKnownCall(node, signature, checkedArguments)
+}
+
+fn finishKnownCall(node: MvpExpression, signature: Signature, checkedArguments: CheckedArguments) -> Result<CheckedExpression, MvpDiagnostic> {
 	return Ok(addHir(checkedArguments.expressions, MvpHirExpression {
-		kind: "call",
+		kind: if node.text == signature.name then "call" else "runtimeCall",
 		text: signature.name,
 		valueType: signature.returnType,
 		children: checkedArguments.expressionIds,
@@ -3981,6 +4287,69 @@ fn checkedBuiltinCall(node: MvpExpression, valueType: MvpType, childIds: List<In
 		children: childIds,
 		span: node.span,
 	}, valueType)
+}
+
+fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let name = node.text
+	let isMap = String.startsWith(name, "Map.")
+	let unary = name == "Map.size" || name == "Set.size" || name == "Set.from" || name == "Map.keys" || name == "Map.values" || name == "Map.entries" || name == "Set.toList"
+	let binary = name == "Map.has" || name == "Map.get" || name == "Map.remove" || name == "Set.has" || name == "Set.add" || name == "Set.remove"
+	let combines = name == "Map.merge" || name == "Set.union" || name == "Set.intersection" || name == "Set.difference"
+	if !unary && !binary && !combines && name != "Map.set" {
+		return Err(errorDiagnostic("L1010", "Unknown name " + name, node.span))
+	}
+	let arity = if unary then 1 else if name == "Map.set" then 3 else 2
+	if List.length(node.children) != arity {
+		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(arity) + " arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let sourceId = childAt(node, 0)?
+	let receiver = checkExpression(sourceId, context, expressions)?
+	let target = match receiver.valueType {
+		NamedType(text) => text
+		_ => match listElementType(receiver.valueType) {
+		Some(element) => "List<" + typeName(element) + ">"
+		None => ""
+	}
+	}
+	let base = if isMap then "Map" else if name == "Set.from" then "List" else "Set"
+	if !String.startsWith(target, base + "<") {
+		let source = sourceExpressionAt(context, sourceId)?
+		let expected = if isMap then "Map<T, U>" else base + "<T>"
+		return Err(typeMismatch(receiver.valueType, MvpType.NamedType(expected), source.span))
+	}
+	let key = checkCollectionKey(typeArgumentName(target, 0), isMap, node.span)?
+	let value = if isMap then typeFromName(typeArgumentName(target, 1)) else key
+	let mut result = receiver.valueType
+	if name == "Set.from" {
+		result = MvpType.NamedType("Set<" + typeName(key) + ">")
+	}
+	if name == "Map.size" || name == "Set.size" {
+		result = MvpType.IntType
+	}
+	if name == "Map.has" || name == "Set.has" {
+		result = MvpType.BoolType
+	}
+	if name == "Map.get" {
+		result = typeFromName(typeName(value) + "?")
+	}
+	if name == "Map.keys" || name == "Set.toList" || name == "Map.values" || name == "Map.entries" {
+		let item = if name == "Map.entries" then makeTupleType([key, value]) else if name == "Map.values" then value else key
+		result = typeFromName("List<" + typeName(item) + ">")
+	}
+	if result == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3310", "Unsupported collection result type", node.span))
+	}
+	let mut ids = [receiver.expressionId]
+	let mut arena = receiver.expressions
+	let mut index = 1
+	while index < arity {
+		let expected = if combines then receiver.valueType else if index == 1 then key else value
+		let checked = checkInferredArgument(childAt(node, index)?, expected, context, arena, true)?
+		ids = List.append(ids, checked.expressionId)
+		arena = checked.expressions
+		index = index + 1
+	}
+	return Ok(checkedBuiltinCall(node, result, ids, arena))
 }
 
 fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4123,6 +4492,13 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 		return Err(errorDiagnostic("L2021", "List.last cannot represent an Optional result for " + typeName(elementType), node.span))
 	}
 	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
+}
+
+// The six Unicode operations take one String. Ordinary declared and
+// previously supported builtin calls keep their existing checker paths.
+fn checkUnicodeTextCall(node: MvpExpression, resultType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let checked = checkArguments(node, [MvpType.StringType], context, expressions)?
+	return Ok(checkedBuiltinCall(node, resultType, checked.expressionIds, checked.expressions))
 }
 
 fn checkStringLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4307,6 +4683,22 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if isSupportedQualifiedNamespace(node.text) || node.text == "String" {
+		let start = node.span.start
+		let width = String.length(node.text)
+		let end = MvpPosition {
+			offset: start.offset + width,
+			line: start.line,
+			column: start.column + width,
+		}
+		return Err(errorDiagnostic("L2012", "Value of type Unknown is not callable", span(start, end)))
+	}
+	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
+		return checkCollectionCall(node, context, expressions)
+	}
+	if node.text == "Validation.collect" {
+		return checkValidationCollect(node, context, expressions)
+	}
 	if node.text == "List.get" {
 		return checkListGetCall(node, context, expressions)
 	}
@@ -4327,6 +4719,15 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	}
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
+	}
+	if node.text == "String.graphemeLength" {
+		return checkUnicodeTextCall(node, MvpType.IntType, context, expressions)
+	}
+	if node.text == "String.graphemes" {
+		return checkUnicodeTextCall(node, MvpType.ListType(MvpListElementType.StringElement), context, expressions)
+	}
+	if node.text == "String.normalizeNfc" || node.text == "String.normalizeNfd" || node.text == "String.normalizeNfkc" || node.text == "String.normalizeNfkd" {
+		return checkUnicodeTextCall(node, MvpType.StringType, context, expressions)
 	}
 	if node.text == "String.length" {
 		return checkStringLengthCall(node, context, expressions)
@@ -4500,6 +4901,16 @@ fn checkerOptionalElementType(value: MvpType) -> MvpType? {
 	return if item == MvpType.ErrorType then None else Some(item)
 }
 
+// Generic constructor arguments are inferred before the result is unified.
+fn checkInferredArgument(sourceId: Int, expected: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, allowOptional: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+	let node = sourceExpressionAt(context, sourceId)?
+	let checked = checkExpression(sourceId, context, expressions)?
+	if !assignableValue(checked.valueType, expected, allowOptional) {
+		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false))
+	}
+	return Ok(checked)
+}
+
 fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let constructorName = standardConstructorName(node.text)
 	if constructorName == "None" {
@@ -4527,7 +4938,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			None => MvpType.ErrorType
 		}
 		let sourceId = childAt(node, 0)?
-		let checked = checkExpectedExpression(sourceId, expectedPayload, context, expressions)?
+		let checked = checkInferredArgument(sourceId, expectedPayload, context, expressions, true)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	if constructorName == "Ok" || constructorName == "Err" {
@@ -4546,7 +4957,9 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			None => MvpType.ErrorType
 		}
 		let sourceId = childAt(node, 0)?
-		let checked = checkExpectedExpression(sourceId, expectedPayload, context, expressions)?
+		// Result parameters are invariant. Inferring the payload cannot introduce
+		// a new optional layer beneath the enclosing Result.
+		let checked = checkInferredArgument(sourceId, expectedPayload, context, expressions, false)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
@@ -4663,6 +5076,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -4714,8 +5128,40 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 	return if returned then errorDiagnostic("ReturnMismatch", mismatch.message, location) else mismatch
 }
 
+// Assignment may introduce an optional layer at the destination. Do not
+// use this directional relation for equality or invariant collection elements.
+// The runtime preserves the original value, just like an explicit annotation.
+fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
+	if typesCompatible(actual, expected) {
+		return true
+	}
+	if !allowOptional {
+		return false
+	}
+	return match checkerOptionalElementType(expected) {
+		Some(element) => element != expected && assignableValue(actual, element, true)
+		None => false
+	}
+}
+
 fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
+	// An unapplied constructor can use an already validated specialization
+	// of the same declaration. Never infer from an unrelated use in scope.
+	if node.kind == "record" {
+		let applied = typeName(expectedType)
+		if String.contains(applied, "<") {
+			for field in context.localRecordFields {
+				if field.recordName != applied || field.fieldName == "" {
+					continue
+				}
+				let visible = if field.visibleName != "" then field.visibleName else applied
+				if namedBaseTypeName(visible) == node.text {
+					return checkRecord(node, applied, context, expressions)
+				}
+			}
+		}
+	}
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
 		return checkExpectedVariant(node, expectedType, context, expressions)
@@ -4734,25 +5180,232 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 			None => Err(errorDiagnostic("L2043", "List literal requires a List expected type, received " + typeName(expectedType), node.span))
 		}
 	}
+	if node.kind == "call" && (node.text == "Validation.valid" || node.text == "Validation.invalid") {
+		return checkInferredValidation(node, expectedType, context, expressions, returned)
+	}
 	if node.kind == "if" {
 		return checkExpectedConditional(node, expectedType, context, expressions)
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if typesCompatible(checked.valueType, expectedType) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
-	if !typesCompatible(checked.valueType, expectedType) {
+	if !assignableValue(checked.valueType, expectedType, true) {
 		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 	}
 	return Ok(checked)
 }
 
+// Infer the supplied argument independently. Only the missing side of
+// the generic constructor comes from the expected Result<T, List<E>>.
+fn checkInferredValidation(node: MvpExpression, expected: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+	if List.length(node.children) != 1 {
+		return Err(errorDiagnostic("L2013", "Expected 1 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let payload = checkExpression(childAt(node, 0)?, context, expressions)?
+	let item = match resultPayloadType(expected, "Ok") {
+		Some(value) => if node.text == "Validation.valid" then payload.valueType else value
+		None => MvpType.ErrorType
+	}
+	let failure = match resultPayloadType(expected, "Err") {
+		Some(errors) => match listElementType(errors) {
+			Some(value) => if node.text == "Validation.invalid" then payload.valueType else value
+			None => MvpType.ErrorType
+		}
+		None => MvpType.ErrorType
+	}
+	if item == MvpType.ErrorType || failure == MvpType.ErrorType {
+		return Err(errorDiagnostic("L2020", "Cannot infer Validation type arguments", node.span))
+	}
+	let actual = validationResultType(item, failure)
+	if !typesCompatible(actual, expected) {
+		return Err(expectedValueMismatch(actual, expected, node.span, returned))
+	}
+	return match validationSignature(node.text, item, failure, MvpType.ErrorType) {
+		Some(signature) => finishKnownCall(node, signature, CheckedArguments { expressions: payload.expressions, expressionIds: [payload.expressionId] })
+		None => Err(errorDiagnostic("L1010", "Unknown generic function " + node.text, node.span))
+	}
+}
+
+fn validationSignature(name: String, item: MvpType, failure: MvpType, mapped: MvpType) -> Signature? {
+	let value = validationResultType(item, failure)
+	if name == "Validation.valid" {
+		return runtimeSignature("valid", [item], value)
+	}
+	if name == "Validation.invalid" {
+		return runtimeSignature("invalid", [failure], value)
+	}
+	if name == "Validation.collect" {
+		return runtimeSignature("validationCollect", [listType(value)?], validationResultType(listType(item)?, failure))
+	}
+	if name == "Validation.map" || name == "Validation.andThen" {
+		let result = validationResultType(mapped, failure)
+		let callbackResult = if name == "Validation.map" then mapped else result
+		let callback = MvpType.NamedType("fn(" + typeName(item) + ")->" + typeName(callbackResult))
+		let binding = if name == "Validation.map" then "validationMap" else "validationAndThen"
+		return runtimeSignature(binding, [value, callback], result)
+	}
+	return None
+}
+
+fn inferValidationCollectSignature(values: MvpType) -> Signature? {
+	let element = listElementType(values)?
+	let item = resultPayloadType(element, "Ok")?
+	let failure = listElementType(resultPayloadType(element, "Err")?)?
+	let signature = validationSignature("Validation.collect", item, failure, MvpType.ErrorType)?
+	let expected = List.get(signature.parameters, 0)?
+	return if typesCompatible(values, expected) then Some(signature) else None
+}
+
+fn checkValidationCollect(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if List.length(node.children) != 1 {
+		return Err(errorDiagnostic("L2013", "Expected 1 arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let values = checkExpression(childAt(node, 0)?, context, expressions)?
+	return match inferValidationCollectSignature(values.valueType) {
+		Some(signature) => finishKnownCall(node, signature, CheckedArguments { expressions: values.expressions, expressionIds: [values.expressionId] })
+		None => Err(errorDiagnostic("L2020", "Cannot infer Validation type arguments", node.span))
+	}
+}
+
+fn visibleValidationTypeArity(name: String, context: CheckContext) -> Int {
+	for binding in context.validationTypeArities {
+		if binding.name == name {
+			return binding.arity
+		}
+	}
+	return builtinSourceTypeArity(name)
+}
+
+fn resolvedValidationNominal(name: String, context: CheckContext) -> MvpType {
+	let text = compactTypeName(name)
+	for field in context.localRecordFields {
+		if compactTypeName(field.recordName) == text || field.visibleName != "" && compactTypeName(field.visibleName) == text {
+			return typeFromName(field.recordName)
+		}
+	}
+	return typeFromName(name)
+}
+
+// Validate the spelling before decoding it; typeFromName is a representation
+// decoder, not a declaration lookup, and may otherwise discard excess arity.
+fn resolveValidationTypeArgument(name: String, context: CheckContext, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+	let spelling = decomposeMvpTypeSpelling(name)
+	let text = compactTypeName(name)
+	if spelling.kind == "invalid" {
+		return Err(errorDiagnostic("L2040", "Unknown type " + text, location))
+	}
+	if spelling.kind == "optional" {
+		let part = match List.get(spelling.components, 0) {
+			Some(value) => value
+			None => ""
+		}
+		let element = resolveValidationTypeArgument(part, context, location)?
+		return match optionalType(element) {
+			Some(value) => Ok(value)
+			None => Err(errorDiagnostic("SHP3310", "Unsupported optional type " + text, location))
+		}
+	}
+	if spelling.kind == "function" || spelling.kind == "tuple" {
+		let mut elements: List<MvpType> = []
+		for part in spelling.components {
+			elements = List.append(elements, resolveValidationTypeArgument(part, context, location)?)
+		}
+		if spelling.kind == "tuple" {
+			return Ok(makeTupleType(elements))
+		}
+		let mut parameters: List<String> = []
+		let mut result = ""
+		for element in elements {
+			if result != "" {
+				parameters = List.append(parameters, result)
+			}
+			result = typeName(element)
+		}
+		return Ok(MvpType.NamedType("fn(" + String.join(parameters, ",") + ")->" + result))
+	}
+	let base = spelling.name
+	let arity = visibleValidationTypeArity(base, context)
+	if arity < 0 {
+		return Err(errorDiagnostic("L2040", "Unknown type " + base, location))
+	}
+	// Imported provider identities already name the specialized type.
+	if String.startsWith(base, "$ProjectRecord$") && arity == 0 {
+		return Ok(MvpType.NamedType(base))
+	}
+	if spelling.kind == "named" {
+		if builtinSourceTypeArity(base) > 0 {
+			return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received 0", location))
+		}
+		return Ok(resolvedValidationNominal(base, context))
+	}
+	if List.length(spelling.components) != arity {
+		return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(spelling.components)), location))
+	}
+	let mut names: List<String> = []
+	for part in spelling.components {
+		let element = resolveValidationTypeArgument(part, context, location)?
+		names = List.append(names, typeName(element))
+	}
+	// Type references alone need no Eq/Hash proof. Collection construction
+	// and key operations retain their existing structural trait checks.
+	let actual = resolvedValidationNominal(base + "<" + String.join(names, ", ") + ">", context)
+	return if actual == MvpType.ErrorType then Err(errorDiagnostic("SHP3310", "Unsupported type " + text, location)) else Ok(actual)
+}
+
+fn checkValidationApplication(node: MvpExpression, name: String, typeArguments: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let arity = if name == "Validation.map" || name == "Validation.andThen" then 3 else 2
+	let parts = splitTypeNames(typeArguments, 0)
+	if List.length(parts) != arity {
+		return Err(errorDiagnostic("L2046", "Expected " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(parts)), node.span))
+	}
+	let mut types: List<MvpType> = []
+	for part in parts {
+		let value = resolveValidationTypeArgument(part, context, node.span)?
+		types = List.append(types, value)
+	}
+	let item = match List.get(types, 0) {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
+	let failure = match List.get(types, 1) {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
+	let mapped = match List.get(types, 2) {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
+	return match validationSignature(name, item, failure, mapped) {
+		Some(signature) => Ok(checkedFunction(node, name, signature, expressions))
+		None => Err(errorDiagnostic("L1010", "Unknown generic function " + name, node.span))
+	}
+}
+
 fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let calleeSourceId = childAt(node, 0)?
-	let callee = checkExpression(calleeSourceId, context, expressions)?
+	let applied = sourceExpressionAt(context, calleeSourceId)?
+	let mut qualified = ""
+	if applied.kind == "typeApply" {
+		qualified = match sourceQualifiedName(childAt(applied, 0)?, context)? {
+			Some(value) => value
+			None => ""
+		}
+		if match builtinQualifiedSignature(qualified) {
+			Some(_) => true
+			None => false
+		} {
+			return Err(errorDiagnostic("L2046", "Expected 0 type arguments, received " + Debug.format(List.length(splitTypeNames(applied.text, 0))), node.span))
+		}
+		if qualified == "Map.empty" || qualified == "Set.empty" {
+			return checkEmptyCollection(node, qualified, applied.text, expressions)
+		}
+	}
+	let validation = isValidationApplication(qualified)
+	let callee = if validation then checkValidationApplication(node, qualified, applied.text, context, expressions)? else checkExpression(calleeSourceId, context, expressions)?
 	let encoded = functionTypeText(callee.valueType)
 	if match encoded {
 		Some(_) => false
@@ -4781,7 +5434,7 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 		let expectedType = typeFromName(expectedName)
 		let checked = checkExpression(sourceId, context, arena)?
-		if !typesCompatible(checked.valueType, expectedType) {
+		if !assignableValue(checked.valueType, expectedType, validation) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
@@ -4883,6 +5536,15 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	return Ok(checkedBinary(node, left, right, operandType))
 }
 
+// Branches share a type when either value is assignable to the other.
+// A surrounding annotation cannot make unrelated branches compatible.
+fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
+	if assignableValue(right, left, true) {
+		return Some(preferredType(left, right))
+	}
+	return if assignableValue(left, right, true) then Some(right) else None
+}
+
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let conditionSourceId = childAt(node, 0)?
 	let consequentSourceId = childAt(node, 1)?
@@ -4894,11 +5556,18 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	}
 	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
 	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
-	if !typesCompatible(alternate.valueType, consequent.valueType) {
+	let common = commonValueType(consequent.valueType, alternate.valueType)
+	if match common {
+		Some(_) => false
+		None => true
+	} {
 		let source = sourceExpressionAt(context, alternateSourceId)?
 		return Err(typeMismatch(alternate.valueType, consequent.valueType, source.span))
 	}
-	let resultType = preferredType(consequent.valueType, alternate.valueType)
+	let resultType = match common {
+		Some(value) => value
+		None => MvpType.ErrorType
+	}
 	return Ok(addHir(alternate.expressions, MvpHirExpression {
 		kind: "if",
 		text: node.text,
@@ -4954,10 +5623,7 @@ fn traitDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> Str
 			return field.typeReference
 		}
 	}
-	return match optionalElementType(value) {
-		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
-		None => diagnosticTypeName(value)
-	}
+	return diagnosticTypeName(value)
 }
 
 fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) -> Bool {
@@ -5048,6 +5714,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(child, element, CheckContext {
 				isAsync: context.isAsync,
 				declarations: context.declarations,
+				validationTypeArities: context.validationTypeArities,
 				localRecordFields: context.localRecordFields,
 				signatures: context.signatures,
 				bindings: bindings,
@@ -5064,6 +5731,16 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		return Ok(checkedPatternNode(node, targetType, children, bindings, arena))
 	}
 	if node.kind == "patternVariant" {
+		// The Stable checker exposes these opaque values, not source enum
+		// constructors. Treating them as tagged variants would emit a
+		// non-exhaustive match for a string/number/buffer at runtime.
+		let opaque = match targetType {
+			NamedType(name) => isSupportedQualifiedNamespace(name) || name == "Byte"
+			_ => false
+		}
+		if opaque {
+			return Err(errorDiagnostic("L2031", "Variant " + node.text + " does not belong to " + diagnosticTypeName(targetType), node.span))
+		}
 		let mut childIds: List<Int> = []
 		let mut bindings = context.bindings
 		let mut arena = expressions
@@ -5073,6 +5750,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				isAsync: context.isAsync,
 				declarations: context.declarations,
+				validationTypeArities: context.validationTypeArities,
 				localRecordFields: context.localRecordFields,
 				signatures: context.signatures,
 				bindings: bindings,
@@ -5102,6 +5780,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 	let checkedBody = checkExpression(bodySourceId, CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: checkedPattern.bindings,
@@ -5131,7 +5810,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		let checkedArm = checkMatchArm(armSourceId, checkedTarget.valueType, context, arena)?
 		resultType = match resultType {
 			None => Some(checkedArm.valueType)
-			Some(existing) => if typesCompatible(existing, checkedArm.valueType) then Some(preferredType(existing, checkedArm.valueType)) else None
+			Some(existing) => commonValueType(existing, checkedArm.valueType)
 		}
 		if match resultType {
 			Some(_) => false
@@ -5348,7 +6027,7 @@ fn localRecordIdentity(name: String, fields: List<MvpLocalRecordField>) -> Strin
 	return ""
 }
 
-fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let mut expressionIds: List<Int> = []
 	let mut arena = expressions
 	let mut index = 0
@@ -5358,16 +6037,16 @@ fn checkRecord(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		if source.kind != "recordField" {
 			return Err(errorDiagnostic("L9001", "Record construction contains a non-field child", source.span))
 		}
-		let checked = checkExpectedRecordField(source, node.text, context, arena)?
+		let checked = checkExpectedRecordField(source, recordName, context, arena)?
 		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
 	}
-	let valueType = MvpType.NamedType(node.text)
-	let identity = localRecordIdentity(node.text, context.localRecordFields)
+	let valueType = MvpType.NamedType(recordName)
+	let identity = localRecordIdentity(recordName, context.localRecordFields)
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: if identity == "" then "record" else "projectRecord",
-		text: if identity == "" then node.text else identity,
+		text: if identity == "" then recordName else identity,
 		valueType: valueType,
 		children: expressionIds,
 		span: node.span,
@@ -5472,7 +6151,7 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 		return checkRecordField(node, context, expressions)
 	}
 	if node.kind == "record" {
-		return checkRecord(node, context, expressions)
+		return checkRecord(node, node.text, context, expressions)
 	}
 	return Err(errorDiagnostic("L9001", "Unknown MVP expression kind " + node.kind, node.span))
 }
@@ -5573,6 +6252,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		let checked = checkStatement(sourceStatementId, CheckContext {
 			isAsync: context.isAsync,
 			declarations: context.declarations,
+			validationTypeArities: context.validationTypeArities,
 			localRecordFields: context.localRecordFields,
 			signatures: context.signatures,
 			bindings: blockBindings,
@@ -5652,6 +6332,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 	let loopContext = CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: List.append(context.bindings, Binding {
@@ -5677,6 +6358,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 	let loopContext = CheckContext {
 		isAsync: context.isAsync,
 		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
 		localRecordFields: context.localRecordFields,
 		signatures: context.signatures,
 		bindings: context.bindings,
@@ -5714,11 +6396,98 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
+// A failed field lookup has no usable type. A dotted path may be a
+// single identifier or an explicit field node. Recover through arithmetic
+// only: a failed comparison still has a Boolean result.
+fn invalidFieldOperand(node: MvpExpression, error: MvpDiagnostic) -> Bool {
+	if node.kind == "binary" {
+		let arithmetic = node.text == "+" || node.text == "-" || node.text == "*" || node.text == "/" || node.text == "%"
+		return arithmetic && node.span.start.offset <= error.span.start.offset && error.span.end.offset <= node.span.end.offset
+	}
+	return (node.kind == "field" || node.kind == "identifier") && node.span.start.offset == error.span.start.offset && node.span.end.offset == error.span.end.offset
+}
+
+fn binaryFieldDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> Result<List<MvpDiagnostic>, MvpDiagnostic> {
+	let node = sourceExpressionAt(context, id)?
+	if node.kind != "binary" {
+		return Ok([error])
+	}
+	let leftId = childAt(node, 0)?
+	let rightId = childAt(node, 1)?
+	let left = sourceExpressionAt(context, leftId)?
+	let right = sourceExpressionAt(context, rightId)?
+	let invalidLeft = invalidFieldOperand(left, error)
+	if !invalidLeft && !invalidFieldOperand(right, error) {
+		return Err(error)
+	}
+	let failedId = if invalidLeft then leftId else rightId
+	let mut errors = binaryFieldDiagnostics(failedId, context, error)?
+	// Check the sibling in isolation. Never retain its HIR on the error path.
+	let otherId = if invalidLeft then rightId else leftId
+	let sibling = checkExpression(otherId, context, [])
+	let mut bothInvalid = false
+	let other = match sibling {
+		Ok(checked) => checked.valueType
+		Err(_) => MvpType.ErrorType
+	}
+	if other == MvpType.ErrorType {
+		let second = match sibling {
+			Ok(_) => error
+			Err(value) => value
+		}
+		if !invalidLeft || second.code != "L2014" || !invalidFieldOperand(right, second) {
+			return Ok(errors)
+		}
+		errors = List.concat(errors, binaryFieldDiagnostics(rightId, context, second)?)
+		bothInvalid = true
+	}
+	if node.text == "<" || node.text == "<=" || node.text == ">" || node.text == ">=" {
+		return Ok(List.append(errors, errorDiagnostic("L2015", "Comparison requires operands of the same ordered type", node.span)))
+	}
+	if node.text == "&&" || node.text == "||" {
+		if invalidLeft || other != MvpType.BoolType {
+			let actual = if invalidLeft then "<invalid>" else diagnosticTypeName(other)
+			errors = List.append(errors, errorDiagnostic("L2043", actual + " cannot be used as Bool", left.span))
+		}
+		if !invalidLeft || bothInvalid || other != MvpType.BoolType {
+			let actual = if !invalidLeft || bothInvalid then "<invalid>" else diagnosticTypeName(other)
+			errors = List.append(errors, errorDiagnostic("L2043", actual + " cannot be used as Bool", right.span))
+		}
+		return Ok(errors)
+	}
+	if bothInvalid {
+		if node.text == "==" || node.text == "!=" {
+			return Ok(List.append(errors, errorDiagnostic("L2049", "Type <invalid> does not support equality", node.span)))
+		}
+		return Ok(List.append(errors, errorDiagnostic("L2016", "Operator " + node.text + " cannot be applied to <invalid>", node.span)))
+	}
+	let name = diagnosticTypeName(other)
+	let message = if invalidLeft then name + " cannot be used as <invalid>" else "<invalid> cannot be used as " + name
+	return Ok(List.append(errors, errorDiagnostic("L2043", message, right.span)))
+}
+
+fn failedValueDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if error.code != "L2014" {
+		return [error]
+	}
+	return match binaryFieldDiagnostics(id, context, error) {
+		Ok(errors) => errors
+		Err(_) => [error]
+	}
+}
+
+fn valueStatementDiagnostics(id: Int, context: CheckContext, result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match result {
+		Ok(value) => Ok(value)
+		Err(error) => Err(failedValueDiagnostics(id, context, error))
+	}
+}
+
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	if error.code != "L2043" {
-		return [error]
+		return failedValueDiagnostics(id, context, error)
 	}
 	return match sourceExpressionAt(context, id) {
 		Ok(call) => failedCallDiagnostics(call, context, error)
@@ -5742,8 +6511,27 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 	}
 }
 
+// The parser lowers expression bodies to one synthetic ReturnValue whose
+// span is exactly the source expression span. An explicit return includes
+// the return keyword. Preserve the existing contextual check and use an
+// independently inferred conditional type only to recover a final mismatch.
+fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let result = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)
+	let node = sourceExpressionAt(context, sourceExpressionId)?
+	if node.kind != "if" || statementSpan.start.offset != node.span.start.offset || statementSpan.end.offset != node.span.end.offset {
+		return result
+	}
+	return match result {
+		Ok(_) => result
+		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
+			Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
+			Err(_) => result
+		}
+	}
+}
+
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	return match checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true) {
+	return match checkReturnedExpression(sourceExpressionId, statementSpan, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
 		Err(error) => Err(failedReturnDiagnostics(sourceExpressionId, context, error))
 	}
@@ -5780,13 +6568,17 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
-		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
-		AssignValue(name, expressionId, valueSpan) => statementDiagnostics(checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
+		LetValue(name, mutable, annotation, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
+		AssignValue(name, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
+		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
+		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
+		Err(diagnostic) => Err(failedValueDiagnostics(expressionId, context, diagnostic))
+	}
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}
 }
@@ -5819,7 +6611,7 @@ fn parameterBindingErrors(parameters: List<MvpParameter>) -> Result<List<Binding
 	}
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let bindings = parameterBindingErrors(function.parameters)?
 	for node in function.expressions {
 		if node.kind != "record" || !String.contains(node.text, "<") {
@@ -5847,6 +6639,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 	let body = checkBlock(function.statementIds, CheckContext {
 		isAsync: function.isAsync,
 		declarations: declarations,
+		validationTypeArities: validationTypeArities,
 		localRecordFields: localRecordFields,
 		signatures: signatures,
 		bindings: bindings,
@@ -5871,10 +6664,14 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExternalSignature>) -> Result<List<Signature>, MvpDiagnostic> {
 	let mut signatures: List<Signature> = []
 	for externalValue in externalValues {
+		if isGlobalBuiltinValueName(externalValue.name) {
+			// Reservation errors are collected alongside body diagnostics below.
+			continue
+		}
 		if standardConstructorName(externalValue.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
 		}
-		if match findSignature(signatures, externalValue.name) {
+		if match findDeclaredSignature(signatures, externalValue.name) {
 			Some(_) => true
 			None => false
 		} {
@@ -5889,10 +6686,13 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		})
 	}
 	for function in functions {
+		if isGlobalBuiltinValueName(function.name) {
+			continue
+		}
 		if standardConstructorName(function.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
 		}
-		if match findSignature(signatures, function.name) {
+		if match findDeclaredSignature(signatures, function.name) {
 			Some(_) => true
 			None => false
 		} {
@@ -5909,11 +6709,11 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
-	let mut diagnostics: List<MvpDiagnostic> = []
+	let mut diagnostics = bindingDiagnostics
 	for function in functions {
-		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications)
+		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities)
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
 			Err(_) => checkedFunctions
@@ -5932,13 +6732,24 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	}
 }
 
-fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> MvpCheckResult {
+fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
+	let mut bindingDiagnostics: List<MvpDiagnostic> = []
+	for externalValue in externalSignatures {
+		if isGlobalBuiltinValueName(externalValue.name) {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
+		}
+	}
+	for function in moduleValue.functions {
+		if isGlobalBuiltinValueName(function.name) {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
+		}
+	}
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities, exports, bindingDiagnostics)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
-		diagnostics: [error],
+		diagnostics: List.append(bindingDiagnostics, error),
 		exports: exports,
 	}
 	}
@@ -5953,7 +6764,7 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
@@ -5970,7 +6781,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 		Some(value) => value
 		None => emptyMvpModule()
 	}
-	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications)
+	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities)
 	if projectDiagnostics || List.isEmpty(checked.diagnostics) {
 		return Json.encode<MvpCheckResult>(checked)
 	}
@@ -5987,7 +6798,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 
 pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	let externalSignatures: List<MvpExternalSignature> = []
-	return checkMvpEncoded(encoded, externalSignatures, [], [], [], false)
+	return checkMvpEncoded(encoded, externalSignatures, [], [], [], [], false)
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
@@ -6007,7 +6818,11 @@ pub fn checkMvpProjectDeclarationsJson(encoded: String, externalEncoded: String,
 }
 
 pub fn checkProjectRecords(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+	return checkProjectRecordsWithTypeArities(encoded, externalEncoded, localRecordFields, declarations, emptyApplications, [], projectDiagnostics)
+}
+
+pub fn checkProjectRecordsWithTypeArities(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, projectDiagnostics)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
 }
