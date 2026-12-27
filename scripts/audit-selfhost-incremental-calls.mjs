@@ -8,7 +8,7 @@ import { createCheckedProjectSession } from '../packages/compiler/dist/src/selfh
 
 const prefix = new URL('../selfhost/mvp/dist/', import.meta.url).href;
 const reusable = ['parseFrontendContract', 'parseMvpSourceWithAliasesJson', 'checkMvpEncoded', 'emitMvp'];
-const names = [...reusable, 'projectBodyStatements'];
+const names = [...reusable, 'recordCheckKey', 'projectBodyStatements'];
 const found = new Set();
 const hook = registerHooks({
 	load(url, context, next) {
@@ -35,13 +35,18 @@ function open() {
 	);
 }
 
+function assertCheckerWork(calls, stats) {
+	assert.equal(calls.checkMvpEncoded, stats.checkedModules);
+	assert.equal(calls.recordCheckKey, calls.checkMvpEncoded + stats.reusedCheckedModules);
+}
+
 function measure(session, input) {
 	const calls = Object.fromEntries(names.map(name => [name, 0]));
 	globalThis.__viruneAudit = calls;
 	try {
 		const { stats, ...product } = session.compile(input);
 		assert.equal(calls.parseFrontendContract, stats.parsedModules);
-		assert.equal(calls.checkMvpEncoded, stats.checkedModules);
+		assertCheckerWork(calls, stats);
 		return { calls, product, stats };
 	} finally {
 		delete globalThis.__viruneAudit;
@@ -77,6 +82,21 @@ pub fn main() -> Int {
 	];
 }
 
+function assertFieldRename(warm, fresh) {
+	// This fixture never reads the missing field. Before recovery only the
+	// two providers reach assembly. With recovery the consumer does too.
+	// Either way the unrelated base provider is the only reusable check.
+	const assembled = fresh.calls.projectBodyStatements;
+	assert.ok(assembled === 2 || assembled === 3);
+	assert.equal(warm.calls.projectBodyStatements, assembled);
+	assert.equal(fresh.calls.checkMvpEncoded, assembled);
+	assert.equal(warm.calls.checkMvpEncoded, assembled - 1);
+	assert.equal(fresh.stats.reusedCheckedModules, 0);
+	assert.equal(warm.stats.reusedCheckedModules, 1);
+	assert.deepEqual(warm.product.diagnostics.map(item => item.code), ['L2027', 'L2026']);
+	assert.deepEqual(warm.product.emittedModules, []);
+}
+
 function audit(workload, revisions) {
 	let session;
 	let entry;
@@ -87,12 +107,7 @@ function audit(workload, revisions) {
 		const fresh = measure(open(), input);
 		assert.equal(warm.product.accepted, accepted);
 		assert.deepEqual(warm.product, fresh.product);
-		if (name === 'rename-field') {
-			assert.equal(fresh.calls.checkMvpEncoded, 2);
-			assert.equal(warm.calls.checkMvpEncoded, 1);
-			assert.equal(warm.stats.reusedCheckedModules, 1);
-			assert.deepEqual(warm.product.emittedModules, []);
-		}
+		if (name === 'rename-field') assertFieldRename(warm, fresh);
 		if (name === 'field-type-break') {
 			assert.equal(warm.product.diagnostics[0].code, 'L2043');
 			assert.deepEqual(warm.product.emittedModules, []);
