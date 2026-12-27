@@ -7,7 +7,7 @@ import { createFrontendParseSession } from '../packages/compiler/dist/src/selfho
 import { createCheckedProjectSession } from '../packages/compiler/dist/src/selfhost/project-compiler-adapter.js';
 
 const prefix = new URL('../selfhost/mvp/dist/', import.meta.url).href;
-const reusable = ['parseFrontendContract', 'parseMvpSourceWithAliasesJson', 'checkProjectRecords', 'emitMvp'];
+const reusable = ['parseFrontendContract', 'parseMvpSourceWithAliasesJson', 'checkMvpEncoded', 'emitMvp'];
 const names = [...reusable, 'projectBodyStatements'];
 const found = new Set();
 const hook = registerHooks({
@@ -41,7 +41,7 @@ function measure(session, input) {
 	try {
 		const { stats, ...product } = session.compile(input);
 		assert.equal(calls.parseFrontendContract, stats.parsedModules);
-		assert.equal(calls.checkProjectRecords, stats.checkedModules);
+		assert.equal(calls.checkMvpEncoded, stats.checkedModules);
 		return { calls, product };
 	} finally {
 		delete globalThis.__viruneAudit;
