@@ -288,6 +288,18 @@ test('project linker resolves only existing targets while distinguishing missing
 		assert.deepEqual(resolved.diagnostics, []);
 		assert.deepEqual(resolved.dependencies.map(item => item.resolvedPath), [target]);
 
+		for (const name of ['.hidden', '..hidden', '...']) {
+			const partial = folder + '/a/b/main.virune';
+			const provider = folder + '/' + name + '/helper.virune';
+			const text = `import { helper } from "../../${name}/helper.virune"\npub fn main() -> Int => helper()\n`;
+			const linked = link(loaded, partial, [
+				{ path: partial, source: text, parse: parse(loaded.parser, text) },
+				{ path: provider, source: helper, parse: parse(loaded.parser, helper) },
+			]);
+			assert.deepEqual(linked.diagnostics, []);
+			assert.deepEqual(linked.dependencies.map(item => item.resolvedPath), [provider]);
+		}
+
 		const depth = 64;
 		const deep = '🦊/'.repeat(depth) + 'main.virune';
 		for (const extra of [0, 1]) {
