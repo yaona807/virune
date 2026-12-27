@@ -132,9 +132,9 @@
 		"smoke:vscode-release": "node scripts/vsix-smoke.mjs"
 	},
 	"devDependencies": {
-		"@types/lodash": "4.17.28",
+		"@types/lodash": "4.17.24",
 		"@types/node": "^24.13.6",
-		"@vscode/test-electron": "4.0.0",
+		"@vscode/test-electron": "3.1.0",
 		"@vscode/vsce": "4.1.1",
 		"axios": "1.22.0",
 		"date-fns": "4.4.0",

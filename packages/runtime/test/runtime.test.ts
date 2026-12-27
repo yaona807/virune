@@ -480,6 +480,22 @@ test('FFI decoder rejects getters, cycles, sparse arrays, and class instances', 
 	assert.throws(() => validateFfiValue(new User(), { kind: 'record', name: 'User', fields: { name: { kind: 'string' } } }), /does not match record/);
 });
 
+test('JSON encoding keeps own names on records, mapped fields and string maps', async () => {
+	const { encodeJsonValue } = await import('../src/index.js');
+	const text = { kind: 'string' } as const;
+	const value = { ['__proto__']: 'own', constructor: 'name', toString: 'text' };
+	const expected = Ok('{"__proto__":"own","constructor":"name","toString":"text"}');
+	assert.deepEqual(encodeJsonValue(value, {
+		kind: 'record', name: 'Names', fields: { ['__proto__']: text, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue({ label: 'own', constructor: 'name', toString: 'text' }, {
+		kind: 'record', name: 'Mapped', fields: { label: { type: text, jsonName: '__proto__' }, constructor: text, toString: text },
+	}), expected);
+	assert.deepEqual(encodeJsonValue(new Map(Object.entries(value)), {
+		kind: 'map', key: text, value: text,
+	}), expected);
+});
+
 test('FFI encoder defines __proto__ as a normal own property', () => {
 	const fields = Object.create(null) as Record<string, { readonly kind: 'string' }>;
 	Object.defineProperty(fields, '__proto__', { value: { kind: 'string' as const }, enumerable: true });
@@ -490,4 +506,165 @@ test('FFI encoder defines __proto__ as a normal own property', () => {
 	assert.equal(Object.getPrototypeOf(encoded), Object.prototype);
 	assert.equal(Object.hasOwn(encoded, '__proto__'), true);
 	assert.equal(encoded.__proto__, 'safe');
+});
+
+test('record decoders retain own __proto__ fields including mapped defaults', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString } = await import('../src/json.js');
+	const source = { ['__proto__']: 'own' };
+	const text = { kind: 'string' } as const;
+	const direct = decodeRecord<{ __proto__: string }>({ ['__proto__']: decodeString });
+	for (const result of [
+		direct(source),
+		decodeJsonValue(source, { kind: 'record', name: 'Names', fields: { ['__proto__']: text } }),
+		decodeJsonValue({}, { kind: 'record', name: 'Names', fields: {
+			['__proto__']: { type: text, jsonName: 'label', hasDefault: true, defaultValue: 'own' },
+		} }),
+	]) {
+		assert.equal(result.$tag, 'Ok');
+		const value = result.$values[0] as Record<string, unknown>;
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.entries(value), [['__proto__', 'own']]);
+	}
+});
+
+test('JSON record fields never promote inherited members during encoding or decoding', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString, decodeOption, decodeUnknown, encodeJsonValue } = await import('../src/json.js');
+	const text = { kind: 'string' } as const;
+	const unknown = { kind: 'unknown' } as const;
+	const option = { kind: 'option', value: text } as const;
+	const keys = ['__proto__', 'constructor', 'toString', 'ordinary'];
+	const own = Object.fromEntries(keys.map(key => [key, 'own ' + key]));
+	const inherited = Object.create(own) as Record<string, unknown>;
+	const descriptor = { kind: 'record', name: 'Names' } as const;
+	const fields = Object.fromEntries(keys.map(key => [key, text]));
+	const direct = decodeRecord<Record<string, unknown>>(Object.fromEntries(keys.map(key => [key, decodeString])), { strict: true });
+	const typeId = 'project:types#Names';
+	const nominal = decodeJsonValue(own, { ...descriptor, typeId, strict: true, fields });
+	for (const result of [direct(own), nominal]) {
+		assert.equal(result.$tag, 'Ok');
+		const value = result.$values[0] as Record<string, unknown>;
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.entries(value), Object.entries(own));
+	}
+	assert.equal(nominal.$tag, 'Ok');
+	const nominalValue = nominal.$values[0] as Record<string, unknown>;
+	assert.equal(nominalValue.$type, typeId);
+	assert.equal(Object.getOwnPropertyDescriptor(nominalValue, '$type')?.enumerable, false);
+	const map = { kind: 'map', key: text, value: text } as const;
+	const mapValue = decodeJsonValue(own, map);
+	assert.equal(mapValue.$tag, 'Ok');
+	assert.deepEqual(encodeJsonValue(mapValue.$values[0], map), Ok(JSON.stringify(own)));
+	assert.deepEqual(encodeJsonValue(new Map(Object.entries(own)), map), Ok(JSON.stringify(own)));
+	const nested = { ['__proto__']: { safe: 42 } };
+	assert.deepEqual(encodeJsonValue(nested, { ...descriptor, fields: { ['__proto__']: unknown } }), Ok(JSON.stringify(nested)));
+	for (const key of keys) {
+		const mapped = { ...descriptor, fields: { label: { type: text, jsonName: key } } };
+		const withDefault = { ...descriptor, fields: { [key]: { type: text, jsonName: 'label', hasDefault: true, defaultValue: 'default' } } };
+		const directOption = decodeRecord<Record<string, unknown>>({ [key]: decodeOption(decodeUnknown) });
+		const directUnknown = decodeRecord<Record<string, unknown>>({ [key]: decodeUnknown });
+		const present = decodeJsonValue({ [key]: 'present' }, mapped);
+		assert.equal(present.$tag, 'Ok');
+		assert.equal((present.$values[0] as Record<string, unknown>).label, 'present');
+		assert.deepEqual(encodeJsonValue({ label: 'present' }, mapped), Ok(JSON.stringify({ [key]: 'present' })));
+		const presentOption = directOption(own);
+		assert.equal(presentOption.$tag, 'Ok');
+		assert.deepEqual((presentOption.$values[0] as Record<string, unknown>)[key], Some(own[key]));
+		const explicitNone = decodeJsonValue({ [key]: null }, { ...descriptor, fields: { [key]: option } });
+		assert.equal(explicitNone.$tag, 'Ok');
+		assert.deepEqual((explicitNone.$values[0] as Record<string, unknown>)[key], None);
+		for (const input of [{}, inherited]) {
+			for (const rejected of [
+				decodeRecord<Record<string, unknown>>({ [key]: decodeString })(input),
+				decodeJsonValue(input, { ...descriptor, fields: { [key]: text } }),
+				decodeJsonValue(input, mapped),
+				decodeJsonValue(input, { ...descriptor, fields: { [key]: option } }),
+			]) {
+				if (rejected.$tag !== 'Err') assert.fail('Expected a missing member diagnostic for ' + key);
+				const diagnostic = rejected.$values[0][0]!;
+				assert.equal(diagnostic.path, '$.' + key);
+				assert.equal(diagnostic.actual, 'undefined');
+			}
+			const absent = directOption(input);
+			assert.equal(absent.$tag, 'Ok');
+			assert.deepEqual((absent.$values[0] as Record<string, unknown>)[key], None);
+			for (const result of [directUnknown(input), decodeJsonValue(input, { ...descriptor, fields: { [key]: unknown } })]) {
+				assert.equal(result.$tag, 'Ok');
+				assert.equal((result.$values[0] as Record<string, unknown>)[key], undefined);
+			}
+			assert.deepEqual(encodeJsonValue(input, { ...descriptor, fields: { [key]: unknown } }), Ok('{}'));
+			assert.deepEqual(encodeJsonValue(input, { ...descriptor, fields: { [key]: { type: text, jsonName: '__proto__' } } }), Ok('{}'));
+		}
+		for (const [input, expected] of [[{}, 'default'], [Object.create({ label: 'inherited' }), 'default'], [{ label: 'present' }, 'present']] as const) {
+			const result = decodeJsonValue(input, withDefault);
+			assert.equal(result.$tag, 'Ok');
+			assert.equal((result.$values[0] as Record<string, unknown>)[key], expected);
+		}
+	}
+});
+
+test('JSON tagged variants require own tags, payloads and declared variant names', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	const { makeVariant } = await import('../src/core.js');
+	const text = { kind: 'string' } as const;
+	const descriptor = { kind: 'enum', name: 'Choice', typeId: 'test:Choice', variants: { Choice: [text] } } as const;
+	const inheritedVariants = { ...descriptor, variants: Object.create({ Other: [text] }) as typeof descriptor.variants };
+	const pairs = [
+		[{ tag: 'constructor', values: ['value'] }, { $tag: 'constructor', $values: ['value'] }, descriptor],
+		[{ tag: 'toString', values: [] }, { $tag: 'toString', $values: [] }, descriptor],
+		[{ tag: 'Other', values: ['value'] }, { $tag: 'Other', $values: ['value'] }, inheritedVariants],
+		[Object.assign(Object.create({ tag: 'Choice' }), { values: ['value'] }), Object.assign(Object.create({ $tag: 'Choice' }), { $values: ['value'] }), descriptor],
+		[Object.assign(Object.create({ values: ['value'] }), { tag: 'Choice' }), Object.assign(Object.create({ $values: ['value'] }), { $tag: 'Choice' }), descriptor],
+		[{ tag: 'Choice', values: [] }, { $tag: 'Choice', $values: [] }, descriptor],
+	] as const;
+	for (const [wire, native, type] of pairs) {
+		const decoded = decodeJsonValue(wire, type);
+		const encoded = encodeJsonValue(native, type);
+		assert.equal(decoded.$tag, 'Err');
+		assert.equal(encoded.$tag, 'Err');
+		if (decoded.$tag === 'Err' && encoded.$tag === 'Err') {
+			assert.equal(decoded.$values[0][0]?.path, '$');
+			assert.equal(encoded.$values[0][0]?.path, '$');
+		}
+	}
+	const reserved = { ...descriptor, variants: { ['__proto__']: [text], constructor: [text], toString: [] } } as const;
+	for (const [tag, values] of [['__proto__', ['value']], ['constructor', ['value']], ['toString', []]] as const) {
+		const value = makeVariant(tag, values, descriptor.typeId);
+		const decoded = decodeJsonValue({ tag, values }, reserved);
+		assert.deepEqual(decoded, Ok(value));
+		assert.deepEqual(encodeJsonValue(value, reserved), Ok(JSON.stringify({ tag, values })));
+	}
+	const result = { kind: 'result', value: text, error: text } as const;
+	assert.deepEqual(decodeJsonValue({ tag: 'Ok', values: ['value'] }, result), Ok(Ok('value')));
+	assert.deepEqual(encodeJsonValue(Err('error'), result), Ok('{"tag":"Err","values":["error"]}'));
+});
+
+test('JSON tagged variant payloads and metadata must contain each positional entry', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	const { makeVariant } = await import('../src/core.js');
+	const unit = { kind: 'unit' } as const;
+	const descriptor = { kind: 'enum', name: 'Choice', variants: { Choice: [unit] } } as const;
+	const hole = new Array(1);
+	const inherited = Object.setPrototypeOf(new Array(1), Object.assign(Object.create(Array.prototype), { 0: null }));
+	const inheritedDescriptor = Object.setPrototypeOf(new Array(1), Object.assign(Object.create(Array.prototype), { 0: unit }));
+	for (const values of [hole, inherited]) {
+		assert.equal(decodeJsonValue({ tag: 'Choice', values }, descriptor).$tag, 'Err');
+		assert.equal(encodeJsonValue({ $tag: 'Choice', $values: values }, descriptor).$tag, 'Err');
+	}
+	for (const fields of [new Array(1), inheritedDescriptor, { length: 1, 0: unit }, null]) {
+		const malformed = { ...descriptor, variants: { Choice: fields } } as typeof descriptor;
+		assert.equal(decodeJsonValue({ tag: 'Choice', values: [null] }, malformed).$tag, 'Err');
+		assert.equal(encodeJsonValue({ $tag: 'Choice', $values: [undefined] }, malformed).$tag, 'Err');
+	}
+	const own = makeVariant('Choice', [undefined], descriptor.name);
+	assert.deepEqual(decodeJsonValue({ tag: 'Choice', values: [null] }, descriptor), Ok(own));
+	assert.deepEqual(encodeJsonValue(own, descriptor), Ok('{"tag":"Choice","values":[null]}'));
+});
+
+test('JSON tagged encoding does not read the payload for an invalid tag', async () => {
+	const { encodeJsonValue } = await import('../src/json.js');
+	const descriptor = { kind: 'enum', name: 'Choice', variants: { Choice: [] } } as const;
+	let reads = 0;
+	const input = { $tag: 4, get $values() { reads++; throw new Error('unexpected payload read'); } };
+	assert.equal(encodeJsonValue(input, descriptor).$tag, 'Err');
+	assert.equal(reads, 0);
 });

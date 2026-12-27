@@ -179,7 +179,9 @@ test('project emitter uses production runtime and module import framing', async 
 
 test('Project Compiler preamble stays bound to production runtime and JSON import serialization', async () => {
 	const source = await readFile(join(mvpRoot, 'src', 'project-compiler-contract.virune'), 'utf8');
-	assert.ok(source.includes(`return "${BASE_RUNTIME_IMPORT_LINE}"`));
+	const emitter = await readFile(join(mvpRoot, 'src', 'emitter.virune'), 'utf8');
+	assert.ok(emitter.includes(`pub fn runtimeImportLine() -> String {\n\treturn "${BASE_RUNTIME_IMPORT_LINE}"`));
+	assert.ok(source.includes('let mut lines: List<String> = [runtimeImportLine()]'));
 	assert.ok(source.includes('Json.encode<String>(runtimeImportSpecifier(importValue.specifier))?'));
 });
 
