@@ -25,6 +25,12 @@ test('escapeTemplate preserves the cooked value while escaping script-sensitive 
 	assert.doesNotMatch(escaped, /<\/script>/u);
 });
 
+test('escapeTemplate preserves carriage returns and literal backslashes', () => {
+	const value = 'one\r\ntwo\rthree\\r';
+	const escaped = escapeTemplate(value);
+	assert.equal(Function(`return \`${escaped}\`;`)(), value);
+});
+
 test('safeName rejects text that is not a JavaScript identifier', () => {
 	assert.throws(() => safeName('bad-name'), /Invalid JavaScript identifier/u);
 });
