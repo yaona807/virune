@@ -553,41 +553,50 @@ record PackageFunctionLink {
 // Canonical kernel paths carry the same root/concrete npm scope as Stable.
 fn packageSegmentEnd(path: String, start: Int) -> Int {
 	let mut index = start
-	while index < String.length(path) && String.slice(path, index, Some(index + 1)) != "/" {
+	for character in String.codePoints(String.slice(path, start, None)) {
+		if character == "/" {
+			break
+		}
 		index = index + 1
 	}
 	return index
 }
 
 fn projectPackageScope(path: String) -> String {
-	let relative = "/" + path
-	let marker = "/node_modules/"
-	let width = String.length(marker)
-	let length = String.length(relative)
-	if length >= width - 1 && String.slice(relative, length - width + 1, None) == "/node_modules" {
-		return ""
+	if !String.contains(path, "node_modules") {
+		return "project"
 	}
+	// Select the innermost complete marker. Indices count code points.
 	let mut packageStart = -1
 	let mut index = 0
-	while index + width <= length {
-		if String.slice(relative, index, Some(index + width)) == marker {
-			packageStart = index + width
-		}
+	let mut segment = ""
+	for character in String.codePoints(path) {
 		index = index + 1
+		if character == "/" {
+			if segment == "node_modules" {
+				packageStart = index
+			}
+			segment = ""
+		} else {
+			segment = segment + character
+		}
+	}
+	if segment == "node_modules" {
+		return ""
 	}
 	if packageStart < 0 {
 		return "project"
 	}
-	let firstEnd = packageSegmentEnd(relative, packageStart)
+	let firstEnd = packageSegmentEnd(path, packageStart)
 	if firstEnd == packageStart {
 		return ""
 	}
-	let scoped = String.slice(relative, packageStart, Some(packageStart + 1)) == "@"
-	let end = if scoped then packageSegmentEnd(relative, firstEnd + 1) else firstEnd
+	let scoped = String.slice(path, packageStart, Some(packageStart + 1)) == "@"
+	let end = if scoped then packageSegmentEnd(path, firstEnd + 1) else firstEnd
 	if scoped && end == firstEnd + 1 {
 		return ""
 	}
-	return "package:" + String.slice(relative, 1, Some(end))
+	return "package:" + String.slice(path, 0, Some(end))
 }
 
 fn isInternalFunctionDeclaration(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> Bool {

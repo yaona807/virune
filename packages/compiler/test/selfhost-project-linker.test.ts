@@ -277,6 +277,16 @@ test('project linker resolves only existing targets while distinguishing missing
 		assert.deepEqual(withHelper.diagnostics.map(item => item.code), ['SHP2106', 'SHP2103']);
 		assert.deepEqual(withHelper.dependencies.map(item => item.resolvedPath), [null, 'src/helper.virune', path]);
 		assert.deepEqual(withHelper.reachableModules, ['src/helper.virune', path]);
+		const folder = 'src/🦊/' + '深'.repeat(128);
+		const entry = folder + '/main.virune';
+		const target = folder + '/nested/.hidden/helper.virune';
+		const nested = 'import { helper } from "./nested/././.hidden/./helper.virune"\npub fn main() -> Int => helper()\n';
+		const resolved = link(loaded, entry, [
+			{ path: entry, source: nested, parse: parse(loaded.parser, nested) },
+			{ path: target, source: helper, parse: parse(loaded.parser, helper) },
+		]);
+		assert.deepEqual(resolved.diagnostics, []);
+		assert.deepEqual(resolved.dependencies.map(item => item.resolvedPath), [target]);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

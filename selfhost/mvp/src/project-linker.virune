@@ -106,8 +106,8 @@ fn charAt(value: String, index: Int) -> String {
 fn directory(path: String) -> String {
 	let mut lastSlash = -1
 	let mut index = 0
-	while index < String.length(path) {
-		if charAt(path, index) == "/" {
+	for character in String.codePoints(path) {
+		if character == "/" {
 			lastSlash = index
 		}
 		index = index + 1
@@ -147,19 +147,20 @@ fn normalizeInteriorDotSegments(path: String) -> String {
 	if !String.contains(path, "/./") {
 		return path
 	}
-	let length = String.length(path)
+	// Keep empty segments and leading/trailing dots. Only /./ collapses.
 	let mut normalized = ""
-	let mut index = 0
-	while index < length {
-		if index + 2 < length && String.slice(path, index, Some(index + 3)) == "/./" {
-			// Keep the succeeding slash so adjacent dot segments can also be collapsed.
-			index = index + 2
+	let mut segment = ""
+	for character in String.codePoints(path) {
+		if character == "/" {
+			if normalized == "" || segment != "." {
+				normalized = normalized + segment + "/"
+			}
+			segment = ""
 		} else {
-			normalized = normalized + charAt(path, index)
-			index = index + 1
+			segment = segment + character
 		}
 	}
-	return normalized
+	return normalized + segment
 }
 
 fn resolveAdditionalDotSegments(base: String, rest: String) -> String? {
