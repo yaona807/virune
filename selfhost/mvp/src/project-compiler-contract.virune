@@ -1386,14 +1386,15 @@ fn modulePreamble(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvp
 	return Ok(lines)
 }
 
-fn rejectedLowering(diagnostics: List<ProjectCompilerDiagnosticV1>) -> ProjectLoweringSummary {
+// Early diagnostics discard output, but completed checker work still counts.
+fn rejectedLowering(diagnostics: List<ProjectCompilerDiagnosticV1>, checkedModules: Int, reusedCheckedModules: Int, checks: List<ProjectCheckPacketV1>) -> ProjectLoweringSummary {
 	let modules: List<ProjectEmitterModule> = []
 	return ProjectLoweringSummary {
 		diagnostics: diagnostics,
 		modules: modules,
-		checkedModules: 0,
-		reusedCheckedModules: 0,
-		checks: [],
+		checkedModules: checkedModules,
+		reusedCheckedModules: reusedCheckedModules,
+		checks: checks,
 		loweringParses: [],
 		bodies: [],
 	}
@@ -3291,7 +3292,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 	}
 	if !List.isEmpty(diagnostics) {
-		return Ok(rejectedLowering(diagnostics))
+		return Ok(rejectedLowering(diagnostics, 0, 0, []))
 	}
 	let mut modules: List<ProjectEmitterModule> = []
 	let mut checkedModules = 0
@@ -3306,7 +3307,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			Err(value) => [value]
 		}
 		if !List.isEmpty(importErrors) {
-			return Ok(rejectedLowering(importErrors))
+			return Ok(rejectedLowering(importErrors, checkedModules, reusedCheckedModules, checks))
 		}
 		let mut importedTypes: List<String> = []
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(recordScope) {
@@ -3333,12 +3334,12 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// does not bind its spelling in the consumer.
 				let hiddenErrors = hiddenRecordDependencyDiagnostics(frontendModule, bindings, exports, recordScope)
 				if List.isNotEmpty(hiddenErrors) {
-					return Ok(rejectedLowering(hiddenErrors))
+					return Ok(rejectedLowering(hiddenErrors, checkedModules, reusedCheckedModules, checks))
 				}
 				// The constructor can stay unchanged when the imported record's fields change.
 				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
 				if List.isNotEmpty(errors) {
-					return Ok(rejectedLowering(errors))
+					return Ok(rejectedLowering(errors, checkedModules, reusedCheckedModules, checks))
 				}
 				// Imports defer local record validation until binding names are known.
 				// Do not guess the local arity for a name also bound by an import.
@@ -3368,7 +3369,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// for a local-only failure. Only mixed failing scopes need disambiguation.
 				if List.isNotEmpty(importedArities) {
 					if List.isEmpty(locals) || List.isNotEmpty(moduleAnnotationDiagnostics(frontendModule, importedArities)) {
-						return Ok(rejectedLowering(arityErrors))
+						return Ok(rejectedLowering(arityErrors, checkedModules, reusedCheckedModules, checks))
 					}
 				}
 				diagnostics = List.concat(diagnostics, arityErrors)
@@ -3385,7 +3386,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		for binding in recordScope {
 			if binding.importer == source.path && hasRecordDeclaration(records, binding.owner, binding.name) && !hasPackageRecordShape(binding, frontendModules, importedFields) {
 				let missing = loweringDiagnostic(source.path, "SHP3301", "Missing checked field types for internal record " + binding.name)
-				return Ok(rejectedLowering(List.append(diagnostics, missing)))
+				return Ok(rejectedLowering(List.append(diagnostics, missing), checkedModules, reusedCheckedModules, checks))
 			}
 		}
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases)?

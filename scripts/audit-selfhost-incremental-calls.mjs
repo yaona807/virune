@@ -42,22 +42,66 @@ function measure(session, input) {
 		const { stats, ...product } = session.compile(input);
 		assert.equal(calls.parseFrontendContract, stats.parsedModules);
 		assert.equal(calls.checkMvpEncoded, stats.checkedModules);
-		return { calls, product };
+		return { calls, product, stats };
 	} finally {
 		delete globalThis.__viruneAudit;
 	}
 }
 
-for (const workload of benchmarkWorkloads) {
+function recordRevisions() {
+	const base = benchmarkRevisions()[0].input;
+	function revision(name, file, type, literal, accepted = true, field = 'value') {
+		const sources = [
+			{ path: 'src/base.virune', text: 'pub fn base() -> Int => 1\n' },
+			{ path: 'src/' + file + '.virune', text: `pub record Box { ${field}: ${type} }\n` },
+			{ path: base.entryPath, text: `import { Box } from "./${file}.virune"
+import { base } from "./base.virune"
+pub fn main() -> Int {
+	let box = Box { value: ${literal} }
+	return base()
+}
+` },
+		];
+		return { name, input: { ...base, sources }, accepted };
+	}
+	return [
+		revision('cold', 'data', 'Int', '42'),
+		revision('rename-provider', 'items', 'Int', '42'),
+		revision('undo-rename', 'data', 'Int', '42'),
+		revision('field-type-break', 'data', 'String', '42', false),
+		revision('repair-constructor', 'data', 'String', '"42"'),
+		revision('undo-both', 'data', 'Int', '42'),
+		revision('unchanged-after-undo', 'data', 'Int', '42'),
+		revision('rename-field', 'data', 'Int', '42', false, 'renamed'),
+		revision('restore-field', 'data', 'Int', '42'),
+	];
+}
+
+function audit(workload, revisions) {
 	let session;
 	let entry;
-	for (const { name, input, accepted } of benchmarkRevisions(workload)) {
+	for (const { name, input, accepted } of revisions) {
 		if (!session || entry !== input.entryPath) session = open();
 		entry = input.entryPath;
 		const warm = measure(session, input);
 		const fresh = measure(open(), input);
 		assert.equal(warm.product.accepted, accepted);
 		assert.deepEqual(warm.product, fresh.product);
+		if (name === 'rename-field') {
+			assert.equal(fresh.calls.checkMvpEncoded, 2);
+			assert.equal(warm.calls.checkMvpEncoded, 1);
+			assert.equal(warm.stats.reusedCheckedModules, 1);
+			assert.deepEqual(warm.product.emittedModules, []);
+		}
+		if (name === 'field-type-break') {
+			assert.equal(warm.product.diagnostics[0].code, 'L2043');
+			assert.deepEqual(warm.product.emittedModules, []);
+			assert.equal(warm.stats.reusedCheckedModules, 1);
+			assert.equal(fresh.stats.reusedCheckedModules, 0);
+			assert.ok(warm.calls.checkMvpEncoded > 0);
+			assert.equal(fresh.calls.checkMvpEncoded, warm.calls.checkMvpEncoded + warm.stats.reusedCheckedModules);
+		}
+		if (name === 'repair-constructor') assert.equal(warm.stats.reusedCheckedModules, 2);
 		if (accepted) {
 			const size = input.sources.length;
 			for (const key of names) assert.equal(fresh.calls[key], size, key);
@@ -65,9 +109,16 @@ for (const workload of benchmarkWorkloads) {
 			assert.equal(warm.calls.projectBodyStatements, size);
 			if (name.startsWith('unchanged') || name === 'implementation-edit') {
 				const changed = name === 'implementation-edit' ? 1 : 0;
-				for (const key of reusable) assert.equal(warm.calls[key], changed, key);
+				for (const key of reusable) {
+					// Declaration-only modules intentionally retain no empty body receipt.
+					const emptyBody = workload === 'record' && key === 'emitMvp';
+					assert.equal(warm.calls[key], emptyBody ? 1 : changed, key);
+				}
 			}
 		}
 		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, fresh: fresh.calls }));
 	}
 }
+
+audit('record', recordRevisions());
+for (const workload of benchmarkWorkloads) audit(workload, benchmarkRevisions(workload));
