@@ -142,7 +142,17 @@ export class JavaScriptEmitter {
 			return;
 		}
 		if (declaration.items.length === 0) { this.#writer.line(`import ${JSON.stringify(source)};`); return; }
-		const items = declaration.items.map(item => {
+		// A Virune type can repeat under the same local name within one
+		// declaration. JavaScript permits only one binding for that pair.
+		const seen = new Map<string, string>();
+		const bindings = declaration.sourceKind !== 'virune' || declaration.items.length < 2
+			? declaration.items
+			: declaration.items.filter(item => {
+				if (seen.get(item.local) === item.imported) return false;
+				seen.set(item.local, item.imported);
+				return true;
+			});
+		const items = bindings.map(item => {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
 			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
@@ -150,7 +160,7 @@ export class JavaScriptEmitter {
 			return imported === local ? imported : `${imported} as ${local}`;
 		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
-		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => exportBinding(item.local)).join(', ')} };`);
+		if (declaration.public) this.#writer.line(`export { ${bindings.map(item => exportBinding(item.local)).join(', ')} };`);
 	}
 
 	private emitExternImports(declarations: readonly A.Declaration[]): void {

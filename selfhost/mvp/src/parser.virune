@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { callbackTypeName, insertCallbackEffect, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 
 // Closed signature checks use the same type spelling as the checker.
 import { compactTypeName, genericArgument } from "./model.virune"
@@ -303,9 +303,28 @@ fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagn
 		for element in elements {
 			names = List.append(names, typeName(element))
 		}
+		let mut end = result.cursor
+		let mut effects: List<String> = []
+		if tokenAt(end).text == "uses" {
+			while true {
+				let effect = tokenAt(advance(end))
+				if effect.kind != MvpTokenKind.Identifier && effect.text != "*" {
+					return Err(parseError("Expected effect name", effect))
+				}
+				effects = insertCallbackEffect(effects, effect.text)
+				end = advance(advance(end))
+				if tokenAt(end).text != "," {
+					break
+				}
+				let next = advance(end)
+				if tokenAt(advance(next)).text == ":" || tokenAt(next).kind != MvpTokenKind.Identifier {
+					break
+				}
+			}
+		}
 		return Ok(ParsedType {
-			cursor: result.cursor,
-			value: MvpType.NamedType("fn(" + String.join(names, ",") + ")->" + typeName(result.value)),
+			cursor: end,
+			value: MvpType.NamedType(callbackTypeName(names, typeName(result.value), effects)),
 		})
 	}
 	if List.length(elements) < 2 {
@@ -423,7 +442,7 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 }
 
-fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool, signatureOffsets: List<Int>) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
 	if typeOnly {
@@ -448,15 +467,43 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 			bindingEnd = local.span.end
 			current = advance(advance(current))
 		}
-		// Only lower names already resolved by the project declaration scope.
-		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
+		// The linker identifies items without runtime bindings by source
+		// offset. Never erase a value just because its name matches a type.
+		let mut signatureOnly = false
+		for offset in signatureOffsets {
+			if offset == imported.span.start.offset {
+				signatureOnly = true
+				break
+			}
+		}
+		if typeOnly && !signatureOnly && localAliasType(cursor.aliases, localName) == MvpType.ErrorType {
 			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
-		bindings = List.append(bindings, MvpImportBinding {
-			importedName: imported.text,
-			localName: localName,
-			span: span(imported.span.start, bindingEnd),
-		})
+		// Only a resolved type binding may repeat within one import.
+		// Value imports and conflicting local names still reach validateImports.
+		let mut repeated = false
+		let mut resolvedType = localAliasType(cursor.aliases, localName) != MvpType.ErrorType
+		for prior in bindings {
+			if prior.importedName != imported.text {
+				continue
+			}
+			// A conflicting alias has no local type. The first spelling
+			// still identifies its declaration for duplicate recovery.
+			if !resolvedType && localAliasType(cursor.aliases, prior.localName) != MvpType.ErrorType {
+				resolvedType = true
+			}
+			if resolvedType && prior.localName == localName {
+				repeated = true
+				break
+			}
+		}
+		if !signatureOnly && !repeated {
+			bindings = List.append(bindings, MvpImportBinding {
+				importedName: imported.text,
+				localName: localName,
+				span: span(imported.span.start, bindingEnd),
+			})
+		}
 		current = skipNewLines(current)
 		if tokenAt(current).text == "," {
 			current = skipNewLines(advance(current))
@@ -1589,7 +1636,7 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	return consumeLineEnd(resolved.cursor)
 }
 
-fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Result<MvpModule, MvpDiagnostic> {
+fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, signatureOffsets: List<Int>) -> Result<MvpModule, MvpDiagnostic> {
 	let mut cursor = skipNewLines(Cursor {
 		tokens: tokens,
 		index: 0,
@@ -1605,7 +1652,7 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
-			let parsedImport = parseImport(cursor, typeOnly)?
+			let parsedImport = parseImport(cursor, typeOnly, signatureOffsets)?
 			if !typeOnly {
 				imports = List.append(imports, parsedImport.value)
 			}
@@ -1631,8 +1678,8 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	})
 }
 
-fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpParseResult {
-	return match parseModule(tokens, aliases) {
+fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, signatureOffsets: List<Int>) -> MvpParseResult {
+	return match parseModule(tokens, aliases, signatureOffsets) {
 		Ok(value) => MvpParseResult {
 		parsedModule: Some(value),
 		diagnostics: [],
@@ -1646,23 +1693,28 @@ fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpPars
 
 // Keep the source-to-parser path typed without changing the legacy JSON entry points.
 pub fn parseMvpSourceWithAliasesJson(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
-	return parseMvpLexedJson(lexMvp(source), aliases)
+	return parseMvpLexedJson(lexMvp(source), aliases, [])
+}
+
+// Project linker entry point. Keep the standalone parser and the compiler contract unchanged.
+pub fn parseProjectSourceJson(source: String, aliases: List<MvpLocalTypeAlias>, signatureOffsets: List<Int>) -> Result<String, List<JsonError>> {
+	return parseMvpLexedJson(lexMvp(source), aliases, signatureOffsets)
 }
 
 pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let lexed = Json.decode<MvpLexTransport>(raw)?
-	return parseMvpLexedJson(lexed, aliases)
+	return parseMvpLexedJson(lexed, aliases, [])
 }
 
-fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
+fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>, signatureOffsets: List<Int>) -> Result<String, List<JsonError>> {
 	if List.isNotEmpty(lexed.diagnostics) {
 		return Json.encode<MvpParseResult>(MvpParseResult {
 			parsedModule: None,
 			diagnostics: lexed.diagnostics,
 		})
 	}
-	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases))
+	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases, signatureOffsets))
 }
 
 pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {

@@ -545,3 +545,19 @@ test('public re-exports preserve both field bindings of a generic record under a
 		}
 	});
 });
+
+test('an identical repeated type binding emits one JavaScript import specifier', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Tag { A, B }\npub record Box { value: Tag }\n');
+		for (const binding of ['Tag', 'Tag as Chosen']) {
+			await writeFile(entry, `import { Box, ${binding}, ${binding} } from "./model.virune"\npub fn main() -> Int => 42\n`);
+			const result = await buildProject(root, { write: false });
+			assert.deepEqual(result.diagnostics.filter(value => value.severity === 'error'), []);
+			const output = result.modules.find(value => value.source.path === entry)?.output;
+			assert.ok(output);
+			assert.deepEqual(output.code.split('\n').filter(line => line.includes('from "./model.js"')),
+				[`import { Box, ${binding} } from "./model.js";`]);
+		}
+	});
+});
