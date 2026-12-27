@@ -6040,8 +6040,27 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 	}
 }
 
+// The parser lowers expression bodies to one synthetic ReturnValue whose
+// span is exactly the source expression span. An explicit return includes
+// the return keyword. Preserve the existing contextual check and use an
+// independently inferred conditional type only to recover a final mismatch.
+fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let result = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)
+	let node = sourceExpressionAt(context, sourceExpressionId)?
+	if node.kind != "if" || statementSpan.start.offset != node.span.start.offset || statementSpan.end.offset != node.span.end.offset {
+		return result
+	}
+	return match result {
+		Ok(_) => result
+		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
+			Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
+			Err(_) => result
+		}
+	}
+}
+
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	return match checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true) {
+	return match checkReturnedExpression(sourceExpressionId, statementSpan, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
 		Err(error) => Err(failedReturnDiagnostics(sourceExpressionId, context, error))
 	}

@@ -822,7 +822,7 @@ test('a propagated error mismatch is not a return value mismatch', async () => {
 	});
 });
 
-test('expression body mismatches use the annotated declaration span', async () => {
+test('expression body mismatches use the complete source body span', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		for (const text of [
@@ -8229,6 +8229,42 @@ test('recovered import diagnostics survive structural record validation', async 
 					} else {
 						assert.deepEqual(out.diagnostics.map(d => [d.code, d.message, d.sourcePath]), legacy.diagnostics.map(d => [d.code, d.message, d.sourcePath]));
 					}
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('complete expression return ranges agree after incremental changes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('return-body-range', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const request = (expression: string, type = 'Int') => ({ ...input, entryPath, sources: [
+			{ path: entryPath, text: '// 🚀\r\nimport { Ticket } from "./helper.virune"\r\nfn wrong(value: Ticket) -> Int => ' + expression + '\r\npub fn main() -> Int => 42\r\n' },
+			{ path: 'src/helper.virune', text: 'pub record Ticket { value: ' + type + ' }\n' },
+		] });
+		for (const expression of ['value.value', '(value.value)', '(((value.value)))', 'if true then value.value else value.value', '(if true then (value.value) else (value.value))', 'if true then if true then value.value else value.value else value.value']) {
+			for (const type of ['Int', 'Bool', 'Bool', 'Int']) {
+				const project = request(expression, type);
+				const source = project.sources[0]!.text;
+				const start = source.indexOf(expression, source.indexOf('=>'));
+				const stable = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, expression);
+				assert.equal(stable.accepted, type === 'Int', expression);
+				assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, expression);
+				if (!fresh.accepted) {
+					assert.deepEqual(stable.diagnostics.map(item => [item.code, item.span.start.offset, item.span.end.offset]), [['L2043', start, start + expression.length - 1]], expression);
 					assert.deepEqual(fresh.emittedModules, []);
 				}
 			}
