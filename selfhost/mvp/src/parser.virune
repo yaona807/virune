@@ -446,20 +446,17 @@ fn parseImport(cursor: Cursor, typeOnly: Bool, signatureOffsets: List<Int>) -> R
 			bindingEnd = local.span.end
 			current = advance(advance(current))
 		}
-		// Only lower names already resolved by the project declaration scope.
-		if typeOnly && localAliasType(cursor.aliases, localName) == MvpType.ErrorType {
-			// The linker can resolve a function or nominal declaration with
-			// no local layout. The exact item offset proves resolution.
-			let mut resolved = false
-			for offset in signatureOffsets {
-				if offset == imported.span.start.offset {
-					resolved = true
-					break
-				}
+		// The linker identifies items without runtime bindings by source
+		// offset. Never erase a value just because its name matches a type.
+		let mut signatureOnly = false
+		for offset in signatureOffsets {
+			if offset == imported.span.start.offset {
+				signatureOnly = true
+				break
 			}
-			if !resolved {
-				return Err(parseError("Unresolved type-only import " + localName, imported))
-			}
+		}
+		if typeOnly && !signatureOnly && localAliasType(cursor.aliases, localName) == MvpType.ErrorType {
+			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
 		// Only a resolved type binding may repeat within one import.
 		// Value imports and conflicting local names still reach validateImports.
@@ -479,7 +476,7 @@ fn parseImport(cursor: Cursor, typeOnly: Bool, signatureOffsets: List<Int>) -> R
 				break
 			}
 		}
-		if !repeated {
+		if !signatureOnly && !repeated {
 			bindings = List.append(bindings, MvpImportBinding {
 				importedName: imported.text,
 				localName: localName,

@@ -1852,6 +1852,50 @@ test('public scalar alias imports check against their current provider declarati
 	});
 });
 
+test('ordinary imports erase repeated public aliases without erasing value bindings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), api.parseFrontendContract, () => undefined),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const kernel = createSelfhostProjectKernel(module);
+		const alias = 'pub type Count = Int';
+		const same = 'import { Count as C, Count as C, get } from "./a.virune"\n';
+		const separate = 'import { Count as C } from "./a.virune"\nimport { Count as C, get } from "././a.virune"\n';
+		for (const [declaration, imports, accepted] of [
+			[alias, same, true],
+			['pub fn Count() -> Int => 1', same, false],
+			[alias, same, true],
+			[alias, separate, true],
+			[alias, 'import { Count as get, get } from "./a.virune"\n', false],
+			[alias, separate, true],
+		] as const) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/a.virune', text: declaration + '\npub fn get() -> Int => 42\n' },
+					{ path: entryPath, text: '//! 🌲\r\n' + imports + 'pub fn main() -> Int => get()\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const { stats: _cold, ...cold } = await kernel.compile(request);
+			const { stats: _warm, ...warm } = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(warm, cold);
+			assert.equal(stable.accepted, accepted);
+			assert.equal(cold.accepted, accepted, JSON.stringify(cold.diagnostics));
+			if (accepted) {
+				const run = await executeKernelOutputWithNode(request, { ...cold, stats: _cold });
+				assert.equal(run.returnValue, 42);
+				assert.deepEqual(run, await executeKernelOutputWithNode(request, stable));
+			} else assert.deepEqual(cold.emittedModules, []);
+		}
+	});
+});
+
 test('public scalar aliases validate import identities and module namespaces before lowering', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -4115,10 +4159,24 @@ test('project boundary retains distinct type and value imports of one module', a
 		assert.equal(stable.accepted, true);
 		const preview = compileWithProjectCompilerBoundary(module, project);
 		assert.deepEqual(preview.dependencies, stable.dependencies);
-		// Lowering support is separate from transporting parser/linker evidence.
-		assert.equal(preview.accepted, false);
-		assert.equal(preview.diagnostics[0]?.code, 'L0002');
-		assert.deepEqual(preview.emittedModules, []);
+		assert.deepEqual(preview.dependencies.map(edge => edge.typeOnly).sort(), [false, true]);
+		assert.equal(preview.accepted, stable.accepted);
+		assert.deepEqual(preview.diagnostics, []);
+		const run = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(preview));
+		assert.deepEqual(run, await executeKernelOutputWithNode(project, stable));
+		assert.equal(run.returnValue, 42);
+
+		// The value import must not grant access to a private type.
+		const hidden = { ...project, sources: project.sources.map(source => ({
+			...source, text: source.text.replace('pub record Pair', 'record Pair'),
+		})) };
+		const rejected = compileWithProjectCompilerBoundary(module, hidden);
+		const legacy = await compileWithLegacyKernel(hidden);
+		assert.equal(legacy.accepted, false);
+		assert.equal(rejected.accepted, false);
+		assert.deepEqual(rejected.dependencies, legacy.dependencies);
+		assert.deepEqual(rejected.diagnostics.map(d => d.code), ['L4004']);
+		assert.deepEqual(rejected.emittedModules, []);
 	});
 });
 

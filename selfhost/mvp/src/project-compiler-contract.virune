@@ -902,6 +902,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		let nodes = projectModule.parse.nodes
 		let mut hasImports = false
 		let mut signatures: List<SignatureOnlyBinding> = []
+		let mut ordinaryAliases: List<DirectImportedBinding> = []
 		let mut nominals: List<ImportedNominal> = []
 		let mut importedValues: List<String> = []
 		let mut valueBindings: List<DirectImportedBinding> = []
@@ -946,7 +947,25 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					// A resolved type-only import need not have a lowering layout.
 					// Authorize only the exact item validated by this module's linker.
 					let nominal = resolved == "RecordDeclaration" || resolved == "EnumDeclaration"
-					if typeOnly && (resolved == "FunctionDeclaration" || nominal && !constructsRecord(nodes, localName)) {
+					// Keep the first ordinary alias for signature visibility checks.
+					// Only identical bindings can be removed before value validation.
+					let mut repeatedAlias = false
+					if !typeOnly && kind == "TypeAliasDeclaration" {
+						for prior in ordinaryAliases {
+							if prior.targetPath == owner && prior.importedName == imported && prior.localName == localName {
+								repeatedAlias = true
+								break
+							}
+						}
+						if !repeatedAlias {
+							ordinaryAliases = List.append(ordinaryAliases, DirectImportedBinding {
+								targetPath: owner,
+								importedName: imported,
+								localName: localName,
+							})
+						}
+					}
+					if repeatedAlias || typeOnly && (resolved == "FunctionDeclaration" || nominal && !constructsRecord(nodes, localName)) {
 						signatures = List.append(signatures, SignatureOnlyBinding {
 							name: localName,
 							offset: binding.span.start.offset,
