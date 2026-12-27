@@ -2383,6 +2383,26 @@ pub fn main() -> Bool {
 	});
 });
 
+test('standalone Validation checks public prefixes at declaration offsets', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const prefix of ['', 'internal ', 'pub ', 'pub\t']) {
+			const text = '// 😀 pub record Box\r\n' + prefix + 'record Box { value: Int }\r\n'
+				+ 'pub fn main() -> Validation<Box,String> => Validation.invalid("bad")\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			const project = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, request));
+			assert.equal(legacy.accepted, prefix.startsWith('pub'), text);
+			for (const result of [standalone, project]) {
+				assert.equal(result.accepted, legacy.accepted, text);
+				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+				if (!legacy.accepted) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('Validation type applications reject malformed arity and prove nominal scope through edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
