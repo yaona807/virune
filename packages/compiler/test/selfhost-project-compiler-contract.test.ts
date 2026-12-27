@@ -6218,7 +6218,7 @@ test('imported variants share scope with other imports and validate all enum pay
 			assert.equal(cold.accepted, stable.accepted, source);
 			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
 			if (codes.includes('L4012')) assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
-			if (codes.includes('L2012') || codes.length === 1 && codes[0] === 'L2043' || codes.includes('L2061') || codes.includes('L2062') || codes.includes('L4011') || source.includes('enum Mode')) {
+			if (codes.includes('L2012') || codes.includes('L2043') || codes.includes('L2061') || codes.includes('L2062') || codes.includes('L4011') || source.includes('enum Mode')) {
 				assert.deepEqual(cold.diagnostics.map(d => [d.sourcePath, d.message, d.span]),
 					stable.diagnostics.map(d => [d.sourcePath, d.message, d.span]), model);
 			}
@@ -6351,7 +6351,10 @@ test('imported variants share scope with other imports and validate all enum pay
 		const rejected = direct.replace('Chosen', 'Chosen, Tag as Rejected');
 		await check(model, rejected + read, ['L4012']);
 		await check(model, rejected + read.replace('Chosen', 'Rejected?'), ['L4012', 'L2040']);
-		await check(model, rejected + read.replace('Chosen', 'List<Rejected>?'), ['L4012', 'L2043', 'L2040']);
+		for (const wrapper of ['List<Rejected>', 'List<Rejected?>', 'List<Rejected>?', 'List<List<Rejected?>>']) {
+			await check(model, rejected + read.replace('Chosen', wrapper), ['L4012', 'L2043', 'L2040']);
+			await check(model, direct + read.replace('Chosen', wrapper.replace('Rejected', 'Chosen')), ['L2043']);
+		}
 		for (const [trait, payload, codes] of [
 			['Eq', 'Int, Float', ['L2061']],
 			['Eq, Hash', 'List<Result<Int, Float>>', ['L2061', 'L2093']],
