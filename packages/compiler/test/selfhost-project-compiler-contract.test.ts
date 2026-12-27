@@ -4154,6 +4154,10 @@ test('delta replies require exact prior packets in the same checked session', as
 		const open = (deltaReply: boolean) => createCheckedProjectSession(
 			createFrontendParseSession('same-verified-stage', compiler.parseFrontendContract, () => {}),
 			encoded => {
+				const sent = JSON.parse(encoded) as { checks: { path: string; checkedJson: string }[]; bodies: { path: string }[] };
+				for (const check of sent.checks) {
+					assert.equal(check.checkedJson === '', deltaReply && sent.bodies.some(body => body.path === check.path));
+				}
 				const raw = deltaReply ? compiler.compileProjectCheckedV4(encoded) : compiler.compileProjectCheckedV3(encoded);
 				assert.equal(raw.$tag, 'Ok');
 				const reply = JSON.parse(raw.$values[0] as string) as Reply;
@@ -4166,6 +4170,24 @@ test('delta replies require exact prior packets in the same checked session', as
 			...input, entryPath: 'src/main.virune',
 			sources: [{ path: 'src/main.virune', text: 'pub fn main() -> Int => ' + value + '\n' }],
 		});
+		// Changing a reverse import changes native export generation for
+		// unchanged source. A key-only check cannot supply HIR on that miss.
+		const reverse = (name: string): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub fn base() -> Int => 42\n@jsExport\npub fn exposed() -> Int => 7\n' },
+				{ path: 'src/main.virune', text: `import { ${name} } from "./helper.virune"\npub fn main() -> Int => ${name}()\n` },
+			],
+		});
+		const reverseSession = open(true);
+		for (const [name, hits] of [['base', 0], ['exposed', 0], ['exposed', 2], ['base', 0]] as const) {
+			const revision = reverse(name);
+			const output = reverseSession.compile(revision);
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(output.accepted, true);
+			assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
+			assert.equal(output.stats.reusedCheckedModules, hits);
+		}
 		const before = request(42);
 		const legacyWire = open(false);
 		const delta = open(true);

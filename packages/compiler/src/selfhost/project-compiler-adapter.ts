@@ -282,13 +282,17 @@ export function createCheckedProjectSession(
 				const previousCheck = prior.get(packet.path);
 				return previousCheck !== undefined && sources.get(packet.path) === previousCheck.text;
 			});
+			// Keep the full checked payload in this session. The kernel only
+			// needs its key when it can reuse the corresponding emitted body.
+			const compact = new Set(options.deltaReply ? offeredBodies.map(body => body.path) : []);
 			const request = {
 				schema: options.deltaReply ? 'virune.selfhost.project-checked.v4' : bodiesEnabled ? 'virune.selfhost.project-checked.v3'
 					: loweringParses ? 'virune.selfhost.project-checked.v2' : 'virune.selfhost.project-checked.v1',
 				frontend,
 				// Keep the complete prior map for invalidation accounting. The kernel
 				// can only reuse a check for identical source at the same path.
-				checks: previous.filter(packet => sources.get(packet.path) === packet.text),
+				checks: previous.filter(packet => sources.get(packet.path) === packet.text)
+					.map(packet => compact.has(packet.path) ? { ...packet, checkedJson: '' } : packet),
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
@@ -330,6 +334,7 @@ export function createCheckedProjectSession(
 			let priorCoverage = 0;
 			let compatibleRejectedChecks = 0;
 			const currentParses = new Map(nextLoweringParses.map(packet => [packet.path, packet]));
+			const rechecked = new Set<string>();
 			const reusedChecks = new Set<string>();
 			let reused = 0;
 			let invalidatedModules = 0;
@@ -355,6 +360,13 @@ export function createCheckedProjectSession(
 					continue;
 				}
 				if (cached.checkedJson !== packet.checkedJson) throw new SelfhostMvpError('Checked packet changed for identical checker inputs');
+				if (compact.has(packet.path) && !references?.has(packet.path)) {
+					// A body miss requires fresh HIR. Validate the changed emitter
+					// inputs against the receipt below on accepted builds.
+					rechecked.add(packet.path);
+					invalidatedModules++;
+					continue;
+				}
 				reused++;
 				reusedChecks.add(packet.path);
 			}
@@ -391,10 +403,17 @@ export function createCheckedProjectSession(
 					}
 					const old = prior.get(body.path);
 					const cached = offered.get(body.path);
+					const identicalExports = cached !== undefined
+						&& body.jsExportsJson === cached.jsExportsJson && body.nativeExportsJson === cached.nativeExportsJson;
+					if (compact.has(body.path) && references?.has(body.path) && !identicalExports) {
+						throw new SelfhostMvpError('Compact check referenced without a matching body');
+					}
+					if (rechecked.has(body.path) && identicalExports) {
+						throw new SelfhostMvpError('Compact check was recomputed for identical body inputs');
+					}
 					const expectedReuse = reusedChecks.has(body.path) && old !== undefined && current.text === old.text
 						&& current.externalJson === old.externalJson && current.checkedJson === old.checkedJson
-						&& cached !== undefined
-						&& body.jsExportsJson === cached.jsExportsJson && body.nativeExportsJson === cached.nativeExportsJson;
+						&& identicalExports;
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}

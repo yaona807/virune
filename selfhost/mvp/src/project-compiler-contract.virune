@@ -3398,7 +3398,21 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
 		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
 		let noCached: String? = None
-		let cached = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		let jsExports = projectJsExports(frontendModules, source)
+		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
+		let jsExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(jsExports.names)? else ""
+		let nativeExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(nativeExports)? else ""
+		let candidate = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		let bodyHit = match candidate {
+			Some(_) => if cache.bodyEnabled then cachedBodyCode(cache.bodies, source.path, jsExportsJson, nativeExportsJson) else noCached
+			None => noCached
+		}
+		// A V4 key without HIR is sufficient only for a verified body hit.
+		// Reverse imports can change emitter inputs even for identical checks.
+		let cached = match bodyHit {
+			Some(_) => candidate
+			None => if cache.deltaReply && optionText(candidate) == "" then noCached else candidate
+		}
 		let reused = match cached {
 			Some(_) => true
 			None => false
@@ -3419,16 +3433,6 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				externalJson: checkKey,
 				checkedJson: if cache.deltaReply && reused then "" else checkedJson,
 			})
-		}
-		let jsExports = projectJsExports(frontendModules, source)
-		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
-		let jsExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(jsExports.names)? else ""
-		let nativeExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(nativeExports)? else ""
-		// The existing successful checker cache hit is the proof of identical
-		// checkedJson. Recompute the other two inputs, including reverse imports.
-		let mut bodyHit: String? = None
-		if cache.bodyEnabled && reused {
-			bodyHit = cachedBodyCode(cache.bodies, source.path, jsExportsJson, nativeExportsJson)
 		}
 		let compilation = match bodyHit {
 			Some(codeBody) => MvpCompilation {
