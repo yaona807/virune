@@ -45,6 +45,8 @@ pub record MvpDeclaredVariant {
 }
 
 pub record MvpNominalDeclaration {
+	parameters: List<String>
+	templateFields: List<MvpLocalRecordField>
 	name: String
 	declaresDebug: Bool
 	variants: List<MvpDeclaredVariant>
@@ -5856,6 +5858,43 @@ fn localRecordIdentity(name: String, fields: List<MvpLocalRecordField>) -> Strin
 	return ""
 }
 
+// Bind direct parameter occurrences in declaration order from checked fields.
+// A missing or conflicting witness cannot determine a closed application.
+fn inferredRecordName(name: String, ids: List<Int>, arena: List<MvpHirExpression>, declarations: List<MvpNominalDeclaration>) -> String {
+	for declaration in declarations {
+		if declaration.name != name || List.isEmpty(declaration.parameters) {
+			continue
+		}
+		let mut inferredTypes: List<String> = []
+		for parameter in declaration.parameters {
+			let mut argument = ""
+			for field in declaration.templateFields {
+				if field.typeReference != parameter {
+					continue
+				}
+				for id in ids {
+					let actual = match List.get(arena, id) {
+						Some(item) => if item.text == field.fieldName && item.valueType != MvpType.ErrorType then typeName(item.valueType) else ""
+						None => ""
+					}
+					if actual != "" {
+						if argument != "" && argument != actual {
+							return name
+						}
+						argument = actual
+					}
+				}
+			}
+			if argument == "" {
+				return name
+			}
+			inferredTypes = List.append(inferredTypes, argument)
+		}
+		return name + "<" + String.join(inferredTypes, ", ") + ">"
+	}
+	return name
+}
+
 fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let mut expressionIds: List<Int> = []
 	let mut arena = expressions
@@ -5871,7 +5910,8 @@ fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, e
 		arena = checked.expressions
 		index = index + 1
 	}
-	let valueType = MvpType.NamedType(recordName)
+	let applied = inferredRecordName(recordName, expressionIds, arena, context.declarations)
+	let valueType = MvpType.NamedType(applied)
 	let identity = localRecordIdentity(recordName, context.localRecordFields)
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: if identity == "" then "record" else "projectRecord",

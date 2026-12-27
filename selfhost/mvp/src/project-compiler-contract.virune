@@ -4044,9 +4044,14 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 				continue
 			}
 			let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+			let parameters = declarationTypeParameterNames(nodes, declaration)
+			let mut templateFields: List<MvpLocalRecordField> = []
 			let mut variants: List<MvpDeclaredVariant> = []
 			for child in declaration.children {
 				let body = projectAstNodeAt(nodes, child)
+				if body.kind == "RecordBody" && List.isNotEmpty(parameters) {
+					templateFields = localFieldsFromRecord(nodes, child, declaration.text, "", false, parameters, true, true, [])
+				}
 				if body.kind == "EnumBody" {
 					for item in body.children {
 						let variant = projectAstNodeAt(nodes, item)
@@ -4058,6 +4063,8 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 				}
 			}
 			facts = List.append(facts, MvpNominalDeclaration {
+				parameters: parameters,
+				templateFields: templateFields,
 				name: declaration.text,
 				declaresDebug: hasFieldName(traits, "Debug"),
 				variants: variants,
