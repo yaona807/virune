@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -29,5 +29,8 @@ pub fn smoke() -> String uses JavaScript {
 	const outputPath = join(outputRoot, 'main.js');
 	await writeFile(outputPath, result.output?.code ?? '', 'utf8');
 	const module = await import(`${pathToFileURL(outputPath).href}?v=${Date.now()}`) as { smoke(): string };
-	assert.match(module.smoke(), /^[A-Za-z0-9_-]{8}:1\.18\.1:4\.18\.1$/u);
+	const { devDependencies } = JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8')) as { devDependencies: Record<string, string> };
+	const [id, ...versions] = module.smoke().split(':');
+	assert.match(id!, /^[A-Za-z0-9_-]{8}$/u);
+	assert.deepEqual(versions, [devDependencies.axios, devDependencies.lodash]);
 });

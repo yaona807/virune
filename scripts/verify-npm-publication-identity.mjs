@@ -18,6 +18,7 @@ const TAR_SIZE_LENGTH = 12;
 export function registryReleaseAssetNameForPackage(registryName, version) {
 	const name = nonEmptyString(registryName, '$.registryName');
 	const releaseVersion = parseReleaseVersion(version, '$.version').text;
+	if (name === '@virune/cli') return `virune-npm-${releaseVersion}.tgz`;
 	const scoped = /^@virune\/([a-z0-9][a-z0-9-]*)$/u.exec(name);
 	assert(scoped !== null, '$.registryName', 'expected an @virune/* package name');
 	return `virune-${scoped[1]}-${releaseVersion}.tgz`;

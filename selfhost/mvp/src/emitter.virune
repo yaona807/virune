@@ -1,16 +1,7 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
+import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 
-import {
-	MvpCompilation,
-	MvpDiagnostic,
-	MvpExport,
-	MvpHirExpression,
-	MvpHirFunction,
-	MvpHirModule,
-	MvpHirStatement,
-	MvpParameter,
-	MvpType,
-} from "./model.virune"
+import { isUrlMember } from "./builtin-names.virune"
 
 record MvpCheckTransport derives Json {
 	hirModule: MvpHirModule?
@@ -18,14 +9,112 @@ record MvpCheckTransport derives Json {
 	exports: List<MvpExport>
 }
 
-fn safeName(name: String) -> String {
-	let reservedNames = [
-		"await", "break", "case", "catch", "class", "const", "continue", "debugger",
-		"default", "delete", "do", "else", "export", "extends", "false", "finally",
-		"for", "function", "if", "import", "in", "instanceof", "let", "new", "null",
-		"return", "static", "super", "switch", "this", "throw", "true", "try", "typeof",
-		"var", "void", "while", "with", "yield",
-	]
+record EmitContext {
+	isAsync: Bool
+	expressions: List<MvpHirExpression>
+	matchIds: List<Int>
+	firstMatchNumber: Int
+	projectRuntimeVariants: Bool
+	jsExports: List<String>
+}
+
+fn containsExport(names: List<String>, name: String) -> Bool {
+	for value in names {
+		if name == value {
+			return true
+		}
+	}
+	return false
+}
+
+// Reserved generated binding, used only to link native calls in a Preview project.
+pub fn nativeJsExportBinding(name: String) -> String => "$virune_native_" + name
+
+fn emittedFunctionName(context: EmitContext, name: String) -> String {
+	return if containsExport(context.jsExports, name) then "$impl_" + safeName(name) else moduleBindingName(name)
+}
+
+fn boundaryLiteral(value: MvpType) -> String {
+	let descriptor = match boundaryDescriptor(value) {
+		Some(item) => item
+		None => panic("Export descriptor unavailable")
+	}
+	return "{ version: 'virune-safe-ffi/v1', type: " + descriptor + " }"
+}
+
+fn emitJsExportWrapper(function: MvpHirFunction) -> String {
+	let mut raw: List<String> = []
+	let mut checked: List<String> = []
+	let mut validation = ""
+	let name = safeName(function.name)
+	let asyncPrefix = if function.isAsync then "async " else ""
+	let awaitPrefix = if function.isAsync then "await " else ""
+	for parameter in function.parameters {
+		let parameterName = safeName(parameter.name)
+		let input = "$js_" + parameterName
+		let output = "$arg_" + parameterName
+		raw = List.append(raw, input)
+		checked = List.append(checked, output)
+		validation = validation + "\tconst " + output + " = $viruneValidateSafeFfiValue(" + input + ", " + boundaryLiteral(parameter.valueType) + ", " + Debug.format("$." + parameterName) + ");\n"
+	}
+	checked = List.append(checked, "rootTaskContext()")
+	let call = awaitPrefix + "$impl_" + name + "(" + String.join(checked, ", ") + ")"
+	let binding = moduleBindingName(function.name)
+	return (if binding == name then "export " else "") + asyncPrefix + "function " + binding + "(" + String.join(raw, ", ") + ") {\n" + validation + "\treturn $viruneEncodeSafeFfiValue(" + call + ", " + boundaryLiteral(function.returnType) + ");\n}\n\n"
+}
+
+fn matchNumber(expressionId: Int, context: EmitContext) -> Int {
+	let mut value = context.firstMatchNumber
+	for id in context.matchIds {
+		if id == expressionId {
+			return value
+		}
+		value = value + 1
+	}
+	return panic("Missing match temporary ordinal")
+}
+
+fn collectExpressionMatches(expressionId: Int, expressions: List<MvpHirExpression>, matchIds: List<Int>) -> List<Int> {
+	let node = expressionAt(expressions, expressionId)
+	let mut ordered = matchIds
+	if node.kind == "match" {
+		ordered = List.append(ordered, expressionId)
+	}
+	if node.kind == "invoke" {
+		// The stable emitter allocates argument temporaries before the callee's.
+		let mut index = 1
+		while index < List.length(node.children) {
+			ordered = collectExpressionMatches(childAt(node, index), expressions, ordered)
+			index = index + 1
+		}
+		return collectExpressionMatches(childAt(node, 0), expressions, ordered)
+	}
+	for child in node.children {
+		ordered = collectExpressionMatches(child, expressions, ordered)
+	}
+	return ordered
+}
+
+fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, matchIds: List<Int>) -> List<Int> {
+	let mut ordered = matchIds
+	for id in ids {
+		let node = statementAt(statements, id)
+		ordered = match node {
+			HirLet(_, _, _, value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirAssign(_, _, value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirFor(_, _, value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
+			HirWhile(value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
+			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions, collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
+			HirDiscard(value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirReturn(value, _) => collectExpressionMatches(value, expressions, ordered)
+			_ => ordered
+		}
+	}
+	return ordered
+}
+
+pub fn safeName(name: String) -> String {
+	let reservedNames = ["await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "null", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
 	for reservedName in reservedNames {
 		if name == reservedName {
 			return "$v_" + name
@@ -34,10 +123,33 @@ fn safeName(name: String) -> String {
 	return name
 }
 
+pub fn runtimeImportLine() -> String {
+	return "import { Err, None, Ok, Some, checkForeignBigInt, checkForeignBool, checkForeignFloat, checkForeignString, debugValue, decodeJsonValue, defensiveCopy, byteCreate, bytesConcat, bytesEmpty, bytesFromBase64, bytesFromHex, bytesFromUtf8, bytesGet, bytesLength, bytesReadInt32, bytesSet, bytesSlice, bytesToBase64, bytesToHex, bytesToUtf8, bytesWriteInt32, mutableBytesCreate, mutableBytesFill, mutableBytesFromBytes, mutableBytesGet, mutableBytesLength, mutableBytesSet, mutableBytesToBytes, durationHours, durationMilliseconds, durationMinutes, durationSeconds, durationToMilliseconds, encodeFfiValue, encodeJsonValue, floatToInt, int16Create, int16ToInt, int32Create, int32ToInt, int64Create, int64ToBigInt, int8Create, int8ToInt, intAdd, intDivide, intMultiply, intNegate, intRemainder, intSubtract, isPropagation, listAll, listAny, listAppend, listConcat, listDrop, listEnumerate, listFilter, listFind, listFirst, listFlatMap, listFold, listGet, listIsEmpty, listIsNotEmpty, listLast, listLength, listMap, listPrepend, listReverse, listTake, listUnique, listUniqueBy, listZip, makeRecord, makeVariant, mapEmpty, mapEntries, mapGet, mapHas, mapKeys, mapMapValues, mapMerge, mapRemove, mapSet, mapSize, mapValues, optionAndThen, optionCollect, optionFilter, optionMap, optionToResult, optionUnwrapOr, panic, parallel, parallelTry, parseJson, propagate, queueDequeue, queueEmpty, queueEnqueue, resultAndThen, resultCollect, resultCollectErrors, resultMap, resultMapError, resultOrElse, resultToOption, resultUnwrapOr, rootTaskContext, runDefers, runDefersAsync, safeCall, safeCallAsync, setAdd, setDifference, setEmpty, setFrom, setHas, setIntersection, setRemove, setSize, setToList, setUnion, stackEmpty, stackPop, stackPush, streamCollect, streamFilter, streamFromList, streamMap, streamTake, stringAt, stringCodePoints, stringContains, stringGraphemeLength, stringGraphemes, stringEndsWith, stringIsEmpty, stringIsNotEmpty, stringJoin, stringNormalizeNfc, stringNormalizeNfd, stringNormalizeNfkc, stringNormalizeNfkd, stringLength, stringReplace, stringSlice, stringSplit, stringStartsWith, stringToLowerCase, stringToUpperCase, stringTrim, stringTrimEnd, stringTrimStart, taskFirstOkBuiltin, taskMapParallelBuiltin, taskRaceBuiltin, taskRetryBuiltin, taskSleepBuiltin, taskSuperviseBuiltin, taskTimeoutBuiltin, uint16Create, uint16ToInt, uint32Create, uint32ToInt, uint64Create, uint64ToBigInt, uint8Create, uint8ToInt, updateRecord, valid, invalid, validationAndThen, validationCollect, validationMap, validateFfiValue, viruneEquals } from '@virune/runtime/v2/index.js';"
+}
+
+// Keep source keys and export names intact when escaping local bindings.
+fn localBindingName(name: String) -> String {
+	for reserved in ["arguments", "eval", "implements", "interface", "package", "private", "protected", "public", "enum"] {
+		if name == reserved {
+			return "$v_" + name
+		}
+	}
+	return moduleBindingName(name)
+}
+
+// Preserve the public spelling while keeping runtime helpers in scope.
+pub fn moduleBindingName(name: String) -> String {
+	let imports = runtimeImportLine()
+	if name == "Intl" || String.contains(imports, " " + name + ",") || String.contains(imports, " " + name + " }") {
+		return "$v_" + name
+	}
+	return safeName(name)
+}
+
 fn parameterNames(parameters: List<MvpParameter>) -> List<String> {
 	let mut values: List<String> = []
 	for parameter in parameters {
-		values = List.append(values, safeName(parameter.name))
+		values = List.append(values, localBindingName(parameter.name))
 	}
 	return values
 }
@@ -70,10 +182,10 @@ fn textAt(values: List<String>, index: Int) -> String {
 	}
 }
 
-fn emitArguments(expressionIds: List<Int>, expressions: List<MvpHirExpression>) -> List<String> {
+fn emitArguments(expressionIds: List<Int>, context: EmitContext) -> List<String> {
 	let mut values: List<String> = []
 	for expressionId in expressionIds {
-		values = List.append(values, emitExpression(expressionId, expressions))
+		values = List.append(values, emitExpression(expressionId, context))
 	}
 	return values
 }
@@ -82,16 +194,21 @@ fn emitJsonParse(valueCode: String) -> String {
 	return "((text) => { try { return ({$tag: \"Ok\", $values: [JSON.parse(text)]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"valid JSON\", actual: \"invalid JSON\", message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
+// Assignment to __proto__ on a normal object would invoke the inherited setter.
+fn emitJsonRecordConversion() -> String {
+	return "const output = {}; for (const key of Object.keys(value)) { const field = convert(value[key]); if (key === \"__proto__\") Object.defineProperty(output, key, {value: field, enumerable: true, writable: true, configurable: true}); else output[key] = field; } return output;"
+}
+
 fn emitJsonDecode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.tag === \"string\" && Array.isArray(value.values)) return ({$tag: value.tag, $values: value.values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; return ({$tag: \"Ok\", $values: [convert(input)]}); })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.tag === \"string\" && Array.isArray(value.values)) return ({$tag: value.tag, $values: value.values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; return ({$tag: \"Ok\", $values: [convert(input)]}); })(" + valueCode + ")"
 }
 
 fn emitJsonEncode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"JSON-serializable value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"JSON-serializable value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
 fn emitProjectCompilerResultJsonEncode(valueCode: String) -> String {
-	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (value.$tag === \"None\" && Array.isArray(value.$values)) return null; if (value.$tag === \"Some\" && Array.isArray(value.$values) && value.$values.length === 1) return convert(value.$values[0]); if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); const output = {}; for (const [key, item] of Object.entries(value)) output[key] = convert(item); return output; } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"ProjectCompilerResultV1 JSON value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
+	return "((input) => { const convert = (value) => { if (Array.isArray(value)) return value.map(convert); if (value !== null && typeof value === \"object\") { if (value.$tag === \"None\" && Array.isArray(value.$values)) return null; if (value.$tag === \"Some\" && Array.isArray(value.$values) && value.$values.length === 1) return convert(value.$values[0]); if (typeof value.$tag === \"string\" && Array.isArray(value.$values)) return ({tag: value.$tag, values: value.$values.map(convert)}); " + emitJsonRecordConversion() + " } return value; }; try { return ({$tag: \"Ok\", $values: [JSON.stringify(convert(input))]}); } catch (error) { return ({$tag: \"Err\", $values: [[{path: \"$\", expected: \"ProjectCompilerResultV1 JSON value\", actual: typeof input, message: error instanceof Error ? error.message : String(error)}]]}); } })(" + valueCode + ")"
 }
 
 fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
@@ -104,7 +221,7 @@ fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
 	}
 }
 
-fn emitBuiltinCall(name: String, values: List<String>) -> String? {
+fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> String? {
 	if name == "List.get" {
 		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
 	}
@@ -132,6 +249,42 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 	if name == "String.codePoints" {
 		return Some("[..." + textAt(values, 0) + "]")
 	}
+	if name == "String.normalizeNfc" {
+		if projectRuntime {
+			return Some("stringNormalizeNfc(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFC')")
+	}
+	if name == "String.normalizeNfd" {
+		if projectRuntime {
+			return Some("stringNormalizeNfd(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFD')")
+	}
+	if name == "String.normalizeNfkc" {
+		if projectRuntime {
+			return Some("stringNormalizeNfkc(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFKC')")
+	}
+	if name == "String.normalizeNfkd" {
+		if projectRuntime {
+			return Some("stringNormalizeNfkd(" + textAt(values, 0) + ")")
+		}
+		return Some("(" + textAt(values, 0) + ").normalize('NFKD')")
+	}
+	if name == "String.graphemes" {
+		if projectRuntime {
+			return Some("stringGraphemes(" + textAt(values, 0) + ")")
+		}
+		return Some("[...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(" + textAt(values, 0) + ")].map(item => item.segment)")
+	}
+	if name == "String.graphemeLength" {
+		if projectRuntime {
+			return Some("stringGraphemeLength(" + textAt(values, 0) + ")")
+		}
+		return Some("[...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(" + textAt(values, 0) + ")].length")
+	}
 	if name == "String.slice" {
 		return Some("((text, start, end) => [...text].slice(start, end?.$tag === \"Some\" ? end.$values[0] : undefined).join(\"\"))(" + textAt(values, 0) + ", " + textAt(values, 1) + ", " + textAt(values, 2) + ")")
 	}
@@ -144,10 +297,16 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 	if name == "String.join" {
 		return Some("(" + textAt(values, 0) + ").join(" + textAt(values, 1) + ")")
 	}
+	if isUrlMember(name) {
+		return Some("$" + name + "(" + textAt(values, 0) + ")")
+	}
 	if name == "Debug.format" {
 		return Some("((value) => { if (typeof value === \"string\") return JSON.stringify(value); if (typeof value === \"bigint\") return String(value) + \"n\"; try { const encoded = JSON.stringify(value); return encoded === undefined ? String(value) : encoded; } catch { return String(value); } })(" + textAt(values, 0) + ")")
 	}
 	if name == "panic" {
+		if projectRuntime {
+			return Some("panic(" + textAt(values, 0) + ")")
+		}
 		return Some("((message) => { throw new Error(message); })(" + textAt(values, 0) + ")")
 	}
 	if name == "Json.parse" {
@@ -156,38 +315,128 @@ fn emitBuiltinCall(name: String, values: List<String>) -> String? {
 	return None
 }
 
-fn emitCall(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let values = emitArguments(expression.children, expressions)
-	let builtin = emitBuiltinCall(expression.text, values)
-	if match builtin { Some(_) => true, None => false } {
+fn emitCollectionCall(name: String, values: List<String>) -> String? {
+	if name == "Map.empty" {
+		return Some("mapEmpty()")
+	}
+	if name == "Set.empty" {
+		return Some("setEmpty()")
+	}
+	let callArguments = "(" + String.join(values, ", ") + ")"
+	if name == "Map.get" {
+		return Some("mapGet" + callArguments)
+	}
+	if name == "Map.set" {
+		return Some("mapSet" + callArguments)
+	}
+	if name == "Map.has" {
+		return Some("mapHas" + callArguments)
+	}
+	if name == "Map.remove" {
+		return Some("mapRemove" + callArguments)
+	}
+	if name == "Map.size" {
+		return Some("mapSize" + callArguments)
+	}
+	if name == "Map.keys" {
+		return Some("mapKeys" + callArguments)
+	}
+	if name == "Map.values" {
+		return Some("mapValues" + callArguments)
+	}
+	if name == "Map.entries" {
+		return Some("mapEntries" + callArguments)
+	}
+	if name == "Map.merge" {
+		return Some("mapMerge" + callArguments)
+	}
+	if name == "Set.from" {
+		return Some("setFrom" + callArguments)
+	}
+	if name == "Set.add" {
+		return Some("setAdd" + callArguments)
+	}
+	if name == "Set.has" {
+		return Some("setHas" + callArguments)
+	}
+	if name == "Set.remove" {
+		return Some("setRemove" + callArguments)
+	}
+	if name == "Set.size" {
+		return Some("setSize" + callArguments)
+	}
+	if name == "Set.toList" {
+		return Some("setToList" + callArguments)
+	}
+	if name == "Set.union" {
+		return Some("setUnion" + callArguments)
+	}
+	if name == "Set.intersection" {
+		return Some("setIntersection" + callArguments)
+	}
+	if name == "Set.difference" {
+		return Some("setDifference" + callArguments)
+	}
+	return None
+}
+
+fn emitCall(expression: MvpHirExpression, context: EmitContext) -> String {
+	let values = emitArguments(expression.children, context)
+	let collection = String.startsWith(expression.text, "Map.") || String.startsWith(expression.text, "Set.")
+	let builtin = if collection then emitCollectionCall(expression.text, values) else emitBuiltinCall(expression.text, values, context.projectRuntimeVariants)
+	if match builtin {
+		Some(_) => true
+		None => false
+	} {
 		return match builtin {
 			Some(value) => value
 			None => ""
 		}
 	}
-	let callee = safeName(expression.text)
+	let callee = emittedFunctionName(context, expression.text)
 	if List.isEmpty(values) {
 		return callee + "($ctx)"
 	}
 	return callee + "(" + String.join(values, ", ") + ", $ctx)"
 }
 
-fn emitVariant(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let values = emitArguments(expression.children, expressions)
+fn emitVariant(expression: MvpHirExpression, context: EmitContext) -> String {
+	let values = emitArguments(expression.children, context)
 	return "({$tag: " + Debug.format(expression.text) + ", $values: [" + String.join(values, ", ") + "]})"
 }
 
-fn emitField(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "(" + emitExpression(childAt(expression, 0), expressions) + ")." + expression.text
+fn emitStandardVariant(expression: MvpHirExpression, context: EmitContext) -> String {
+	if !context.projectRuntimeVariants {
+		return emitVariant(expression, context)
+	}
+	if expression.text == "None" {
+		return "None"
+	}
+	if expression.text == "Some" || expression.text == "Ok" || expression.text == "Err" {
+		let argument = emitExpression(childAt(expression, 0), context)
+		return expression.text + "(" + argument + ")"
+	}
+	return panic("Unknown standard variant " + expression.text)
 }
 
-fn emitInvoke(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
+fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
+	let id = childAt(expression, 0)
+	let receiver = emitExpression(id, context)
+	if expression.kind == "projectField" {
+		let target = expressionAt(context.expressions, id)
+		let base = if target.kind == "local" || target.kind == "projectField" then receiver else "(" + receiver + ")"
+		return base + "." + safeName(expression.text)
+	}
+	return "(" + receiver + ")." + expression.text
+}
+
+fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	let calleeId = childAt(expression, 0)
-	let calleeExpression = expressionAt(expressions, calleeId)
+	let calleeExpression = expressionAt(context.expressions, calleeId)
 	let mut argumentValues: List<String> = []
 	let mut index = 1
 	while index < List.length(expression.children) {
-		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), expressions))
+		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
 	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
@@ -202,49 +451,59 @@ fn emitInvoke(expression: MvpHirExpression, expressions: List<MvpHirExpression>)
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.parse" && List.length(argumentValues) == 1 {
 		return emitJsonParse(textAt(argumentValues, 0))
 	}
-	let callee = emitExpression(calleeId, expressions)
+	let callee = emitExpression(calleeId, context)
 	if List.isEmpty(argumentValues) {
 		return "(" + callee + ")($ctx)"
 	}
 	return "(" + callee + ")(" + String.join(argumentValues, ", ") + ", $ctx)"
 }
 
-fn emitList(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "[" + String.join(emitArguments(expression.children, expressions), ", ") + "]"
+fn emitList(expression: MvpHirExpression, context: EmitContext) -> String {
+	return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 }
 
-fn emitRecordField(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return expression.text + ": " + emitExpression(childAt(expression, 0), expressions)
+fn emitRecordField(expression: MvpHirExpression, context: EmitContext) -> String {
+	return expression.text + ": " + emitExpression(childAt(expression, 0), context)
 }
 
-fn emitRecord(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	return "({" + String.join(emitArguments(expression.children, expressions), ", ") + "})"
+fn emitRecord(expression: MvpHirExpression, context: EmitContext) -> String {
+	return "({" + String.join(emitArguments(expression.children, context), ", ") + "})"
 }
 
-fn emitConditional(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let condition = emitExpression(childAt(expression, 0), expressions)
-	let consequent = emitExpression(childAt(expression, 1), expressions)
-	let alternate = emitExpression(childAt(expression, 2), expressions)
+fn emitProjectRecord(expression: MvpHirExpression, context: EmitContext) -> String {
+	let mut fields: List<String> = []
+	for id in expression.children {
+		let field = expressionAt(context.expressions, id)
+		let value = emitExpression(childAt(field, 0), context)
+		fields = List.append(fields, safeName(field.text) + ": " + value)
+	}
+	return "makeRecord({ " + String.join(fields, ", ") + " }, " + expression.text + ")"
+}
+
+fn emitConditional(expression: MvpHirExpression, context: EmitContext) -> String {
+	let condition = emitExpression(childAt(expression, 0), context)
+	let consequent = emitExpression(childAt(expression, 1), context)
+	let alternate = emitExpression(childAt(expression, 2), context)
 	return "(" + condition + " ? " + consequent + " : " + alternate + ")"
 }
 
-fn emitIndex(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let target = emitExpression(childAt(expression, 0), expressions)
-	let index = emitExpression(childAt(expression, 1), expressions)
+fn emitIndex(expression: MvpHirExpression, context: EmitContext) -> String {
+	let target = emitExpression(childAt(expression, 0), context)
+	let index = emitExpression(childAt(expression, 1), context)
 	return "(" + target + ")[" + index + "]"
 }
 
-fn emitUnary(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let value = emitExpression(childAt(expression, 0), expressions)
+fn emitUnary(expression: MvpHirExpression, context: EmitContext) -> String {
+	let value = emitExpression(childAt(expression, 0), context)
 	if expression.text == "-" && expression.valueType == MvpType.IntType {
 		return "intNegate(" + value + ")"
 	}
 	return "(" + expression.text + value + ")"
 }
 
-fn emitBinary(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let leftCode = emitExpression(childAt(expression, 0), expressions)
-	let rightCode = emitExpression(childAt(expression, 1), expressions)
+fn emitBinary(expression: MvpHirExpression, context: EmitContext) -> String {
+	let leftCode = emitExpression(childAt(expression, 0), context)
+	let rightCode = emitExpression(childAt(expression, 1), context)
 	if expression.text == "==" {
 		return "viruneEquals(" + leftCode + ", " + rightCode + ")"
 	}
@@ -283,6 +542,17 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 	if pattern.kind == "patternLiteral" {
 		return "viruneEquals(" + valueCode + ", " + pattern.text + ")"
 	}
+	if pattern.kind == "patternTuple" {
+		let arity = Debug.format(List.length(pattern.children))
+		let mut conditions = ["Array.isArray(" + valueCode + ")", valueCode + ".length === " + arity]
+		let mut index = 0
+		for childId in pattern.children {
+			let item = valueCode + "[" + Debug.format(index) + "]"
+			conditions = List.append(conditions, emitPatternCondition(childId, item, expressions))
+			index = index + 1
+		}
+		return String.join(conditions, " && ")
+	}
 	if pattern.kind == "patternVariant" {
 		let mut conditions: List<String> = ["(" + valueCode + "?.$tag === \"" + pattern.text + "\")"]
 		let mut index = 0
@@ -298,91 +568,139 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpHirExpression>, depth: Int) -> String {
 	let pattern = expressionAt(expressions, patternId)
 	if pattern.kind == "patternBinding" {
-		return indentation(depth) + "const " + safeName(pattern.text) + " = " + valueCode + ";\n"
+		return indentation(depth) + "const " + localBindingName(pattern.text) + " = " + valueCode + ";\n"
 	}
-	if pattern.kind != "patternVariant" {
+	if pattern.kind != "patternVariant" && pattern.kind != "patternTuple" {
 		return ""
 	}
 	let mut code = ""
 	let mut index = 0
 	for childId in pattern.children {
-		code = code + emitPatternBindings(childId, patternPayload(valueCode, index), expressions, depth)
+		let item = if pattern.kind == "patternTuple" then valueCode + "[" + Debug.format(index) + "]" else patternPayload(valueCode, index)
+		code = code + emitPatternBindings(childId, item, expressions, depth)
 		index = index + 1
 	}
 	return code
 }
 
-fn emitMatch(expressionId: Int, expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let targetCode = emitExpression(childAt(expression, 0), expressions)
-	let temporary = "$match" + Debug.format(expressionId)
-	let mut code = "(() => {\n\tconst " + temporary + " = " + targetCode + ";\n"
-	let mut index = 1
-	while index < List.length(expression.children) {
-		let arm = expressionAt(expressions, childAt(expression, index))
-		let patternId = childAt(arm, 0)
-		let bodyId = childAt(arm, 1)
-		let condition = emitPatternCondition(patternId, temporary, expressions)
-		let bindings = emitPatternBindings(patternId, temporary, expressions, 2)
-		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + emitExpression(bodyId, expressions) + ";\n\t}\n"
-		index = index + 1
+fn containsAwait(expressionId: Int, expressions: List<MvpHirExpression>) -> Bool {
+	let expression = expressionAt(expressions, expressionId)
+	if expression.kind == "await" {
+		return true
 	}
-	return code + "\tthrow new Error(\"Non-exhaustive match\");\n})()"
+	for child in expression.children {
+		if containsAwait(child, expressions) {
+			return true
+		}
+	}
+	return false
 }
 
-fn emitTry(expression: MvpHirExpression, expressions: List<MvpHirExpression>) -> String {
-	let value = emitExpression(childAt(expression, 0), expressions)
+fn emitMatch(expressionId: Int, expression: MvpHirExpression, context: EmitContext) -> String {
+	let targetCode = emitExpression(childAt(expression, 0), context)
+	let temporary = "$match" + Debug.format(matchNumber(expressionId, context))
+	let suspends = context.isAsync && containsAwait(expressionId, context.expressions)
+	let prefix = if suspends then "(await (async () => {\n" else "(() => {\n"
+	let mut code = prefix + "\tconst " + temporary + " = " + targetCode + ";\n"
+	let mut index = 1
+	while index < List.length(expression.children) {
+		let arm = expressionAt(context.expressions, childAt(expression, index))
+		let patternId = childAt(arm, 0)
+		let bodyId = childAt(arm, 1)
+		let condition = emitPatternCondition(patternId, temporary, context.expressions)
+		let bindings = emitPatternBindings(patternId, temporary, context.expressions, 2)
+		let body = emitExpression(bodyId, context)
+		// The wrapper must not adopt a Future returned by an arm.
+		let result = if suspends then "{ value: " + body + " }" else body
+		code = code + "\tif (" + condition + ") {\n" + bindings + "\t\treturn " + result + ";\n\t}\n"
+		index = index + 1
+	}
+	let suffix = if suspends then "})()).value" else "})()"
+	return code + "\treturn panic('Non-exhaustive match reached at runtime');\n" + suffix
+}
+
+fn emitTry(expression: MvpHirExpression, context: EmitContext) -> String {
+	let value = emitExpression(childAt(expression, 0), context)
 	return "propagate(" + value + ")"
 }
 
-fn emitExpression(expressionId: Int, expressions: List<MvpHirExpression>) -> String {
-	let expression = expressionAt(expressions, expressionId)
+fn emitExpression(expressionId: Int, context: EmitContext) -> String {
+	let expression = expressionAt(context.expressions, expressionId)
 	if expression.kind == "bool" || expression.kind == "number" || expression.kind == "string" {
 		return expression.text
 	}
 	if expression.kind == "unit" {
 		return "undefined"
 	}
-	if expression.kind == "local" || expression.kind == "function" {
-		return safeName(expression.text)
+	if expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" {
+		let binding = if context.projectRuntimeVariants then expression.text else "$runtime." + expression.text
+		if expression.kind == "runtimeFunction" {
+			return binding
+		}
+		return binding + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+	}
+	if expression.kind == "function" {
+		if isUrlMember(expression.text) {
+			return "$" + expression.text
+		}
+		return emittedFunctionName(context, expression.text)
+	}
+	if expression.kind == "local" {
+		return localBindingName(expression.text)
 	}
 	if expression.kind == "variant" {
-		return emitVariant(expression, expressions)
+		return emitVariant(expression, context)
 	}
-	if expression.kind == "field" {
-		return emitField(expression, expressions)
+	if expression.kind == "standardVariant" {
+		return emitStandardVariant(expression, context)
+	}
+	if expression.kind == "field" || expression.kind == "projectField" {
+		return emitField(expression, context)
 	}
 	if expression.kind == "invoke" {
-		return emitInvoke(expression, expressions)
+		return emitInvoke(expression, context)
 	}
 	if expression.kind == "call" {
-		return emitCall(expression, expressions)
+		return emitCall(expression, context)
+	}
+	if expression.kind == "boundCall" {
+		return localBindingName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+	}
+	if expression.kind == "tuple" {
+		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 	}
 	if expression.kind == "list" {
-		return emitList(expression, expressions)
+		return emitList(expression, context)
 	}
 	if expression.kind == "recordField" {
-		return emitRecordField(expression, expressions)
+		return emitRecordField(expression, context)
 	}
 	if expression.kind == "record" {
-		return emitRecord(expression, expressions)
+		return emitRecord(expression, context)
+	}
+	if expression.kind == "projectRecord" {
+		return emitProjectRecord(expression, context)
 	}
 	if expression.kind == "if" {
-		return emitConditional(expression, expressions)
+		return emitConditional(expression, context)
 	}
 	if expression.kind == "match" {
-		return emitMatch(expressionId, expression, expressions)
+		return emitMatch(expressionId, expression, context)
 	}
 	if expression.kind == "try" {
-		return emitTry(expression, expressions)
+		return emitTry(expression, context)
 	}
 	if expression.kind == "index" {
-		return emitIndex(expression, expressions)
+		return emitIndex(expression, context)
+	}
+	if expression.kind == "await" {
+		return "(await " + emitExpression(childAt(expression, 0), context) + ")"
 	}
 	if expression.kind == "unary" {
-		return emitUnary(expression, expressions)
+		return emitUnary(expression, context)
 	}
 	if expression.kind == "binary" {
-		return emitBinary(expression, expressions)
+		return emitBinary(expression, context)
 	}
 	return panic("Unknown HIR expression kind " + expression.kind)
 }
@@ -397,55 +715,98 @@ fn indentation(depth: Int) -> String {
 	return value
 }
 
-fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, depth: Int) -> String {
+fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: EmitContext, depth: Int) -> String {
 	let statement = statementAt(statements, statementId)
 	let prefix = indentation(depth)
 	return match statement {
-		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + safeName(name) + " = " + emitExpression(expressionId, expressions) + ";\n"
-		HirAssign(name, _, expressionId, _) => prefix + safeName(name) + " = " + emitExpression(expressionId, expressions) + ";\n"
-		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + safeName(name) + " of " + emitExpression(iterableExpressionId, expressions) + ") {\n" + emitStatements(bodyStatementIds, statements, expressions, depth + 1) + prefix + "}\n"
-		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, expressions) + ") {\n" + emitStatements(bodyStatementIds, statements, expressions, depth + 1) + prefix + "}\n"
-		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, expressions) + ") {\n" + emitStatements(consequentStatementIds, statements, expressions, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, expressions, depth + 1) + prefix + "}\n")
+		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirAssign(name, _, expressionId, _) => prefix + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + localBindingName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(consequentStatementIds, statements, context, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, context, depth + 1) + prefix + "}\n")
 		HirBreak(_) => prefix + "break;\n"
 		HirContinue(_) => prefix + "continue;\n"
-		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, expressions) + ";\n"
+		HirDiscard(expressionId, _) => prefix + "void " + emitExpression(expressionId, context) + ";\n"
+		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, context) + ";\n"
 	}
 }
 
-fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>, depth: Int) -> String {
+fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, context: EmitContext, depth: Int) -> String {
 	let mut code = ""
 	for statementId in statementIds {
-		code = code + emitStatement(statementId, statements, expressions, depth)
+		code = code + emitStatement(statementId, statements, context, depth)
 	}
 	return code
 }
 
-fn emitFunction(function: MvpHirFunction) -> String {
+fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
-	let prefix = if function.isPublic then "export " else ""
-	return prefix + "function " + safeName(function.name) + "(" + parameters + ") {\n" +
-		"\ttry {\n" +
-		emitStatements(function.statementIds, function.statements, function.expressions, 2) +
-		"\t} catch ($error) {\n" +
-		"\t\tif (isPropagation($error)) return $error.value;\n" +
-		"\t\tthrow $error;\n" +
-		"\t}\n" +
-		"}\n\n"
+	let jsExport = containsExport(context.jsExports, function.name)
+	let binding = moduleBindingName(function.name)
+	let visible = safeName(function.name)
+	let alias = (function.isPublic || jsExport) && binding != visible
+	let prefix = if function.isPublic && !jsExport && !alias then "export " else ""
+	let asyncPrefix = if function.isAsync then "async " else ""
+	let wrapper = if jsExport then emitJsExportWrapper(function) else ""
+	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitStatements(function.statementIds, function.statements, context, 2) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n") + (if alias then "export { " + binding + " as " + visible + " };\n" else "")
 }
 
-fn emitMvp(moduleValue: MvpHirModule) -> String {
-	let mut code = ""
+fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
+	let mut jsExports: List<String> = []
 	for function in moduleValue.functions {
-		code = code + emitFunction(function)
+		if function.isPublic && containsExport(requestedExports, function.name) && isRepresentableMvpJsExport(function.parameters, function.returnType) {
+			jsExports = List.append(jsExports, function.name)
+		}
+	}
+	let mut code = ""
+	let mut nextNumber = 0
+	for function in moduleValue.functions {
+		let matchIds = collectStatementMatches(function.statementIds, function.statements, function.expressions, [])
+		let context = EmitContext {
+			isAsync: function.isAsync,
+			expressions: function.expressions,
+			matchIds: matchIds,
+			firstMatchNumber: nextNumber,
+			projectRuntimeVariants: projectRuntimeVariants,
+			jsExports: jsExports,
+		}
+		code = code + emitFunction(function, context)
+		// Only the project linker requests native bindings; an internal
+		// function keeps its nonpublic HIR and has no JavaScript wrapper.
+		if containsExport(nativeExports, function.name) && (containsExport(jsExports, function.name) || !function.isPublic) {
+			code = code + "export { " + emittedFunctionName(context, function.name) + " as " + nativeJsExportBinding(function.name) + " };\n"
+		}
+		nextNumber = nextNumber + List.length(matchIds)
+	}
+	let mut needsUrl = false
+	let mut needsRuntime = false
+	for function in moduleValue.functions {
+		for expression in function.expressions {
+			if (expression.kind == "call" || expression.kind == "function") && isUrlMember(expression.text) {
+				needsUrl = true
+			}
+			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall") {
+				needsRuntime = true
+			}
+		}
+	}
+	if needsUrl {
+		code = "import * as $Url from '@virune/stdlib/url';\n" + code
+	}
+	if needsRuntime {
+		code = "import * as $runtime from '@virune/runtime/v2/index.js';\n" + code
 	}
 	return code
 }
 
-pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckTransport>(raw)?
-	if List.isNotEmpty(checked.diagnostics) || match checked.hirModule { Some(_) => false, None => true } {
+	if List.isNotEmpty(checked.diagnostics) || (match checked.hirModule {
+		Some(_) => false
+		None => true
+	}) {
 		return Json.encode<MvpCompilation>(MvpCompilation {
 			accepted: false,
 			diagnostics: checked.diagnostics,
@@ -455,12 +816,22 @@ pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	}
 	let hir = match checked.hirModule {
 		Some(value) => value
-		None => MvpHirModule { functions: [] }
+		None => MvpHirModule {
+		functions: [],
+	}
 	}
 	return Json.encode<MvpCompilation>(MvpCompilation {
 		accepted: true,
 		diagnostics: [],
-		codeBody: emitMvp(hir),
+		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports),
 		exports: checked.exports,
 	})
+}
+
+pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, false, [], [])
+}
+
+pub fn emitMvpProjectJson(encoded: String, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
+	return emitMvpWithRuntimeMode(encoded, true, jsExports, nativeExports)
 }

@@ -19,7 +19,9 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
+import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
+import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { TypeOperations } from './type-operations.js';
@@ -89,6 +91,10 @@ export interface SemanticModel {
 export interface TypeCheckerOptions {
 	readonly signatureOnlyNodeIds?: ReadonlySet<number>;
 	readonly typeOnlyNodeIds?: ReadonlySet<number>;
+	// Type shape needed by a signature, but not an import of its value names.
+	readonly signatureDependencyNodeIds?: ReadonlySet<number>;
+	// Cloned type-reference ID to its selected local binding, or null for a failed signature lookup.
+	readonly signatureTypeBindings?: ReadonlyMap<number, string | null>;
 	readonly platform?: 'node' | 'browser' | 'neutral';
 	readonly moduleId?: string;
 	readonly containingFile?: string;
@@ -100,6 +106,13 @@ export class TypeChecker {
 	readonly diagnostics = new DiagnosticBag();
 	readonly globalScope = new Scope();
 	readonly #factory = new SymbolFactory();
+	// Registration and body checking must share the same type variables.
+	// Key by declaration, since even a duplicate name gets its body checked.
+	readonly #functionSignatures = new WeakMap<A.FunctionDeclaration, {
+		readonly typeParameters: ReadonlyMap<string, TypeId>;
+		readonly parameters: readonly TypeId[];
+		readonly result: TypeId;
+	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #namedTypes = new Map<string, TypeId>();
 	readonly #recordDeclarations = new Map<string, A.RecordDeclaration>();
@@ -107,12 +120,15 @@ export class TypeChecker {
 	readonly #typeAliasDeclarations = new Map<string, A.TypeAliasDeclaration>();
 	readonly #newtypeDeclarations = new Map<string, A.NewtypeDeclaration>();
 	readonly #effects = new EffectRegistry();
-	readonly #variants = new Map<string, { readonly enumType: TypeId; readonly valueTypes: readonly TypeId[]; readonly symbol: SymbolInfo }>();
+	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
 	#currentFunction: FunctionContext | undefined;
 	#loopDepth = 0;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
+	readonly #signatureDisplayNames = new Map<string, SignatureDisplayBinding>();
+	readonly #signatureDependencyNodeIds: ReadonlySet<number> | undefined;
+	readonly #signatureTypeBindings: ReadonlyMap<number, string | null> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
 	readonly #types: TypeOperations;
@@ -129,6 +145,8 @@ export class TypeChecker {
 	public constructor(options: TypeCheckerOptions = {}) {
 		this.#signatureOnlyNodeIds = options.signatureOnlyNodeIds ?? new Set();
 		this.#typeOnlyNodeIds = options.typeOnlyNodeIds ?? new Set();
+		this.#signatureDependencyNodeIds = options.signatureDependencyNodeIds;
+		this.#signatureTypeBindings = options.signatureTypeBindings?.size ? options.signatureTypeBindings : undefined;
 		this.#platform = options.platform ?? 'neutral';
 		this.#moduleId = options.moduleId ?? '<module>';
 		this.#containingFile = options.containingFile ?? this.#moduleId;
@@ -253,15 +271,27 @@ export class TypeChecker {
 			if (declarationKind === undefined) continue;
 			const typeDeclaration = declaration as A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
 			if (this.#namedTypes.has(typeDeclaration.name)) {
-				this.diagnostics.error('L1001', `Duplicate type name ${typeDeclaration.name}`, typeDeclaration.span); continue;
+				const span = typeDeclaration.kind === 'RecordDeclaration' ? recordDeclarationSpanOf(typeDeclaration) : typeDeclaration.span;
+				this.diagnostics.error('L1001', `Duplicate type name ${typeDeclaration.name}`, span);
+				continue;
 			}
 			const typeId = this.arena.add({ kind: 'named', name: typeDeclaration.name, definitionId: typeDeclaration.definitionId ?? `${this.#moduleId}#${typeDeclaration.name}`, declarationKind, arguments: [] });
 			this.#namedTypes.set(typeDeclaration.name, typeId);
+			// Hidden signature dependencies retain the declared spelling for diagnostics only.
+			if (this.#signatureDependencyNodeIds?.has(typeDeclaration.id) && typeDeclaration.definitionId !== undefined) {
+				const definitionId = typeDeclaration.definitionId;
+				this.#signatureDisplayNames.set(typeDeclaration.name, { definitionId, displayName: definitionId.slice(definitionId.lastIndexOf('#') + 1) });
+			}
 			const symbol = this.#factory.create(typeDeclaration.name, 'type', typeId, typeDeclaration.span, { declaration: typeDeclaration, public: typeDeclaration.public, typeOnly: this.#typeOnlyNodeIds.has(typeDeclaration.id) });
 			typeDeclaration.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol);
 			if (!this.globalScope.define(symbol)) this.diagnostics.error('L1002', `Name ${typeDeclaration.name} is already defined`, typeDeclaration.span);
 			if (declaration.kind === 'RecordDeclaration') this.#recordDeclarations.set(declaration.name, declaration);
-			if (declaration.kind === 'EnumDeclaration') this.#enumDeclarations.set(declaration.name, declaration);
+			if (declaration.kind === 'EnumDeclaration') {
+				this.#enumDeclarations.set(declaration.name, declaration);
+				const definitionId = declaration.definitionId ?? `${this.#moduleId}#${declaration.name}`;
+				const existing = this.#enumDefinitions.get(definitionId);
+				if (existing === undefined || this.#signatureDependencyNodeIds?.has(existing.id)) this.#enumDefinitions.set(definitionId, declaration);
+			}
 			if (declaration.kind === 'TypeAliasDeclaration') this.#typeAliasDeclarations.set(declaration.name, declaration);
 			if (declaration.kind === 'NewtypeDeclaration') this.#newtypeDeclarations.set(declaration.name, declaration);
 		}
@@ -293,7 +323,7 @@ export class TypeChecker {
 			const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 			const variants = new Map<string, readonly TypeId[]>();
 			for (const variant of declaration.variants) {
-				if (variants.has(variant.name) || this.globalScope.lookupCurrent(variant.name) !== undefined) this.diagnostics.error('L1004', `Duplicate enum variant ${variant.name}`, variant.span);
+				if (variants.has(variant.name) || (!this.#signatureDependencyNodeIds?.has(declaration.id) && this.globalScope.lookupCurrent(variant.name) !== undefined)) this.diagnostics.error('L1004', `Duplicate enum variant ${variant.name}`, variant.span);
 				const values = variant.values.map(type => this.resolveTypeReference(type, typeParameters));
 				if (values.some(value => this.containsOpenEffect(value))) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in enum payloads', variant.span);
 				variants.set(variant.name, values);
@@ -308,6 +338,7 @@ export class TypeChecker {
 				const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 				const parameters = declaration.parameters.map(item => this.resolveTypeReference(item.type, typeParameters));
 				const result = declaration.returnType === undefined ? this.arena.error : this.resolveTypeReference(declaration.returnType, typeParameters);
+				this.#functionSignatures.set(declaration, { typeParameters, parameters, result });
 				const typeId = this.arena.function(parameters, result, declaration.typeParameters.map(item => item.name), declaration.async, declaration.effects);
 				const symbol = this.defineValue(declaration.name, 'function', typeId, declaration.span, declaration.public, declaration);
 				if (symbol !== undefined) declaration.symbolId = symbol.id;
@@ -330,6 +361,7 @@ export class TypeChecker {
 			}
 		}
 		for (const [enumName, declaration] of this.#enumDeclarations) {
+			if (this.#signatureDependencyNodeIds?.has(declaration.id)) continue;
 			const enumType = this.#namedTypes.get(enumName)!;
 			const type = this.arena.get(enumType);
 			if (type.kind !== 'named' || type.variants === undefined) continue;
@@ -339,7 +371,7 @@ export class TypeChecker {
 				const valueTypes = type.variants.get(variant.name) ?? [];
 				const typeId = valueTypes.length === 0 ? constructedEnumType : this.arena.function(valueTypes, constructedEnumType, declaration.typeParameters.map(item => item.name));
 				const symbol = this.defineValue(variant.name, 'variant', typeId, variant.span, declaration.public, declaration);
-				if (symbol !== undefined) { variant.symbolId = symbol.id; this.#variants.set(variant.name, { enumType: constructedEnumType, valueTypes, symbol }); }
+				if (symbol !== undefined) variant.symbolId = symbol.id;
 			}
 		}
 	}
@@ -381,17 +413,17 @@ export class TypeChecker {
 		if (declaration.public && declaration.returnType === undefined) this.diagnostics.error('L2001', 'Public functions require an explicit return type', declaration.span);
 		if ((declaration.async || declaration.typeParameters.length > 0) && declaration.returnType === undefined) this.diagnostics.error('L2002', 'Async and generic functions require an explicit return type', declaration.span);
 		const scope = new Scope(this.globalScope);
-		const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
-		for (const parameter of declaration.parameters) {
+		const { typeParameters, parameters, result } = this.#functionSignatures.get(declaration)!;
+		for (const [index, parameter] of declaration.parameters.entries()) {
 			if (parameter.optional) this.diagnostics.error('L2114', 'Optional parameters are supported only in extern js declarations', parameter.span);
-			const typeId = this.resolveTypeReference(parameter.type, typeParameters);
+			const typeId = parameters[index]!;
 			const parameterType = this.arena.get(typeId);
 			if (this.containsOpenEffect(typeId) && !(parameterType.kind === 'function' && parameterType.effects.includes('*'))) this.diagnostics.error('L2113', 'uses * is allowed only on a direct non-escaping callback parameter', parameter.span);
 			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration });
 			if (!scope.define(symbol)) this.diagnostics.error('L1006', `Parameter ${parameter.name} shadows an existing name`, parameter.span);
 			else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 		}
-		const resolvedReturnType = declaration.returnType === undefined ? undefined : this.resolveTypeReference(declaration.returnType, typeParameters);
+		const resolvedReturnType = declaration.returnType === undefined ? undefined : result;
 		if (resolvedReturnType !== undefined && this.containsOpenEffect(resolvedReturnType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be returned', declaration.returnType?.span ?? declaration.span);
 		const context: FunctionContext = { declaration, scope, async: declaration.async, returnTypes: [], typeParameters, effects: new Set(declaration.effects), ...(resolvedReturnType === undefined ? {} : { returnType: resolvedReturnType }) };
 		if (declaration.public) {
@@ -414,7 +446,7 @@ export class TypeChecker {
 		else this.checkBlock(declaration.body as A.BlockStatement, scope);
 		this.#currentFunction = previous; this.#loopDepth = previousLoopDepth;
 		const inferred = context.returnType ?? this.commonType(context.returnTypes, declaration.span);
-		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.span);
+		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.expressionBody ? expressionBodySpanOf(declaration) : declaration.span);
 		if (!declaration.expressionBody) {
 			const controlFlow = analyzeControlFlow(declaration.body as A.BlockStatement, this.arena);
 			if (inferred !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', `Function ${declaration.name} does not return on every path`, declaration.span);
@@ -1836,7 +1868,10 @@ export class TypeChecker {
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
-			if (!this.isAssignable(argumentType, substituted)) this.typeMismatch(argumentType, substituted, argument.span);
+			if (!this.isAssignable(argumentType, substituted)) {
+				const span = argument.kind === 'RecordExpression' ? recordConstructorSpanOf(argument) : argument.span;
+				this.typeMismatch(argumentType, substituted, span);
+			}
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
@@ -1902,7 +1937,7 @@ export class TypeChecker {
 		}
 		if (targetType.kind === 'named' && targetType.fields?.has(expression.field)) return targetType.fields.get(expression.field)!;
 		if (targetType.kind === 'list' && expression.field === 'length') return this.arena.int;
-		this.diagnostics.error('L2014', `Type ${this.arena.display(targetTypeId)} has no field ${expression.field}`, expression.span);
+		this.diagnostics.error('L2014', `Type ${this.diagnosticTypeName(targetTypeId)} has no field ${expression.field}`, expression.span);
 		return this.arena.error;
 	}
 
@@ -2079,12 +2114,24 @@ export class TypeChecker {
 		const targetType = this.arena.get(target);
 		if (!wildcard) {
 			if (target === this.arena.bool && (!covered.has('true') || !covered.has('false'))) this.diagnostics.error('L3003', 'Bool match must cover true and false', expression.span);
-			if (targetType.kind === 'named' && targetType.declarationKind === 'enum' && targetType.variants !== undefined) for (const name of targetType.variants.keys()) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			if (targetType.kind === 'named' && targetType.declarationKind === 'enum') {
+				const variants = this.enumDefinition(targetType.definitionId)?.type.variants ?? targetType.variants;
+				for (const name of variants?.keys() ?? []) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			}
 			if (targetType.kind === 'option') for (const name of ['Some', 'None']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
 			if (targetType.kind === 'result') for (const name of ['Ok', 'Err']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
 			if ([this.arena.int, this.arena.string].includes(target)) this.diagnostics.error('L3005', 'Int and String matches require a wildcard arm', expression.span);
 		}
 		return this.commonType(resultTypes, expression.span);
+	}
+
+	// A generic instance can have been created before declaration details were
+	// finalized. Use the declared enum shape with the scrutinee's type arguments.
+	private enumDefinition(definitionId: string) {
+		const declaration = this.#enumDefinitions.get(definitionId);
+		if (declaration === undefined) return undefined;
+		const type = this.arena.get(this.#namedTypes.get(declaration.name)!);
+		return type.kind === 'named' ? { declaration, type } : undefined;
 	}
 
 	private checkPattern(pattern: A.Pattern, target: TypeId, scope: Scope): string | undefined {
@@ -2093,19 +2140,25 @@ export class TypeChecker {
 			case 'BindingPattern': { const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern }); if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span); else { pattern.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } return '*'; }
 			case 'LiteralPattern': { const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string; if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span); return String(pattern.value); }
 			case 'VariantPattern': {
-				let values: readonly TypeId[] | undefined; let enumType: TypeId | undefined;
-				if (pattern.name === 'Some') { const t = this.arena.get(target); if (t.kind === 'option') { values = [t.value]; enumType = target; } }
-				else if (pattern.name === 'None') { const t = this.arena.get(target); if (t.kind === 'option') { values = []; enumType = target; } }
-				else if (pattern.name === 'Ok') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.value]; enumType = target; } }
-				else if (pattern.name === 'Err') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.error]; enumType = target; } }
+				let values: readonly TypeId[] | undefined;
+				if (pattern.name === 'Some') { const t = this.arena.get(target); if (t.kind === 'option') { values = [t.value]; } }
+				else if (pattern.name === 'None') { const t = this.arena.get(target); if (t.kind === 'option') { values = []; } }
+				else if (pattern.name === 'Ok') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.value]; } }
+				else if (pattern.name === 'Err') { const t = this.arena.get(target); if (t.kind === 'result') { values = [t.error]; } }
 				else {
-					const variant = this.#variants.get(pattern.name);
-					if (variant !== undefined) {
-						const substitutions = new Map<string, TypeId>(); this.unify(variant.enumType, target, substitutions);
-						values = variant.valueTypes.map(value => this.substitute(value, substitutions)); enumType = this.substitute(variant.enumType, substitutions); pattern.symbolId = variant.symbol.id;
+					const instance = this.arena.get(target);
+					if (instance.kind === 'named' && instance.declarationKind === 'enum') {
+						const definition = this.enumDefinition(instance.definitionId);
+						const payload = definition?.type.variants?.get(pattern.name);
+						if (definition !== undefined && payload !== undefined && definition.declaration.typeParameters.length === instance.arguments.length) {
+							const substitutions = new Map(definition.declaration.typeParameters.map((parameter, index) => [parameter.name, instance.arguments[index]!]));
+							values = payload.map(value => this.substitute(value, substitutions));
+							const symbol = this.globalScope.lookupCurrent(pattern.name);
+							if (symbol?.kind === 'variant' && symbol.declaration === definition.declaration) pattern.symbolId = symbol.id;
+						}
 					}
 				}
-				if (values === undefined || enumType === undefined || !this.arena.equals(enumType, target)) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
+				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.diagnosticTypeName(target)}`, pattern.span); return pattern.name; }
 				if (values.length !== pattern.values.length) this.diagnostics.error('L2032', `Variant ${pattern.name} expects ${values.length} patterns`, pattern.span);
 				const childKeys = pattern.values.map((item, index) => this.checkPattern(item, values[index] ?? this.arena.error, scope) ?? '?'); return `${pattern.name}(${childKeys.join(',')})`;
 			}
@@ -2218,8 +2271,15 @@ export class TypeChecker {
 			reference.resolvedTypeId = resolved;
 			return resolved;
 		}
-		let typeId = typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name);
-		if (typeId === undefined) {
+		const binding = this.#signatureTypeBindings?.get(reference.id);
+		// The import already reports L4011. Diagnose the original annotation
+		// in its declaring module, never again on the synthetic copy.
+		if (binding === null) {
+			reference.resolvedTypeId = this.arena.error;
+			return this.arena.error;
+		}
+		let typeId = binding === undefined ? typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
+		if (binding === undefined && typeId === undefined) {
 			const imported = this.globalScope.lookup(reference.name);
 			if (imported?.typeOnly === true) {
 				const importedType = this.arena.get(imported.typeId);
@@ -2227,19 +2287,21 @@ export class TypeChecker {
 			}
 		}
 		const args = reference.arguments.map(item => this.resolveTypeReference(item, typeParameters));
-		if (reference.name === 'List') typeId = args.length === 1 ? this.arena.list(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Map') typeId = args.length === 2 ? this.arena.map(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Set') typeId = args.length === 1 ? this.arena.set(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Option') typeId = args.length === 1 ? this.arena.option(args[0]!) : this.invalidArity(reference, 1, args.length);
-		else if (reference.name === 'Result') typeId = args.length === 2 ? this.arena.result(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Validation') typeId = args.length === 2 ? this.arena.result(args[0]!, this.arena.list(args[1]!)) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === '$Tuple') typeId = args.length >= 2 ? this.arena.tuple(args) : this.invalidArity(reference, 2, args.length);
-		else if (reference.name === 'Stream') typeId = args.length === 1 ? this.arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [args[0]!] }) : this.invalidArity(reference, 1, args.length);
+		const unboundName = binding === undefined ? reference.name : undefined;
+		if (unboundName === 'List') typeId = args.length === 1 ? this.arena.list(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Map') typeId = args.length === 2 ? this.arena.map(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Set') typeId = args.length === 1 ? this.arena.set(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Option') typeId = args.length === 1 ? this.arena.option(args[0]!) : this.invalidArity(reference, 1, args.length);
+		else if (unboundName === 'Result') typeId = args.length === 2 ? this.arena.result(args[0]!, args[1]!) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Validation') typeId = args.length === 2 ? this.arena.result(args[0]!, this.arena.list(args[1]!)) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === '$Tuple') typeId = args.length >= 2 ? this.arena.tuple(args) : this.invalidArity(reference, 2, args.length);
+		else if (unboundName === 'Stream') typeId = args.length === 1 ? this.arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [args[0]!] }) : this.invalidArity(reference, 1, args.length);
 		else if (typeId === undefined) { this.diagnostics.error('L2040', `Unknown type ${reference.name}`, reference.span); typeId = this.arena.error; }
 		else if (args.length > 0) {
 			const named = this.arena.get(typeId);
 			if (named.kind === 'named') {
-				const declaration = this.#recordDeclarations.get(reference.name) ?? this.#enumDeclarations.get(reference.name) ?? this.#typeAliasDeclarations.get(reference.name);
+				const name = binding ?? reference.name;
+				const declaration = this.#recordDeclarations.get(name) ?? this.#enumDeclarations.get(name) ?? this.#typeAliasDeclarations.get(name);
 				const parameters = declaration?.typeParameters ?? [];
 				if (parameters.length !== args.length) this.diagnostics.error('L2041', `${reference.name} expects ${parameters.length} type arguments, received ${args.length}`, reference.span);
 				const substitutions = new Map(parameters.map((item, index) => [item.name, args[index] ?? this.arena.error]));
@@ -2343,7 +2405,11 @@ export class TypeChecker {
 	}
 
 	private requireBool(typeId: TypeId, span: SourceSpan): void { if (!this.arena.equals(typeId, this.arena.bool)) this.typeMismatch(typeId, this.arena.bool, span); }
-	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${this.arena.display(actual)} cannot be used as ${this.arena.display(expected)}`, span); }
+	private diagnosticTypeName(type: TypeId): string { return displaySignatureType(this.arena, type, this.#signatureDisplayNames); }
+	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void {
+		const [actualName, expectedName] = displaySignatureMismatch(this.arena, actual, expected, this.#signatureDisplayNames);
+		this.diagnostics.error('L2043', `${actualName} cannot be used as ${expectedName}`, span);
+	}
 
 	private unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void { this.#types.unify(pattern, actual, substitutions); }
 	private substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId { return this.#types.substitute(typeId, substitutions); }

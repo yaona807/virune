@@ -11,6 +11,7 @@ import type { DifferentialKernelV1 } from './differential-harness.js';
 import type { SelfhostMvpModule } from './mvp-adapter.js';
 import {
 	compileWithProjectCompilerBoundary,
+	projectDiagnosticKernelSpan,
 	type ProjectCompilerResultV1,
 } from './project-compiler-adapter.js';
 
@@ -81,6 +82,6 @@ function toKernelDiagnostic(
 		severity: diagnostic.severity,
 		message: diagnostic.message,
 		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: diagnostic.span,
+		span: projectDiagnosticKernelSpan(diagnostic),
 	};
 }

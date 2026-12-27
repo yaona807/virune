@@ -1,21 +1,6 @@
 //! Canonical Virune 1.0 pattern parser for the self-host frontend.
-
-import {
-	FrontendPosition,
-	FrontendSpan,
-	FrontendToken,
-	FrontendTokenKind,
-} from "./frontend-model.virune"
-import {
-	FrontendAstNode,
-	ParserDiagnostic,
-	ParserPosition,
-	ParserSpan,
-	frontendAstNode,
-	parserDiagnostic,
-	parserPosition,
-	parserSpan,
-} from "./frontend-parser-model.virune"
+import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind } from "./frontend-model.virune"
+import { FrontendAstNode, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 
 record PatternState {
 	index: Int
@@ -37,12 +22,19 @@ record PatternTransport derives Json {
 }
 
 fn fallbackPosition() -> FrontendPosition {
-	return FrontendPosition { offset: 0, line: 1, column: 1 }
+	return FrontendPosition {
+		offset: 0,
+		line: 1,
+		column: 1,
+	}
 }
 
 fn fallbackSpan() -> FrontendSpan {
 	let value = fallbackPosition()
-	return FrontendSpan { start: value, end: value }
+	return FrontendSpan {
+		start: value,
+		end: value,
+	}
 }
 
 fn fallbackToken() -> FrontendToken {
@@ -127,36 +119,16 @@ fn addDiagnostic(state: PatternState, tokens: List<FrontendToken>, message: Stri
 	return withDiagnostics(state, List.append(state.diagnostics, diagnostic))
 }
 
-fn addNode(
-	state: PatternState,
-	tokens: List<FrontendToken>,
-	kind: String,
-	text: String,
-	startIndex: Int,
-	endIndex: Int,
-	children: List<Int>,
-) -> ParsedPattern {
+fn addNode(state: PatternState, tokens: List<FrontendToken>, kind: String, text: String, startIndex: Int, endIndex: Int, children: List<Int>) -> ParsedPattern {
 	let id = state.baseId + List.length(state.nodes)
-	let node = frontendAstNode(
-		id,
-		kind,
-		text,
-		spanBetween(tokens, startIndex, endIndex),
-		children,
-		[],
-	)
+	let node = frontendAstNode(id, kind, text, spanBetween(tokens, startIndex, endIndex), children, [])
 	return ParsedPattern {
 		state: withNodes(state, List.append(state.nodes, node)),
 		id: id,
 	}
 }
 
-fn consumeExpected(
-	stateValue: PatternState,
-	tokens: List<FrontendToken>,
-	text: String,
-	context: String,
-) -> PatternState {
+fn consumeExpected(stateValue: PatternState, tokens: List<FrontendToken>, text: String, context: String) -> PatternState {
 	let mut state = stateValue
 	if isText(state, tokens, text) {
 		return advance(state)
@@ -166,10 +138,7 @@ fn consumeExpected(
 }
 
 fn isLiteral(value: FrontendToken) -> Bool {
-	return value.kind == FrontendTokenKind.StringLiteral
-		|| value.kind == FrontendTokenKind.IntLiteral
-		|| value.text == "true"
-		|| value.text == "false"
+	return value.kind == FrontendTokenKind.StringLiteral || value.kind == FrontendTokenKind.IntLiteral || value.text == "true" || value.text == "false"
 }
 
 fn parseRestPattern(stateValue: PatternState, tokens: List<FrontendToken>) -> ParsedPattern {
@@ -184,11 +153,7 @@ fn parseRestPattern(stateValue: PatternState, tokens: List<FrontendToken>) -> Pa
 	return addNode(state, tokens, "RestPattern", "", start, state.index, [])
 }
 
-fn parseListPatternItem(
-	state: PatternState,
-	tokens: List<FrontendToken>,
-	depth: Int,
-) -> ParsedPattern {
+fn parseListPatternItem(state: PatternState, tokens: List<FrontendToken>, depth: Int) -> ParsedPattern {
 	if isText(state, tokens, "...") {
 		return parseRestPattern(state, tokens)
 	}
@@ -209,10 +174,12 @@ fn parseListPattern(stateValue: PatternState, tokens: List<FrontendToken>, depth
 		}
 		if isText(state, tokens, ",") {
 			state = skipNewLines(advance(state), tokens)
-		} else if !isText(state, tokens, "]") {
-			state = addDiagnostic(state, tokens, "Expected , or ] in a list pattern")
-			if state.index <= before && !atEnd(state, tokens) {
-				state = advance(state)
+		} else {
+			if !isText(state, tokens, "]") {
+				state = addDiagnostic(state, tokens, "Expected , or ] in a list pattern")
+				if state.index <= before && !atEnd(state, tokens) {
+					state = advance(state)
+				}
 			}
 		}
 		if item.id >= 0 && tokenAt(tokens, before).text == "..." {
@@ -236,10 +203,12 @@ fn parseTuplePattern(stateValue: PatternState, tokens: List<FrontendToken>, dept
 		}
 		if isText(state, tokens, ",") {
 			state = skipNewLines(advance(state), tokens)
-		} else if !isText(state, tokens, ")") {
-			state = addDiagnostic(state, tokens, "Expected , or ) in a tuple pattern")
-			if state.index <= before && !atEnd(state, tokens) {
-				state = advance(state)
+		} else {
+			if !isText(state, tokens, ")") {
+				state = addDiagnostic(state, tokens, "Expected , or ) in a tuple pattern")
+				if state.index <= before && !atEnd(state, tokens) {
+					state = advance(state)
+				}
 			}
 		}
 	}
@@ -250,13 +219,7 @@ fn parseTuplePattern(stateValue: PatternState, tokens: List<FrontendToken>, dept
 	return addNode(state, tokens, "TuplePattern", "()", start, state.index, children)
 }
 
-fn parseVariantPattern(
-	stateValue: PatternState,
-	tokens: List<FrontendToken>,
-	start: Int,
-	name: String,
-	depth: Int,
-) -> ParsedPattern {
+fn parseVariantPattern(stateValue: PatternState, tokens: List<FrontendToken>, start: Int, name: String, depth: Int) -> ParsedPattern {
 	let mut state = skipNewLines(advance(stateValue), tokens)
 	let mut children: List<Int> = []
 	while !atEnd(state, tokens) && !isText(state, tokens, ")") {
@@ -268,10 +231,12 @@ fn parseVariantPattern(
 		}
 		if isText(state, tokens, ",") {
 			state = skipNewLines(advance(state), tokens)
-		} else if !isText(state, tokens, ")") {
-			state = addDiagnostic(state, tokens, "Expected , or ) in a variant pattern")
-			if state.index <= before && !atEnd(state, tokens) {
-				state = advance(state)
+		} else {
+			if !isText(state, tokens, ")") {
+				state = addDiagnostic(state, tokens, "Expected , or ) in a variant pattern")
+				if state.index <= before && !atEnd(state, tokens) {
+					state = advance(state)
+				}
 			}
 		}
 	}
@@ -299,13 +264,7 @@ fn parseRecordField(stateValue: PatternState, tokens: List<FrontendToken>, depth
 	return addNode(state, tokens, "RecordPatternField", name, start, state.index, children)
 }
 
-fn parseRecordPattern(
-	stateValue: PatternState,
-	tokens: List<FrontendToken>,
-	start: Int,
-	name: String,
-	depth: Int,
-) -> ParsedPattern {
+fn parseRecordPattern(stateValue: PatternState, tokens: List<FrontendToken>, start: Int, name: String, depth: Int) -> ParsedPattern {
 	let mut state = skipNewLines(advance(stateValue), tokens)
 	let mut children: List<Int> = []
 	let mut done = false
@@ -325,10 +284,12 @@ fn parseRecordPattern(
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
-			} else if !isText(state, tokens, "}") {
-				state = addDiagnostic(state, tokens, "Expected , or } in a record pattern")
-				if state.index <= before && !atEnd(state, tokens) {
-					state = advance(state)
+			} else {
+				if !isText(state, tokens, "}") {
+					state = addDiagnostic(state, tokens, "Expected , or } in a record pattern")
+					if state.index <= before && !atEnd(state, tokens) {
+						state = advance(state)
+					}
 				}
 			}
 		}
@@ -342,15 +303,17 @@ fn parsePrimaryPattern(stateValue: PatternState, tokens: List<FrontendToken>, de
 	let start = state.index
 	if depth > 64 {
 		state = addDiagnostic(state, tokens, "Pattern nesting exceeds the supported depth")
-		return ParsedPattern { state: state, id: -1 }
+		return ParsedPattern {
+			state: state,
+			id: -1,
+		}
 	}
 	let value = tokenAt(tokens, state.index)
 	if value.text == "_" {
 		state = advance(state)
 		return addNode(state, tokens, "WildcardPattern", "_", start, state.index, [])
 	}
-	if value.kind == FrontendTokenKind.IntLiteral
-		&& tokenAt(tokens, state.index + 1).text == "..=" {
+	if value.kind == FrontendTokenKind.IntLiteral && tokenAt(tokens, state.index + 1).text == "..=" {
 		state = advance(state)
 		let lower = addNode(state, tokens, "LiteralPattern", value.text, start, state.index, [])
 		state = lower.state
@@ -363,15 +326,7 @@ fn parsePrimaryPattern(stateValue: PatternState, tokens: List<FrontendToken>, de
 		}
 		let upper = addNode(state, tokens, "LiteralPattern", upperValue.text, state.index - 1, state.index, [])
 		state = upper.state
-		return addNode(
-			state,
-			tokens,
-			"RangePattern",
-			"..=",
-			start,
-			state.index,
-			[lower.id, upper.id],
-		)
+		return addNode(state, tokens, "RangePattern", "..=", start, state.index, [lower.id, upper.id])
 	}
 	if isLiteral(value) {
 		state = advance(state)
@@ -397,7 +352,10 @@ fn parsePrimaryPattern(stateValue: PatternState, tokens: List<FrontendToken>, de
 	if !atEnd(state, tokens) {
 		state = advance(state)
 	}
-	return ParsedPattern { state: state, id: -1 }
+	return ParsedPattern {
+		state: state,
+		id: -1,
+	}
 }
 
 fn parsePatternDepth(stateValue: PatternState, tokens: List<FrontendToken>, depth: Int) -> ParsedPattern {
@@ -416,26 +374,21 @@ fn parsePatternDepth(stateValue: PatternState, tokens: List<FrontendToken>, dept
 		}
 	}
 	if List.length(children) <= 1 {
-		return ParsedPattern { state: state, id: first.id }
+		return ParsedPattern {
+			state: state,
+			id: first.id,
+		}
 	}
 	return addNode(state, tokens, "OrPattern", "|", start, state.index, children)
 }
 
-fn parsePattern(
-	tokens: List<FrontendToken>,
-	startIndex: Int,
-	baseId: Int,
-) -> PatternTransport {
-	let parsed = parsePatternDepth(
-		PatternState {
-			index: startIndex,
-			baseId: baseId,
-			nodes: [],
-			diagnostics: [],
-		},
-		tokens,
-		0,
-	)
+fn parsePattern(tokens: List<FrontendToken>, startIndex: Int, baseId: Int) -> PatternTransport {
+	let parsed = parsePatternDepth(PatternState {
+		index: startIndex,
+		baseId: baseId,
+		nodes: [],
+		diagnostics: [],
+	}, tokens, 0)
 	return PatternTransport {
 		nextIndex: parsed.state.index,
 		nodes: parsed.state.nodes,
@@ -444,11 +397,7 @@ fn parsePattern(
 	}
 }
 
-pub fn parsePatternJson(
-	tokensEncoded: String,
-	startIndex: Int,
-	baseId: Int,
-) -> Result<String, List<JsonError>> {
+pub fn parsePatternJson(tokensEncoded: String, startIndex: Int, baseId: Int) -> Result<String, List<JsonError>> {
 	let tokensRaw = Json.parse(tokensEncoded)?
 	let tokens = Json.decode<List<FrontendToken>>(tokensRaw)?
 	return Json.encode<PatternTransport>(parsePattern(tokens, startIndex, baseId))

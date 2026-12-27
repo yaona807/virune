@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DIAGNOSTIC_SCHEMA_VERSION, DIAGNOSTIC_SOURCE, diagnosticCategory, diagnosticsToDocument, explainDiagnosticCode, isDiagnosticCode, qualifyDiagnosticCode } from '../src/public-api.js';
+import { DiagnosticBag } from '../src/diagnostics/diagnostic.js';
+import { compileSource, DIAGNOSTIC_SCHEMA_VERSION, DIAGNOSTIC_SOURCE, diagnosticCategory, diagnosticsToDocument, explainDiagnosticCode, isDiagnosticCode, qualifyDiagnosticCode } from '../src/public-api.js';
 import type { Diagnostic, SourceFile } from '../src/public-api.js';
 
 const primary: SourceFile = { id: 1, path: 'src/main.virune', text: 'fn main() -> String {\n\treturn 1\n}\n' };
@@ -74,4 +75,23 @@ test('fixes without explicit IDs receive deterministic qualified IDs', () => {
 	};
 	const document = diagnosticsToDocument([diagnostic], new Map([[primary.id, primary]]));
 	assert.deepEqual(document.diagnostics[0]?.fixIds, ['virune/L2043/fix-1']);
+});
+
+test('a multiline call diagnostic keeps the end column on the closing parenthesis line', () => {
+	const text = 'fn id(x: Int) -> Int {\n\treturn x\n}\n\npub fn main() -> Int {\n\treturn id(\n\t)\n}\n';
+	const source = { ...primary, text };
+	const { diagnostics } = compileSource(source, { emit: false });
+	assert.deepEqual(diagnostics.map(item => item.code), ['L2013']);
+	assert.deepEqual(diagnostics[0]?.span.end, { offset: text.lastIndexOf(')'), line: 7, column: 3 });
+});
+
+test('diagnostic columns are ordered only within the same normalized line', () => {
+	for (const [line, column, expectedLine, expectedColumn] of [
+		[3, 2, 3, 2], [3, 0, 3, 1], [3, Number.NaN, 3, 1],
+		[2, 2, 2, 9], [1, 2, 2, 9], [Number.NaN, 2, 2, 9],
+	] as const) {
+		const bag = new DiagnosticBag();
+		bag.error('L2013', 'test', { ...span, end: { offset: 24, line, column } });
+		assert.deepEqual(bag.items[0]?.span.end, { offset: 24, line: expectedLine, column: expectedColumn });
+	}
 });

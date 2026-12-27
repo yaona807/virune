@@ -90,7 +90,7 @@ function releaseAssets(version, registryEligible) {
 		'LICENSE', 'MANIFEST.json', 'NOTICE', 'README.md', 'README_ja.md', 'RELEASE-MANIFEST.json', 'SBOM.cdx.json', 'SHA256SUMS', 'THIRD_PARTY_NOTICES.md', 'THIRD_PARTY_NOTICES_ja.md', 'package.json',
 		`virune-${version}.tgz`, `virune-compiler-${version}.tgz`, `virune-formatter-${version}.tgz`, `virune-js-interop-${version}.tgz`, `virune-runtime-${version}.tgz`, `virune-stdlib-${version}.tgz`, `virune-vscode-${version}.vsix`,
 	];
-	if (registryEligible) assets.push('PUBLICATION-MANIFEST.json', `virune-cli-${version}.tgz`);
+	if (registryEligible) assets.push('PUBLICATION-MANIFEST.json', `virune-npm-${version}.tgz`);
 	return assets.map(name => ({ name }));
 }
 
@@ -314,8 +314,7 @@ test('clean install verification does not repair a non-executable installed CLI 
 					assert.equal(executableChecked, true, 'executable mode must be checked before npm exec consumer initialization');
 					const separator = args.indexOf('--');
 					assert(separator >= 0);
-					assert(args.includes(`--package=@virune/cli@${version}`));
-				assert.equal(args[separator + 1], 'virune');
+					assert.equal(args[separator + 1], `@virune/cli@${version}`);
 					assert.equal(args[separator + 2], 'init');
 					assert.equal(typeof args[separator + 3], 'string');
 					writeGeneratedProject(resolve(args[separator + 3]));

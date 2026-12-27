@@ -22,7 +22,7 @@ const publishPackages = [
 	{ workspaceName: '@virune/stdlib', registryName: '@virune/stdlib' },
 ];
 const expectedAssets = {
-	virune: 'virune-cli-1.0.0.tgz',
+	'@virune/cli': 'virune-npm-1.0.0.tgz',
 	'@virune/compiler': 'virune-compiler-1.0.0.tgz',
 	'@virune/formatter': 'virune-formatter-1.0.0.tgz',
 	'@virune/js-interop': 'virune-js-interop-1.0.0.tgz',
@@ -74,10 +74,10 @@ test('current six public packages have independently fixed canonical release ass
 	for (const [registryName, expected] of Object.entries(expectedAssets)) {
 		assert.equal(registryReleaseAssetNameForPackage(registryName, '1.0.0'), expected);
 	}
-	assert.throws(() => registryReleaseAssetNameForPackage('@other/runtime', '1.0.0'), /expected virune or an @virune\/\* package name/u);
+	assert.throws(() => registryReleaseAssetNameForPackage('@other/runtime', '1.0.0'), /expected an @virune\/\* package name/u);
 	assert.throws(() => registryReleaseAssetNameForPackage('@virune/runtime', '1.0.0-preview.1'), /expected stable, alpha, beta, rc, or nightly/u);
 	assert.equal(bundledCliReleaseAssetName('1.0.0'), 'virune-1.0.0.tgz');
-	assert.notEqual(expectedAssets.virune, bundledCliReleaseAssetName('1.0.0'));
+	assert.notEqual(expectedAssets['@virune/cli'], bundledCliReleaseAssetName('1.0.0'));
 });
 
 test('v1.0.0 publication identity is deterministic, byte-bound, and registry-ineligible', () => {

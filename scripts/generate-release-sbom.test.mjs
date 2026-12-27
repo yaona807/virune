@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -52,6 +52,19 @@ test('records workspace packages, development scope and dependency relationships
 	assert.ok(rootDependency?.dependsOn.includes(typescript['bom-ref']));
 	const cliDependency = sbom.dependencies.find(item => item.ref === cli['bom-ref']);
 	assert.deepEqual(cliDependency?.dependsOn, [runtime['bom-ref']]);
+});
+
+test('the release lock classifies the published CLI as an application', async () => {
+	const projectJson = async path => JSON.parse(await readFile(new URL(`../${path}`, import.meta.url), 'utf8'));
+	const [manifest, lock, cliManifest] = await Promise.all([
+		projectJson('package.json'), projectJson('package-lock.json'), projectJson('packages/cli/package.json'),
+	]);
+	const snapshot = buildCycloneDxSbom({ manifest, lock });
+	assert.equal(cliManifest.name, '@virune/cli');
+	assert.ok(cliManifest.bin.virune);
+	assert.equal(lock.packages['packages/cli'].name, cliManifest.name);
+	assert.deepEqual(snapshot.components.filter(component => component.type === 'application').map(component => component.name), [cliManifest.name]);
+	assert.equal(snapshot.components.find(component => component.name === '@virune/runtime')?.type, 'library');
 });
 
 test('deduplicates identical package identities while preserving lockfile paths', () => {

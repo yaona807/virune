@@ -23,7 +23,7 @@ test('release packaging stages every Registry candidate as publishable while kee
 	assert.match(source, /delete stagingManifest\.private;/u);
 	assert.match(source, /for \(const item of registryPackages\) stageRegistryPackage\(item\);/u);
 	assert.match(source, /execNpmSync\(\['pack', '--ignore-scripts', stagingPackage, '--pack-destination', stagingRoot\]/u);
-	assert.match(source, /if \(item\.name === '@virune/cli'\) stampCliVersion\(stagingPackage\);/u);
+	assert.match(source, /if \(item\.name === '@virune\/cli'\) stampCliVersion\(stagingPackage\);/u);
 	assert.match(source, /stagingManifest\.private = true;/u);
 	assert.match(source, /stagingManifest\.bundledDependencies = Object\.keys\(stagingManifest\.dependencies \?\? \{\}\)\.sort\(\);/u);
 	assert.doesNotMatch(source, /execNpmSync\(\['pack', directory,/u);
