@@ -5465,6 +5465,33 @@ test('duplicate imported types point to the original signature across aliases an
 	});
 });
 
+test('duplicate value imports identify the second resolved function declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const owner of ['a', 'b']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/a.virune', text: 'pub fn read() -> Int => 1\n' },
+					{ path: 'src/b.virune', text: '// 🐦\r\npub fn read() -> Int => 2\n' },
+					{ path: entryPath, text: 'import { read as load } from "./a.virune"\n'
+						+ `import { read as load } from "./${owner}.virune"\n`
+						+ 'pub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(stable.accepted, false);
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.emittedModules, []);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L1005']);
+			assert.equal(stable.diagnostics[0]?.sourcePath, `src/${owner}.virune`);
+			assert.deepEqual(candidate.diagnostics.map(d => ({ notes: [], ...d })),
+				stable.diagnostics.map(d => ({ notes: [], ...d })));
+		}
+	});
+});
+
 test('separate import bindings of one record share the declared type and dependency edge', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -5522,7 +5549,7 @@ test('separate import bindings of one record share the declared type and depende
 		for (const [fixture, stableCode, previewCode] of [
 			[project(original + rename + 'import { Packet as Wrong } from "./b.virune"\n' + main.replace('Packet {', 'Wrong {'), provider, true), 'L2043', 'L2043'],
 			[project(original + 'import { secret } from "./a.virune"\n' + main), 'L4004', 'L4004'],
-			[project(original + 'import { read } from "./a.virune"\n' + main), 'L1005', 'L1001'],
+			[project(original + 'import { read } from "./a.virune"\n' + main), 'L1005', 'L1005'],
 			[project(original + 'import { Packet } from "./a.virune"\n' + main), null, 'L1001'],
 			[project('import { Packet, Packet as Left } from "./a.virune"\npub fn main() -> Int => 42\n'), 'L4012', 'L4012'],
 			[project('pub ' + original + 'pub import { read } from "./a.virune"\n' + main), 'L4016', null],

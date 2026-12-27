@@ -1105,11 +1105,11 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				localTypes = List.append(localTypes, declaration.text)
 			}
 		}
-		// Ordinary value duplicates are diagnosed by the module binder.
-		// Only imports erased before that pass require a duplicate check here.
+		// Diagnose collisions while the resolved provider is still available.
+		// The parser only knows local spellings and cannot locate the declaration.
 		let mut boundValues: List<String> = []
 		for binding in valueBindings {
-			if hasFieldName(localTypes, binding.localName) || isGlobalBuiltinValueName(binding.localName) || hasFieldName(signatureNames, binding.localName) && hasFieldName(boundValues, binding.localName) {
+			if hasFieldName(localTypes, binding.localName) || isGlobalBuiltinValueName(binding.localName) || hasFieldName(boundValues, binding.localName) {
 				let span = importedFunctionDiagnosticSpan(modules, binding)
 				let collision = parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(binding.targetPath, collision))
