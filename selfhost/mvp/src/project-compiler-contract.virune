@@ -943,7 +943,7 @@ fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvp
 				let invalid = parserDiagnostic("L2012", "Value of type <invalid> is not callable", span)
 				return [sourceDiagnostic(source.path, missing), sourceDiagnostic(source.path, invalid)]
 			}
-			if value.code == "L2012" && String.endsWith(value.message, " is not callable") {
+			if value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 				return [sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, span))]
 			}
 		}
@@ -4412,7 +4412,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			if value.code == "L1010" || value.code == "L2012" && String.endsWith(value.message, " is not callable") {
+			if value.code == "L1010" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 				diagnostics = List.concat(diagnostics, nameUseDiagnostics(frontendModules, source, value))
 				continue
 			}
