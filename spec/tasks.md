@@ -6,10 +6,10 @@
 `await` is valid only in an async context.
 
 ## `[task.scope]` Structured lifetime
-Child tasks cannot outlive the scope that created them. Cancellation is cooperative and uses `AbortSignal`; non-cooperating JavaScript operations cannot be forcibly stopped.
+Child tasks cannot outlive the scope that created them. Cancellation is cooperative and uses `AbortSignal`. JavaScript operations that do not cooperate cannot be forcibly stopped.
 
 ## `[task.parallel]` Parallel execution
-`parallel` starts all entries, cancels siblings when an entry rejects, waits until all children settle, and reports the leftmost rejection by source order. On success, it returns a record preserving source field order.
+`parallel` starts all entries and signals cancellation to siblings if an entry rejects. It waits for all children to settle before reporting the leftmost rejection in source order. If every entry succeeds, it returns a record with fields in source order.
 
 ## `[task.parallel-try]` Parallel Result execution
 `parallel try` requires a common error type. The first `Err` triggers sibling cancellation, all children are settled, and the leftmost source `Err` is returned. A JavaScript rejection or panic is not converted to `Err` automatically.

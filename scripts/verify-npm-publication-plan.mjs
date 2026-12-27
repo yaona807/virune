@@ -25,7 +25,7 @@ const REQUIRED_POSTPUBLICATION_BLOCKERS = [
 	'generated-project-registry-smoke',
 	'public-registry-verification',
 ];
-const PUBLICATION_STAGES = ['prepublication-audit', 'bootstrap-candidate', 'publication-candidate'];
+const PUBLICATION_STAGES = ['prepublication-audit', 'bootstrap-candidate', 'publication-candidate', 'stable-candidate'];
 const DEPENDENCY_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const RUNTIME_DEPENDENCY_SECTIONS = new Set(['dependencies', 'peerDependencies', 'optionalDependencies']);
 
@@ -168,8 +168,8 @@ export function verifyNpmPublicationPlan(root = process.cwd()) {
 	assert(cli !== undefined, '$.packages', 'exactly one CLI publication package is required');
 	assert(publishPackages.filter(item => item.role === 'cli').length === 1, '$.packages', 'exactly one CLI publication package is required');
 	const cliManifest = manifests.get(cli.workspaceName);
-	assert(cli.workspaceName === 'virune', '$.packages', 'canonical CLI workspace package must be virune');
-	assert(cli.registryName === 'virune', '$.packages', 'canonical CLI registry name must be virune');
+	assert(cli.workspaceName === '@virune/cli', '$.packages', 'canonical CLI workspace package must be @virune/cli');
+	assert(cli.registryName === '@virune/cli', '$.packages', 'canonical CLI registry name must be @virune/cli');
 	assertExactKeys(cliManifest.bin, ['virune'], `$.${cli.directory}.bin`);
 	assert(cliManifest.bin.virune === './dist/src/entry.js', `$.${cli.directory}.bin.virune`, 'canonical virune executable mapping is required');
 	for (const item of publishPackages.filter(item => item.role === 'cli-dependency')) {
@@ -205,6 +205,12 @@ function validatePublicationStage({ stage, publicationReady, unresolvedRequireme
 		assert(publicationReady === false, '$.publicationReady', 'bootstrap candidate must not enable normal npm publication');
 		assert(isV110RcVersion(rootVersionText), '$root.version', `bootstrap candidate must use a ${FIRST_STABLE_REGISTRY_RELEASE}-rc.N version`);
 		assertRequirements(unresolvedRequirements, REQUIRED_PREPUBLICATION_BLOCKERS, 'bootstrap-candidate');
+		return;
+	}
+	if (stage === 'stable-candidate') {
+		assert(publicationReady === true, '$.publicationReady', 'stable candidate must explicitly enable normal npm publication');
+		assert(rootVersionText === FIRST_STABLE_REGISTRY_RELEASE, '$root.version', `stable candidate must use exactly ${FIRST_STABLE_REGISTRY_RELEASE}`);
+		assertRequirements(unresolvedRequirements, REQUIRED_POSTPUBLICATION_BLOCKERS, 'stable-candidate');
 		return;
 	}
 	assert(stage === 'publication-candidate', '$.stage', 'unexpected publication stage');

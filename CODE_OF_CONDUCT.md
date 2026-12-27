@@ -6,12 +6,12 @@ Virune adopts the behavioral standards of [Contributor Covenant 3.0](https://www
 
 This Code of Conduct applies to project interactions such as Virune Issues, Pull Requests, and reviews.
 
-Technical disagreement is acceptable. Criticism should address code, design, evidence, or process rather than attacking a person or group.
+Technical disagreement is acceptable. Criticism should focus on the code, design, evidence, or process, not on a person or group.
 
 ## Reporting a conduct concern
 
 Do not put conduct-incident details or personal information in a public Issue.
 
-Virune currently has only one maintainer, so there is no other Virune representative to whom concerns about the maintainer can be reported. For conduct that violates GitHub policies, use GitHub's reporting tools.
+Virune currently has one maintainer and no separate project contact for concerns about that maintainer. Use GitHub's reporting tools for conduct that violates GitHub policies.
 
 Report security issues according to [SECURITY.md](SECURITY.md).

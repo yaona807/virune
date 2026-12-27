@@ -228,7 +228,15 @@ function parseArguments(argumentsList) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-	const options = parseArguments(process.argv.slice(2));
+	const args = process.argv.slice(2);
+	if (args[0] === '--incremental-candidate') {
+		const { runIncrementalCandidateCommand } = await import('./run-selfhost-promotion-incremental-candidate.mjs');
+		await runIncrementalCandidateCommand(args.slice(1));
+	} else await runV1Command(args);
+}
+
+async function runV1Command(args) {
+	const options = parseArguments(args);
 	if (options.worker !== undefined) {
 		if (typeof options.fixture !== 'string' || options.fixture.length === 0) throw new Error('--fixture is required in worker mode');
 		console.log(JSON.stringify(await runWorker(options.worker, options.fixture)));

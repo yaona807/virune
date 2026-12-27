@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, link, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { verifySelfhostSeed } from './verify-selfhost-seed.mjs';
@@ -18,6 +18,8 @@ export function parseArguments(argumentsList) {
 	let output = DEFAULT_FIXED_SEED_OUTPUT;
 	let project = 'selfhost/mvp';
 	let temporaryRoot = DEFAULT_FIXED_SEED_TEMPORARY_ROOT;
+	let stage3Witness;
+	let diagnosticStage3Witness;
 	const seen = new Set();
 	for (const argument of argumentsList) {
 		if (argument === '--help' || argument === '--json') {
@@ -28,7 +30,7 @@ export function parseArguments(argumentsList) {
 			else json = true;
 			continue;
 		}
-		const option = ['artifact', 'output', 'project', 'temporary-root'].find(name => argument.startsWith(`--${name}=`));
+		const option = ['artifact', 'output', 'project', 'temporary-root', 'stage3-witness', 'diagnostic-stage3-witness'].find(name => argument.startsWith(`--${name}=`));
 		if (option === undefined) throw new Error(`Unknown argument: ${argument}`);
 		if (seen.has(option)) throw new Error(`Duplicate option: --${option}`);
 		seen.add(option);
@@ -36,10 +38,18 @@ export function parseArguments(argumentsList) {
 		if (option === 'artifact') artifact = value;
 		else if (option === 'output') output = value;
 		else if (option === 'project') project = value;
+		else if (option === 'stage3-witness') stage3Witness = value;
+		else if (option === 'diagnostic-stage3-witness') diagnosticStage3Witness = value;
 		else temporaryRoot = value;
 	}
 	if (help && seen.size > 1) throw new Error('--help cannot be combined with other options');
-	return { help, json, artifact, output, project, temporaryRoot };
+	if (stage3Witness !== undefined && diagnosticStage3Witness !== undefined) {
+		throw new Error('Cannot combine strict and diagnostic Stage 3 witnesses');
+	}
+	return { help, json, artifact, output, project, temporaryRoot,
+		...(stage3Witness === undefined ? {} : { stage3Witness }),
+		...(diagnosticStage3Witness === undefined ? {} : { diagnosticStage3Witness }),
+	};
 }
 
 export function createComparisonInput({ root, modules, input, extractExports }) {
@@ -83,8 +93,19 @@ export function legacyBuildModules(build) {
 
 export function selfhostResultModules(result, label = 'Stage 2') {
 	if (result.accepted !== true) {
-		const codes = result.diagnostics.map(diagnostic => diagnostic.code).join(', ') || 'none';
-		throw new Error(`${label} project compilation was rejected (${codes})`);
+		const errors = result.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
+		const diagnostics = errors.length > 0 ? errors : result.diagnostics;
+		const details = diagnostics.slice(0, 3).map(diagnostic => {
+			const start = diagnostic.span?.start;
+			const location = start && typeof diagnostic.sourcePath === 'string'
+				? ` ${JSON.stringify(diagnostic.sourcePath.slice(0, 160))}:${start.line}:${start.column}`
+				: '';
+			const code = diagnostic.code.replace(/[^\w-]/gu, '?').slice(0, 32);
+			return `${code}${location} ${JSON.stringify(diagnostic.message.slice(0, 160))}`;
+		});
+		const omitted = diagnostics.length - details.length;
+		if (omitted > 0) details.push(`${omitted} more`);
+		throw new Error(`${label} project compilation was rejected (${details.join('; ') || 'none'})`);
 	}
 	if (result.emittedModules.length === 0) throw new Error(`${label} project compilation emitted no modules`);
 	return result.emittedModules.map(module => ({
@@ -184,7 +205,10 @@ export async function runFixedSeedBootstrap({
 	seedVerifier = verifySelfhostSeed,
 	seedCompilerLoader = extractVerifiedSeedCompiler,
 	onProgress = async () => {},
+	onMatchedStage3,
+	onStage3WitnessFailure,
 }) {
+	dependencies ??= await loadDependencies();
 	const manifestAbsolute = resolve(repositoryRoot, seedManifestPath);
 	const manifestBytes = await readFile(manifestAbsolute);
 	const manifest = JSON.parse(manifestBytes.toString('utf8'));
@@ -208,6 +232,7 @@ export async function runFixedSeedBootstrap({
 		await onProgress({ phase: 'stage1-start' });
 		const stage1Build = await seedCompiler.module.buildProject(projectPath, false);
 		const input = dependencies.kernelInputFromProjectBuild(stage1Build);
+		const inputSha256 = onMatchedStage3 ? sha256(JSON.stringify(input)) : null;
 		const stage1Modules = legacyBuildModules(stage1Build);
 		const stage1 = dependencies.normalizeBootstrapArtifact(createComparisonInput({
 			root: stage1Build.root,
@@ -254,17 +279,19 @@ export async function runFixedSeedBootstrap({
 			transitionDifferenceCount: transitionDiff.changes.length,
 		});
 
+		let stage2Artifact;
+		let stage3Result;
 		let stage3 = null;
 		let fixedPointDiff = null;
 		let stage3Error = null;
 		try {
 			await onProgress({ phase: 'stage3-start', stage2Sha256: stage2.sha256 });
-			const stage2Artifact = dependencies.stageArtifact('stage2', stage2Result);
+			stage2Artifact = dependencies.stageArtifact('stage2', stage2Result);
 			stage2Candidate = await dependencies.materializeBootstrapStageCompiler(
 				stage2Artifact,
 				join(temporaryRoot, 'stage2-fixed-point'),
 			);
-			const stage3Result = stage2Candidate.compiler.compile(input);
+			stage3Result = stage2Candidate.compiler.compile(input);
 			const stage3Modules = selfhostResultModules(stage3Result, 'Stage 3');
 			stage3 = dependencies.normalizeBootstrapArtifact(createComparisonInput({
 				root: stage1Build.root,
@@ -285,7 +312,7 @@ export async function runFixedSeedBootstrap({
 			await onProgress({ phase: 'stage3-blocked', error: stage3Error });
 		}
 
-		return createEvidence({
+		const evidence = createEvidence({
 			seed: {
 				artifactSha256: verified.sha256,
 				manifestSha256: sha256(manifestBytes),
@@ -298,6 +325,43 @@ export async function runFixedSeedBootstrap({
 			capability,
 			stage3Error,
 		});
+		if (onMatchedStage3 && evidence.status === 'match') {
+			try {
+				// Experimental only. The stage2 container label is not provenance: use the
+				// actual result of this run's Stage 2 compiler, never a supplied artifact.
+				if (sha256(JSON.stringify(input)) !== inputSha256) throw new Error('Fixed Seed build input changed');
+				const runtime = dependencies.stageArtifact('stage2', stage3Result);
+				if (!runtime.serializedPayload || runtime.serializedPayload !== stage2Artifact.serializedPayload) {
+					throw new Error('Stage 2/Stage 3 runtime payloads differ despite a normalized match');
+				}
+				const identity = Object.freeze({
+					seedArtifactSha256: evidence.seed.artifactSha256,
+					seedManifestSha256: evidence.seed.manifestSha256,
+					inputSha256,
+					normalizedSha256: stage3.sha256,
+					payloadSha256: runtime.sha256,
+				});
+				const loaded = await dependencies.materializeBootstrapStageCompiler(runtime, join(temporaryRoot, 'stage3-probe'));
+				// Checked sessions already enforce disposal. Do not leak the raw one-shot compiler.
+				let active = true;
+				try {
+					await onMatchedStage3({
+						openCheckedProjectSession: loaded.openCheckedProjectSession,
+						compileFresh: input => {
+							if (!active) throw new Error('Stage 3 probe has been disposed');
+							return loaded.compiler.compile(input);
+						},
+					}, identity, runtime);
+				} finally {
+					active = false;
+					await loaded.dispose();
+				}
+			} catch (error) {
+				if (onStage3WitnessFailure === undefined) throw error;
+				await onStage3WitnessFailure(error);
+			}
+		}
+		return evidence;
 	} finally {
 		if (stage2Candidate !== null) await stage2Candidate.dispose();
 		if (candidateDirectory !== null) await rm(candidateDirectory, { recursive: true, force: true });
@@ -339,11 +403,15 @@ export async function extractVerifiedSeedCompiler({ artifactPath, temporaryRoot 
 
 export function helpText() {
 	return [
-		'Usage: node scripts/run-selfhost-fixed-seed-bootstrap.mjs [--json] [--artifact=<path>] [--project=<path>] [--output=<.cache/file.json>] [--temporary-root=<.cache/path>]',
+		'Usage: node scripts/run-selfhost-fixed-seed-bootstrap.mjs [--json] [--artifact=<path>] [--project=<path>] [--output=<.cache/file.json>] [--temporary-root=<.cache/path>] [--stage3-witness=<.cache/file.json> | --diagnostic-stage3-witness=<.cache/file.json>]',
 		'',
 		'Verifies the pinned release Seed artifact, loads it as Stage 0, generates Stage 1 and Stage 2,',
 		'then loads Stage 2 and requires the current self-host compiler to reach a Stage 2/Stage 3 fixed point.',
 		'Stage 1/Stage 2 differences remain recorded as Seed-transition evidence and are not silently discarded.',
+		'--stage3-witness creates a separate runtime-identity report after the exact runtime check. It cannot authorize promotion.',
+		'Use a fresh .cache directory per witness invocation and consume the report only after exit 0.',
+		'--diagnostic-stage3-witness reports additional capture failure separately, without changing normalized bootstrap evidence.',
+		'A diagnostic witness is complete only when the sibling .ready directory also exists.',
 	].join('\n');
 }
 
@@ -360,12 +428,34 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 		absolutePath: output.absolutePath.replace(/\.json$/u, '.progress.json'),
 		repositoryRelative: output.repositoryRelative.replace(/\.json$/u, '.progress.json'),
 	};
+	const diagnosticWitness = options.diagnosticStage3Witness !== undefined;
+	const witnessPath = options.diagnosticStage3Witness ?? options.stage3Witness;
+	let witness;
+	const witnessFailed = error => {
+		if (!diagnosticWitness) throw error;
+		witness = undefined;
+		console.error('Stage 3 witness unavailable: ' + (error instanceof Error ? error.message : String(error)));
+	};
+	if (witnessPath !== undefined) {
+		try {
+			const flag = diagnosticWitness ? '--diagnostic-stage3-witness' : '--stage3-witness';
+			witness = resolveCachePath(repositoryRoot, witnessPath, flag, '.json');
+			if ([output.absolutePath, progressOutput.absolutePath].includes(witness.absolutePath)) {
+				throw new Error(flag + ' must not overwrite bootstrap or progress evidence');
+			}
+			await assertStage3WitnessAbsent(witness);
+			if (diagnosticWitness) await assertStage3WitnessAbsent(diagnosticWitnessReadyPath(witness));
+		} catch (error) {
+			witnessFailed(error);
+		}
+	}
 	const temporaryRoot = resolveCachePath(repositoryRoot, options.temporaryRoot, '--temporary-root').absolutePath;
 	const artifactPath = options.artifact === null ? null : resolveRepositoryOrAbsolutePath(repositoryRoot, options.artifact);
 	const dependencies = injected.dependencies ?? await loadDependencies();
-	const reportProgress = createProgressReporter(progressOutput.absolutePath);
+	const reportProgress = createProgressReporter(progressOutput.absolutePath, injected.now);
 	await reportProgress({ phase: 'bootstrap-start' });
 	let evidence;
+	let matchedStage3;
 	try {
 		evidence = await runFixedSeedBootstrap({
 			repositoryRoot,
@@ -374,6 +464,10 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 			temporaryRoot,
 			dependencies,
 			onProgress: reportProgress,
+			...(witness === undefined ? {} : {
+				onMatchedStage3: (_session, identity) => { matchedStage3 = identity; },
+				...(diagnosticWitness ? { onStage3WitnessFailure: witnessFailed } : {}),
+			}),
 			...(injected.seedVerifier === undefined ? {} : { seedVerifier: injected.seedVerifier }),
 			...(injected.seedCompilerLoader === undefined ? {} : { seedCompilerLoader: injected.seedCompilerLoader }),
 		});
@@ -410,7 +504,50 @@ export async function main(argumentsList = process.argv.slice(2), injected = {})
 		console.log(`Progress evidence: ${progressOutput.repositoryRelative}`);
 	}
 	if (evidence.status !== 'match') throw new Error(`Fixed Seed bootstrap did not reach the Stage 2/Stage 3 fixed point. Evidence: ${output.repositoryRelative}`);
+	if (witness !== undefined) {
+		try {
+			if (matchedStage3 === undefined) throw new Error('Missing exact matched Stage 3 identity');
+			await writeStage3Witness(witness.absolutePath, matchedStage3);
+			// The caller must not consume bytes left behind by a failed publication cleanup.
+			if (diagnosticWitness) await mkdir(diagnosticWitnessReadyPath(witness).absolutePath);
+		} catch (error) {
+			witnessFailed(error);
+		}
+	}
 	return evidence;
+}
+
+function diagnosticWitnessReadyPath(witness) {
+	return { absolutePath: witness.absolutePath + '.ready', repositoryRelative: witness.repositoryRelative + '.ready' };
+}
+
+async function assertStage3WitnessAbsent(witness) {
+	try {
+		await lstat(witness.absolutePath);
+	} catch (error) {
+		if (error?.code === 'ENOENT') return;
+		throw error;
+	}
+	throw Object.assign(new Error('Stage 3 witness already exists: ' + witness.repositoryRelative), { code: 'EEXIST' });
+}
+
+async function writeStage3Witness(path, stage3) {
+	const report = {
+		schemaVersion: 1,
+		claim: 'fixed-seed-matched-stage3-runtime-identity',
+		productionEligible: false,
+		stage3,
+	};
+	const directory = dirname(path);
+	await mkdir(directory, { recursive: true });
+	const temporary = await mkdtemp(join(directory, '.stage3-witness-'));
+	try {
+		const pending = join(temporary, 'witness.json');
+		await writeFile(pending, JSON.stringify(report), { flag: 'wx' });
+		await link(pending, path);
+	} finally {
+		await rm(temporary, { recursive: true, force: true });
+	}
 }
 
 export function createProgressReporter(absolutePath, now = () => Date.now()) {

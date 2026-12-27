@@ -2,7 +2,7 @@
 	"name": "virune-vscode",
 	"displayName": "Virune",
 	"description": "Syntax highlighting and language support for the Virune programming language.",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/yaona807/virune.git",
@@ -144,7 +144,7 @@
 	],
 	"devDependencies": {
 		"@types/vscode": "1.100.0",
-		"vscode-languageclient": "10.1.0"
+		"vscode-languageclient": "12.0.0"
 	},
 	"extensionKind": [
 		"workspace"

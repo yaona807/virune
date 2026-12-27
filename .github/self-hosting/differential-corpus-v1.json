@@ -350,6 +350,29 @@
 				"emit": { "target": "es2022", "sourceMap": false, "sourcesContent": true }
 			},
 			"expectedDivergences": []
+		},
+		{
+			"id": "project-multimodule-alias-import",
+			"tags": ["project", "multi-module", "runtime", "import"],
+			"input": {
+				"contractVersion": "1",
+				"languageVersion": "1.0",
+				"platform": "node",
+				"entryPath": "src/main.virune",
+				"sources": [
+					{
+						"path": "src/helper.virune",
+						"text": "pub fn double(value: Int) -> Int {\n\treturn value + value\n}\n"
+					},
+					{
+						"path": "src/main.virune",
+						"text": "import { double as twice } from \"./helper.virune\"\n\npub fn main() -> Int {\n\treturn twice(21)\n}\n"
+					}
+				],
+				"interopManifest": { "version": "1", "modules": [] },
+				"emit": { "target": "es2022", "sourceMap": false, "sourcesContent": true }
+			},
+			"expectedDivergences": []
 		}
 	]
 }

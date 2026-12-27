@@ -1,17 +1,11 @@
 {
   "schemaVersion": 1,
-  "stage": "prepublication-audit",
-  "publicationReady": false,
+  "stage": "stable-candidate",
+  "publicationReady": true,
   "unresolvedRequirements": [
     "clean-registry-install-smoke",
-    "documentation-sync",
     "generated-project-registry-smoke",
-    "package-publication-enablement",
-    "public-registry-verification",
-    "publication-gate-integration",
-    "registry-ownership",
-    "release-identity-integration",
-    "trusted-publishing"
+    "public-registry-verification"
   ],
   "forbidRegistryPublishThroughVersion": "1.0.0",
   "firstStableRegistryRelease": "1.1.0",
@@ -26,8 +20,8 @@
   "packages": [
     {
       "directory": "cli",
-      "workspaceName": "virune",
-      "registryName": "virune",
+      "workspaceName": "@virune/cli",
+      "registryName": "@virune/cli",
       "role": "cli"
     },
     {

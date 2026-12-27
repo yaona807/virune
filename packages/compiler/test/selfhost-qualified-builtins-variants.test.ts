@@ -10,6 +10,7 @@ import {
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { compileWithProjectCompilerBoundary } from '../src/selfhost/project-compiler-adapter.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -33,12 +34,36 @@ test('generated compiler resolves required qualified builtins and enum variants'
 	try {
 		const module = await loadBootstrapCompilerCandidate(root, 'dist/main.js');
 		const input = kernelInputFromProjectBuild(build);
-		const accepted = compileWithProjectCompilerBoundary(module, {
+		// Both token enums export variants such as EndOfFile. Keep their
+		// namespaces separate and resolve the actual bootstrap declarations.
+		const model = input.sources.find(source => source.path === 'src/model.virune');
+		const frontendModel = input.sources.find(source => source.path === 'src/frontend-model.virune');
+		assert.ok(model && frontendModel);
+		const frontend = {
 			...input,
 			entryPath: 'src/main.virune',
-			sources: [{
+			sources: [frontendModel, {
 				path: 'src/main.virune',
 				text: [
+					'import { FrontendTokenKind, FrontendCommentKind } from "./frontend-model.virune"',
+					'pub fn commentKind() -> FrontendCommentKind {',
+					'\treturn FrontendCommentKind.Ordinary',
+					'}',
+					'',
+					'pub fn frontendTokenKind() -> FrontendTokenKind {',
+					'\treturn FrontendTokenKind.EndOfFile',
+					'}',
+					'',
+				].join('\n'),
+			}],
+		};
+		const builtins = {
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [model, {
+				path: 'src/main.virune',
+				text: [
+					'import { MvpStatement, MvpHirStatement, MvpType, MvpSpan, MvpModule, MvpFunction, MvpTokenKind, MvpListElementType, MvpExpression } from "./model.virune"',
 					'pub fn listResult() -> Int {',
 					'\tlet values: List<Int> = [1, 2]',
 					'\tlet expanded = List.append(values, 3)',
@@ -63,10 +88,6 @@ test('generated compiler resolves required qualified builtins and enum variants'
 					'\treturn List.isEmpty(values) || List.isNotEmpty(combined) || String.contains(joined, value) || String.startsWith(joined, value) || match tail { Some(item) => String.contains(formatted, item), None => false }',
 					'}',
 					'',
-					'pub fn commentKind() -> FrontendCommentKind {',
-					'\treturn FrontendCommentKind.Ordinary',
-					'}',
-					'',
 					'pub fn impossible() -> Int {',
 					'\treturn panic("boom")',
 					'}',
@@ -89,10 +110,6 @@ test('generated compiler resolves required qualified builtins and enum variants'
 					'',
 					'pub fn tokenKind() -> MvpTokenKind {',
 					'\treturn MvpTokenKind.EndOfFile',
-					'}',
-					'',
-					'pub fn frontendTokenKind() -> FrontendTokenKind {',
-					'\treturn FrontendTokenKind.EndOfFile',
 					'}',
 					'',
 					'pub fn typeValue() -> MvpType {',
@@ -125,16 +142,22 @@ test('generated compiler resolves required qualified builtins and enum variants'
 					'',
 				].join('\n'),
 			}],
-		});
-		assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics, null, 2));
-		assert.deepEqual(accepted.diagnostics, []);
+		};
+		for (const request of [frontend, builtins]) {
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const accepted = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(accepted.accepted, true, JSON.stringify(accepted.diagnostics, null, 2));
+			assert.deepEqual(accepted.diagnostics, []);
+		}
 
 		const invalidField = compileWithProjectCompilerBoundary(module, {
 			...input,
 			entryPath: 'src/main.virune',
-			sources: [{
+			sources: [model, {
 				path: 'src/main.virune',
 				text: [
+					'import { MvpExpression, MvpSpan } from "./model.virune"',
 					'pub fn invalidField(spanValue: MvpSpan) -> MvpExpression {',
 					'\treturn MvpExpression {',
 					'\t\tkind: "invalid",',
