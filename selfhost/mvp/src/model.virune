@@ -406,7 +406,11 @@ pub record MvpTypeSpelling {
 pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 	let text = compactTypeName(value)
 	let end = String.length(text) - 1
-	let invalid = MvpTypeSpelling { kind: "invalid", name: text, components: [] }
+	let invalid = MvpTypeSpelling {
+		kind: "invalid",
+		name: text,
+		components: [],
+	}
 	if end < 0 {
 		return invalid
 	}
@@ -417,15 +421,27 @@ pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 		if result == "" || result == "<error>" || text != "fn(" + String.join(parameters, ",") + ")->" + result {
 			return invalid
 		}
-		return MvpTypeSpelling { kind: "function", name: "", components: List.append(parameters, result) }
+		return MvpTypeSpelling {
+			kind: "function",
+			name: "",
+			components: List.append(parameters, result),
+		}
 	}
 	let suffix = String.slice(text, end, None)
 	if suffix == "?" {
-		return MvpTypeSpelling { kind: "optional", name: "", components: [String.slice(text, 0, Some(end))] }
+		return MvpTypeSpelling {
+			kind: "optional",
+			name: "",
+			components: [String.slice(text, 0, Some(end))],
+		}
 	}
 	// Provider keys are supplied by the linker, not parsed as source names.
 	if String.startsWith(text, "$ProjectRecord$") {
-		return MvpTypeSpelling { kind: "named", name: text, components: [] }
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
 	}
 	let tuple = String.startsWith(text, "(") && suffix == ")" || String.startsWith(text, "$Tuple<") && suffix == ">"
 	if tuple {
@@ -437,7 +453,11 @@ pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 		if List.length(parts) < 2 || text != String.slice(text, 0, Some(start)) + String.join(parts, ",") + suffix {
 			return invalid
 		}
-		return MvpTypeSpelling { kind: "tuple", name: "", components: parts }
+		return MvpTypeSpelling {
+			kind: "tuple",
+			name: "",
+			components: parts,
+		}
 	}
 	let mut base = ""
 	for character in String.codePoints(text) {
@@ -447,7 +467,11 @@ pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 		base = base + character
 	}
 	if base == text {
-		return MvpTypeSpelling { kind: "named", name: text, components: [] }
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
 	}
 	if base == "" || suffix != ">" {
 		return invalid
@@ -456,7 +480,11 @@ pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 	if text != base + "<" + String.join(parts, ",") + ">" {
 		return invalid
 	}
-	return MvpTypeSpelling { kind: "generic", name: base, components: parts }
+	return MvpTypeSpelling {
+		kind: "generic",
+		name: base,
+		components: parts,
+	}
 }
 
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
@@ -521,9 +549,9 @@ fn validationArgumentName(value: MvpType) -> String {
 	return match optionalElementType(value) {
 		Some(element) => "Option<" + validationArgumentName(element) + ">"
 		None => match listElementType(value) {
-			Some(element) => "List<" + validationArgumentName(element) + ">"
-			None => typeName(value)
-		}
+		Some(element) => "List<" + validationArgumentName(element) + ">"
+		None => typeName(value)
+	}
 	}
 }
 

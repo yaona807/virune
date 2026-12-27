@@ -1,6 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
 import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
-
 // Closed signature checks use the same type spelling as the checker.
 import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
 import { isValidationApplication } from "./builtin-names.virune"
@@ -414,7 +413,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 		if value == MvpType.ErrorType {
 			return Err(errorDiagnostic("SHP3310", "Unsupported Validation type", location))
 		}
-		return Ok(ParsedType { cursor: named.cursor, value: value })
+		return Ok(ParsedType {
+			cursor: named.cursor,
+			value: value,
+		})
 	}
 	let applied = if named.text == token.text then MvpType.ErrorType else localAliasType(cursor.aliases, named.text)
 	return Ok(ParsedType {

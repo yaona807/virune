@@ -4,6 +4,7 @@
 //! project semantic context, minimal lowering pipeline, and deterministic
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
+import { publicPrefixAt } from "./project-linker.virune"
 import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
@@ -1863,15 +1864,22 @@ fn moduleAliasDeclarationDiagnostic(projectModule: ProjectLinkModulePayload) -> 
 }
 
 // Check the declared spelling before lowering erases visibility.
+fn signatureIsPublic(exports: List<ProjectLinkExport>, path: String, declaration: FrontendAstNode, standalone: Bool, characters: List<String>) -> Bool {
+	if standalone {
+		return publicPrefixAt(characters, declaration.span.start.offset)
+	}
+	return hasDirectProjectExport(exports, path, declaration.text)
+}
+
 fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, validationOnly: Bool) -> List<ProjectCompilerDiagnosticV1> {
-	let characters = modifierCharacters(projectModule.source)
+	let characters = if validationOnly then String.codePoints(projectModule.source) else modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut internalTypes: List<String> = []
 	let mut privateTypes: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if !dataTypeDeclaration(declaration.kind) || hasDirectProjectExport(exports, projectModule.path, declaration.text) {
+		if !dataTypeDeclaration(declaration.kind) || signatureIsPublic(exports, projectModule.path, declaration, validationOnly, characters) {
 			continue
 		}
 		if hasInternalModifier(characters, declaration) {
@@ -1900,7 +1908,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 		if validationOnly && !standaloneValidationSignature(nodes, owner) {
 			continue
 		}
-		let isPublic = hasDirectProjectExport(exports, projectModule.path, owner.text)
+		let isPublic = signatureIsPublic(exports, projectModule.path, owner, validationOnly, characters)
 		let restricted = if isPublic then nonPublic else privateTypes
 		let internalType = !isFunction && hasInternalModifier(characters, owner)
 		if List.isEmpty(restricted) || !isPublic && !internalType && !isInternalFunctionDeclaration(nodes, owner) {
@@ -3542,7 +3550,10 @@ fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity>
 	let mut facts: List<MvpVisibleTypeArity> = []
 	for binding in arities {
 		let fact = match binding {
-			(name, arity) => MvpVisibleTypeArity { name: name, arity: arity }
+			(name, arity) => MvpVisibleTypeArity {
+			name: name,
+			arity: arity,
+		}
 		}
 		facts = List.append(facts, fact)
 	}
@@ -5412,10 +5423,26 @@ fn validationTypeDiagnostics(path: String, nodes: List<FrontendAstNode>, node: F
 	return diagnostics
 }
 
+// Frontend spans count code points. The standalone Host expects UTF-16
+// positions with an exclusive end and converts the end exactly once.
+fn standaloneFrontendDiagnostic(source: String, code: String, message: String, location: ParserSpan) -> MvpDiagnostic {
+	let start = legacyDiagnosticPosition(source, location.start, false)
+	let end = legacyDiagnosticPosition(source, location.end, false)
+	return standaloneMvpDiagnostic(code, message, parserSpan(start, end))
+}
+
 fn standaloneMvpDiagnostic(code: String, message: String, location: ParserSpan) -> MvpDiagnostic {
 	let range = MvpSpan {
-		start: MvpPosition { offset: location.start.offset, line: location.start.line, column: location.start.column },
-		end: MvpPosition { offset: location.end.offset, line: location.end.line, column: location.end.column },
+		start: MvpPosition {
+			offset: location.start.offset,
+			line: location.start.line,
+			column: location.start.column,
+		},
+		end: MvpPosition {
+			offset: location.end.offset,
+			line: location.end.line,
+			column: location.end.column,
+		},
 	}
 	return errorDiagnostic(code, message, range)
 }
@@ -5524,11 +5551,15 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 	let mut scope: List<(String, Int)> = []
 	if !frontend.accepted {
 		for issue in frontend.diagnostics {
-			errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, issue.span))
+			errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
 		}
 	} else {
 		let declarations = projectAstNodeAt(nodes, frontend.root).children
-		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let projectModule = ProjectLinkModulePayload {
+			path: "src/main.virune",
+			source: source,
+			parse: frontend,
+		}
 		let mut names: List<String> = []
 		let arities = declaredValidationTypeArities(nodes, declarations)
 		scope = arities
@@ -5552,26 +5583,25 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 			let visible = List.concat(names, parameters)
 			let visibleArities = recordAritiesNotShadowedBy(arities, parameters)
 			for issue in validationTypeDiagnostics("", nodes, declaration, Some(visible), visibleArities) {
-				// Frontend positions count code points. The standalone Host
-				// converts exclusive end offsets, so supply UTF-16 offsets
-				// without subtracting the end marker a second time.
-				let start = legacyDiagnosticPosition(source, issue.span.start, false)
-				let end = legacyDiagnosticPosition(source, issue.span.end, false)
-				errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, parserSpan(start, end)))
+				errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
 			}
 		}
 		if List.isEmpty(errors) {
-			let request = ProjectLinkRequestPayload { entryPath: projectModule.path, modules: linkerModules([projectModule]) }
-			let linked = Json.decode<ProjectLinkResult>(Json.parse(linkProjectJson(Json.encode<ProjectLinkRequestPayload>(request)?)?)?)?
-			for issue in localSignatureVisibilityDiagnostics([], [], projectModule, linked.exportedSymbols, true) {
-				errors = List.append(errors, standaloneMvpDiagnostic(issue.code, issue.message, issue.span))
+			// Standalone signatures have no import graph. Use the declaration
+			// spans already present in the frontend instead of linking a project.
+			for issue in localSignatureVisibilityDiagnostics([], [], projectModule, [], true) {
+				errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
 			}
 		}
 	}
 	if List.isEmpty(errors) {
 		// Reuse the normal checked declaration and specialization facts;
 		// the standalone entry has no imported declarations to infer.
-		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let projectModule = ProjectLinkModulePayload {
+			path: "src/main.virune",
+			source: source,
+			parse: frontend,
+		}
 		let modules = [projectModule]
 		let fields = localRecordFieldsForPath(modules, projectModule.path, true, true, [], [])?
 		let declarations = localNominalDeclarations(modules, projectModule.path)
