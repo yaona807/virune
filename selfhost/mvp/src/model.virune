@@ -93,6 +93,7 @@ pub enum MvpStatement derives Json {
 	IfValue(Int, List<Int>, List<Int>, MvpSpan)
 	BreakValue(MvpSpan)
 	ContinueValue(MvpSpan)
+	DiscardValue(Int, MvpSpan)
 	ReturnValue(Int, MvpSpan)
 }
 
@@ -137,6 +138,7 @@ pub enum MvpHirStatement derives Json {
 	HirIf(Int, List<Int>, List<Int>, MvpSpan)
 	HirBreak(MvpSpan)
 	HirContinue(MvpSpan)
+	HirDiscard(Int, MvpSpan)
 	HirReturn(Int, MvpSpan)
 }
 
@@ -332,10 +334,14 @@ pub fn compactTypeName(value: String) -> String {
 }
 
 pub fn functionParameterNames(value: String) -> List<String> {
+	return splitTypeNames(value, 3)
+}
+
+pub fn splitTypeNames(value: String, start: Int) -> List<String> {
 	let mut values: List<String> = []
 	let mut current = ""
 	let mut depth = 0
-	let mut index = 3
+	let mut index = start
 	while index < String.length(value) {
 		let character = String.slice(value, index, Some(index + 1))
 		if character == ")" && depth == 0 {
@@ -361,6 +367,9 @@ pub fn functionParameterNames(value: String) -> List<String> {
 			}
 		}
 		index = index + 1
+	}
+	if depth == 0 && String.length(current) > 0 {
+		values = List.append(values, compactTypeName(current))
 	}
 	return values
 }

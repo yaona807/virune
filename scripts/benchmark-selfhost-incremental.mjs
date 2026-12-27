@@ -137,12 +137,21 @@ function validateSourceCounts(stats, sourceCount, label, mode) {
 }
 
 // Parser counts have already been checked against exact path and source identity.
-export function validateCheckerReuse(stats, previous, current) {
+export function validateCheckerReuse(stats, previous, current, priorStats) {
 	assert(stats.reusedCheckedModules <= stats.reusedParsedModules, `${current.name}: checker hits exceed unchanged sources`);
-	// A successful request supplies a complete checker snapshot for an identical repeat.
-	if (previous.accepted && current.accepted && isDeepStrictEqual(previous.input, current.input)) {
+	// Only the immediately preceding revision can supply checker packets.
+	const available = priorStats.checkedModules + priorStats.reusedCheckedModules;
+	assert(stats.reusedCheckedModules <= available, `${current.name}: checker hits exceed prior checked work`);
+	// Rejections can omit receipts. With two complete accepted snapshots
+	// every shared path contributes exactly one hit or invalidation.
+	if (!previous.accepted || !current.accepted) return;
+	if (isDeepStrictEqual(previous.input, current.input)) {
 		assert.equal(stats.reusedCheckedModules, current.input.sources.length, `${current.name}: missed checker reuse`);
 	}
+	const paths = new Set(previous.input.sources.map(source => source.path));
+	const shared = current.input.sources.filter(source => paths.has(source.path)).length;
+	assert.equal(stats.invalidatedModules + stats.reusedCheckedModules, shared,
+		`${current.name}: inconsistent checker invalidations`);
 }
 
 // The Self-host frontend retains only the previous revision in this session.
@@ -161,7 +170,19 @@ export function validateSelfhostWork(stats, sourceCount, accepted, label) {
 	assert.equal(emitted, accepted ? sourceCount : 0, `${label}: inconsistent emission coverage`);
 }
 
+// Compare accepted Host requests, not the presentation captured by sourceSha256.
+async function checkedEvidenceRevisions(revisions) {
+	const { validateKernelInput } = await import('../packages/compiler/dist/src/selfhost/contract.js');
+	return revisions.map(revision => {
+		const input = validateKernelInput(revision.input);
+		// Match projectCompilerRequest's code-unit ordering, including locale-equal paths.
+		const sources = input.sources.toSorted((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+		return { ...revision, input: { ...input, sources } };
+	});
+}
+
 export async function measureRevisions({ incremental, fresh, mode, revisions = benchmarkRevisions(), artifactEvidence = false }) {
+	const evidence = mode === 'legacy' ? revisions : await checkedEvidenceRevisions(revisions);
 	const result = [];
 	let previousPaths = new Set();
 	for (const [index, { name, input, accepted }] of revisions.entries()) {
@@ -180,6 +201,17 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		const { stats } = measured;
 		validateSourceCounts(stats, input.sources.length, `${mode}/${name}`, mode);
 		if (mode === 'legacy') {
+			for (const [performed, reused] of [
+				['parsedModules', 'reusedParsedModules'],
+				['checkedModules', 'reusedCheckedModules'],
+				['emittedModules', 'reusedEmittedModules'],
+			]) {
+				assert.equal(stats[performed] + stats[reused], baseline.stats[performed],
+					`${mode}/${name}: inconsistent Legacy ${performed} work`);
+			}
+			assert(stats.reusedCheckedModules <= stats.reusedParsedModules
+				&& stats.reusedEmittedModules <= stats.reusedCheckedModules,
+			`${mode}/${name}: inconsistent Legacy reuse hierarchy`);
 			// Legacy prunes previously reached paths, even if they are still supplied.
 			// Only a configuration error returns before pruning the cache.
 			const { modules, diagnostics } = baseline.product;
@@ -189,9 +221,10 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			previousPaths = reached;
 		}
 		// A partial measurement may begin at an explicitly named restart.
-		const previous = revisions[index - 1];
+		const previous = evidence[index - 1];
+		const current = evidence[index];
 		const restarted = mode !== 'legacy' && (previous
-			? input.entryPath !== previous.input.entryPath
+			? current.input.entryPath !== previous.input.entryPath
 			: name === 'switch-entry' || name === 'restore-entry');
 		if (name === 'cold' || restarted) {
 			assert.equal(stats.reusedParsedModules, 0, `${mode}/${name}: false parse reuse claim`);
@@ -205,7 +238,7 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 			if (mode === 'selfhost-checked') assert(stats.reusedCheckedModules > 0, `${mode}/${name}: no checker work was reused`);
 		}
 		if (mode !== 'legacy' && previous && !restarted && name !== 'cold') {
-			validateParserReuse(stats, previous.input, input, name);
+			validateParserReuse(stats, previous.input, current.input, name);
 		}
 		if (mode === 'selfhost-parse-only') assert.equal(stats.reusedCheckedModules, 0, 'parse-only mode reported checker reuse');
 		if (mode !== 'legacy') {
@@ -221,22 +254,34 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 				...measureEmittedArtifact(measured.product, mode, input.emit.sourceMap),
 			} : {}),
 		};
-		if (mode !== 'legacy') validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode);
+		if (mode !== 'legacy') {
+			const sameInput = previous !== undefined && isDeepStrictEqual(previous.input, current.input);
+			validateFinalEmissionReuse(row, result.at(-1), input.sources.length, mode, sameInput);
+		}
 		if (mode === 'selfhost-checked' && previous && !restarted && name !== 'cold') {
-			validateCheckerReuse(stats, previous, revisions[index]);
+			validateCheckerReuse(stats, previous, current, result.at(-1).stats);
 		}
 		result.push(row);
 	}
 	return result;
 }
 
-export function validateFinalEmissionReuse(row, prior, size, mode) {
+// Offline validation of the fixed canonical corpus supplies only the raw, verified rows.
+export function validateFinalEmissionReuse(row, prior, size, mode, sameInput = prior?.sourceSha256 === row.sourceSha256) {
 	const { stats } = row;
-	if (stats.reusedEmittedModules === 0) return;
+	if (stats.reusedEmittedModules === 0) {
+		// The measured checked session enables unchanged-result replay. With
+		// all checker hits on an identical accepted repeat it must also replay output.
+		if (mode === 'selfhost-checked' && row.accepted && prior?.accepted
+			&& sameInput && stats.reusedCheckedModules === size) {
+			assert.fail(`${mode}/${row.revision}: missed final emission reuse`);
+		}
+		return;
+	}
 	// The checked Host currently reuses final output only by replaying
 	// the entire previous accepted result. Body receipts are not final output.
 	assert(mode === 'selfhost-checked' && row.accepted && prior?.accepted
-		&& prior.sourceSha256 === row.sourceSha256 && prior.productSha256 === row.productSha256
+		&& sameInput && prior.productSha256 === row.productSha256
 		&& stats.reusedEmittedModules === size && stats.emittedModules === 0
 		&& stats.reusedParsedModules === size && stats.parsedModules === 0
 		&& stats.reusedCheckedModules === size && stats.checkedModules === 0
@@ -373,15 +418,18 @@ export async function measureBenchmarkWorkload({
 			},
 		});
 	}
+	const { normalizeKernelPath } = await import('../packages/compiler/dist/src/selfhost/contract.js');
+	const entries = new Map(revisions.map(({ input }) => [input, normalizeKernelPath(input.entryPath)]));
 	let session = open();
-	let entryPath = revisions[0].input.entryPath;
+	let entryPath = entries.get(revisions[0].input);
 	return measureRevisions({
 		mode, revisions, artifactEvidence,
 		incremental: async input => {
 			// The verified session binds entryPath for its lifetime.
-			if (entryPath !== input.entryPath) {
+			const nextEntry = entries.get(input);
+			if (entryPath !== nextEntry) {
 				session = open();
-				entryPath = input.entryPath;
+				entryPath = nextEntry;
 			}
 			return selfhostProduct(await session.compile(input));
 		},

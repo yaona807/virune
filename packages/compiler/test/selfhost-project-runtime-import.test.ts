@@ -16,7 +16,8 @@ test('Self-host project runtime preamble imports propagate when the emitter uses
 
 	assert.match(emitter, /return "propagate\(" \+ value \+ "\)"/u);
 
-	const runtimeImportMatch = projectCompiler.match(
+	assert.match(projectCompiler, /let mut lines: List<String> = \[runtimeImportLine\(\)\]/u);
+	const runtimeImportMatch = emitter.match(
 		/fn runtimeImportLine\(\) -> String \{\n\treturn "([^"]+)"\n\}/u,
 	);
 	const runtimeImportLine = runtimeImportMatch?.[1] ?? '';
