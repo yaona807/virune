@@ -2516,6 +2516,123 @@ test('explicit Validation payloads use directional assignment without weakening 
 	});
 });
 
+test('Validation explicit type arguments resolve visible builtin and nominal applications', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const box = 'pub record Box<T> { value: T }\n';
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] });
+		const good = [
+			'pub fn main() -> Validation<Bytes,String> => Validation.valid<Bytes,String>(Bytes.empty())',
+			'pub fn main() -> Validation<Int,String> => Validation.map<Bytes,String,Int>(Validation.valid<Bytes,String>(Bytes.fromUtf8("abc")), Bytes.length)',
+			'pub fn main() -> Validation<Option<Bytes?>,String> => Validation.valid<Option<Option<Bytes>>,String>(Bytes.empty())',
+			'pub fn main() -> Validation<MutableBytes,String> => Validation.valid<MutableBytes,String>(MutableBytes.fromBytes(Bytes.empty()))',
+			'pub fn main() -> Validation<ByteOrder,String> => Validation.valid<ByteOrder,String>(ByteOrder.BigEndian)',
+			'pub fn main() -> Validation<List<Bytes>,String> => Validation.valid<List<Bytes>,String>([Bytes.empty()])',
+			box + 'pub fn main() -> Validation<Box<Int>,String> => Validation.valid<Box<Int>,String>(Box<Int> { value: 1 })',
+			box + 'pub fn main() -> Validation<Option<Box<Int>>,String> => Validation.valid<Box<Int>?,String>(Box<Int> { value: 1 })',
+			box + 'pub fn main() -> Validation<Box<Int>,String> => Validation.invalid<Box<Int>,String>("bad")',
+			...['Byte', 'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64', 'BytesError', 'IntegerRangeError', 'Duration'].map(
+				type => 'pub fn main() -> Validation<' + type + ',String> => Validation.invalid<' + type + ',String>("bad")',
+			),
+		];
+		for (const text of good) {
+			const source = project(text);
+			const legacy = await compileWithLegacyKernel(source);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			const expected = await executeKernelOutputWithNode(source, legacy);
+			for (const result of [await createSelfhostProjectKernel(module).compile(source), await compileWithSelfhostMvp(module, source)]) {
+				assert.equal(result.accepted, true, JSON.stringify({ text, diagnostics: result.diagnostics }));
+				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+				const executed = await executeKernelOutputWithNode(source, result);
+				assert.equal(executed.panic, null, text);
+				assert.deepEqual(executed.returnValue, expected.returnValue, text);
+			}
+		}
+		const bad = [
+			{ text: 'record Box<T> { value: T }\npub fn main() -> Validation<Box<Int>,String> => Validation.invalid<Box<Int>,String>("bad")', code: 'L4010' },
+			{ text: 'pub fn main() -> Validation<Int,String> => Validation.invalid<Missing,String>("bad")', code: 'L2040' },
+			{ text: 'pub fn main() -> Validation<Int,String> => Validation.invalid<List<Missing>,String>("bad")', code: 'L2040' },
+			{ text: box + 'pub fn main() -> Validation<Int,String> => Validation.invalid<Box<Int,String>,String>("bad")', code: 'L2041' },
+			{ text: 'pub fn main() -> Validation<Int,String> => Validation.invalid<Bytes<Int>,String>("bad")', code: 'L2041' },
+			{ text: box + box + 'pub fn main() -> Validation<Box<Int>,String> => Validation.invalid<Box<Int>,String>("bad")', code: 'L1001' },
+			{ text: 'pub record Box<T> { value: Missing }\npub fn main() -> Validation<Box<Int>,String> => Validation.invalid<Box<Int>,String>("bad")', code: 'L2040' },
+		];
+		for (const item of bad) {
+			const source = project(item.text);
+			const legacy = await compileWithLegacyKernel(source);
+			assert.equal(legacy.accepted, false, item.text);
+			const expected = legacy.diagnostics.find(d => d.code === item.code);
+			assert.ok(expected, item.text);
+			for (const result of [await createSelfhostProjectKernel(module).compile(source), await compileWithSelfhostMvp(module, source)]) {
+				assert.equal(result.accepted, false, item.text);
+				assert.deepEqual(result.emittedModules, [], item.text);
+				assert.equal(result.diagnostics.find(d => d.code === item.code)?.message, expected.message, item.text);
+			}
+		}
+	});
+});
+
+test('Validation explicit imported type scope follows edits without rechecking unused declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('validation-type-receipt', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const initial = 'pub record Box<T> {value:T}\npub record Unused<T> {v:T}\n';
+		const unusedEdit = 'pub record Box<T> {value:T}\npub record Unused<T,U> {v:T\nother:U}\n';
+		const usedEdit = 'pub record Box<T,U> {value:T\nother:U}\npub record Unused<T,U> {v:T\nother:U}\n';
+		const explicit = (alias = 'Wrapped') => 'import { Box as ' + alias + ', Unused } from "./helper.virune"\npub fn main() -> Bool => match Validation.invalid<' + alias + '<Int>,String>("bad") { Ok(_) => false, Err(_) => true }\n';
+		const ctor = 'import { Box as Wrapped, Unused } from "./helper.virune"\nfn probe() -> Validation<Wrapped<Int>,String> => Validation.valid<Wrapped<Int>,String>(Wrapped<Int> {value:1})\npub fn main() -> Bool => match probe() { Ok(_) => true, Err(_) => false }\n';
+		const cases = [
+			{ text: explicit(), helper: initial, accepted: true, counts: [2, 0] },
+			{ text: explicit(), helper: initial, accepted: true, counts: [0, 2] },
+			{ text: explicit(), helper: unusedEdit, accepted: true, counts: [1, 1] },
+			{ text: explicit(), helper: usedEdit, accepted: false, code: 'L2041', counts: [2, 0] },
+			{ text: explicit(), helper: unusedEdit, accepted: true, counts: [2, 0] },
+			{ text: explicit(), helper: unusedEdit.replace('pub record Box', 'record Box'), accepted: false, code: 'L4004' },
+			{ text: explicit(), helper: 'pub record Unused<T,U> {v:T\nother:U}\n', accepted: false, code: 'L4004' },
+			{ text: explicit(), helper: unusedEdit, accepted: true },
+			{ text: explicit('Renamed'), helper: unusedEdit, accepted: true, counts: [1, 1] },
+			{ text: ctor, helper: unusedEdit, accepted: true, counts: [1, 1] },
+			{ text: ctor, helper: unusedEdit.replace('value:T', 'value:String'), accepted: false, code: 'L2043', counts: [2, 0] },
+			{ text: ctor, helper: unusedEdit, accepted: true, counts: [2, 0] },
+		] as const;
+		for (const item of cases) {
+			const source = { ...input, entryPath, sources: [
+				{ path: entryPath, text: item.text },
+				{ path: 'src/helper.virune', text: item.helper },
+			] };
+			const legacy = await compileWithLegacyKernel(source);
+			const fresh = compileWithProjectCompilerBoundary(module, source);
+			const warm = session.compile(source);
+			assert.equal(legacy.accepted, item.accepted, JSON.stringify(legacy.diagnostics));
+			assert.equal(fresh.accepted, item.accepted, JSON.stringify(fresh.diagnostics));
+			assert.equal(warm.accepted, fresh.accepted);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+			if ('counts' in item) {
+				assert.deepEqual([warm.stats.checkedModules, warm.stats.reusedCheckedModules], item.counts, item.helper);
+			}
+			if ('code' in item) {
+				const expected = legacy.diagnostics.find(d => d.code === item.code);
+				assert.ok(expected);
+				assert.equal(fresh.diagnostics.find(d => d.code === item.code)?.message, expected.message);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else {
+				const output = await executeKernelOutputWithNode(source, legacy);
+				const generated = await executeKernelOutputWithNode(source, projectCompilerResultToKernelOutput(warm));
+				assert.equal(generated.panic, null);
+				assert.deepEqual(generated.returnValue, output.returnValue);
+			}
+		}
+	});
+});
+
 test('Validation reserved bindings compose with Url and byte namespaces in either declaration and import order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
