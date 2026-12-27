@@ -83,6 +83,25 @@ function compilerReturning(module: GeneratedCompiler, result: unknown) {
 	};
 }
 
+test('project call recovery checks supplied arguments independently of the declared result', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const declaration = 'fn read(flag: Bool, next: Int) -> Bool => flag\n';
+		for (const call of ['read()', 'read(3, true, 0)', 'read(Other, Side, 0)']) {
+			const text = '// 😀\r\n' + declaration + 'pub fn main() -> Int => ' + call + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			assert.ok(stable.diagnostics.some(d => d.code === 'L2013'));
+			assert.ok(stable.diagnostics.some(d => d.code === 'L2043'));
+			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, call);
+			assert.deepEqual(stageKernelOutput(result).diagnostics, stable.diagnostics, call);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -5423,6 +5442,45 @@ test('missing type imports leave lexical value resolution and invocation diagnos
 			assert.equal(fresh.accepted, stable.accepted);
 			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, body);
 			assert.deepEqual(stageKernelOutput(fresh).diagnostics, stable.diagnostics, body);
+			if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('denied type-only function uses retain the provider signature for diagnostics only', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('denied-signature', api.parseFrontendContract, () => undefined),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true, reuseUnchangedResult: false },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [provider, body, expected] of [
+			['pub fn item() -> Int => 1', 'Chosen(1)', ['L1012', 'L2013']],
+			['pub fn item(a: Int) -> Int => a', 'Chosen(1)', ['L1012']],
+			['internal fn item() -> Int => 1', 'Chosen(1)', ['L1012', 'L2013']],
+			['pub fn item() -> Int => 1', 'Chosen(Other)', ['L1012', 'L2013', 'L1010']],
+			['pub fn item(n: Bool) -> Bool => n', 'Chosen(3, 4)', ['L1012', 'L2013', 'L2043', 'L2043']],
+			['pub fn item(n: Bool) -> Bool => n', 'Chosen(Other)', ['L1012', 'L2043', 'L1010']],
+			['fn item() -> Int => 1', 'Chosen(1)', ['L4004', 'L1010', 'L2012']],
+			['pub fn item() -> Int => 1', 'Chosen', ['L1012', 'L2043']],
+			['pub fn item() -> Int => 1', '42', []],
+			['pub fn item() -> Int => 1', 'Chosen(1)', ['L1012', 'L2013']],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/A.virune', text: provider + '\n' },
+				{ path: entryPath, text: '// 😀\r\nimport type { item as Chosen } from "./A.virune"\r\nfn f() -> Int => ' + body + '\npub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code).sort(), [...expected].sort());
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(fresh.accepted, stable.accepted);
+			assert.deepEqual(fresh.dependencies, stable.dependencies);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
 			if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, []);
 		}
 	});

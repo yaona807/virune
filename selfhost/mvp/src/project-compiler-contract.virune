@@ -13,7 +13,7 @@ import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
-import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
+import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
@@ -856,6 +856,7 @@ record ImportedNominal {
 }
 
 record ModuleImportScope {
+	diagnosticImports: List<MvpImport>
 	unresolvedData: List<String>
 	dataDiagnostics: List<ProjectCompilerDiagnosticV1>
 	unresolvedArguments: List<String>
@@ -873,6 +874,7 @@ fn moduleImportScope(scopes: List<ModuleImportScope>, path: String) -> ModuleImp
 		}
 	}
 	return ModuleImportScope {
+		diagnosticImports: [],
 		unresolvedData: [],
 		dataDiagnostics: [],
 		unresolvedArguments: [],
@@ -974,6 +976,17 @@ fn declaresProjectType(modules: List<ProjectLinkModulePayload>, owner: String, n
 	return false
 }
 
+fn mvpImportPosition(position: ParserPosition) -> MvpPosition {
+	return MvpPosition { offset: position.offset, line: position.line, column: position.column }
+}
+
+// Keep a denied value use checkable without adding a runtime import.
+fn diagnosticFunctionImport(specifier: String, name: String, localName: String, location: ParserSpan) -> MvpImport {
+	let span = MvpSpan { start: mvpImportPosition(location.start), end: mvpImportPosition(location.end) }
+	let binding = MvpImportBinding { importedName: name, localName: localName, span: span }
+	return MvpImport { specifier: specifier, bindings: [binding], span: span }
+}
+
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<PackageBindingScope, List<ProjectCompilerDiagnosticV1>> {
 	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
 	let mut imports: List<ModuleImportScope> = []
@@ -987,6 +1000,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		let mut nominals: List<ImportedNominal> = []
 		let mut importedValues: List<String> = []
 		let mut valueBindings: List<DirectImportedBinding> = []
+		let mut diagnosticImports: List<MvpImport> = []
 		let mut signatureNames: List<String> = []
 		let mut typeOnlyData: List<String> = []
 		let mut pendingBindings: List<String> = []
@@ -1080,6 +1094,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 							importId: id,
 						})
 					}
+					let mut recoverFunction = false
 					if resolved != "" && !dataTypeDeclaration(resolved) {
 						importedValues = List.append(importedValues, localName)
 						valueBindings = List.append(valueBindings, DirectImportedBinding {
@@ -1089,6 +1104,15 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						})
 						if typeOnly {
 							signatureNames = List.append(signatureNames, localName)
+							if resolved == "FunctionDeclaration" {
+								for use in nodes {
+									if use.kind == "IdentifierExpression" && use.text == localName {
+										recoverFunction = true
+										diagnosticImports = List.append(diagnosticImports, diagnosticFunctionImport(dependency.specifier, imported, localName, binding.span))
+										break
+									}
+								}
+							}
 						}
 					}
 					if kind != "" {
@@ -1122,7 +1146,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						let code = if visible then "L4018" else "L4004"
 						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span)))
 					} else {
-						if !hasRecordDeclaration(definitions, owner, imported) && !typeOnly {
+						if !hasRecordDeclaration(definitions, owner, imported) && (!typeOnly || recoverFunction) {
 							bindings = List.append(bindings, PackageFunctionLink {
 								importer: projectModule.path,
 								owner: owner,
@@ -1157,7 +1181,11 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				if node.kind == "IdentifierExpression" && (hasFieldName(signatureNames, node.text) || hasFieldName(typeOnlyData, node.text)) {
 					let span = importedNameSpan(projectModule.source, node.span.start, node.text)
 					let error = parserDiagnostic("L1012", "Type-only import " + node.text + " cannot be used as a value", span)
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+					if hasFieldName(signatureNames, node.text) {
+						conflicts = List.append(conflicts, sourceDiagnostic(projectModule.path, error))
+					} else {
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+					}
 				}
 				if (node.kind == "FunctionDeclaration" || node.kind == "ComponentDeclaration" || node.kind == "TopLevelValueDeclaration") && hasFieldName(signatureNames, node.text) {
 					let span = declarationDiagnosticSpan(projectModule.source, nodes, node)
@@ -1252,6 +1280,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		}
 		if hasImports || List.isNotEmpty(unresolvedArguments) || List.isNotEmpty(unresolvedData) {
 			imports = List.append(imports, ModuleImportScope {
+				diagnosticImports: diagnosticImports,
 				nominals: nominals,
 				path: projectModule.path,
 				dataNames: importedTypes,
@@ -1581,9 +1610,10 @@ fn internalSignatureTypeInScope(value: MvpType, records: List<ProjectRecordImpor
 	return false
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
+fn importedSignatures(projectModule: ParsedMvpProjectSource, diagnosticImports: List<MvpImport>, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
-	for importValue in projectModule.moduleValue.imports {
+	let imports = if List.isEmpty(diagnosticImports) then projectModule.moduleValue.imports else List.concat(projectModule.moduleValue.imports, diagnosticImports)
+	for importValue in imports {
 		let targetPath = dependencyTargetPath(dependencies, projectModule.path, importValue.specifier)
 		let targetValue = findParsedMvpSource(modules, targetPath)
 		if match targetValue {
@@ -4275,7 +4305,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
 	for source in parsedSources {
-		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
+		let scope = moduleImportScope(importScopes, source.path)
+		let imported = importedSignatures(source, scope.diagnosticImports, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
@@ -4285,7 +4316,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			return Ok(rejectedLowering(List.concat(diagnostics, importErrors)))
 		}
 		let mut importedTypes: List<String> = []
-		let declaredImports = moduleImportScope(importScopes, source.path).nominals
+		let declaredImports = scope.nominals
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(declaredImports) || List.isNotEmpty(recordScope) {
 			for frontendModule in frontendModules {
 				if frontendModule.path != source.path {

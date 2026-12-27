@@ -6277,7 +6277,7 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if error.code != "L2043" && error.code != "ListAssignment" {
+	if error.code != "L2043" && error.code != "ListAssignment" && !(context.projectDiagnostics && (error.code == "L2013" || error.code == "L1010")) {
 		return [error]
 	}
 	return match sourceExpressionAt(context, id) {
@@ -6287,7 +6287,9 @@ fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic)
 }
 
 fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
-	if call.kind != "call" || error.span.start.offset <= call.span.start.offset || error.span.end.offset >= call.span.end.offset {
+	let arity = error.code == "L2013" && error.span.start.offset == call.span.start.offset && error.span.end.offset == call.span.end.offset
+	let argument = error.span.start.offset > call.span.start.offset && error.span.end.offset < call.span.end.offset
+	if call.kind != "call" || !arity && !argument {
 		return [error]
 	}
 	if match findBinding(context.bindings, call.text) {
@@ -6297,9 +6299,34 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 		return [error]
 	}
 	return match findSignature(context.signatures, call.text) {
-		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true, ""), error]
+		Some(signature) => resolvedCallDiagnostics(call, signature, context, error, arity)
 		None => [error]
 	}
+}
+
+fn resolvedCallDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic, arity: Bool) -> List<MvpDiagnostic> {
+	let mut diagnostics = [error]
+	if !typesCompatible(signature.returnType, context.returnType) {
+		diagnostics = [expectedValueMismatch(signature.returnType, context.returnType, call.span, true, ""), error]
+	}
+	// Arity is checked before any argument. Check the supplied expressions
+	// independently, using a declared parameter type only where one exists.
+	if arity {
+		let mut index = 0
+		for id in call.children {
+			let arena: List<MvpHirExpression> = []
+			let checked = match List.get(signature.parameters, index) {
+				Some(expected) => checkExpectedExpression(id, expected, context, arena)
+				None => checkExpression(id, context, arena)
+			}
+			diagnostics = match checked {
+				Ok(_) => diagnostics
+				Err(issue) => List.append(diagnostics, issue)
+			}
+			index = index + 1
+		}
+	}
+	return diagnostics
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
