@@ -9331,6 +9331,7 @@ test('imported record entry errors retain declared fields during checking and re
 		for (const [field, fields, result, codes] of [
 			['value', 'value: 42', 'b.value', []],
 			['other', 'value: 42', 'b.value', ['L2027', 'L2026', 'L2014']],
+			['other', 'value: 42', '1 + b.value', ['L2027', 'L2026', 'L2014', 'L2043']],
 			['other', 'value: 42', 'b.other', ['L2027', 'L2026']],
 			['other', '', 'b.value', ['L2027', 'L2014']],
 			['other', 'other: 1, other: 2', 'b.value', ['L2025', 'L2014']],
@@ -9350,6 +9351,32 @@ test('imported record entry errors retain declared fields during checking and re
 			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
 			assert.equal(fresh.accepted, codes.length === 0);
 			if (codes.length) assert.deepEqual(warm.emittedModules, []);
+		}
+	});
+});
+
+test('binary operands with invalid record fields preserve Legacy diagnostics without emitting', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [type, expression] of [
+			['Int', '1 + b.bad'], ['Int', 'b.bad - 1'], ['Int', 'b.value / b.bad'],
+			['Int', '1 * b.bad + 1'], ['Int', '1 + 2 * b.bad'], ['Int', '1 + (b.bad)'],
+			['String', '"s" + b.bad'], ['Bool', '1 == b.bad'], ['Bool', 'b.bad < 1'],
+			['Bool', 'true && b.bad'], ['Bool', 'b.bad || false'],
+			['Int', 'b.bad + b.other'], ['Bool', 'b.bad == b.other'],
+			['Bool', 'b.bad < b.other'], ['Bool', 'b.bad && b.other'],
+		]) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/data.virune', text: 'pub record Box { value: Int }\n' },
+				{ path: entryPath, text: '//! 🎲\r\nimport { Box } from "./data.virune"\n'
+					+ `pub fn main() -> ${type} {\nlet b = Box { value: 1 }\nreturn ${expression}\n}\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const actual = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(actual.accepted, false, expression);
+			assert.ok(legacy.diagnostics.length >= 2, expression);
+			assert.deepEqual(projectCompilerResultToKernelOutput(actual).diagnostics, legacy.diagnostics, expression);
+			assert.deepEqual(actual.emittedModules, []);
 		}
 	});
 });

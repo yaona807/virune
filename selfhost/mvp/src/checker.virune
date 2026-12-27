@@ -6396,11 +6396,98 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
+// A failed field lookup has no usable type. A dotted path may be a
+// single identifier or an explicit field node. Recover through arithmetic
+// only: a failed comparison still has a Boolean result.
+fn invalidFieldOperand(node: MvpExpression, error: MvpDiagnostic) -> Bool {
+	if node.kind == "binary" {
+		let arithmetic = node.text == "+" || node.text == "-" || node.text == "*" || node.text == "/" || node.text == "%"
+		return arithmetic && node.span.start.offset <= error.span.start.offset && error.span.end.offset <= node.span.end.offset
+	}
+	return (node.kind == "field" || node.kind == "identifier") && node.span.start.offset == error.span.start.offset && node.span.end.offset == error.span.end.offset
+}
+
+fn binaryFieldDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> Result<List<MvpDiagnostic>, MvpDiagnostic> {
+	let node = sourceExpressionAt(context, id)?
+	if node.kind != "binary" {
+		return Ok([error])
+	}
+	let leftId = childAt(node, 0)?
+	let rightId = childAt(node, 1)?
+	let left = sourceExpressionAt(context, leftId)?
+	let right = sourceExpressionAt(context, rightId)?
+	let invalidLeft = invalidFieldOperand(left, error)
+	if !invalidLeft && !invalidFieldOperand(right, error) {
+		return Err(error)
+	}
+	let failedId = if invalidLeft then leftId else rightId
+	let mut errors = binaryFieldDiagnostics(failedId, context, error)?
+	// Check the sibling in isolation. Never retain its HIR on the error path.
+	let otherId = if invalidLeft then rightId else leftId
+	let sibling = checkExpression(otherId, context, [])
+	let mut bothInvalid = false
+	let other = match sibling {
+		Ok(checked) => checked.valueType
+		Err(_) => MvpType.ErrorType
+	}
+	if other == MvpType.ErrorType {
+		let second = match sibling {
+			Ok(_) => error
+			Err(value) => value
+		}
+		if !invalidLeft || second.code != "L2014" || !invalidFieldOperand(right, second) {
+			return Ok(errors)
+		}
+		errors = List.concat(errors, binaryFieldDiagnostics(rightId, context, second)?)
+		bothInvalid = true
+	}
+	if node.text == "<" || node.text == "<=" || node.text == ">" || node.text == ">=" {
+		return Ok(List.append(errors, errorDiagnostic("L2015", "Comparison requires operands of the same ordered type", node.span)))
+	}
+	if node.text == "&&" || node.text == "||" {
+		if invalidLeft || other != MvpType.BoolType {
+			let actual = if invalidLeft then "<invalid>" else diagnosticTypeName(other)
+			errors = List.append(errors, errorDiagnostic("L2043", actual + " cannot be used as Bool", left.span))
+		}
+		if !invalidLeft || bothInvalid || other != MvpType.BoolType {
+			let actual = if !invalidLeft || bothInvalid then "<invalid>" else diagnosticTypeName(other)
+			errors = List.append(errors, errorDiagnostic("L2043", actual + " cannot be used as Bool", right.span))
+		}
+		return Ok(errors)
+	}
+	if bothInvalid {
+		if node.text == "==" || node.text == "!=" {
+			return Ok(List.append(errors, errorDiagnostic("L2049", "Type <invalid> does not support equality", node.span)))
+		}
+		return Ok(List.append(errors, errorDiagnostic("L2016", "Operator " + node.text + " cannot be applied to <invalid>", node.span)))
+	}
+	let name = diagnosticTypeName(other)
+	let message = if invalidLeft then name + " cannot be used as <invalid>" else "<invalid> cannot be used as " + name
+	return Ok(List.append(errors, errorDiagnostic("L2043", message, right.span)))
+}
+
+fn failedValueDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if error.code != "L2014" {
+		return [error]
+	}
+	return match binaryFieldDiagnostics(id, context, error) {
+		Ok(errors) => errors
+		Err(_) => [error]
+	}
+}
+
+fn valueStatementDiagnostics(id: Int, context: CheckContext, result: Result<CheckedStatement, MvpDiagnostic>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match result {
+		Ok(value) => Ok(value)
+		Err(error) => Err(failedValueDiagnostics(id, context, error))
+	}
+}
+
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	if error.code != "L2043" {
-		return [error]
+		return failedValueDiagnostics(id, context, error)
 	}
 	return match sourceExpressionAt(context, id) {
 		Ok(call) => failedCallDiagnostics(call, context, error)
@@ -6481,8 +6568,8 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
-		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
-		AssignValue(name, expressionId, valueSpan) => statementDiagnostics(checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
+		LetValue(name, mutable, annotation, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))
+		AssignValue(name, expressionId, valueSpan) => valueStatementDiagnostics(expressionId, context, checkAssignment(name, expressionId, valueSpan, context, statements, expressions))
 		ForValue(name, iterableId, bodyStatementIds, valueSpan) => checkFor(name, iterableId, bodyStatementIds, valueSpan, context, statements, expressions)
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
@@ -6490,7 +6577,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
-		Err(diagnostic) => Err([diagnostic])
+		Err(diagnostic) => Err(failedValueDiagnostics(expressionId, context, diagnostic))
 	}
 		ReturnValue(expressionId, valueSpan) => checkReturn(expressionId, valueSpan, context, statements, expressions)
 	}
