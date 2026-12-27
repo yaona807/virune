@@ -4204,6 +4204,19 @@ test('delta replies require exact prior packets in the same checked session', as
 				assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
 			}
 		}
+		// Exercise separators across empty, partial and complete cache inputs
+		// with a large two-byte string inside a packet (not just the header).
+		const wide = withHelper(44);
+		const padded = { ...wide, sources: wide.sources.map((source, index) => index === 0
+			? { ...source, text: '// ' + '😀"\\'.repeat(2048) + '\r\n' + source.text }
+			: source) };
+		const malformed = { ...padded, sources: [padded.sources[0]!, { path: 'src/main.virune', text: 'pub fn main(\n' }] };
+		const repaired = open(true);
+		for (const revision of [padded, padded, malformed, padded, request(0), padded]) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(fresh.accepted, revision !== malformed);
+			assert.deepEqual({ ...repaired.compile(revision), stats: fresh.stats }, fresh);
+		}
 		const before = request(42);
 		const legacyWire = open(false);
 		const delta = open(true);
