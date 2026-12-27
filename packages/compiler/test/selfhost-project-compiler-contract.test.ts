@@ -186,6 +186,36 @@ test('operator and branch diagnostics preserve results when an operand fails', a
 	});
 });
 
+test('a rejected binder does not hide the original function during diagnostic recovery', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('rejected-binders', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const mode of ['', ' type']) {
+			const header = '// 😀\r\nimport' + mode + ' { item as chosen } from "./A.virune"\n';
+			for (const body of ['fn read(chosen: Int) -> Int => chosen', 'fn read() -> Int {\nlet chosen = 1\nreturn chosen\n}',
+				'fn read(chosen: Int) -> Int => chosen(Other)']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/A.virune', text: 'pub fn item() -> Int => 1\n' },
+					{ path: entryPath, text: header + body + '\npub fn main() -> Int => 0\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const result = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(result.accepted, false);
+				assert.deepEqual({ ...session.compile(request), stats: result.stats }, result);
+				assert.deepEqual(result.emittedModules, []);
+				assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, body);
+			}
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

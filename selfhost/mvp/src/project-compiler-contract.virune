@@ -5,7 +5,7 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectRecords } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectBindings } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { callbackEffects, callbackTypeName, insertCallbackEffect } from "./model.virune"
 import { parseProjectSourceJson } from "./parser.virune"
@@ -4218,7 +4218,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	return Json.encode<List<String>>(witnesses)
 }
 
-fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, importScopes: List<ModuleImportScope>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
+fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, importScopes: List<ModuleImportScope>, rejectedBinders: List<(String, List<String>)>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
@@ -4446,7 +4446,15 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
 		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
 		let noCached: String? = None
-		let cached = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		// Checked packets require complete coverage. A diagnostic-only
+		// binding prevents publishing or reusing the set for this revision.
+		let mut rejected: List<String> = []
+		for entry in rejectedBinders {
+			rejected = match entry {
+				(path, names) => if path == source.path then names else rejected
+			}
+		}
+		let cached = if loweringProven && List.isEmpty(rejectedBinders) then hasCheckedPacket(cache.checks, source, checkKey) else noCached
 		let reused = match cached {
 			Some(_) => true
 			None => false
@@ -4458,9 +4466,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectRecords(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, true)?
+			None => checkProjectBindings(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, true, rejected)?
 		}
-		if cache.checkEnabled {
+		if cache.checkEnabled && List.isEmpty(rejectedBinders) {
 			checks = List.append(checks, ProjectCheckPacketV1 {
 				path: source.path,
 				text: source.text,
@@ -6374,10 +6382,23 @@ fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> L
 	return names
 }
 
+record BinderReport {
+	errors: List<ProjectCompilerDiagnosticV1>
+	recoverable: List<ProjectCompilerDiagnosticV1>
+	rejected: List<String>
+}
+
 fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+	let report = checkModuleBinders(projectModule, reserved, [])
+	return report.errors
+}
+
+fn checkModuleBinders(projectModule: ProjectLinkModulePayload, reserved: List<String>, values: List<String>) -> BinderReport {
+	let mut rejected: List<String> = []
+	let mut recoverable: List<ProjectCompilerDiagnosticV1> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
-	if List.isEmpty(reserved) {
-		return diagnostics
+	if List.isEmpty(reserved) && List.isEmpty(values) {
+		return BinderReport { errors: diagnostics, recoverable: recoverable, rejected: rejected }
 	}
 	let nodes = projectModule.parse.nodes
 	for node in nodes {
@@ -6426,18 +6447,24 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 			code = "L1012"
 			label = "Lambda parameter "
 		}
-		if code != "" && hasFieldName(reserved, name) {
+		if code != "" && (hasFieldName(reserved, name) || hasFieldName(values, name)) {
 			let message = label + name + " shadows an existing name"
 			let start = legacyDiagnosticPosition(projectModule.source, sourceSpan.start, false)
 			let end = legacyDiagnosticPosition(projectModule.source, sourceSpan.end, true)
 			let value = parserDiagnostic(code, message, parserSpan(start, end))
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+			let issue = sourceDiagnostic(projectModule.path, value)
+			if (node.kind == "Parameter" || node.kind == "LetStatement") && hasFieldName(values, name) && !hasFieldName(reserved, name) {
+				rejected = List.append(rejected, name)
+				recoverable = List.append(recoverable, issue)
+			} else {
+				diagnostics = List.append(diagnostics, issue)
+			}
 		}
 	}
-	return diagnostics
+	return BinderReport { errors: diagnostics, recoverable: recoverable, rejected: rejected }
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>, importedValues: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>, importedValues: List<String>) -> BinderReport {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames = importedNames
@@ -6498,7 +6525,8 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 	}
 	// All top-level values are visible before body checking, including
 	// functions declared after a binding that would shadow their name.
-	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, List.concat(importedNames, List.concat(importedValues, valueNames))))
+	let report = checkModuleBinders(projectModule, importedNames, List.concat(importedValues, valueNames))
+	return BinderReport { errors: List.concat(diagnostics, report.errors), recoverable: report.recoverable, rejected: report.rejected }
 }
 
 fn predeclaredProjectTypeName(name: String) -> Bool {
@@ -6802,6 +6830,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Ok(_) => List.concat(visible, records)
 		Err(_) => linked.exportedSymbols
 	}
+	let mut rejectedBinders: List<(String, List<String>)> = []
 	let mut recoverable: List<ProjectCompilerDiagnosticV1> = match packageLinks {
 		Ok(scope) => scope.conflicts
 		Err(_) => []
@@ -6863,8 +6892,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				importedNames = List.append(importedNames, binding.name)
 			}
 		}
-		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames, bindings.valueNames) {
-			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		let report = moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames, bindings.valueNames)
+		frontendDiagnostics = List.concat(frontendDiagnostics, report.errors)
+		if List.isNotEmpty(report.rejected) {
+			recoverable = List.concat(recoverable, report.recoverable)
+			rejectedBinders = List.append(rejectedBinders, (projectModule.path, report.rejected))
 		}
 	}
 	for source in parsed.modules {
@@ -6903,7 +6935,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(aliasDiagnostics) {
 		return checkedReply(rejectedResult(request, List.concat(recoverable, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
-	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, importScopes, cache)?
+	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, importScopes, rejectedBinders, cache)?
 	if List.isNotEmpty(recoverable) || List.isNotEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(request, List.concat(recoverable, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
