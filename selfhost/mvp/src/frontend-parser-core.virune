@@ -461,7 +461,7 @@ fn decodePattern(tokens: List<FrontendToken>, index: Int, baseId: Int) -> Result
 
 fn loadPattern(state: CoreState, tokens: List<FrontendToken>) -> Result<PatternTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24, true)
+	let window = parserTokenWindow(tokens, state.index, 24, "=>")
 	let bounded = decodePattern(window, 0, baseId)
 	let hit: PatternTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -595,7 +595,7 @@ fn decodeLambdaHeader(tokens: List<FrontendToken>, index: Int, baseId: Int) -> R
 
 fn loadLambdaHeader(state: CoreState, tokens: List<FrontendToken>) -> Result<LambdaHeaderTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 32, true)
+	let window = parserTokenWindow(tokens, state.index, 32, "=>")
 	let bounded = decodeLambdaHeader(window, 0, baseId)
 	let hit: LambdaHeaderTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -1505,17 +1505,28 @@ fn decodeTypeReference(tokens: List<FrontendToken>, index: Int, baseId: Int) -> 
 
 // A lambda header or a pattern normally ends at =>. Keep the arrow
 // and the following token for lookahead. A truncated parse is retried.
-fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, stopAtArrow: Bool) -> List<FrontendToken> {
+fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, boundary: String) -> List<FrontendToken> {
 	let mut window: List<FrontendToken> = []
 	let mut index = start
 	let end = start + limit
 	while index < end && index < List.length(tokens) {
 		let token = tokenAt(tokens, index)
 		window = List.append(window, token)
-		if stopAtArrow && token.text == "=>" && index + 1 < end && index + 1 < List.length(tokens) {
-			return List.append(window, tokenAt(tokens, index + 1))
-		}
 		index = index + 1
+		if boundary != "" && token.text == boundary {
+			// Declarations consume their delimiter and trailing newlines.
+			// Include the next cursor and one lookahead for completeParserWindow.
+			let mut remaining = if boundary == "=>" then 1 else 2
+			while remaining > 0 && index < end && index < List.length(tokens) {
+				let next = tokenAt(tokens, index)
+				window = List.append(window, next)
+				index = index + 1
+				if boundary == "=>" || remaining == 1 || next.kind != FrontendTokenKind.NewLine {
+					remaining = remaining - 1
+				}
+			}
+			return window
+		}
 	}
 	return window
 }
@@ -1529,7 +1540,7 @@ fn completeParserWindow(start: Int, count: Int, total: Int, nextIndex: Int) -> B
 
 fn loadTypeReference(state: CoreState, tokens: List<FrontendToken>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24, false)
+	let window = parserTokenWindow(tokens, state.index, 24, "")
 	let bounded = decodeTypeReference(window, 0, baseId)
 	let hit: DetailedDeclarationTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -2323,7 +2334,8 @@ fn decodeDetailedDeclaration(tokens: List<FrontendToken>, index: Int, baseId: In
 fn loadDetailedDeclaration(state: CoreState, tokens: List<FrontendToken>, kind: String, documentation: List<String>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
 	let documentationEncoded = Json.encode<List<String>>(documentation)?
-	let window = parserTokenWindow(tokens, state.index, 64, false)
+	let boundary = if kind == "RecordDeclaration" || kind == "EnumDeclaration" then "}" else "\n"
+	let window = parserTokenWindow(tokens, state.index, 64, boundary)
 	let bounded = decodeDetailedDeclaration(window, 0, baseId, kind, documentationEncoded)
 	let hit: DetailedDeclarationTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None

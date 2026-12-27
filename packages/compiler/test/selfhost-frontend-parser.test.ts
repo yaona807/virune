@@ -250,6 +250,26 @@ test('frontend parser preserves documented declarations across bounded token tra
 	}
 });
 
+test('declaration windows preserve the next cursor through CRLF runs and lookahead', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const gap of [1, 2, 60, 64, 70]) {
+			const source = ['record R { v: Int }', 'enum Flag { On, Off }', 'type Short = List<Int>', 'newtype Size = Int',
+				'/// end\r\npub fn tail() -> Int => 42'].join('\r\n'.repeat(gap));
+			const parsed = parse(loaded.module, source);
+			assert.equal(parsed.accepted, true);
+			assert.deepEqual(parsed.diagnostics, []);
+			const declarations = parsed.nodes.filter(node => node.kind.endsWith('Declaration'));
+			assert.deepEqual(declarations.map(node => node.text), ['R', 'Flag', 'Short', 'Size', 'tail']);
+			assert.deepEqual(declarations.map(node => node.span.start.line), [1, gap + 1, 2 * gap + 1, 3 * gap + 1, 4 * gap + 2]);
+			assert.deepEqual(declarations.at(-1)?.documentation, ['end']);
+			assert.deepEqual(parsed.nodes.map(node => node.id), parsed.nodes.map((_, index) => index));
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend delegates preserve absolute cursors and child IDs across mixed declarations', async () => {
 	const loaded = await loadFrontendParser();
 	try {
