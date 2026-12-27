@@ -2322,6 +2322,117 @@ pub fn main() -> Int {
 	});
 });
 
+test('Url calls use the standard library and preserve decode failures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		const valid = project(`
+pub fn main() -> Bool {
+	let validUrl = Url.isValid
+	let encoded = Url.encodeComponent("雪 /")
+	let decoded = match Url.decodeComponent(encoded) { Ok(value) => value, Err(_) => "" }
+	let failed = match Url.decodeComponent("%zz") { Ok(_) => false, Err(_) => true }
+	return encoded == "%E9%9B%AA%20%2F" && decoded == "雪 /" && failed && Url.isValid("https://example.com") && !validUrl("bad")
+}
+`);
+		for (const result of [await compileWithLegacyKernel(valid), await kernel.compile(valid)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const runtime = await executeKernelOutputWithNode(valid, result);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, true);
+		}
+		for (const [call, type] of [
+			['Url.encodeComponent(1)', 'String'],
+			['Url.encodeComponent(1)', 'Bool'],
+			['Url.decodeComponent()', 'Result<String, JsError>'],
+			['Url.isValid("", "")', 'Bool'],
+			['Url.encodeComponent("🚀", "x")', 'String'],
+			['Url.encodeComponent<Int>("x")', 'String'],
+			['Url.encodeComponent<Int, List<Int>>("x")', 'String'],
+			['Url.isValid("ok")', 'String'],
+		]) {
+			const invalid = project(`fn check() -> ${type} {\n	return ${call}\n}\n`);
+			const legacy = await compileWithLegacyKernel(invalid);
+			assert.equal(legacy.accepted, false);
+			assert.deepEqual((await kernel.compile(invalid)).diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
+test('Url namespace bindings cannot replace the predeclared name in fresh or incremental builds', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/helper.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const cases = [
+			{ text: 'pub fn main() -> Bool => Url.isValid("https://example.com")', valid: true },
+			{ text: 'fn Url() -> Int => 7\npub fn main() -> Bool => Url.isValid("https://example.com")', valid: false },
+			{ text: 'fn Url() -> Int => 7\npub fn main() -> Bool {\n let valid = Url.isValid\n return valid("https://example.com")\n}', valid: false },
+			{ text: '// 🚀\nfn Url() -> Int => "wrong"\npub fn main() -> Bool => Url.isValid(1)', valid: false },
+			{ text: 'fn Url() -> Int => 7\npub fn main() -> Int => Url()', valid: false },
+			{ text: 'import { helper as Url } from "./helper.virune"\npub fn main() -> Bool => Url.isValid("https://example.com")', valid: false },
+			{ text: 'import { helper as Url } from "./helper.virune"\npub fn main() -> Bool {\n let valid = Url.isValid\n return valid("https://example.com")\n}', valid: false },
+			{ text: 'import { helper } from "./helper.virune"\npub fn main() -> Bool => helper(7, true) == 7 && Url.isValid("https://example.com")', valid: true },
+			{ text: 'pub fn main() -> Bool => Url.isValid("https://example.com")', valid: true },
+		];
+		for (const [index, item] of cases.entries()) {
+			// Keep an independent provider in scope for import and reuse transitions.
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: item.text + '\n' },
+				{ path: providerPath, text: 'pub fn helper(i: Int, j: Bool) -> Int => i\n' },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(legacy.accepted, item.valid, item.text);
+			assert.equal(fresh.accepted, item.valid, item.text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, item.text);
+			if (!item.valid) {
+				assert.deepEqual(fresh.emittedModules, []);
+				assert.ok(legacy.diagnostics.some(d => d.code === 'L1005'), item.text);
+				if (!item.text.startsWith('import')) {
+					// The standalone MVP path cannot rely on the project adapter
+					// to reject an invalid declaration or discard its generated JS.
+					const encoded = module.compileMvp(item.text + '\n');
+					assert.equal(encoded.$tag, 'Ok');
+					const standalone = JSON.parse(encoded.$values[0] as string) as {
+						accepted: boolean; diagnostics: { code: string; message: string }[]; codeBody: string;
+					};
+					assert.equal(standalone.accepted, false, item.text);
+					assert.deepEqual(
+						standalone.diagnostics.map(d => [d.code, d.message]).sort(),
+						legacy.diagnostics.map(d => [d.code, d.message]).sort(),
+						item.text,
+					);
+					assert.equal(standalone.codeBody, '', item.text);
+				}
+			} else {
+				const runtime = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(fresh));
+				assert.equal(runtime.returnValue, true, item.text);
+			}
+			for (let repeat = 0; repeat < 2; repeat++) {
+				const warm = session.compile(project);
+				assert.equal(warm.accepted, fresh.accepted, `case ${index}`);
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics, `case ${index}`);
+				assert.deepEqual(warm.emittedModules, fresh.emittedModules, `case ${index}`);
+			}
+		}
+		// Unknown members are not automatically treated as library functions.
+		const invalid = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Bool => Url.missing("x")\n' }] };
+		for (const result of [await compileWithLegacyKernel(invalid), await createSelfhostProjectKernel(module).compile(invalid)]) {
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('collection arguments preserve Option depth across equivalent spellings', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

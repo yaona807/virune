@@ -1,5 +1,5 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember } from "./builtin-names.virune"
 import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
 record MvpParseTransport derives Json {
@@ -263,7 +263,22 @@ fn sourceExports(moduleValue: MvpModule) -> List<MvpExport> {
 	return values
 }
 
+// Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if isUrlMember(name) {
+		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
+		return Some(Signature {
+			name: name,
+			parameters: [MvpType.StringType],
+			returnType: result,
+			isPublic: false,
+			span: zeroSpan(),
+		})
+	}
+	return findDeclaredSignature(signatures, name)
+}
+
+fn findDeclaredSignature(signatures: List<Signature>, name: String) -> Signature? {
 	for signature in signatures {
 		if signature.name == name {
 			return Some(signature)
@@ -4512,6 +4527,11 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if node.text == "Url" {
+		let start = node.span.start
+		let end = MvpPosition { offset: start.offset + 3, line: start.line, column: start.column + 3 }
+		return Err(errorDiagnostic("L2012", "Value of type Unknown is not callable", span(start, end)))
+	}
 	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
 		return checkCollectionCall(node, context, expressions)
 	}
@@ -5009,6 +5029,9 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		let qualified = match sourceQualifiedName(childAt(applied, 0)?, context)? {
 			Some(value) => value
 			None => ""
+		}
+		if isUrlMember(qualified) {
+			return Err(errorDiagnostic("L2046", "Expected 0 type arguments, received " + Debug.format(List.length(splitTypeNames(applied.text, 0))), node.span))
 		}
 		if qualified == "Map.empty" || qualified == "Set.empty" {
 			return checkEmptyCollection(node, qualified, applied.text, expressions)
@@ -6150,10 +6173,14 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExternalSignature>) -> Result<List<Signature>, MvpDiagnostic> {
 	let mut signatures: List<Signature> = []
 	for externalValue in externalValues {
+		if externalValue.name == "Url" {
+			// Reservation errors are collected alongside body diagnostics below.
+			continue
+		}
 		if standardConstructorName(externalValue.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
 		}
-		if match findSignature(signatures, externalValue.name) {
+		if match findDeclaredSignature(signatures, externalValue.name) {
 			Some(_) => true
 			None => false
 		} {
@@ -6168,10 +6195,13 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		})
 	}
 	for function in functions {
+		if function.name == "Url" {
+			continue
+		}
 		if standardConstructorName(function.name) != "" {
 			return Err(errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
 		}
-		if match findSignature(signatures, function.name) {
+		if match findDeclaredSignature(signatures, function.name) {
 			Some(_) => true
 			None => false
 		} {
@@ -6188,9 +6218,9 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>) -> MvpCheckResult {
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
-	let mut diagnostics: List<MvpDiagnostic> = []
+	let mut diagnostics = bindingDiagnostics
 	for function in functions {
 		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications)
 		checkedFunctions = match checked {
@@ -6213,11 +6243,22 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 
 fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
+	let mut bindingDiagnostics: List<MvpDiagnostic> = []
+	for externalValue in externalSignatures {
+		if externalValue.name == "Url" {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name Url is already defined", externalValue.span))
+		}
+	}
+	for function in moduleValue.functions {
+		if function.name == "Url" {
+			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name Url is already defined", function.span))
+		}
+	}
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, exports, bindingDiagnostics)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
-		diagnostics: [error],
+		diagnostics: List.append(bindingDiagnostics, error),
 		exports: exports,
 	}
 	}
