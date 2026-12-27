@@ -441,3 +441,16 @@ test('variant pattern diagnostics cover the name and delimiters even without pay
 		assert.deepEqual(diagnostic.span.end, { offset: start + pattern.length - 1, line: 1, column: start + pattern.length + 1 });
 	}
 });
+
+test('expression return mismatches cover the complete body without changing the AST anchor', () => {
+	for (const expression of ['value', '(value)', '(((value)))', 'value + 2', 'if true then value else 2', '(if true then (value) else (2))']) {
+		const text = '// 🚀\r\nfn wrong(value: Int) -> String => ' + expression + '\r\n';
+		const start = text.indexOf(expression, text.indexOf('=>'));
+		const offsets = (items: readonly Diagnostic[]) => items.map(item => [item.code, item.span.start.offset, item.span.end.offset]);
+		const expected = [['L2043', start, start + expression.length - 1]];
+		assert.deepEqual(offsets(compilePublicSource(source(text), { emit: false }).diagnostics), expected, expression);
+		const ast = parseSource(source(text)).ast;
+		assert.ok(ast);
+		assert.deepEqual(offsets(checkModule(structuredClone(ast)).diagnostics.items), expected, expression);
+	}
+});

@@ -1,4 +1,4 @@
-import type { RecordDeclaration, RecordExpression } from '../ast/nodes.js';
+import type { FunctionDeclaration, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
 import type { SourceSpan } from '../source.js';
 
 // Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
@@ -20,6 +20,17 @@ export interface LocatedRecordExpression extends RecordExpression {
 
 export function recordConstructorSpanOf(record: LocatedRecordExpression): SourceSpan {
 	return record.constructorSpan ?? record.span;
+}
+
+// Expression-body diagnostics need the complete source range, not the
+// legacy AST anchor (which can omit grouping and other syntax). Preserve
+// it on the function so cloned/source-free checker calls retain the range.
+export interface LocatedFunctionDeclaration extends FunctionDeclaration {
+	readonly expressionBodySpan?: SourceSpan;
+}
+
+export function expressionBodySpanOf(declaration: LocatedFunctionDeclaration): SourceSpan {
+	return declaration.expressionBodySpan ?? declaration.body.span;
 }
 
 const syntaxStarts = new WeakMap<object, number>();
