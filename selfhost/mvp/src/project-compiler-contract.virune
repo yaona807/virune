@@ -893,6 +893,25 @@ fn constructsRecord(nodes: List<FrontendAstNode>, local: String) -> Bool {
 	return false
 }
 
+// Parentheses preserve the identity and source range of a direct callee.
+// Field receivers and arguments are not themselves called.
+fn directCallee(nodes: List<FrontendAstNode>, call: FrontendAstNode) -> FrontendAstNode {
+	let mut current = call
+	let mut unwrap = true
+	while unwrap {
+		let id = match List.get(current.children, 0) {
+			Some(child) => child
+			None => -1
+		}
+		if id < 0 || id >= current.id {
+			return current
+		}
+		current = projectAstNodeAt(nodes, id)
+		unwrap = current.kind == "ParenthesizedExpression"
+	}
+	return current
+}
+
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<PackageBindingScope, List<ProjectCompilerDiagnosticV1>> {
 	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
 	let mut imports: List<ModuleImportScope> = []
@@ -907,6 +926,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		let mut importedValues: List<String> = []
 		let mut valueBindings: List<DirectImportedBinding> = []
 		let mut signatureNames: List<String> = []
+		let mut typeOnlyData: List<String> = []
 		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
@@ -944,6 +964,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let internalKind = if kind == "" then directProjectExportKind(definitions, owner, imported) else ""
 					let visible = internalKind != "" && samePackage
 					let resolved = if kind == "" && visible && !reexport then internalKind else kind
+					if typeOnly && dataTypeDeclaration(resolved) {
+						typeOnlyData = List.append(typeOnlyData, localName)
+					}
 					// A resolved type-only import need not have a lowering layout.
 					// Authorize only the exact item validated by this module's linker.
 					let nominal = resolved == "RecordDeclaration" || resolved == "EnumDeclaration"
@@ -1048,6 +1071,30 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				signatures: signatures,
 			})
 		}
+		// Resolve expression uses against imports before local declarations
+		// are added. A record literal uses the type namespace, not a callee.
+		if List.isNotEmpty(signatureNames) || List.isNotEmpty(localTypes) {
+			for node in nodes {
+				if node.kind == "CallExpression" && List.isNotEmpty(localTypes) {
+					let callee = directCallee(nodes, node)
+					if callee.kind == "IdentifierExpression" && hasFieldName(localTypes, callee.text) {
+						let span = importedNameSpan(projectModule.source, callee.span.start, callee.text)
+						let error = parserDiagnostic("L2012", "Value of type " + callee.text + " is not callable", span)
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+					}
+				}
+				if node.kind == "IdentifierExpression" && (hasFieldName(signatureNames, node.text) || hasFieldName(typeOnlyData, node.text)) {
+					let span = importedNameSpan(projectModule.source, node.span.start, node.text)
+					let error = parserDiagnostic("L1012", "Type-only import " + node.text + " cannot be used as a value", span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+				}
+				if (node.kind == "FunctionDeclaration" || node.kind == "ComponentDeclaration" || node.kind == "TopLevelValueDeclaration") && hasFieldName(signatureNames, node.text) {
+					let span = declarationDiagnosticSpan(projectModule.source, nodes, node)
+					let error = parserDiagnostic("L1005", "Name " + node.text + " is already defined", span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+				}
+			}
+		}
 		// Resolve annotations even when a function never reads its parameters.
 		// Only names bound locally by the linker and the declaration itself are
 		// visible. Collect declarations first so source order is immaterial.
@@ -1080,23 +1127,6 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						None => sourceDiagnostic(projectModule.path, parserDiagnostic("L1005", message, fallbackSpan()))
 					}
 					diagnostics = List.append(diagnostics, issue)
-				}
-			}
-		}
-		if List.isNotEmpty(signatureNames) {
-			for node in nodes {
-				if !hasFieldName(signatureNames, node.text) {
-					continue
-				}
-				if node.kind == "FunctionDeclaration" || node.kind == "ComponentDeclaration" || node.kind == "TopLevelValueDeclaration" {
-					let span = declarationDiagnosticSpan(projectModule.source, nodes, node)
-					let error = parserDiagnostic("L1005", "Name " + node.text + " is already defined", span)
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
-				}
-				if node.kind == "IdentifierExpression" {
-					let span = importedNameSpan(projectModule.source, node.span.start, node.text)
-					let error = parserDiagnostic("L1012", "Type-only import " + node.text + " cannot be used as a value", span)
-					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
 				}
 			}
 		}
@@ -6210,8 +6240,10 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 		let isValue = declaration.kind == "FunctionDeclaration" || declaration.kind == "ComponentDeclaration" || declaration.kind == "TopLevelValueDeclaration"
 		if isValue {
 			let name = declaration.text
-			if hasFieldName(dataValueNames, name) || hasFieldName(importedValues, name) || hasFieldName(valueNames, name) {
-				let span = declarationDiagnosticSpan(projectModule.source, nodes, declaration)
+			let imported = hasFieldName(importedNames, name) || hasFieldName(importedValues, name)
+			if imported || hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
+				// Local redeclarations retain the full declaration range.
+				let span = if imported then declarationDiagnosticSpan(projectModule.source, nodes, declaration) else declaration.span
 				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 			} else {

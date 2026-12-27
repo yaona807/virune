@@ -6191,11 +6191,28 @@ test('imported variants share scope with other imports and validate all enum pay
 			assert.equal(cold.accepted, stable.accepted, source);
 			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
 			if (codes.includes('L4012')) assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
-			if (codes.length === 1 && codes[0] === 'L2043' || codes.includes('L2061') || codes.includes('L2062') || codes.includes('L4011') || source.includes('enum Mode')) {
+			if (codes.includes('L2012') || codes.length === 1 && codes[0] === 'L2043' || codes.includes('L2061') || codes.includes('L2062') || codes.includes('L4011') || source.includes('enum Mode')) {
 				assert.deepEqual(cold.diagnostics.map(d => [d.sourcePath, d.message, d.span]),
 					stable.diagnostics.map(d => [d.sourcePath, d.message, d.span]), model);
 			}
 		};
+		// The callee span excludes parentheses and generic arguments. Changing
+		// only the provider must also change whether the value is callable.
+		for (const mode of ['', ' type']) {
+			const header = '// 😀\r\nimport' + mode + ' { item as Chosen } from "./model.virune"\r\n';
+			const denied = mode ? ['L1012'] : [];
+			const invalid = [...denied, 'L2012'];
+			const call = header + 'fn f() -> Int => (Chosen)()\n';
+			const callable = 'pub fn item() -> Int => 42\n';
+			await check(callable, call, denied);
+			for (const provider of ['pub type item = Int', 'pub enum item { A, B }', 'pub record item { a: Int }', 'internal record item { a: Int }']) {
+				await check(provider + '\n', call, invalid);
+				await check(provider + '\n', header + 'fn f() -> Int => Chosen<Int>(42)\n', invalid);
+				await check(provider + '\n', header + 'fn f() -> Int => Chosen(Chosen())\n', [...invalid, ...invalid]);
+			}
+			await check('pub record item { a: Int }\n', header + 'fn f() -> Int => Chosen { a: 42 }.a\n', []);
+			await check(callable, call, denied);
+		}
 		const model = 'pub enum Tag { A, B }\npub record Box { value: Tag }\n';
 		const direct = 'import { Box, Tag as Chosen } from "./model.virune"\n';
 		const read = 'internal fn read(x: Box) -> Bool => consume(x.value)\nfn consume(t: Chosen) -> Bool => true\n';
