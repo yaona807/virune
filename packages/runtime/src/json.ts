@@ -129,7 +129,11 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 			if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, descriptor.name, value);
 			const source = value as Record<string, unknown>; const output: Record<string, unknown> = Object.create(null); const errors: JsonError[] = [];
 			const acceptedNames = descriptor.strict === true ? new Set<string>() : undefined;
-			for (const [name, rawField] of Object.entries(descriptor.fields)) {
+			// Nested records share descriptors. Enumerate own keys in order without
+			// allocating a separate entry pair for every field of every value.
+			const fields = descriptor.fields;
+			for (const name of Object.keys(fields)) {
+				const rawField = fields[name]!;
 				const mapped = 'type' in rawField;
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;

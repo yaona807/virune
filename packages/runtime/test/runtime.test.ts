@@ -346,6 +346,26 @@ test('JSON record decoders preserve own fields and nominal metadata without inhe
 	}
 });
 
+test('JSON record lists enumerate only current own enumerable descriptor fields in order', async () => {
+	const { decodeJsonValue } = await import('../src/index.js');
+	const fields = Object.assign(Object.create({ inherited: { kind: 'string' } }), {
+		label: { type: { kind: 'string' }, jsonName: 'display' },
+		count: { kind: 'int' },
+	});
+	Object.defineProperty(fields, 'hidden', { value: { kind: 'bool' } });
+	const descriptor = { kind: 'list', item: { kind: 'record', name: 'Row', strict: true, fields } } as const;
+	const rows = [{ display: 'a', count: 0 }, { display: 'b', count: 1 }];
+	assert.equal(decodeJsonValue(rows, descriptor).$tag, 'Ok');
+	fields.enabled = { kind: 'bool' };
+	const result = decodeJsonValue([rows[0], { display: false, count: 1.5, extra: true }], descriptor);
+	assert.equal(result.$tag, 'Err');
+	if (result.$tag === 'Err') {
+		assert.deepEqual(result.$values[0].map(error => error.path), [
+			'$[0].enabled', '$[1].display', '$[1].count', '$[1].enabled', '$[1].extra',
+		]);
+	}
+});
+
 test('JSON records preserve renamed fields, defaults, and strict diagnostic paths', async () => {
 	const { decodeJsonValue, encodeJsonValue } = await import('../src/index.js');
 	const descriptor = {
