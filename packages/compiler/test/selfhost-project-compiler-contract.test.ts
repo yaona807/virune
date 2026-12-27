@@ -5815,6 +5815,21 @@ test('nested generic record layouts respect explicit imports and scalar alias ed
 			await check(provider, explicit + read);
 			await check(provider, explicit + read.replace('-> Int', '-> Bool'), 'L2043');
 		}
+		const unused = 'pub fn unused() -> Int => 1\n';
+		const read = 'internal fn read(x: Box) -> Int => x.value.value\n';
+		for (const visibility of ['pub', 'internal']) {
+			const localBox = box.replace('pub', visibility);
+			const localInner = inner.replace('pub', visibility);
+			await check(unused, localInner + localBox + read);
+			await check(unused, localInner + localBox + read.replace('-> Int', '-> Bool'), 'L2043');
+			await check(unused, localBox + localInner + read, 'L2014');
+			const early = localBox.replace('Box', 'Early');
+			await check(unused, early + localInner + localBox + read);
+			await check(unused, early + localInner + localBox + read.replace('Box', 'Early'), 'L2014');
+			const both = 'internal fn read(x: Early, y: Box) -> Int => ';
+			await check(unused, early + localInner + localBox + both + 'x.value.value\n', 'L2014');
+			await check(unused, early + localInner + localBox + both + 'y.value.value\n');
+		}
 		const factory = inner + box + 'pub fn make() -> Good<Int> => Good<Int> { value: 42 }\n';
 		for (const items of ['Box, make', 'make, Box', 'Box, make, Good', 'make, Box, Good as Renamed']) {
 			const link = 'import { ' + items + ' } from "./A.virune"\n';
