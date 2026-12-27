@@ -5227,6 +5227,30 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 	});
 });
 
+test('duplicate imported types point to the original signature across aliases and line endings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const declaration of [
+			'record Item { a:Int, b:Int }', 'record Item {}', 'record Item<T> { a:T }',
+			'record Item derives Eq { a:Int }', 'enum Item { A(Int), B }',
+			'enum Item { A\n B }', 'type Item = Int',
+		]) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/A.virune', text: '//! 🎲\r\npub ' + declaration + '\n' },
+					{ path: entryPath, text: 'import type { Item as Int } from "./A.virune"\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L1001']);
+			assert.deepEqual(candidate.diagnostics.map(d => ({ notes: [], ...d })),
+				stable.diagnostics.map(d => ({ notes: [], ...d })), declaration);
+		}
+	});
+});
+
 test('separate import bindings of one record share the declared type and dependency edge', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -8499,29 +8523,5 @@ test('hidden imported record field diagnostics keep declared source spelling acr
 		assert.deepEqual(legacy.diagnostics.map(item => [item.code, item.message]), [['L2014', 'Type Item has no field missing']]);
 		assert.deepEqual(cold.diagnostics.map(item => [item.code, item.message]), [['L2014', 'Type Item has no field missing']]);
 		for (const result of [session.compile(request), session.compile(request)]) assert.deepEqual({ ...result, stats: cold.stats }, cold);
-	});
-});
-
-test('duplicate imported types point to the original signature across aliases and line endings', async () => {
-	await withGeneratedCompiler(async (module, input) => {
-		const kernel = createSelfhostProjectKernel(module);
-		const entryPath = 'src/main.virune';
-		for (const declaration of [
-			'record Item { a:Int, b:Int }', 'record Item {}', 'record Item<T> { a:T }',
-			'record Item derives Eq { a:Int }', 'enum Item { A(Int), B }',
-			'enum Item { A\n B }', 'type Item = Int',
-		]) {
-			const request = {
-				...input, entryPath, sources: [
-					{ path: 'src/A.virune', text: '//! 🎲\r\npub ' + declaration + '\n' },
-					{ path: entryPath, text: 'import type { Item as Int } from "./A.virune"\npub fn main() -> Int => 42\n' },
-				],
-			};
-			const stable = await compileWithLegacyKernel(request);
-			const candidate = await kernel.compile(request);
-			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L1001']);
-			assert.deepEqual(candidate.diagnostics.map(d => ({ notes: [], ...d })),
-				stable.diagnostics.map(d => ({ notes: [], ...d })), declaration);
-		}
 	});
 });
