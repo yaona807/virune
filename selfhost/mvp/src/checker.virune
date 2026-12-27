@@ -6281,12 +6281,12 @@ fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic)
 		return [error]
 	}
 	return match sourceExpressionAt(context, id) {
-		Ok(call) => failedCallDiagnostics(call, context, error)
+		Ok(call) => failedCallDiagnostics(call, context, error, Some(context.returnType), true)
 		Err(_) => [error]
 	}
 }
 
-fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
 	let arity = error.code == "L2013" && error.span.start.offset == call.span.start.offset && error.span.end.offset == call.span.end.offset
 	let argument = error.span.start.offset > call.span.start.offset && error.span.end.offset < call.span.end.offset
 	if call.kind != "call" || !arity && !argument {
@@ -6299,34 +6299,58 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 		return [error]
 	}
 	return match findSignature(context.signatures, call.text) {
-		Some(signature) => resolvedCallDiagnostics(call, signature, context, error, arity)
+		Some(signature) => resolvedCallDiagnostics(call, signature, context, error, arity, expectedResult, returned)
 		None => [error]
 	}
 }
 
-fn resolvedCallDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic, arity: Bool) -> List<MvpDiagnostic> {
-	let mut diagnostics = [error]
-	if !typesCompatible(signature.returnType, context.returnType) {
-		diagnostics = [expectedValueMismatch(signature.returnType, context.returnType, call.span, true, ""), error]
+fn failedArgumentDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic, expected: Option<MvpType>) -> List<MvpDiagnostic> {
+	return match sourceExpressionAt(context, id) {
+		Ok(source) => failedCallDiagnostics(source, context, error, expected, false)
+		Err(_) => [error]
 	}
-	// Arity is checked before any argument. Check the supplied expressions
-	// independently, using a declared parameter type only where one exists.
+}
+
+fn resolvedCallDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic, arity: Bool, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
+	let mut diagnostics: List<MvpDiagnostic> = match expectedResult {
+		Some(expected) => if typesCompatible(signature.returnType, expected) then [] else [expectedValueMismatch(signature.returnType, expected, call.span, returned, "")]
+		None => []
+	}
+	if !context.projectDiagnostics {
+		return List.append(diagnostics, error)
+	}
+	// Arity failed before checking any argument. Otherwise reuse the first
+	// failure and resume after its argument, without rechecking the prefix.
+	let mut resume = arity
 	if arity {
-		let mut index = 0
-		for id in call.children {
-			let arena: List<MvpHirExpression> = []
-			let checked = match List.get(signature.parameters, index) {
-				Some(expected) => checkExpectedExpression(id, expected, context, arena)
-				None => checkExpression(id, context, arena)
+		diagnostics = List.append(diagnostics, error)
+	}
+	let mut index = 0
+	for id in call.children {
+		let expected = List.get(signature.parameters, index)
+		index = index + 1
+		if !resume {
+			let containsError = match sourceExpressionAt(context, id) {
+				Ok(source) => source.span.start.offset <= error.span.start.offset && error.span.end.offset <= source.span.end.offset
+				Err(_) => false
 			}
-			diagnostics = match checked {
-				Ok(_) => diagnostics
-				Err(issue) => List.append(diagnostics, issue)
+			if containsError {
+				diagnostics = List.concat(diagnostics, failedArgumentDiagnostics(id, context, error, expected))
+				resume = true
 			}
-			index = index + 1
+			continue
+		}
+		let arena: List<MvpHirExpression> = []
+		let checked = match expected {
+			Some(parameter) => checkExpectedExpression(id, parameter, context, arena)
+			None => checkExpression(id, context, arena)
+		}
+		diagnostics = match checked {
+			Ok(_) => diagnostics
+			Err(issue) => List.concat(diagnostics, failedArgumentDiagnostics(id, context, issue, expected))
 		}
 	}
-	return diagnostics
+	return if resume then diagnostics else List.append(diagnostics, error)
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {

@@ -87,14 +87,21 @@ test('project call recovery checks supplied arguments independently of the decla
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
 		const declaration = 'fn read(flag: Bool, next: Int) -> Bool => flag\n';
-		for (const call of ['read()', 'read(3, true, 0)', 'read(Other, Side, 0)']) {
+		for (const [call, hasArityError] of [
+			['read()', true],
+			['read(3, true, 0)', true],
+			['read(Other, Side, 0)', true],
+			['read(Other, Side)', false],
+			['read(1, Other)', false],
+			['read(read(Other), Side)', true],
+		] as const) {
 			const text = '// 😀\r\n' + declaration + 'pub fn main() -> Int => ' + call + '\n';
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
 			const stable = await compileWithLegacyKernel(request);
 			const result = compileWithProjectCompilerBoundary(module, request);
 			assert.equal(result.accepted, false);
 			assert.deepEqual(result.emittedModules, []);
-			assert.ok(stable.diagnostics.some(d => d.code === 'L2013'));
+			assert.equal(stable.diagnostics.some(d => d.code === 'L2013'), hasArityError);
 			assert.ok(stable.diagnostics.some(d => d.code === 'L2043'));
 			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, call);
 			assert.deepEqual(stageKernelOutput(result).diagnostics, stable.diagnostics, call);
