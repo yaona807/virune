@@ -3201,6 +3201,40 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	return Json.encode<List<String>>(witnesses)
 }
 
+fn indexDiagnosticRange(text: String, value: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	let start = legacyDiagnosticPosition(text, value.span.start, false)
+	let end = legacyDiagnosticPosition(text, value.span.end, value.code == "L2121")
+	return ProjectCompilerDiagnosticV1 {
+		code: value.code,
+		severity: value.severity,
+		message: value.message,
+		sourcePath: value.sourcePath,
+		span: parserSpan(start, end),
+		notes: value.notes,
+	}
+}
+
+// Recovery can emit errors from multiple files. Convert only the index and
+// unresolved-name ranges, using the source that owns each diagnostic.
+// The differential adapter converts unknown names from an exclusive end.
+fn indexDiagnosticRanges(values: List<ProjectCompilerDiagnosticV1>, sources: List<ParsedMvpProjectSource>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut result: List<ProjectCompilerDiagnosticV1> = []
+	for value in values {
+		if value.code == "L2121" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ") {
+			let path = optionText(value.sourcePath)
+			let source = findParsedMvpSource(sources, path)
+			let adjusted = match source {
+				Some(owner) => indexDiagnosticRange(owner.text, value)
+				None => value
+			}
+			result = List.append(result, adjusted)
+		} else {
+			result = List.append(result, value)
+		}
+	}
+	return result
+}
+
 fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
@@ -3441,15 +3475,6 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			// Unknown names retain an exclusive end until the project
-			// differential adapter converts it to the Legacy token span.
-			if value.code == "L2121" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ") {
-				let location = mvpDiagnostic(source.path, value).span
-				let start = legacyDiagnosticPosition(source.text, location.start, false)
-				let end = legacyDiagnosticPosition(source.text, location.end, value.code == "L2121")
-				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
-				continue
-			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
 				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
@@ -3484,7 +3509,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 	}
 	return Ok(ProjectLoweringSummary {
-		diagnostics: diagnostics,
+		diagnostics: indexDiagnosticRanges(diagnostics, parsedSources),
 		modules: modules,
 		checkedModules: checkedModules,
 		reusedCheckedModules: reusedCheckedModules,

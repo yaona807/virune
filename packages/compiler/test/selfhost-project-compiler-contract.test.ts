@@ -6518,3 +6518,22 @@ test('index recovery keeps bindings from the selected match arm and its enclosin
 		}
 	});
 });
+
+test('index recovery uses each declaring source for Unicode diagnostic ranges', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [first, second] of [['// 🐦\r\n', '// a\n'], ['// a\n', '// 🐦🐦\r\n']]) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/lib.virune', text: first + 'pub fn read(x: List<Int>) -> Int => x[missing]\n' },
+				{ path: entryPath, text: second + 'import { read } from "./lib.virune"\nfn other(y: List<Int>) -> Int => y[absent]\npub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2121', 'L1010', 'L2121', 'L1010']);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics);
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
