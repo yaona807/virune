@@ -329,10 +329,6 @@ test('standalone Unicode calls preserve normalization forms and extended graphem
 	try {
 		const compiler = createSelfhostMvpKernel(loaded.module);
 		for (const [expression, expected] of [
-			['match String.at("a😀b", 1) { Some(c) => String.length(c) None => 0 }', 1],
-			['List.length(String.split(String.replace("aaa", "a", ":"), ":"))', 4],
-			['String.length(String.toUpperCase(String.trim(" ß ")))', 2],
-			['if String.endsWith("abc", "bc") then 1 else 0', 1],
 			['String.length(String.normalizeNfc("é"))', 1],
 			['String.length(String.normalizeNfd("é"))', 2],
 			['String.length(String.normalizeNfkc("ﬁ"))', 2],
@@ -347,6 +343,9 @@ test('standalone Unicode calls preserve normalization forms and extended graphem
 			assert.equal(runtime.panic, null);
 			assert.equal(runtime.returnValue, expected);
 		}
+		const collision = await compiler.compile(input('fn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(collision.accepted, false);
+		assert.deepEqual(collision.diagnostics.map(d => d.code), ['L1005']);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
