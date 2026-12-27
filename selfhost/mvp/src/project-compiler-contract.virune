@@ -845,6 +845,7 @@ record SignatureOnlyBinding {
 }
 
 record ImportedNominal {
+	enumConflictChecked: Bool
 	bindingId: Int
 	owner: String
 	name: String
@@ -933,6 +934,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let resolved = if kind == "" && visible && !reexport then internalKind else kind
 					if resolved == "RecordDeclaration" || resolved == "EnumDeclaration" {
 						nominals = List.append(nominals, ImportedNominal {
+							enumConflictChecked: kind == "EnumDeclaration",
 							bindingId: bindingId,
 							owner: owner,
 							name: imported,
@@ -6245,47 +6247,115 @@ fn appendTypeBindingDiagnostic(diagnostics: List<ProjectCompilerDiagnosticV1>, p
 	return diagnostics
 }
 
-fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, recordImports: List<ProjectRecordImport>) -> List<ProjectCompilerDiagnosticV1> {
+// The cloned declaration retains the first syntax child. Fields and
+// variants own their trailing comma; it does not belong to the next member.
+fn signatureDeclarationSpan(provider: ProjectLinkModulePayload, declaration: FrontendAstNode) -> ParserSpan {
+	let nodes = provider.parse.nodes
+	for id in declaration.children {
+		let part = projectAstNodeAt(nodes, id)
+		if part.kind == "Attribute" || part.kind == "FunctionModifiers" {
+			continue
+		}
+		let mut location = part.span
+		if part.kind == "RecordBody" || part.kind == "EnumBody" {
+			if List.isEmpty(part.children) {
+				continue
+			}
+			let first = match List.get(part.children, 0) {
+				Some(memberId) => projectAstNodeAt(nodes, memberId)
+				None => part
+			}
+			location = first.span
+			let mut end = location.end
+			for character in String.codePoints(String.slice(provider.source, end.offset, None)) {
+				if character != " " && character != "\t" && character != "," {
+					break
+				}
+				end = parserPosition(end.offset + 1, end.line, end.column + 1)
+				if character == "," {
+					location = parserSpan(location.start, end)
+					break
+				}
+			}
+		}
+		return parserSpan(legacyDiagnosticPosition(provider.source, location.start, false), legacyDiagnosticPosition(provider.source, location.end, true))
+	}
+	return fallbackSpan()
+}
+
+// Legacy registers imported signature clones in source order. A duplicate
+// type refers to the provider's syntax, not the local import item.
+fn importedTypeDiagnostic(values: List<ProjectCompilerDiagnosticV1>, modules: List<ProjectLinkModulePayload>, path: String, span: ParserSpan, owner: String, declared: String, local: String, duplicate: Bool) -> List<ProjectCompilerDiagnosticV1> {
+	if duplicate {
+		for provider in modules {
+			if provider.path != owner {
+				continue
+			}
+			let nodes = provider.parse.nodes
+			for id in projectAstNodeAt(nodes, provider.parse.root).children {
+				let declaration = projectAstNodeAt(nodes, id)
+				if declaration.text == declared && dataTypeDeclaration(declaration.kind) {
+					let location = signatureDeclarationSpan(provider, declaration)
+					return appendTypeBindingDiagnostic(values, owner, local, span, location, true)
+				}
+			}
+		}
+	}
+	return appendTypeBindingDiagnostic(values, path, local, span, span, duplicate)
+}
+
+fn moduleDuplicateTypeDiagnostics(modules: List<ProjectLinkModulePayload>, projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, recordImports: List<ImportedNominal>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut names: List<String> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	// Explicitly imported types enter the module namespace before local
 	// declarations, whether or not their type is used by lowering.
-	for binding in aliasImports {
-		if binding.importer != projectModule.path {
+	let mut priorRecords: List<ImportedNominal> = []
+	for id in declarations {
+		let statement = projectAstNodeAt(nodes, id)
+		if statement.kind != "ImportDeclaration" {
 			continue
 		}
-		let duplicate = predeclaredProjectTypeName(binding.name) || hasFieldName(names, binding.name)
-		let span = projectAstNodeAt(nodes, binding.bindingId).span
-		diagnostics = appendTypeBindingDiagnostic(diagnostics, projectModule.path, binding.name, span, span, duplicate)
-		if !duplicate {
-			names = List.append(names, binding.name)
-		}
-	}
-	let mut priorRecords: List<ProjectRecordImport> = []
-	for binding in recordImports {
-		if binding.importer != projectModule.path || binding.localName == "" {
-			continue
-		}
-		let span = projectAstNodeAt(nodes, binding.bindingId).span
-		let mut multipleNames = false
-		for prior in priorRecords {
-			if prior.importId == binding.importId && prior.owner == binding.owner && prior.name == binding.name && prior.localName != binding.localName {
-				multipleNames = true
-				break
+		for itemId in statement.children {
+			for binding in aliasImports {
+				if binding.bindingId != itemId || binding.importer != projectModule.path {
+					continue
+				}
+				let duplicate = predeclaredProjectTypeName(binding.name) || hasFieldName(names, binding.name)
+				let span = projectAstNodeAt(nodes, binding.bindingId).span
+				diagnostics = importedTypeDiagnostic(diagnostics, modules, projectModule.path, span, binding.owner, binding.declarationName, binding.name, duplicate)
+				if !duplicate {
+					names = List.append(names, binding.name)
+				}
 			}
-		}
-		if multipleNames {
-			let conflict = parserDiagnostic("L4012", "Type " + binding.name + " cannot be imported under multiple local names", span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, conflict))
-			continue
-		}
-		priorRecords = List.append(priorRecords, binding)
-		let duplicate = predeclaredProjectTypeName(binding.localName) || hasFieldName(names, binding.localName)
-		diagnostics = appendTypeBindingDiagnostic(diagnostics, projectModule.path, binding.localName, span, span, duplicate)
-		if !duplicate {
-			names = List.append(names, binding.localName)
+			for binding in recordImports {
+				if binding.bindingId != itemId || binding.localName == "" {
+					continue
+				}
+				let span = projectAstNodeAt(nodes, binding.bindingId).span
+				let mut multipleNames = false
+				for prior in priorRecords {
+					if prior.importId == binding.importId && prior.owner == binding.owner && prior.name == binding.name && prior.localName != binding.localName {
+						multipleNames = true
+						break
+					}
+				}
+				if multipleNames {
+					if binding.enumConflictChecked {
+						continue
+					}
+					let conflict = parserDiagnostic("L4012", "Type " + binding.name + " cannot be imported under multiple local names", span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, conflict))
+					continue
+				}
+				priorRecords = List.append(priorRecords, binding)
+				let duplicate = predeclaredProjectTypeName(binding.localName) || hasFieldName(names, binding.localName)
+				diagnostics = importedTypeDiagnostic(diagnostics, modules, projectModule.path, span, binding.owner, binding.name, binding.localName, duplicate)
+				if !duplicate {
+					names = List.append(names, binding.localName)
+				}
+			}
 		}
 	}
 	for id in declarations {
@@ -6450,7 +6520,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Err(values) => values
 	}
 	for projectModule in parsed.modules {
-		for value in moduleDuplicateTypeDiagnostics(projectModule, aliasImports, recordScope) {
+		for value in moduleDuplicateTypeDiagnostics(parsed.modules, projectModule, aliasImports, moduleImportScope(importScopes, projectModule.path).nominals) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		for value in functionTypeEffectDiagnostics(projectModule) {
