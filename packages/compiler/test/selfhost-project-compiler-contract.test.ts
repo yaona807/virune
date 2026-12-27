@@ -5714,6 +5714,106 @@ test('imported record fields retain Unit in nested argument positions', async ()
 	});
 });
 
+test('project diagnostics keep empty List inference separate from assignment and return errors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('empty-list-errors', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const call = (type: string, value: string) =>
+			`fn consume(a: ${type}) -> Int => 42\npub fn main() -> Int => consume(${value})\n`;
+		for (const [text, codes] of [
+			[call('List<Int>', '[]'), []],
+			[call('Int', '[]'), ['L2030', 'L2043']],
+			[call('Int', '[[]]'), ['L2043', 'L2030']],
+			[call('Int', '[[], []]'), ['L2043', 'L2030', 'L2030']],
+			[call('Int', '[[], [1]]'), ['L2042', 'L2043', 'L2030']],
+			[call('Int', '[[1], []]'), ['L2042', 'L2043', 'L2030']],
+			[call('Int', '[[[]]]'), ['L2043', 'L2030']],
+			[call('List<List<Int>>', '[[]]'), ['L2043', 'L2030']],
+			['pub fn main() -> Int => []\n', ['L2043', 'L2030']],
+			['pub fn main() -> Int {\n let xs = []\n return 42\n}\n', ['L2030']],
+			['pub fn main() -> Int {\n let xs: Int = []\n return 42\n}\n', ['L2030', 'L2043']],
+			['//! 🎯\r\n' + call('Int', '[]'), ['L2030', 'L2043']],
+			[call('List<Int>', '[]'), []],
+		] as const) {
+			const request: ProjectInput = { ...input, entryPath: 'src/main.virune', sources: [{ path: 'src/main.virune', text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			assert.equal(fresh.accepted, legacy.accepted, text);
+			assert.deepEqual(fresh.diagnostics.map(item => [item.code, item.message, item.span]),
+				legacy.diagnostics.map(item => [item.code, item.message, item.span]), text);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+		}
+	});
+});
+
+test('imported variants share scope with other imports and validate all enum payloads', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('enum-provider-revisions', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const check = async (model: string, source: string, codes: string[], other?: string) => {
+			const request: ProjectInput = {
+				...input,
+				entryPath: 'src/main.virune',
+				sources: [
+					{ path: 'src/main.virune', text: source + 'pub fn main() -> Int => 42\n' },
+					{ path: 'src/model.virune', text: model },
+					...(other ? [{ path: 'src/other.virune', text: other }] : []),
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, source);
+			assert.deepEqual(cold.diagnostics.map(item => item.code), codes, source);
+			assert.equal(cold.accepted, stable.accepted, source);
+			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+			if (codes.includes('L4012')) assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
+		};
+		const model = 'pub enum Tag { A, B }\npub record Box { value: Tag }\n';
+		const direct = 'import { Box, Tag as Chosen } from "./model.virune"\n';
+		const read = 'internal fn read(x: Box) -> Bool => consume(x.value)\nfn consume(t: Chosen) -> Bool => true\n';
+		for (const [mode, other] of [
+			['', 'pub fn Item() -> Int => 1\n'],
+			['', 'pub record Item { i: Int }\n'],
+			[' type', 'pub record Item { i: Int }\n'],
+		] as const) {
+			const edge = 'import' + mode + ' { Item as A } from "./other.virune"\n';
+			const codes = other.includes('record') ? ['L1004', 'L1005'] : ['L1005'];
+			await check(model, direct + edge + read, codes, other);
+			await check(model, edge + direct + read, codes, other);
+			await check(model, direct + edge.replace('as A', 'as Other') + read, [], other);
+		}
+		await check(model, direct.replace('Chosen', 'Chosen, Tag as Rejected') + read, ['L4012']);
+		for (const [trait, payload, codes] of [
+			['Eq', 'Int, Float', ['L2061']],
+			['Eq, Hash', 'List<Result<Int, Float>>', ['L2061', 'L2093']],
+			['Json', 'Stream<Int>', ['L2062']],
+			['Json', 'String', []],
+			['Eq', 'Int', []],
+		] as const) {
+			await check(
+				'pub enum Tag derives ' + trait + ' { A(' + payload + '), B }\npub record Box derives ' + trait + ' { value: Tag }\n',
+				'import { Box } from "./model.virune"\n' + (trait === 'Json' ? 'internal fn keep(x: Box) -> Int => 42\n' : 'internal fn same(x: Box) -> Bool => x == x\n'),
+				[...codes],
+			);
+		}
+	});
+});
+
 test('enum imports bind one declared type and reserve variants in the importing module', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
