@@ -2633,6 +2633,162 @@ test('Validation explicit imported type scope follows edits without rechecking u
 	});
 });
 
+test('Validation resolves structural callable types and local annotation names before emitting', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] });
+		const body = (type: string, value: string, annotation = 'Validation<' + type + ',String>') =>
+			`pub fn main() -> Bool {\n let v: ${annotation} = ${value}\n return match v { Ok(_) => false, Err(_) => true }\n}\n`;
+		const good = [
+			'fn id(n: Int) -> Int => n\npub fn main() -> Int {\n let v = Validation.valid<fn(Int)->Int,String>(id)\n return match v { Ok(f) => f(42), Err(_) => 0 }\n}',
+			'fn id(n: Int) -> Int? => n\npub fn main() -> Int? {\n let v = Validation.valid<fn(Int)->Int?,String>(id)\n return match v { Ok(f) => f(42), Err(_) => None }\n}',
+			'fn first(p: (Int,String)) -> Int => 42\npub fn main() -> Int {\n let v = Validation.valid<fn((Int,String))->Int,String>(first)\n return match v { Ok(f) => f((1,"x")), Err(_) => 0 }\n}',
+			...['fn()->Int', 'fn(fn(Int)->Int,Int)->Int', 'Option<fn(Int)->Int>', 'List<fn(Int)->Int>', '(fn(Int)->Int,String)', 'Option<Option<fn(Int)->Int?>>', 'Map<Float,Int>'].map(type =>
+				body(type, `Validation.invalid<${type},String>("bad")`)),
+			'record Known { value: Int }\n' + body('Known', 'Validation.invalid("bad")'),
+			'record Box<T> { value: T }\n' + body('Box<Int>', 'Validation.invalid("bad")'),
+			'enum Known { A, B }\n' + body('Known', 'Validation.invalid("bad")'),
+		];
+		for (const text of good) {
+			const source = project(text);
+			const stable = await compileWithLegacyKernel(source);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const expected = await executeKernelOutputWithNode(source, stable);
+			for (const result of [await createSelfhostProjectKernel(module).compile(source), await compileWithSelfhostMvp(module, source)]) {
+				assert.equal(result.accepted, true, JSON.stringify({ text, diagnostics: result.diagnostics }));
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				assert.deepEqual(await executeKernelOutputWithNode(source, result), expected, text);
+			}
+		}
+		const bad = [
+			...['Missing', 'List<Missing>', 'fn(Missing)->Int', 'fn(Int)->Missing', 'Future<Int>'].map(type => ({
+				text: '// 🚀\n' + body(type, 'Validation.invalid("bad")'), code: 'L2040', exact: true,
+			})),
+			...['Bytes<Int>', 'UInt8<Int>', 'ByteOrder<Int>'].map(type => ({
+				text: body(type, 'Validation.invalid("bad")'), code: 'L2041', exact: true,
+			})),
+			{ text: body('Missing', 'Validation.invalid("bad")', 'Result<Missing,List<String>>'), code: 'L2040', exact: true },
+			{ text: 'pub fn main() -> Validation<Map<Float,Int>,String> => Validation.valid<Map<Float,Int>,String>(Map.empty<Float,Int>())', code: 'L2109', exact: true },
+			...['fn(Missing)->Int', 'fn(Int)->Missing', 'Future<Int>'].map(type => ({
+				text: `pub fn main() -> Bool => match Validation.invalid<${type},String>("bad") { Ok(_) => false, Err(_) => true }`, code: 'L2040', exact: false,
+			})),
+		];
+		for (const item of bad) {
+			const source = project(item.text);
+			const stable = await compileWithLegacyKernel(source);
+			assert.equal(stable.accepted, false, item.text);
+			const expected = stable.diagnostics.find(d => d.code === item.code);
+			assert.ok(expected, item.text);
+			for (const result of [await createSelfhostProjectKernel(module).compile(source), await compileWithSelfhostMvp(module, source)]) {
+				assert.equal(result.accepted, false, item.text);
+				assert.deepEqual(result.emittedModules, [], item.text);
+				assert.equal(result.diagnostics.find(d => d.code === item.code)?.message, expected.message, item.text);
+				if (item.exact) assert.deepEqual(result.diagnostics, stable.diagnostics, item.text);
+			}
+		}
+	});
+});
+
+test('Validation callable applications fail closed on unsupported async and effect qualifiers without fusing type names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const declarations = 'record IntusesConsole { value: Int }\nfn wrong(n: Int) -> IntusesConsole => IntusesConsole { value:n }\n';
+		const main = 'pub fn main() -> Bool => match ';
+		const match = ' { Ok(_) => false, Err(_) => true }\n';
+		const cases = [
+			{ text: declarations + main + 'Validation.invalid<Int,fn(Int)->Int uses Console>(wrong)' + match, stable: false },
+			{ text: declarations + main + 'Validation.valid<Int,fn(Int)->Int uses Console>(1)' + match, stable: true },
+			{ text: main + 'Validation.valid<Int,fn(Int)->Int uses *>(1)' + match, stable: true },
+			{ text: main + 'Validation.valid<Int,async fn(Int)->Int>(1)' + match, stable: true },
+		];
+		for (const item of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: item.text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, item.stable, JSON.stringify(stable.diagnostics));
+			for (const result of [await createSelfhostProjectKernel(module).compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, item.text);
+				assert.deepEqual(result.emittedModules, []);
+				assert.ok(result.diagnostics.some(d => d.code === 'L0002'), JSON.stringify(result.diagnostics));
+			}
+		}
+		// A real name containing the same characters remains valid.
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text: declarations + main + 'Validation.invalid<Int,fn(Int)->IntusesConsole>(wrong)' + match }] };
+		const expected = await compileWithLegacyKernel(request);
+		for (const result of [await createSelfhostProjectKernel(module).compile(request), await compileWithSelfhostMvp(module, request)]) {
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.deepEqual(await executeKernelOutputWithNode(request, result), await executeKernelOutputWithNode(request, expected));
+		}
+	});
+});
+
+test('Validation local annotations reuse linker-visible types and callable receipts track only used leaves', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/helper.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('validation-callable-leaf-receipt', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const original = 'pub record Box<T> { value:T }\npub record Unused<T> { value:T }\n';
+		const changedUnused = 'pub record Box<T> { value:T }\npub record Unused<T,U> { value:T\n other:U }\n';
+		const changedUsed = 'pub record Box<T,U> { value:T\n other:U }\npub record Unused<T,U> { value:T\n other:U }\n';
+		for (const spelling of ['fn(Wrapped<Int>)->Int', 'fn(Int)->Wrapped<Int>']) {
+			const text = `import { Box as Wrapped, Unused } from "./helper.virune"\npub fn main() -> Bool => match Validation.invalid<${spelling},String>("bad") { Ok(_) => false, Err(_) => true }\n`;
+			for (const [helper, accepted, counts] of [
+				[original, true, [2, 0]], [original, true, [0, 2]], [changedUnused, true, [1, 1]],
+				[changedUsed, false, [2, 0]], [changedUnused, true, [2, 0]],
+			] as const) {
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: providerPath, text: helper }] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				assert.equal(stable.accepted, accepted);
+				assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+				assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+				assert.deepEqual([warm.stats.checkedModules, warm.stats.reusedCheckedModules], counts, spelling);
+				if (accepted) assert.deepEqual(await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm)), await executeKernelOutputWithNode(request, stable));
+				else {
+					assert.deepEqual(warm.emittedModules, []);
+					assert.equal(warm.diagnostics.find(d => d.code === 'L2041')?.message, stable.diagnostics.find(d => d.code === 'L2041')?.message);
+				}
+			}
+		}
+		const body = 'pub fn main() -> Bool {\n let v: Validation<N,String> = Validation.invalid("bad")\n return match v { Ok(_) => false, Err(_) => true }\n}\n';
+		const cases = [
+			{ text: 'import { Count as N } from "./helper.virune"\n' + body, providers: [{ path: providerPath, text: 'pub type Count = Int\n' }] },
+			{ text: 'import type { Ticket as N } from "./helper.virune"\n' + body, providers: [{ path: providerPath, text: 'internal record Ticket { value:Int }\n' }] },
+			{ text: 'import type { Ticket as N } from "./bridge.virune"\n' + body, providers: [{ path: providerPath, text: 'pub record Original { value:Int }\n' }, { path: 'src/bridge.virune', text: 'pub import type { Original as Ticket } from "./helper.virune"\n' }] },
+		];
+		for (const item of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: item.text }, ...item.providers] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(stable.accepted, true);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.deepEqual(await executeKernelOutputWithNode(request, result), await executeKernelOutputWithNode(request, stable));
+		}
+		for (const annotation of ['N,String', 'N,IndependentMissing']) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'import type { Missing as N } from "./helper.virune"\n' + body.replace('N,String', annotation) },
+				{ path: providerPath, text: 'pub record Known { value:Int }\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(stable.accepted, false);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			// A missing binding is not a justification for suppressing the
+			// independent type-use errors that Stable reports as well.
+			assert.deepEqual(result.diagnostics, stable.diagnostics.filter(d => d.code === 'L4004' || d.code === 'L2040'));
+		}
+	});
+});
+
 test('Validation reserved bindings compose with Url and byte namespaces in either declaration and import order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

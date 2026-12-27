@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
-import { builtinTypeApplicationArity, builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
-import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
+import { builtinSourceTypeArity, builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
+import { decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -5257,7 +5257,7 @@ fn visibleValidationTypeArity(name: String, context: CheckContext) -> Int {
 			return binding.arity
 		}
 	}
-	return builtinTypeApplicationArity(name)
+	return builtinSourceTypeArity(name)
 }
 
 fn resolvedValidationNominal(name: String, context: CheckContext) -> MvpType {
@@ -5273,65 +5273,65 @@ fn resolvedValidationNominal(name: String, context: CheckContext) -> MvpType {
 // Validate the spelling before decoding it; typeFromName is a representation
 // decoder, not a declaration lookup, and may otherwise discard excess arity.
 fn resolveValidationTypeArgument(name: String, context: CheckContext, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+	let spelling = decomposeMvpTypeSpelling(name)
 	let text = compactTypeName(name)
-	let end = String.length(text) - 1
-	if end < 0 {
+	if spelling.kind == "invalid" {
 		return Err(errorDiagnostic("L2040", "Unknown type " + text, location))
 	}
-	// Imported provider keys have already been resolved in the source scope.
-	// Their internal syntax is opaque, even when the declaration is generic.
-	if String.startsWith(text, "$ProjectRecord$") && visibleValidationTypeArity(text, context) == 0 {
-		return Ok(MvpType.NamedType(text))
-	}
-	let suffix = String.slice(text, end, None)
-	if suffix == "?" {
-		let element = resolveValidationTypeArgument(String.slice(text, 0, Some(end)), context, location)?
+	if spelling.kind == "optional" {
+		let part = match List.get(spelling.components, 0) {
+			Some(value) => value
+			None => ""
+		}
+		let element = resolveValidationTypeArgument(part, context, location)?
 		return match optionalType(element) {
 			Some(value) => Ok(value)
 			None => Err(errorDiagnostic("SHP3310", "Unsupported optional type " + text, location))
 		}
 	}
-	let tuple = String.startsWith(text, "(") && suffix == ")" || String.startsWith(text, "$Tuple<") && suffix == ">"
-	if tuple {
-		let start = if String.startsWith(text, "(") then 1 else String.length("$Tuple<")
-		let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
-		if List.length(parts) < 2 {
-			return Err(errorDiagnostic("SHP3310", "Unsupported tuple type " + text, location))
-		}
+	if spelling.kind == "function" || spelling.kind == "tuple" {
 		let mut elements: List<MvpType> = []
-		for part in parts {
+		for part in spelling.components {
 			elements = List.append(elements, resolveValidationTypeArgument(part, context, location)?)
 		}
-		return Ok(makeTupleType(elements))
+		if spelling.kind == "tuple" {
+			return Ok(makeTupleType(elements))
+		}
+		let mut parameters: List<String> = []
+		let mut result = ""
+		for element in elements {
+			if result != "" {
+				parameters = List.append(parameters, result)
+			}
+			result = typeName(element)
+		}
+		return Ok(MvpType.NamedType("fn(" + String.join(parameters, ",") + ")->" + result))
 	}
-	let base = namedBaseTypeName(text)
-	let applied = base != text && suffix == ">"
+	let base = spelling.name
 	let arity = visibleValidationTypeArity(base, context)
-	if arity < 0 || base != text && !applied {
+	if arity < 0 {
 		return Err(errorDiagnostic("L2040", "Unknown type " + base, location))
 	}
-	if !applied {
-		if builtinTypeApplicationArity(base) > 0 {
+	// Imported provider identities already name the specialized type.
+	if String.startsWith(base, "$ProjectRecord$") && arity == 0 {
+		return Ok(MvpType.NamedType(base))
+	}
+	if spelling.kind == "named" {
+		if builtinSourceTypeArity(base) > 0 {
 			return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received 0", location))
 		}
 		return Ok(resolvedValidationNominal(base, context))
 	}
-	let parts = splitTypeNames(String.slice(text, String.length(base) + 1, Some(end)), 0)
-	if List.length(parts) != arity {
-		return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(parts)), location))
+	if List.length(spelling.components) != arity {
+		return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(spelling.components)), location))
 	}
 	let mut names: List<String> = []
-	for part in parts {
+	for part in spelling.components {
 		let element = resolveValidationTypeArgument(part, context, location)?
-		// Continue to use the established collection trait proof rather than
-		// accepting a nominal spelling as evidence of structural Eq and Hash.
-		if base == "Set" || base == "Map" && List.isEmpty(names) {
-			let key = checkCollectionKey(part, base == "Map", location)?
-			names = List.append(names, typeName(key))
-		} else {
-			names = List.append(names, typeName(element))
-		}
+		names = List.append(names, typeName(element))
 	}
+	// Type references alone need no Eq/Hash proof. Collection construction
+	// and key operations retain their existing structural trait checks.
 	let actual = resolvedValidationNominal(base + "<" + String.join(names, ", ") + ">", context)
 	return if actual == MvpType.ErrorType then Err(errorDiagnostic("SHP3310", "Unsupported type " + text, location)) else Ok(actual)
 }

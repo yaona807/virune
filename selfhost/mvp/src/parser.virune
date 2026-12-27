@@ -3,6 +3,7 @@ import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding,
 
 // Closed signature checks use the same type spelling as the checker.
 import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
+import { isValidationApplication } from "./builtin-names.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -983,6 +984,23 @@ fn parseUnary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpr
 	return parsePostfix(cursor, expressions)
 }
 
+fn validationTypeApplication(base: MvpExpression, expressions: ExpressionArena) -> Bool {
+	if base.kind == "identifier" {
+		return isValidationApplication(base.text)
+	}
+	if base.kind != "field" {
+		return false
+	}
+	let ownerId = match List.get(base.children, 0) {
+		Some(value) => value
+		None => -1
+	}
+	return match expressionEntry(expressions, ownerId) {
+		Some(owner) => owner.kind == "identifier" && isValidationApplication(owner.text + "." + base.text)
+		None => false
+	}
+}
+
 fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let parsed = parsePrimary(cursor, expressions)?
 	let mut current = parsed.cursor
@@ -995,6 +1013,8 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 			let mut depth = 1
 			let mut typeText = ""
 			let mut valid = true
+			let mut unsupported = tokenAt(current)
+			let mut hasUnsupported = false
 			while depth > 0 {
 				let token = tokenAt(scan)
 				if token.kind == MvpTokenKind.EndOfFile || token.kind == MvpTokenKind.NewLine || token.text == "{" || token.text == "}" {
@@ -1016,6 +1036,13 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					scan = advance(scan)
 					continue
 				}
+				// The compact parser does not lower async/effectful callable
+				// annotations. Retain that boundary for explicit Validation
+				// arguments instead of fusing a keyword into a type name.
+				if token.text == "async" || token.text == "uses" {
+					unsupported = token
+					hasUnsupported = true
+				}
 				// Use the same resolved type as an annotation, including aliases
 				// represented by scalar, list and tuple variants of MvpType.
 				let mut spelling = token.text
@@ -1030,6 +1057,9 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 			}
 			if !valid || tokenAt(advance(scan)).text != "(" {
 				break
+			}
+			if hasUnsupported && validationTypeApplication(base, arena) {
+				return Err(parseError("MVP does not support async or effectful Validation type arguments", unsupported))
 			}
 			let close = tokenAt(scan)
 			let added = addExpression(advance(scan), arena, MvpExpression {
