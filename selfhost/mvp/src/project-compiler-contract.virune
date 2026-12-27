@@ -856,6 +856,8 @@ record ImportedNominal {
 }
 
 record ModuleImportScope {
+	unresolvedData: List<String>
+	dataDiagnostics: List<ProjectCompilerDiagnosticV1>
 	unresolvedArguments: List<String>
 	nominals: List<ImportedNominal>
 	path: String
@@ -871,6 +873,8 @@ fn moduleImportScope(scopes: List<ModuleImportScope>, path: String) -> ModuleImp
 		}
 	}
 	return ModuleImportScope {
+		unresolvedData: [],
+		dataDiagnostics: [],
 		unresolvedArguments: [],
 		nominals: [],
 		path: path,
@@ -1068,6 +1072,8 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		// Variant checking and lowering must see the same resolved bindings.
 		let importedTypes = localTypes
 		let mut unresolvedArguments: List<String> = []
+		let mut unresolvedData: List<String> = []
+		let mut dataDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 		// Resolve expression uses against imports before local declarations
 		// are added. A record literal uses the type namespace, not a callee.
 		if List.isNotEmpty(signatureNames) || List.isNotEmpty(localTypes) {
@@ -1096,9 +1102,15 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		// Only names bound locally by the linker and the declaration itself are
 		// visible. Collect declarations first so source order is immaterial.
 		let ids = projectAstNodeAt(nodes, projectModule.parse.root).children
+		let mut validTypeScope = true
 		for id in ids {
 			let declaration = projectAstNodeAt(nodes, id)
 			if dataTypeDeclaration(declaration.kind) {
+				// Reject an ambiguous declaration table before resolving
+				// fields. Duplicate diagnostics belong to the binding check.
+				if predeclaredProjectTypeName(declaration.text) || hasFieldName(localTypes, declaration.text) {
+					validTypeScope = false
+				}
 				localTypes = List.append(localTypes, declaration.text)
 			}
 		}
@@ -1130,9 +1142,10 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		for id in ids {
 			let declaration = projectAstNodeAt(nodes, id)
 			let function = declaration.kind == "FunctionDeclaration"
-			// Module-local validation defers names once imports are present.
-			// Resolve those annotations against the same bindings as signatures.
-			if function || hasImports && dataTypeDeclaration(declaration.kind) {
+			// Data declarations can expose missing names transitively, even
+			// in a provider that does not itself import anything.
+			let nominal = declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration"
+			if function || validTypeScope && (nominal || hasImports && dataTypeDeclaration(declaration.kind)) {
 				let mut missing: List<String> = []
 				let typeUses = if function then functionSignatureTypeUses(nodes, declaration) else signatureTypeUses(nodes, declaration, declarationTypeParameterNames(nodes, declaration))
 				for name in typeUses {
@@ -1145,7 +1158,14 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
 					// Recovery depends on the resolved outer type, independently
 					// of whether an argument is absent or was rejected at import.
-					if function && unresolvedOnlyInArguments(nodes, declaration, missing, parameters) {
+					if nominal && List.isNotEmpty(errors) {
+						dataDiagnostics = List.concat(dataDiagnostics, errors)
+						for name in missing {
+							if !hasFieldName(unresolvedData, name) {
+								unresolvedData = List.append(unresolvedData, name)
+							}
+						}
+					} else if function && unresolvedOnlyInArguments(nodes, declaration, missing, parameters) {
 						// Preserve wrapper structure during recovery without inventing
 						// a nominal identity for a missing argument.
 						if List.isNotEmpty(errors) {
@@ -1162,15 +1182,23 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				}
 			}
 		}
-		if hasImports || List.isNotEmpty(unresolvedArguments) {
+		if hasImports || List.isNotEmpty(unresolvedArguments) || List.isNotEmpty(unresolvedData) {
 			imports = List.append(imports, ModuleImportScope {
 				nominals: nominals,
 				path: projectModule.path,
 				dataNames: importedTypes,
+				unresolvedData: unresolvedData,
+				dataDiagnostics: dataDiagnostics,
 				unresolvedArguments: unresolvedArguments,
 				valueNames: importedValues,
 				signatures: signatures,
 			})
+		}
+	}
+	// An invalid link discards the scopes but not independent field errors.
+	if List.isNotEmpty(diagnostics) {
+		for scope in imports {
+			diagnostics = List.concat(diagnostics, scope.dataDiagnostics)
 		}
 	}
 	return if List.isEmpty(diagnostics) then Ok(PackageBindingScope {
@@ -1352,7 +1380,7 @@ fn nominalImportDiagnostics(source: ProjectLinkModulePayload, modules: List<Proj
 	let nodes = source.parse.nodes
 	for binding in scope.nominals {
 		let provider = moduleImportScope(scopes, binding.owner)
-		let unavailable = exposedImportedType(modules, binding.owner, binding.name, provider.dataNames)
+		let unavailable = exposedImportedType(modules, binding.owner, binding.name, List.concat(provider.dataNames, provider.unresolvedData))
 		if unavailable != "" {
 			let declaration = projectAstNodeAt(nodes, binding.importId)
 			for id in declaration.children {
@@ -5576,6 +5604,7 @@ fn duplicateRecordFieldDiagnostics(projectModule: ProjectLinkModulePayload, node
 // Nominal applications get their traits from the declaration. Arguments
 // still contribute to diagnostic spelling, even for phantom parameters.
 record DeriveScope {
+	unresolved: List<String>
 	modules: List<ProjectLinkModulePayload>
 	imports: List<ImportedNominal>
 }
@@ -5648,6 +5677,9 @@ fn deriveFunctionDisplay(nodes: List<FrontendAstNode>, node: FrontendAstNode, na
 
 fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, aliases: List<MvpLocalTypeAlias>, scope: DeriveScope, trait: String) -> DeriveComponent {
 	let node = projectAstNodeAt(nodes, id)
+	if unavailableTypeName(node, scope.unresolved, parameters) {
+		return deriveFact("<invalid>", Some(false), false)
+	}
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
 		let mut leaf = node.text
 		if hasFieldName(parameters, leaf) {
@@ -6654,10 +6686,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 		let bindings = moduleImportScope(importScopes, projectModule.path)
 		frontendDiagnostics = List.concat(frontendDiagnostics, nominalImportDiagnostics(projectModule, parsed.modules, importScopes, bindings))
-		let deriveScope = DeriveScope { modules: parsed.modules, imports: bindings.nominals }
+		let deriveScope = DeriveScope { unresolved: bindings.unresolvedData, modules: parsed.modules, imports: bindings.nominals }
 		for value in moduleRecordDiagnostics(projectModule, aliasImports, deriveScope) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
+		frontendDiagnostics = List.concat(frontendDiagnostics, bindings.dataDiagnostics)
 		// A hidden dependency carries field identity, not the local alias spelling.
 		let mut importedNames = List.concat(bindings.dataNames, recordImportValueNames(projectModule.path, recordScope))
 		for binding in aliasImports {

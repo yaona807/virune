@@ -6269,6 +6269,17 @@ test('imported variants share scope with other imports and validate all enum pay
 			const use = 'import { Box } from "./model.virune"\n' + (trait === 'Eq'
 				? 'internal fn same(x: Box) -> Bool => x == x\n'
 				: 'internal fn keep(x: Box) -> Int => 42\n');
+			// A provider without imports still exposes unresolved payloads through Box.
+			// Keep the consumer unchanged across failure, recovery and rollback.
+			const deriveCode = trait === 'Eq' ? 'L2061' : 'L2062';
+			for (const declaration of ['record Tag derives TRAIT { value: TYPE }', 'enum Tag derives TRAIT { A(TYPE), B }']) {
+				const provider = (payload: string) => 'pub record Inner<T> { value: T }\n'
+					+ 'pub ' + declaration.replace('TRAIT', trait).replace('TYPE', payload) + '\n'
+					+ 'pub record Box derives ' + trait + ' { value: Tag }\n';
+				for (const payload of ['Missing<Int>', 'Inner<T>', 'List<Missing?>', 'Int', 'Missing<Int>']) {
+					await check(provider(payload), use, payload === 'Int' ? [] : ['L4011', deriveCode, 'L2040']);
+				}
+			}
 			for (const leaf of ['Inner', 'Local']) {
 				const binding = leaf === 'Inner' ? leaf : 'Inner as Local';
 				const exposed = 'import { ' + binding + ' } from "./other.virune"\n' +
