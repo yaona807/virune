@@ -2898,18 +2898,18 @@ fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, decla
 
 // An explicit return is checked at both the value and the annotated function.
 // Only the complete returned expression qualifies, never a nested argument.
-fn isReturnedValue(nodes: List<FrontendAstNode>, location: ParserSpan) -> Bool {
+fn returnedValueSpan(nodes: List<FrontendAstNode>, location: ParserSpan) -> ParserSpan? {
 	for statement in nodes {
 		if statement.kind == "ReturnStatement" {
 			for id in statement.children {
 				let span = projectAstNodeAt(nodes, id).span
-				if span.start.offset == location.start.offset && span.end.offset == location.end.offset {
-					return true
+				if span.start.offset <= location.start.offset && location.end.offset <= span.end.offset {
+					return Some(span)
 				}
 			}
 		}
 	}
-	return false
+	return None
 }
 
 fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1, mismatchedReturn: Bool) -> List<ProjectCompilerDiagnosticV1> {
@@ -2918,9 +2918,15 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 			continue
 		}
 		let nodes = source.parse.nodes
-		let explicitReturn = isReturnedValue(nodes, item.span)
-		let start = legacyDiagnosticPosition(source.source, item.span.start, false)
-		let end = legacyDiagnosticPosition(source.source, item.span.end, item.span.end.offset > item.span.start.offset)
+		// Only a final mismatch owns the complete return expression. A
+		// nested argument diagnostic must retain its own narrower range.
+		let explicitReturn = returnedValueSpan(nodes, item.span)
+		let location = match explicitReturn {
+			Some(span) => if mismatchedReturn then span else item.span
+			None => item.span
+		}
+		let start = legacyDiagnosticPosition(source.source, location.start, false)
+		let end = legacyDiagnosticPosition(source.source, location.end, location.end.offset > location.start.offset)
 		let value = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
 		if !mismatchedReturn {
 			return [value]
@@ -2934,14 +2940,17 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 				if projectAstNodeAt(nodes, child).kind == "ReturnType" {
 					let header = declarationDiagnosticSpan(source.source, nodes, declaration)
 					let annotated = sourceDiagnostic(path, parserDiagnostic(item.code, item.message, header))
-					if explicitReturn {
+					if match explicitReturn {
+						Some(_) => true
+						None => false
+					} {
 						return [annotated, value]
 					}
-					// An expression body is a direct child of the function. A
-					// nested argument failure must keep its own source span.
+					// Only a final ReturnMismatch reaches here. Lowering may
+					// strip grouping parentheses from the callee's source span.
 					for bodyId in declaration.children {
 						let body = projectAstNodeAt(nodes, bodyId)
-						if body.span.start.offset == item.span.start.offset && body.span.end.offset == item.span.end.offset {
+						if body.kind != "Block" && body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
 							return [annotated]
 						}
 					}

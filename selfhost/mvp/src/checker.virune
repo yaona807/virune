@@ -4520,6 +4520,14 @@ fn checkQualifiedVariantCall(node: MvpExpression, segments: List<String>, valueT
 	return Ok(checkedVariant(node, variantName, valueType, childIds, arena))
 }
 
+fn callableParameters(text: String) -> List<MvpType> {
+	let mut parameters: List<MvpType> = []
+	for name in functionParameterNames(text) {
+		parameters = List.append(parameters, typeFromName(name))
+	}
+	return parameters
+}
+
 fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let encoded = functionTypeText(binding.valueType)
 	if match encoded {
@@ -4532,10 +4540,7 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 		Some(value) => value
 		None => ""
 	}
-	let mut parameters: List<MvpType> = []
-	for name in functionParameterNames(text) {
-		parameters = List.append(parameters, typeFromName(name))
-	}
+	let parameters = callableParameters(text)
 	if requiresCallbackEffects(text) {
 		return Err(errorDiagnostic("CallbackEffects", text, node.span))
 	}
@@ -6286,20 +6291,46 @@ fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic)
 	}
 }
 
+// Invocation nodes store the callee as the first child. Resolve its
+// actual value type before considering any supplied arguments.
+fn invokedFunctionType(call: MvpExpression, context: CheckContext) -> Result<String?, MvpDiagnostic> {
+	let arena: List<MvpHirExpression> = []
+	let callee = checkExpression(childAt(call, 0)?, context, arena)?
+	return Ok(functionTypeText(callee.valueType))
+}
+
 fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpDiagnostic, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
 	let arity = error.code == "L2013" && error.span.start.offset == call.span.start.offset && error.span.end.offset == call.span.end.offset
 	let argument = error.span.start.offset > call.span.start.offset && error.span.end.offset < call.span.end.offset
-	if call.kind != "call" || !arity && !argument {
+	if !arity && !argument {
 		return [error]
 	}
-	if match findBinding(context.bindings, call.text) {
-		Some(_) => true
-		None => false
-	} {
+	if call.kind == "invoke" && context.projectDiagnostics {
+		let missing: String? = None
+		let encoded = match invokedFunctionType(call, context) {
+			Ok(value) => value
+			Err(_) => missing
+		}
+		return failedCallableDiagnostics(call, encoded, context, error, arity, expectedResult, returned)
+	}
+	if call.kind != "call" {
 		return [error]
 	}
-	return match findSignature(context.signatures, call.text) {
-		Some(signature) => resolvedCallDiagnostics(call, signature, context, error, arity, expectedResult, returned)
+	return match findBinding(context.bindings, call.text) {
+		Some(binding) => failedCallableDiagnostics(call, functionTypeText(binding.valueType), context, error, arity, expectedResult, returned)
+		None => match findSignature(context.signatures, call.text) {
+			Some(signature) => resolvedCallDiagnostics(call, signature.parameters, signature.returnType, context, error, arity, expectedResult, returned)
+			None => [error]
+		}
+	}
+}
+
+fn failedCallableDiagnostics(call: MvpExpression, encoded: String?, context: CheckContext, error: MvpDiagnostic, arity: Bool, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
+	if !context.projectDiagnostics {
+		return [error]
+	}
+	return match encoded {
+		Some(text) => resolvedCallDiagnostics(call, callableParameters(text), typeFromName(functionReturnName(text)), context, error, arity, expectedResult, returned)
 		None => [error]
 	}
 }
@@ -6311,9 +6342,9 @@ fn failedArgumentDiagnostics(id: Int, context: CheckContext, error: MvpDiagnosti
 	}
 }
 
-fn resolvedCallDiagnostics(call: MvpExpression, signature: Signature, context: CheckContext, error: MvpDiagnostic, arity: Bool, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
+fn resolvedCallDiagnostics(call: MvpExpression, parameters: List<MvpType>, resultType: MvpType, context: CheckContext, error: MvpDiagnostic, arity: Bool, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
 	let mut diagnostics: List<MvpDiagnostic> = match expectedResult {
-		Some(expected) => if typesCompatible(signature.returnType, expected) then [] else [expectedValueMismatch(signature.returnType, expected, call.span, returned, "")]
+		Some(expected) => if typesCompatible(resultType, expected) then [] else [expectedValueMismatch(resultType, expected, call.span, returned, "")]
 		None => []
 	}
 	if !context.projectDiagnostics {
@@ -6325,9 +6356,14 @@ fn resolvedCallDiagnostics(call: MvpExpression, signature: Signature, context: C
 	if arity {
 		diagnostics = List.append(diagnostics, error)
 	}
+	let mut skipCallee = call.kind == "invoke"
 	let mut index = 0
 	for id in call.children {
-		let expected = List.get(signature.parameters, index)
+		if skipCallee {
+			skipCallee = false
+			continue
+		}
+		let expected = List.get(parameters, index)
 		index = index + 1
 		if !resume {
 			let containsError = match sourceExpressionAt(context, id) {

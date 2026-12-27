@@ -89,6 +89,9 @@ test('project call recovery checks supplied arguments independently of the decla
 		const declaration = 'fn read(flag: Bool, next: Int) -> Bool => flag\n';
 		for (const [call, hasArityError] of [
 			['read()', true],
+			['(read)()', true],
+			['(read)(1, Other)', false],
+			['read((read)(), Side)', true],
 			['read(3, true, 0)', true],
 			['read(Other, Side, 0)', true],
 			['read(Other, Side)', false],
@@ -105,6 +108,21 @@ test('project call recovery checks supplied arguments independently of the decla
 			assert.ok(stable.diagnostics.some(d => d.code === 'L2043'));
 			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, call);
 			assert.deepEqual(stageKernelOutput(result).diagnostics, stable.diagnostics, call);
+		}
+	});
+});
+
+test('callback calls retain explicit return ranges and independent argument diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const call of ['f()', '(f)()', '((f))()', '(f)(true, 1)', 'f(1, Other)', '(f)(1, Other)']) {
+			const text = '// 😀\r\nfn run(f: fn(Bool, Int) -> Bool) -> Int {\nreturn ' + call + '\n}\npub fn main() -> Int => 0\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, call);
 		}
 	});
 });
