@@ -235,6 +235,9 @@ export async function buildProject(
 	const entry = resolve(root, config.entry);
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
+	// A reused parse proves exact source identity, including trivia and positions.
+	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
+	const unchangedDiagnosticSources = new Set<FileId>([0]);
 	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
 	const visiting = new Set<string>();
@@ -258,6 +261,7 @@ export async function buildProject(
 		if (cached?.sourceHash === sourceHash) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
+			unchangedDiagnosticSources.add(parsed.source.id);
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
 			mutableStats.parsedModules++;
@@ -306,7 +310,9 @@ export async function buildProject(
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		const cached = cache?.get(path);
-		if (cached?.buildFingerprint === buildFingerprint) {
+		if (cached?.buildFingerprint === buildFingerprint
+			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
+			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
@@ -393,6 +399,12 @@ export async function buildProject(
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
 	return { root, config, modules, diagnostics, stats: mutableStats };
+}
+
+function diagnosticSourcesUnchanged(diagnostic: Diagnostic, sources: ReadonlySet<FileId>): boolean {
+	return sources.has(diagnostic.span.fileId)
+		&& !(diagnostic.related?.some(item => !sources.has(item.span.fileId)) ?? false)
+		&& !(diagnostic.fixes?.some(item => item.span !== undefined && !sources.has(item.span.fileId)) ?? false);
 }
 
 function contentHash(value: string): string {
