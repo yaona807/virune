@@ -8904,6 +8904,29 @@ test('mixed unavailable result and parameter preserve both import diagnostics in
 	});
 });
 
+test('record field diagnostics match Legacy ranges for local and imported constructors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const declaration = 'pub record Box { value: Int }\n';
+		for (const imported of [false, true]) {
+			for (const fields of ['', 'value: 42, value: 1', 'wrong: 1 + 2', 'wrong: "🐈"', 'value: 42, wrong: (42)']) {
+				const prefix = imported ? 'import { Box } from "./data.virune"\n' : declaration;
+				const text = '//! 🎲\r\n' + prefix + 'pub fn main() -> Int {\nlet b = Box { ' + fields + ' }\nreturn 42\n}\n';
+				const project = { ...input, entryPath, sources: [
+					...(imported ? [{ path: 'src/data.virune', text: declaration }] : []),
+					{ path: entryPath, text },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(legacy.accepted, false);
+				assert.equal(fresh.accepted, false);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('recovered import diagnostics survive structural record validation', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
@@ -8938,14 +8961,7 @@ test('recovered import diagnostics survive structural record validation', async 
 				} else {
 					const code = stage === 'arity' ? 'L2041' : 'L2027';
 					assert.deepEqual(out.diagnostics.map(d => d.code), ['L4011', code]);
-					assert.deepEqual(out.diagnostics[0], legacy.diagnostics[0]);
-					// Imported constructor diagnostics still differ in their existing L2027 start offset.
-					// This regression tests retaining L4011, not changing constructor spans.
-					if (stage === 'arity') {
-						assert.deepEqual(out.diagnostics, legacy.diagnostics);
-					} else {
-						assert.deepEqual(out.diagnostics.map(d => [d.code, d.message, d.sourcePath]), legacy.diagnostics.map(d => [d.code, d.message, d.sourcePath]));
-					}
+					assert.deepEqual(out.diagnostics, legacy.diagnostics);
 					assert.deepEqual(fresh.emittedModules, []);
 				}
 			}
