@@ -29,3 +29,8 @@ pub fn isGlobalBuiltinValueName(name: String) -> Bool {
 	let namedValueBindings = ["Unit", "Int", "Float", "String", "Duration", "HttpBody", "Bytes", "MutableBytes", "ByteOrder", "Byte", "Int8", "UInt8", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64"]
 	return isBuiltinValueName(name) || builtinGenericTypeArity(name) >= 0 || containsName(namedValueBindings, name)
 }
+
+// The Url namespace contains exactly these non-generic standard functions.
+pub fn isUrlMember(name: String) -> Bool {
+	return name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid"
+}

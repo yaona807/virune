@@ -346,6 +346,14 @@ test('standalone Unicode calls preserve normalization forms and extended graphem
 		const collision = await compiler.compile(input('fn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
 		assert.equal(collision.accepted, false);
 		assert.deepEqual(collision.diagnostics.map(d => d.code), ['L1005']);
+		const mixed = await compiler.compile(input('fn Int() -> Int => 7\nfn Url() -> Int => 1\nfn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(mixed.accepted, false);
+		assert.deepEqual(mixed.diagnostics.map(d => [d.code, d.message]).sort(), [
+			['L1005', 'Name Int is already defined'],
+			['L1005', 'Name String is already defined'],
+			['L1005', 'Name Url is already defined'],
+		]);
+		assert.deepEqual(mixed.emittedModules, []);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

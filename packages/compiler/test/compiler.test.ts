@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../src/compiler.js';
+import { checkModule, parseSource, type RecordExpression } from '../src/experimental-api.js';
 import { evaluatePureFunction } from '../src/reference/evaluator.js';
 import { lowerToHir } from '../src/hir/lower.js';
 import { EffectRegistry } from '../src/checker/effect-registry.js';
 import { TypeArena } from '../src/types/types.js';
-import { compileSource as compilePublicSource } from '../src/public-api.js';
+import { compileSource as compilePublicSource, type Diagnostic } from '../src/public-api.js';
 
 const source = (text: string) => ({ id: 1, path: 'test.virune', text });
 
@@ -28,6 +29,54 @@ test('list literal diagnostics include both brackets and all items', () => {
 		const start = text.indexOf(literal);
 		assert.deepEqual(diagnostic.span.start, { offset: start, line: 2, column: start - text.indexOf('fn wrong') + 1 });
 		assert.deepEqual(diagnostic.span.end, { offset: start + literal.length - 1, line: 2, column: start - text.indexOf('fn wrong') + literal.length + 1 });
+	}
+});
+
+test('a record argument of the wrong type highlights the complete constructor', () => {
+	for (const [declaration, literal] of [
+		['record Token { value: Int }', 'Token { value: 42 }'],
+		['record Box<T> { value: T }', 'Box<Int> { value: 42 }'],
+	] as const) {
+		const text = [declaration, 'fn take(value: String) -> String => value', `fn wrong() -> String => take(${literal})`, ''].join('\n');
+		const { diagnostics } = compilePublicSource(source(text), { emit: false });
+		assert.deepEqual(diagnostics.map(d => d.code), ['L2043']);
+		const start = text.indexOf(literal);
+		assert.deepEqual([diagnostics[0]!.span.start.offset, diagnostics[0]!.span.end.offset], [start, start + literal.length - 1]);
+	}
+});
+
+test('record call diagnostics distinguish the constructor from the missing-field anchor after cloning', () => {
+	for (const [declaration, padding, literal, fieldAnchor] of [
+		['record Token { value: Int }', '  ', 'Token {}', '{}'],
+		['record Token { value: Int }', '', 'Token   {}', '{}'],
+		['record Box<T> { value: T }', '', 'Box<Int> {}', '<Int>'],
+	] as const) {
+		const text = [declaration, 'fn take(value: String) -> String => value', `fn wrong() -> String => take(${padding}${literal})`, ''].join('\n');
+		const parsed = parseSource(source(text));
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.ok(parsed.ast);
+		const ctor = text.lastIndexOf(literal);
+		const field = ctor + literal.indexOf(fieldAnchor);
+		const expected = [
+			['L2027', field, field + fieldAnchor.length - 1],
+			['L2043', ctor, ctor + literal.length - 1],
+		];
+		const ranges = (ds: readonly Diagnostic[]) => ds.map(d => [d.code, d.span.start.offset, d.span.end.offset]);
+		assert.deepEqual(ranges(compilePublicSource(source(text), { emit: false }).diagnostics), expected);
+		const ast = structuredClone(parsed.ast);
+		assert.deepEqual(ranges(checkModule(ast).diagnostics.items), expected);
+
+		// Hand-built ASTs without parser metadata retain their supplied diagnostic span.
+		const wrong = ast.declarations.at(-1);
+		assert.ok(wrong?.kind === 'FunctionDeclaration' && wrong.body.kind === 'CallExpression');
+		const argument = wrong.body.arguments[0];
+		assert.ok(argument?.kind === 'RecordExpression');
+		const record: RecordExpression = { kind: argument.kind, id: argument.id, span: argument.span, name: argument.name, typeArguments: argument.typeArguments, entries: argument.entries };
+		const manual = { ...ast, declarations: [...ast.declarations.slice(0, -1), { ...wrong, body: { ...wrong.body, arguments: [record] } }] };
+		assert.deepEqual(ranges(checkModule(manual).diagnostics.items), [
+			['L2027', field, field + fieldAnchor.length - 1],
+			['L2043', field, field + fieldAnchor.length - 1],
+		]);
 	}
 });
 

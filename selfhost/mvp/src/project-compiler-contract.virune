@@ -1252,7 +1252,8 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						}
 						let span = importedFunctionDiagnosticSpan(frontendModules, directBinding)
 						let collision = parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)
-						return Err(List.append(diagnostics, sourceDiagnostic(targetPath, collision)))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(targetPath, collision))
+						continue
 					}
 					let parameters = projectParameterTypes(function.parameters)
 					let mut resultType = function.returnType
@@ -3697,10 +3698,32 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "L1005" {
+				// Checker rejects the reserved declaration and continues body
+				// checking. Project source coordinates retain the Legacy anchor.
+				let mut located = false
+				for frontendModule in frontendModules {
+					if frontendModule.path != source.path {
+						continue
+					}
+					let nodes = frontendModule.parse.nodes
+					for id in projectAstNodeAt(nodes, frontendModule.parse.root).children {
+						let declaration = projectAstNodeAt(nodes, id)
+						if declaration.kind == "FunctionDeclaration" && isGlobalBuiltinValueName(declaration.text) && value.message == "Name " + declaration.text + " is already defined" {
+							let location = declarationDiagnosticSpan(frontendModule.source, nodes, declaration)
+							diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
+							located = true
+						}
+					}
+				}
+				if located {
+					continue
+				}
+			}
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
-			let tokenRange = value.code == "L2013" || (value.code == "L1010" && String.startsWith(value.message, "Unknown name "))
-			if tokenRange || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
+			let tokenRange = value.code == "L2013" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ")
+			if tokenRange || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" || value.code == "L2012" && value.message == "Value of type Unknown is not callable" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, !tokenRange)
@@ -5371,10 +5394,13 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 		let isValue = declaration.kind == "FunctionDeclaration" || declaration.kind == "ComponentDeclaration" || declaration.kind == "TopLevelValueDeclaration"
 		if isValue {
 			let name = declaration.text
-			let builtinFunctionCollision = declaration.kind == "FunctionDeclaration" && isGlobalBuiltinValueName(name)
-			if builtinFunctionCollision || hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
-				let span = if builtinFunctionCollision then declarationDiagnosticSpan(projectModule.source, nodes, declaration) else declaration.span
-				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", span)
+			// The checker collects predeclared function-name collisions with
+			// independent body diagnostics; do not shadow the reserved value.
+			if declaration.kind == "FunctionDeclaration" && isGlobalBuiltinValueName(name) {
+				continue
+			}
+			if hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
+				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", declaration.span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 			} else {
 				valueNames = List.append(valueNames, name)
