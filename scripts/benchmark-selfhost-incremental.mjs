@@ -201,6 +201,17 @@ export async function measureRevisions({ incremental, fresh, mode, revisions = b
 		const { stats } = measured;
 		validateSourceCounts(stats, input.sources.length, `${mode}/${name}`, mode);
 		if (mode === 'legacy') {
+			for (const [performed, reused] of [
+				['parsedModules', 'reusedParsedModules'],
+				['checkedModules', 'reusedCheckedModules'],
+				['emittedModules', 'reusedEmittedModules'],
+			]) {
+				assert.equal(stats[performed] + stats[reused], baseline.stats[performed],
+					`${mode}/${name}: inconsistent Legacy ${performed} work`);
+			}
+			assert(stats.reusedCheckedModules <= stats.reusedParsedModules
+				&& stats.reusedEmittedModules <= stats.reusedCheckedModules,
+			`${mode}/${name}: inconsistent Legacy reuse hierarchy`);
 			// Legacy prunes previously reached paths, even if they are still supplied.
 			// Only a configuration error returns before pruning the cache.
 			const { modules, diagnostics } = baseline.product;
