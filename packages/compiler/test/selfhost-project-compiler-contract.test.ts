@@ -5833,11 +5833,47 @@ test('imported variants share scope with other imports and validate all enum pay
 				await check(supplier, consumer, payload.startsWith('Good<') ? [] : [trait === 'Json' ? 'L2062' : 'L2061']);
 			}
 		}
+		for (const visibility of ['pub', 'internal']) {
+			const other = visibility + ' fn item() -> Int => 1\n';
+			const signature = 'import type { item as A } from "./other.virune"\n';
+			await check(model, signature + direct + read, ['L1005'], other);
+			await check(model, direct + signature + read, ['L1005'], other);
+			await check(model, direct + signature.replace('as A', 'as Safe') + read, [], other);
+		}
+		const useBox = 'import { Box } from "./model.virune"\ninternal fn keep(x: Box) -> Int => 42\n';
+		for (const [trait, payload, codes] of [
+			['Eq', 'Unknown', ['L2061']],
+			['Eq', 'JsonError', ['L2061']],
+			['Json', 'Unknown', []],
+			['Json', 'JsonError', []],
+			['Eq', 'Option<Amount>', ['L2061']],
+			['Json', 'fn(Unknown) -> Int', ['L2062']],
+		] as const) {
+			const aliases = 'pub type Number = Float\npub type Amount = Number\n';
+			await check(aliases + 'pub enum Tag derives ' + trait + ' { A(' + payload +
+				'), B }\npub record Box derives ' + trait + ' { value: Tag }\n', useBox, [...codes]);
+		}
 		const hiddenValue = 'import type { item as Chosen } from "./other.virune"\n';
 		for (const visibility of ['pub', 'internal']) {
 			const other = visibility + ' fn item() -> Int => 1\n';
 			await check(model, direct + hiddenValue + read, ['L1005'], other);
 			await check(model, hiddenValue + direct + read, ['L1005'], other);
+			const ordinary = hiddenValue.replace('import type', 'import');
+			await check(model, direct + ordinary + read, ['L1005'], other);
+			await check(model, ordinary + direct + read, ['L1005'], other);
+		}
+		// Changing only the provider must invalidate any prior decision
+		// to omit a signature-only import during lowering.
+		const hidden = '// 😀\r\nimport type { item as Hidden } from "./other.virune"\n';
+		for (const visibility of ['pub', 'internal']) {
+			const other = visibility + ' fn item() -> Int => 1\n';
+			const source = hidden + direct + read;
+			await check(model, source, [], other);
+			await check(model, source, ['L4004'], 'fn item() -> Int => 1\n');
+			await check(model, source, [], other);
+			await check(model, source + 'fn use(x: Hidden) -> Int => 1\n', ['L2040'], other);
+			await check(model, source + 'fn call() -> Int => Hidden()\n', ['L1012'], other);
+			await check(model, source + 'fn Hidden() -> Int => 1\n', ['L1005'], other);
 		}
 		const rejected = direct.replace('Chosen', 'Chosen, Tag as Rejected');
 		await check(model, rejected + read, ['L4012']);
