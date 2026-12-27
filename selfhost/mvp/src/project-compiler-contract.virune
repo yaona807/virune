@@ -3736,10 +3736,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				}
 				// The constructor can stay unchanged when the imported record's fields change.
 				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
-				// A field value mismatch preserves the declared record shape.
-				// Structural errors still prevent checking subsequent uses.
+				// Invalid entries do not change the imported declaration. Keep
+				// checking uses against its fields, but stop on invalid type arguments.
 				for item in errors {
-					if item.code != "L2043" {
+					if item.code == "L2046" {
 						return Ok(rejectedLowering(List.concat(diagnostics, errors)))
 					}
 				}

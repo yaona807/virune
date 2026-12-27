@@ -9315,3 +9315,41 @@ pub fn main() -> Bool {
 		}
 	});
 });
+
+test('imported record entry errors retain declared fields during checking and repair', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-recovery', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [field, fields, result, codes] of [
+			['value', 'value: 42', 'b.value', []],
+			['other', 'value: 42', 'b.value', ['L2027', 'L2026', 'L2014']],
+			['other', 'value: 42', 'b.other', ['L2027', 'L2026']],
+			['other', '', 'b.value', ['L2027', 'L2014']],
+			['other', 'other: 1, other: 2', 'b.value', ['L2025', 'L2014']],
+			['value', 'value: 42, other: 1', 'b.other', ['L2026', 'L2014']],
+			['value', 'value: 42', 'b.value', []],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/data.virune', text: `pub record Box { ${field}: Int }\n` },
+				{ path: entryPath, text: '//! 🐈\r\nimport { Box } from "./data.virune"\n'
+					+ `pub fn main() -> Int {\nlet b = Box { ${fields} }\nreturn ${result}\n}\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
+			assert.equal(fresh.accepted, codes.length === 0);
+			if (codes.length) assert.deepEqual(warm.emittedModules, []);
+		}
+	});
+});
