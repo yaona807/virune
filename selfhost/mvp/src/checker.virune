@@ -6516,7 +6516,7 @@ fn failedArgumentDiagnostics(id: Int, context: CheckContext, error: MvpDiagnosti
 
 fn resolvedCallDiagnostics(call: MvpExpression, parameters: List<MvpType>, resultType: MvpType, context: CheckContext, error: MvpDiagnostic, arity: Bool, expectedResult: Option<MvpType>, returned: Bool) -> List<MvpDiagnostic> {
 	let mut diagnostics: List<MvpDiagnostic> = match expectedResult {
-		Some(expected) => if typesCompatible(resultType, expected) then [] else [expectedValueMismatch(resultType, expected, call.span, returned, "")]
+		Some(expected) => if assignableValue(resultType, expected, true) then [] else [expectedValueMismatch(resultType, expected, call.span, returned, "")]
 		None => []
 	}
 	if !context.projectDiagnostics {

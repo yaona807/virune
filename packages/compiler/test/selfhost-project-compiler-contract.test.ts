@@ -216,6 +216,21 @@ test('a rejected binder does not hide the original function during diagnostic re
 	});
 });
 
+test('failed call recovery uses directional return assignment', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const target of ['Int?', 'Option<Int>', 'Option<Bool>', 'Bool']) {
+			const text = 'fn read(n: Int) -> Int => n\npub fn main() -> ' + target + ' => read()\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const raw = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(raw.accepted, false);
+			assert.deepEqual(raw.emittedModules, []);
+			assert.deepEqual(projectCompilerResultToKernelOutput(raw).diagnostics, stable.diagnostics, target);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
