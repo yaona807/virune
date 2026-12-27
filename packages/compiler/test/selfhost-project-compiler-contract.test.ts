@@ -5789,6 +5789,42 @@ test('project diagnostics keep empty List inference separate from assignment and
 	});
 });
 
+test('nested generic record layouts respect explicit imports and scalar alias edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const check = async (provider: string, source: string, code?: string) => {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/A.virune', text: provider },
+				{ path: entryPath, text: source + 'pub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const self = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), code ? [code] : [], source);
+			assert.equal(self.accepted, stable.accepted, source);
+			assert.deepEqual(self.diagnostics, stable.diagnostics, source);
+			if (code) assert.deepEqual(self.emittedModules, []);
+		};
+		const inner = 'pub record Good<T> { value: T }\n';
+		const box = 'pub record Box { value: Good<Int> }\n';
+		for (const provider of [inner + box, box + inner]) {
+			const read = 'internal fn read(x: Box) -> Int => x.value.value\n';
+			const implicit = 'import { Box } from "./A.virune"\n';
+			const explicit = 'import { Good, Box } from "./A.virune"\n';
+			await check(provider, implicit + read, 'L2014');
+			await check(provider, explicit + read);
+			await check(provider, explicit + read.replace('-> Int', '-> Bool'), 'L2043');
+		}
+		for (const mode of ['', ' type']) {
+			const link = 'import' + mode + ' { Item as Field } from "./A.virune"\n';
+			const declaration = 'record Box { value: Field }\n';
+			await check('pub type Item = Int\n', link + declaration + 'fn make() -> Box => Box { value: 1 }\n');
+			await check('pub type Item = Bool\n', link + declaration + 'fn make() -> Box => Box { value: true }\n');
+			await check('pub type Item = Float\n', link + 'enum Tag derives Eq { Value(Field) }\n', 'L2061');
+		}
+	});
+});
+
 test('imported variants share scope with other imports and validate all enum payloads', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
