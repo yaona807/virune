@@ -4186,6 +4186,9 @@ test('delta replies require exact prior packets in the same checked session', as
 			assert.throws(() => delta.compile(request(43)), /no matching prior packet/);
 			assert.throws(() => open(false).compile(before));
 		}
+		// Expanding a reference must not bypass normal packet shape checks.
+		mutate = reply => { Object.assign(reply.checks[0]!, { unexpected: true }); };
+		assert.throws(() => delta.compile(before), /keys must be exactly/);
 		mutate = reply => { reply.checks[0]!.externalJson += ' '; };
 		assert.throws(() => delta.compile(before), /no matching prior packet/);
 		mutate = reply => { reply.loweringParses[0]!.aliasesJson += ' '; };

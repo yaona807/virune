@@ -297,11 +297,11 @@ export function createCheckedProjectSession(
 			exactKeys(reply, [
 				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
 			], '$');
+			const references = options.deltaReply ? expandCheckedReferences(reply.checks, prior) : undefined;
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const references = options.deltaReply ? new Set<string>() : undefined;
-			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index, references));
+			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
@@ -465,6 +465,25 @@ function readBodyPacket(value: unknown, index: number): BodyPacket {
 	return { path, jsExportsJson, nativeExportsJson, codeBody: string(raw.codeBody, `${at}.codeBody`), reused: boolean(raw.reused, `${at}.reused`) };
 }
 
+// Expand only session-local references in the freshly decoded reply.
+// A hit still goes through the normal packet reader and coverage checks.
+function expandCheckedReferences(value: unknown, prior: ReadonlyMap<string, CheckedPacket>): Set<string> {
+	const references = new Set<string>();
+	for (const [index, item] of array(value, '$.checks').entries()) {
+		const at = `$.checks[${index}]`;
+		const raw = object(item, at);
+		if (raw.checkedJson !== '') continue;
+		const path = string(raw.path, `${at}.path`);
+		const cached = prior.get(path);
+		if (!cached || cached.text !== raw.text || cached.externalJson !== raw.externalJson) {
+			throw new SelfhostMvpError(`${at} has no matching prior packet`);
+		}
+		raw.checkedJson = cached.checkedJson;
+		references.add(path);
+	}
+	return references;
+}
+
 function readLoweringParsePacket(
 	value: unknown,
 	sources: ReadonlyMap<string, string>,
@@ -518,7 +537,6 @@ function readCheckedPacket(
 	sources: ReadonlyMap<string, string>,
 	prior: ReadonlyMap<string, CheckedPacket>,
 	index: number,
-	references: Set<string> | undefined,
 ): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
@@ -529,11 +547,6 @@ function readCheckedPacket(
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
 	const cached = prior.get(path);
-	if (references && checkedJson === '') {
-		references.add(path);
-		if (cached?.text !== source || cached.externalJson !== externalJson) throw new SelfhostMvpError(`${at} has no matching prior packet`);
-		return cached;
-	}
 	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
