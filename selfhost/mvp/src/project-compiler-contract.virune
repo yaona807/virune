@@ -792,7 +792,13 @@ fn unavailableFunctionTypes(projectModule: ProjectLinkModulePayload, declaration
 	return diagnostics
 }
 
-fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
+record PackageBindingScope {
+	links: List<PackageFunctionLink>
+	conflicts: List<ProjectCompilerDiagnosticV1>
+}
+
+fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<PackageBindingScope, List<ProjectCompilerDiagnosticV1>> {
+	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
 	let mut bindings: List<PackageFunctionLink> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
@@ -813,6 +819,10 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					continue
 				}
 				let owner = optionText(dependency.resolvedPath)
+				// Only the first spelling of a declaration enters this import's scope.
+				// Independent imports have separate alias maps.
+				let mut enumNames: List<String> = []
+				let mut enumLocals: List<String> = []
 				for bindingId in declaration.children {
 					let binding = projectAstNodeAt(nodes, bindingId)
 					if binding.kind != "ImportItem" {
@@ -827,6 +837,17 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					let kind = directProjectExportKind(exports, owner, imported)
 					if kind != "" {
+						if kind == "EnumDeclaration" {
+							if hasFieldName(enumNames, imported) {
+								if !hasFieldName(enumLocals, binding.text) {
+									let message = "Type " + imported + " cannot be imported under multiple local names"
+									conflicts = List.append(conflicts, sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", message, binding.span)))
+								}
+								continue
+							}
+							enumNames = List.append(enumNames, imported)
+							enumLocals = List.append(enumLocals, binding.text)
+						}
 						if dataTypeDeclaration(kind) {
 							localTypes = List.append(localTypes, localName)
 						}
@@ -894,7 +915,10 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			}
 		}
 	}
-	return if List.isEmpty(diagnostics) then Ok(bindings) else Err(diagnostics)
+	return if List.isEmpty(diagnostics) then Ok(PackageBindingScope {
+		links: bindings,
+		conflicts: conflicts,
+	}) else Err(List.concat(conflicts, diagnostics))
 }
 
 fn hasPackageFunctionLink(links: List<PackageFunctionLink>, importer: String, owner: String, name: String, localName: String) -> Bool {
@@ -1955,10 +1979,9 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 			if directProjectExportKind(exports, owner, binding.importedName) != "EnumDeclaration" {
 				continue
 			}
-			// Exact repeats have already been coalesced by the parser.
+			// A rejected alias does not introduce variants a second time.
 			if hasFieldName(imported, binding.importedName) {
-				let message = "Type " + binding.importedName + " cannot be imported under multiple local names"
-				return [mvpDiagnostic(source.path, errorDiagnostic("L4012", message, binding.span))]
+				continue
 			}
 			imported = List.append(imported, binding.importedName)
 			for provider in modules {
@@ -3252,7 +3275,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 						if definition.declarationKind == "EnumDeclaration" {
 							let mut repeated = false
 							for prior in enumBindings {
-								if prior.importId == declaration.id && prior.name == declared && prior.localName == local {
+								if prior.importId == declaration.id && prior.name == declared {
 									repeated = true
 									break
 								}
@@ -5680,8 +5703,12 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Ok(_) => List.concat(visible, records)
 		Err(_) => linked.exportedSymbols
 	}
+	let importConflicts: List<ProjectCompilerDiagnosticV1> = match packageLinks {
+		Ok(scope) => scope.conflicts
+		Err(_) => []
+	}
 	let localLinks: List<PackageFunctionLink> = match packageLinks {
-		Ok(values) => values
+		Ok(scope) => scope.links
 		Err(_) => []
 	}
 	let publicAliasImports: List<ImportedScalarAlias> = []
@@ -5744,7 +5771,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				frontendDiagnostics = List.concat(frontendDiagnostics, moduleIndependentAliasArityDiagnostics(projectModule))
 			}
 		}
-		return checkedReply(rejectedResult(request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(importConflicts, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let mut aliasDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
@@ -5755,11 +5782,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {
-		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(importConflicts, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, cache)?
-	if !List.isEmpty(lowered.diagnostics) {
-		return checkedReply(rejectedResult(request, lowered.diagnostics, dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
+	if List.isNotEmpty(importConflicts) || List.isNotEmpty(lowered.diagnostics) {
+		return checkedReply(rejectedResult(request, List.concat(importConflicts, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
 	let emitted: ProjectEmitterResult = emitProject(ProjectEmitterRequest {
 		entryPath: request.entryPath,

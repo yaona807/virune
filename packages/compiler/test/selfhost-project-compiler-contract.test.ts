@@ -5804,6 +5804,20 @@ test('internal record signatures carry declaration identity and record facts thr
 		assert.deepEqual(freshConflict.diagnostics.map(item => item.code), legacyConflict.diagnostics.map(item => item.code));
 		assert.deepEqual(freshConflict.emittedModules, []);
 		assert.deepEqual(session.compile(conflict).diagnostics, freshConflict.diagnostics);
+		// Within one import the first alias survives. The rejected alias
+		// cannot resolve an annotation or mask a separate provider mismatch.
+		const duplicate = explicitEnum(true, ', Tag as Rejected');
+		const rejectedUse = { ...duplicate, sources: duplicate.sources.map(source => source.path === duplicate.entryPath
+			? { ...source, text: source.text.replace('value: Chosen', 'value: Rejected') }
+			: source) };
+		for (const [project, expected] of [[duplicate, 'L2043'], [rejectedUse, 'L2040'], [duplicate, 'L2043']] as const) {
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L4012', expected]);
+			assert.deepEqual(fresh.diagnostics.map(item => item.code), legacy.diagnostics.map(item => item.code));
+			assert.deepEqual(fresh.emittedModules, []);
+			assert.deepEqual(session.compile(project).diagnostics, fresh.diagnostics);
+		}
 		const invalidConstructor = (imported: boolean, contents: string): ProjectInput => ({
 			...input,
 			entryPath: 'src/main.virune',
