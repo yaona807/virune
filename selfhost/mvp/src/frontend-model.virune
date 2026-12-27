@@ -322,18 +322,18 @@ fn scanNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
 
 fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 	let start = position(initial)
-	let mut index = initial.index + 1
+	let mut state = lexAdvance(initial, 1)
 	let mut text = "\""
 	let mut escaped = false
 	let mut closed = false
 	let mut done = false
-	while index < List.length(chars) && !done {
-		let value = characterOrEmpty(chars, index)
+	while state.index < List.length(chars) && !done {
+		let value = characterOrEmpty(chars, state.index)
 		if value == "\n" || value == "\r" {
 			done = true
 		} else {
 			text = text + value
-			index = index + 1
+			state = lexAdvance(state, 1)
 			if value == "\"" && !escaped {
 				closed = true
 				done = true
@@ -346,7 +346,6 @@ fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 			}
 		}
 	}
-	let state = lexAdvance(initial, index - initial.index)
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	if !closed {
 		diagnostics = List.append(diagnostics, frontendError("Unterminated string literal", frontendSpan(start, position(state))))
