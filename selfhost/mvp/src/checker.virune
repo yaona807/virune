@@ -156,10 +156,16 @@ fn diagnosticTypeName(value: MvpType) -> String {
 		let suffix = if List.isEmpty(effects) then "" else " uses " + String.join(effects, ", ")
 		return "fn(" + String.join(names, ", ") + ") -> " + diagnosticTypeName(typeFromName(functionReturnName(text))) + suffix
 	}
+	let listName = match value {
+		NamedListType(element) => "List<" + diagnosticTypeName(typeFromName(element)) + ">"
+		_ => ""
+	}
+	if listName != "" {
+		return listName
+	}
 	return match optionalElementType(value) {
 		Some(element) => "Option<" + diagnosticTypeName(element) + ">"
 		None => match value {
-			NamedListType(element) => "List<" + diagnosticTypeName(typeFromName(element)) + ">"
 			TupleType(_) => tupleDiagnosticName(value)
 			_ => diagnosticRecordNames(typeName(value))
 		}
