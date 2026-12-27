@@ -14,6 +14,7 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
+import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
@@ -466,7 +467,8 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 function publicSignatureAst(declaration: A.Declaration): unknown {
 	switch (declaration.kind) {
 		case 'FunctionDeclaration': {
-			const { body: _body, expressionBody: _expressionBody, attributes, ...signature } = declaration;
+			// The complete source range follows the implementation, not the interface.
+			const { body: _body, expressionBody: _expressionBody, expressionBodySpan: _expressionBodySpan, attributes, ...signature } = declaration as LocatedFunctionDeclaration;
 			return attributes.some(attribute => attribute.name === 'jsExport') ? { ...signature, jsExport: true } : signature;
 		}
 		case 'ComponentDeclaration': {

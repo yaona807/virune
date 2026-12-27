@@ -2,7 +2,7 @@ import type { CstNode, IToken } from 'chevrotain';
 import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
 import { baseCstVisitorConstructor } from './parser.js';
-import { setRecordDeclarationSpan, setSyntaxStart, type LocatedRecordExpression } from './syntax-metadata.js';
+import { setRecordDeclarationSpan, setSyntaxStart, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
@@ -108,7 +108,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		return { id: this.id(), kind: 'Attribute', span: tokenSpan(this.#fileId, firstToken(ctx, 'At')), name: tokenText(ctx, 'Identifier'), arguments: firstNode(ctx, 'argumentList') === undefined ? [] : this.visitNode<A.Expression[]>(firstNode(ctx, 'argumentList')) };
 	}
 
-	public functionDeclaration(ctx: Ctx): A.FunctionDeclaration {
+	public functionDeclaration(ctx: Ctx): LocatedFunctionDeclaration {
 		const bodyNode = firstNode(ctx, 'block');
 		const expressionNode = firstNode(ctx, 'expression');
 		return {
@@ -119,6 +119,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 			...(firstNode(ctx, 'typeReference') === undefined ? {} : { returnType: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }),
 			effects: firstNode(ctx, 'usesClause') === undefined ? [] : this.visitNode<string[]>(firstNode(ctx, 'usesClause')),
 			body: bodyNode === undefined ? this.visitNode<A.Expression>(expressionNode) : this.visitNode<A.BlockStatement>(bodyNode), expressionBody: bodyNode === undefined,
+			...(bodyNode === undefined ? { expressionBodySpan: nodeSpan(this.#fileId, expressionNode) } : {}),
 		};
 	}
 

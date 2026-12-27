@@ -2394,12 +2394,20 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 					if explicitReturn {
 						return [annotated, value]
 					}
-					// An expression body is a direct child of the function. A
-					// nested argument failure must keep its own source span.
-					for bodyId in declaration.children {
+					// Only ReturnMismatch reaches this branch, so it is a final
+					// mismatch, not an ordinary diagnostic in a nested argument.
+					// The last child is the expression body or the block. Use its
+					// parser range, including syntax stripped during MVP lowering.
+					let bodyId = match List.last(declaration.children) {
+						Some(index) => index
+						None => -1
+					}
+					if bodyId >= 0 {
 						let body = projectAstNodeAt(nodes, bodyId)
-						if body.span.start.offset == item.span.start.offset && body.span.end.offset == item.span.end.offset {
-							return [annotated]
+						if body.kind != "Block" && body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
+							let bodyStart = legacyDiagnosticPosition(source.source, body.span.start, false)
+							let bodyEnd = legacyDiagnosticPosition(source.source, body.span.end, true)
+							return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(bodyStart, bodyEnd)))]
 						}
 					}
 				}
