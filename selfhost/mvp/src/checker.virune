@@ -4414,7 +4414,10 @@ fn recoverListTransform(call: MvpExpression, context: CheckContext) -> Recovered
 	}) {
 		resultType = MvpType.NamedListType("$TypeParameter$List$T$")
 	}
-	return RecoveredListCall { resultType: resultType, errors: errors }
+	return RecoveredListCall {
+		resultType: resultType,
+		errors: errors,
+	}
 }
 
 fn checkListTransform(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
