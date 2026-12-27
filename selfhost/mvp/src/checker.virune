@@ -4494,6 +4494,13 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
 }
 
+// The six Unicode operations take one String. Ordinary declared and
+// previously supported builtin calls keep their existing checker paths.
+fn checkUnicodeTextCall(node: MvpExpression, resultType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let checked = checkArguments(node, [MvpType.StringType], context, expressions)?
+	return Ok(checkedBuiltinCall(node, resultType, checked.expressionIds, checked.expressions))
+}
+
 fn checkStringLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 1 {
 		return Err(errorDiagnostic("L2012", "String.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
@@ -4676,10 +4683,14 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if isSupportedQualifiedNamespace(node.text) {
+	if isSupportedQualifiedNamespace(node.text) || node.text == "String" {
 		let start = node.span.start
 		let width = String.length(node.text)
-		let end = MvpPosition { offset: start.offset + width, line: start.line, column: start.column + width }
+		let end = MvpPosition {
+			offset: start.offset + width,
+			line: start.line,
+			column: start.column + width,
+		}
 		return Err(errorDiagnostic("L2012", "Value of type Unknown is not callable", span(start, end)))
 	}
 	if String.startsWith(node.text, "Map.") || String.startsWith(node.text, "Set.") {
@@ -4708,6 +4719,15 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	}
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
+	}
+	if node.text == "String.graphemeLength" {
+		return checkUnicodeTextCall(node, MvpType.IntType, context, expressions)
+	}
+	if node.text == "String.graphemes" {
+		return checkUnicodeTextCall(node, MvpType.ListType(MvpListElementType.StringElement), context, expressions)
+	}
+	if node.text == "String.normalizeNfc" || node.text == "String.normalizeNfd" || node.text == "String.normalizeNfkc" || node.text == "String.normalizeNfkd" {
+		return checkUnicodeTextCall(node, MvpType.StringType, context, expressions)
 	}
 	if node.text == "String.length" {
 		return checkStringLengthCall(node, context, expressions)
@@ -6557,7 +6577,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExternalSignature>) -> Result<List<Signature>, MvpDiagnostic> {
 	let mut signatures: List<Signature> = []
 	for externalValue in externalValues {
-		if isSupportedQualifiedNamespace(externalValue.name) {
+		if isGlobalBuiltinValueName(externalValue.name) {
 			// Reservation errors are collected alongside body diagnostics below.
 			continue
 		}
@@ -6579,7 +6599,7 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 		})
 	}
 	for function in functions {
-		if isSupportedQualifiedNamespace(function.name) {
+		if isGlobalBuiltinValueName(function.name) {
 			continue
 		}
 		if standardConstructorName(function.name) != "" {
@@ -6629,12 +6649,12 @@ fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignatur
 	let exports = sourceExports(moduleValue)
 	let mut bindingDiagnostics: List<MvpDiagnostic> = []
 	for externalValue in externalSignatures {
-		if isSupportedQualifiedNamespace(externalValue.name) {
+		if isGlobalBuiltinValueName(externalValue.name) {
 			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + externalValue.name + " is already defined", externalValue.span))
 		}
 	}
 	for function in moduleValue.functions {
-		if isSupportedQualifiedNamespace(function.name) {
+		if isGlobalBuiltinValueName(function.name) {
 			bindingDiagnostics = List.append(bindingDiagnostics, errorDiagnostic("L1005", "Name " + function.name + " is already defined", function.span))
 		}
 	}

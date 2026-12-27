@@ -9045,3 +9045,257 @@ test('qualified byte and URL results retain complete expression-body diagnostic 
 		assert.deepEqual(fresh.emittedModules, []);
 	});
 });
+
+test('Unicode normalization and grapheme boundaries agree with Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const request = (body: string, type: string): ProjectInput => ({
+			...input, entryPath, sources: [{ path: entryPath, text: `pub fn main() -> ${type} => ${body}\n` }],
+		});
+		for (const [body, type, expected] of [
+			['String.normalizeNfc("é")', 'String', 'é'],
+			['String.normalizeNfd("é")', 'String', 'é'],
+			['String.normalizeNfkc("Ａ")', 'String', 'A'],
+			['String.normalizeNfkd("ﬁ")', 'String', 'fi'],
+			['String.graphemeLength("é👩‍💻")', 'Int', 2],
+			['List.length(String.graphemes("🇯🇵é"))', 'Int', 2],
+			['String.graphemeLength(String.normalizeNfd("é")) == 1 && Url.isValid("https://example.com")', 'Bool', true],
+			['String.normalizeNfc(match Url.decodeComponent("%65%CC%81") { Ok(value) => value, Err(_) => "" })', 'String', 'é'],
+		] as const) {
+			const project = request(body, type);
+			for (const result of [await compileWithLegacyKernel(project), await kernel.compile(project)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(project, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, expected);
+			}
+		}
+		for (const [body, type] of [
+			['String.normalizeNfc(1)', 'String'],
+			['String.graphemes()', 'List<String>'],
+			['String.graphemeLength("a", "b")', 'Int'],
+		] as const) {
+			const project = request(body, type);
+			const legacy = await compileWithLegacyKernel(project);
+			const result = await kernel.compile(project);
+			assert.equal(legacy.accepted, false);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
+test('Unicode builtins preserve binding, diagnostic and incremental repair boundaries', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const sources = [
+			'import { f as String } from "./helper.virune"\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'pub fn main() -> Int {\r\n let a = "😀😀"\r\n return String.graphemeLength(missing)\r\n}\r\n',
+			'fn one(a: Int) -> Int => a\npub fn main() -> Int? => one()\n',
+			'fn one(a: Int) -> Int => a\npub fn main() -> Option<Int> => one()\n',
+			'fn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'// 🚀\r\nfn Url() -> Int => 7\r\npub fn main() -> Bool => String.graphemeLength("👩‍💻") == 1 && Url.isValid("https://example.com")\r\n',
+			'// 🚀\r\nfn Url() -> Int => "wrong"\r\npub fn main() -> Int => String.graphemeLength(missing)\r\n',
+			'fn String(a: Int) -> Int => a\npub fn main() -> Bool => Url.isValid("https://example.com")\n',
+			'pub fn main() -> Int => String.graphemeLength("👩‍💻")\n',
+			'pub fn main() -> Int => String.graphemeLength(0)\n',
+			'pub fn main() -> Int => String.graphemeLength()\n',
+			'pub fn main() -> String => String.normalizeNfc("é")\n',
+			'pub fn main() -> String => String.normalizeNfc(1)\n',
+			'pub fn main() -> String => String.normalizeNfc("é")\n',
+		];
+		for (const text of sources) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				...(text.startsWith('import ') ? [{ path: 'src/helper.virune', text: 'pub fn f(a: Int) -> Int => a\n' }] : []),
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			for (const actual of [fresh, session.compile(request), session.compile(request)]) {
+				assert.equal(actual.accepted, legacy.accepted, text);
+				assert.deepEqual(projectCompilerResultToKernelOutput(actual).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual({ ...actual, stats: fresh.stats }, fresh, text);
+			}
+		}
+	});
+});
+
+test('reserved global binding collisions retain independent diagnostics in fresh and warm builds', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const cases = [
+			'fn Int() -> Int => 1\nfn Url() -> Int => 7\npub fn main() -> Bool => Url.isValid("https://example.com")\n',
+			'fn Url() -> Int => false\nfn Int() -> Int => 1\npub fn main() -> Bool => Url.isValid("https://example.com")\n',
+			'fn String(a: Int) -> Int => a\nfn Int() -> Int => 7\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'fn Int() -> Int => 1\nfn Int() -> Int => 7\npub fn main() -> Int => 1\n',
+			'import { f as Int, g as Url } from "./helper.virune"\npub fn main() -> Bool => Url.isValid("a")\n',
+			'import { g as Url, f as Int } from "./helper.virune"\npub fn main() -> Bool => Url.isValid("a")\n',
+			'import { f as Int, g as String } from "./helper.virune"\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'fn String(a: Int) -> Int => a\nfn Url() -> Int => 7\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'fn Url() -> Int => 7\nfn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'// 🚀\r\nfn String(a: Int) -> Int => a\r\nfn Url() -> Int => false\r\npub fn main() -> Int => String.graphemeLength("a")\r\n',
+			'fn String(a: Int) -> Int => "bad"\npub fn main() -> Int => String.graphemeLength("a")\n',
+			'// 🚀\r\nfn String(a: Int) -> Int => (String.normalizeNfc("é"))\r\nfn Url() -> Int => (Url.isValid("x"))\r\npub fn main() -> Bool => Url.isValid("https://example.com")\r\n',
+			'// 🚀\r\npub fn main() -> String => (String.graphemeLength("👩‍💻"))\r\n',
+			'// 🚀\r\npub fn main() -> String => (if true then String.graphemeLength("é") else String.graphemeLength("👩‍💻"))\r\n',
+			'// 🚀\r\npub fn main() -> String => (if true then Url.isValid("https://example.com") else Url.isValid("bad"))\r\n',
+			'fn String(a: Int) -> Int => a\npub fn main() -> Int => String(1)\n',
+			'pub fn main() -> Int => String(1)\n',
+			'import { f as String, g as Url } from "./helper.virune"\npub fn main() -> Bool => Url.isValid(String.normalizeNfc("a"))\n',
+			'import { g as Url, f as String } from "./helper.virune"\npub fn main() -> Bool => Url.isValid(String.normalizeNfc("a"))\n',
+			'pub fn main() -> Bool => Url.isValid(String.normalizeNfc("https://example.com"))\n',
+		];
+		for (const text of cases) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/helper.virune', text: 'pub fn f(a: Int) -> Int => a\npub fn g() -> Int => 7\n' },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(fresh.accepted, legacy.accepted, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+			for (const actual of [session.compile(project), session.compile(project)]) {
+				assert.deepEqual({ ...actual, stats: fresh.stats }, fresh, text);
+			}
+			if (legacy.accepted) {
+				const runtime = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(fresh));
+				assert.equal(runtime.panic, null, text);
+				assert.equal(runtime.returnValue, true, text);
+			} else {
+				assert.deepEqual(fresh.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Unicode operations compose with Validation callables, byte namespaces and reserved-name recovery', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/helper.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('unicode-qualified-namespace-receipts', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const valid = `fn normalize(value: String) -> String => String.normalizeNfc(value)
+fn measure(value: String) -> Int => String.graphemeLength(value)
+pub fn main() -> Bool {
+ let v = Validation.valid<fn(String)->String,String>(normalize)
+ let text = match v { Ok(f) => f("é"), Err(_) => "" }
+ let length = match Validation.map<String,String,Int>(Validation.valid<String,String>(text), measure) { Ok(n) => n, Err(_) => 0 }
+ return text == "é" && length == 1 && Bytes.length(Bytes.fromUtf8(text)) == 2 && Url.isValid("https://example.com")
+}
+`;
+		const reserved = [
+			'fn String(a: Int) -> Int => (String.normalizeNfc("é"))',
+			'fn Bytes() -> Int => "bad"',
+			'fn Validation() -> Int => "bad"',
+			'fn Url() -> Int => 7',
+			'fn Int() -> Int => 1',
+		];
+		const suffix = 'pub fn main() -> Bool => String.graphemeLength("é") == 1 && Bytes.length(Bytes.fromUtf8("x")) == 1\n';
+		for (const [text, provider, accepted] of [
+			[valid, '', true],
+			['// 🚀\r\n' + reserved.join('\r\n') + '\r\n' + suffix, '', false],
+			[[...reserved].reverse().join('\n') + '\n' + suffix, '', false],
+			['import { a as String, b as Bytes, c as Validation, d as Url, e as Int } from "./helper.virune"\n' + suffix,
+				'pub fn a() -> Int => 1\npub fn b() -> Int => 2\npub fn c() -> Int => 3\npub fn d() -> Int => 4\npub fn e() -> Int => 5\n', false],
+			['import { e as Int, d as Url, c as Validation, b as Bytes, a as String } from "./helper.virune"\n' + suffix,
+				'pub fn a() -> Int => 1\npub fn b() -> Int => 2\npub fn c() -> Int => 3\npub fn d() -> Int => 4\npub fn e() -> Int => 5\n', false],
+			['// 🚀\r\npub fn main() -> Bool {\r\n let v: Validation<fn(Missing)->Int,String> = Validation.invalid(String.normalizeNfc("é"))\r\n return match v { Ok(_) => false, Err(_) => true }\r\n}\r\n', '', false],
+			[valid, '', true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				...(provider === '' ? [] : [{ path: providerPath, text: provider }]),
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, accepted, text);
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			for (const warm of [session.compile(request), session.compile(request)]) {
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			}
+			if (provider === '') {
+				const standalone = await compileWithSelfhostMvp(module, request);
+				assert.equal(standalone.accepted, accepted, text);
+				assert.deepEqual(standalone.diagnostics.map(d => [d.code, d.message]).sort(), stable.diagnostics.map(d => [d.code, d.message]).sort(), text);
+				if (accepted) assert.deepEqual(await executeKernelOutputWithNode(request, standalone), await executeKernelOutputWithNode(request, stable));
+				else assert.deepEqual(standalone.emittedModules, []);
+			}
+			if (accepted) {
+				assert.deepEqual(await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh)), await executeKernelOutputWithNode(request, stable));
+			} else {
+				assert.deepEqual(fresh.emittedModules, []);
+				if (text.includes('fn String(') || text.startsWith('import ')) {
+					assert.equal(stable.diagnostics.filter(d => d.code === 'L1005').length, 5, text);
+				}
+			}
+		}
+	});
+});
+
+test('Unicode calls retain Validation visible-callable reuse counters across edited provider arities', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/helper.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('unicode-validation-callable-leaf', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const text = `import { Box as Wrapped, Unused } from "./helper.virune"
+pub fn main() -> Bool {
+ let normalized = String.normalizeNfc("é")
+ let invalid = Validation.invalid<fn(Wrapped<Int>)->Int,String>(normalized)
+ let failed = match invalid { Ok(_) => false, Err(_) => true }
+ return failed && String.graphemeLength(normalized) == 1 && Bytes.length(Bytes.fromUtf8(normalized)) == 2
+}
+`;
+		const original = 'pub record Box<T> { value:T }\npub record Unused<T> { value:T }\n';
+		const changedUnused = 'pub record Box<T> { value:T }\npub record Unused<T,U> { value:T\n other:U }\n';
+		const changedUsed = 'pub record Box<T,U> { value:T\n other:U }\npub record Unused<T,U> { value:T\n other:U }\n';
+		for (const [helper, accepted, counts] of [
+			[original, true, [2, 0]], [original, true, [0, 2]], [changedUnused, true, [1, 1]],
+			[changedUsed, false, [2, 0]], [changedUnused, true, [2, 0]], [changedUnused, true, [0, 2]],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: providerPath, text: helper }] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.equal(stable.accepted, accepted);
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual([warm.stats.checkedModules, warm.stats.reusedCheckedModules], counts);
+			if (accepted) assert.deepEqual(await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm)), await executeKernelOutputWithNode(request, stable));
+			else {
+				assert.deepEqual(warm.emittedModules, []);
+				assert.equal(warm.diagnostics.find(d => d.code === 'L2041')?.message, stable.diagnostics.find(d => d.code === 'L2041')?.message);
+			}
+		}
+	});
+});
