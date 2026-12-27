@@ -601,3 +601,70 @@ test('JSON record fields never promote inherited members during encoding or deco
 		}
 	}
 });
+
+test('JSON tagged variants require own tags, payloads and declared variant names', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	const { makeVariant } = await import('../src/core.js');
+	const text = { kind: 'string' } as const;
+	const descriptor = { kind: 'enum', name: 'Choice', typeId: 'test:Choice', variants: { Choice: [text] } } as const;
+	const inheritedVariants = { ...descriptor, variants: Object.create({ Other: [text] }) as typeof descriptor.variants };
+	const pairs = [
+		[{ tag: 'constructor', values: ['value'] }, { $tag: 'constructor', $values: ['value'] }, descriptor],
+		[{ tag: 'toString', values: [] }, { $tag: 'toString', $values: [] }, descriptor],
+		[{ tag: 'Other', values: ['value'] }, { $tag: 'Other', $values: ['value'] }, inheritedVariants],
+		[Object.assign(Object.create({ tag: 'Choice' }), { values: ['value'] }), Object.assign(Object.create({ $tag: 'Choice' }), { $values: ['value'] }), descriptor],
+		[Object.assign(Object.create({ values: ['value'] }), { tag: 'Choice' }), Object.assign(Object.create({ $values: ['value'] }), { $tag: 'Choice' }), descriptor],
+		[{ tag: 'Choice', values: [] }, { $tag: 'Choice', $values: [] }, descriptor],
+	] as const;
+	for (const [wire, native, type] of pairs) {
+		const decoded = decodeJsonValue(wire, type);
+		const encoded = encodeJsonValue(native, type);
+		assert.equal(decoded.$tag, 'Err');
+		assert.equal(encoded.$tag, 'Err');
+		if (decoded.$tag === 'Err' && encoded.$tag === 'Err') {
+			assert.equal(decoded.$values[0][0]?.path, '$');
+			assert.equal(encoded.$values[0][0]?.path, '$');
+		}
+	}
+	const reserved = { ...descriptor, variants: { ['__proto__']: [text], constructor: [text], toString: [] } } as const;
+	for (const [tag, values] of [['__proto__', ['value']], ['constructor', ['value']], ['toString', []]] as const) {
+		const value = makeVariant(tag, values, descriptor.typeId);
+		const decoded = decodeJsonValue({ tag, values }, reserved);
+		assert.deepEqual(decoded, Ok(value));
+		assert.deepEqual(encodeJsonValue(value, reserved), Ok(JSON.stringify({ tag, values })));
+	}
+	const result = { kind: 'result', value: text, error: text } as const;
+	assert.deepEqual(decodeJsonValue({ tag: 'Ok', values: ['value'] }, result), Ok(Ok('value')));
+	assert.deepEqual(encodeJsonValue(Err('error'), result), Ok('{"tag":"Err","values":["error"]}'));
+});
+
+test('JSON tagged variant payloads and metadata must contain each positional entry', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	const { makeVariant } = await import('../src/core.js');
+	const unit = { kind: 'unit' } as const;
+	const descriptor = { kind: 'enum', name: 'Choice', variants: { Choice: [unit] } } as const;
+	const hole = new Array(1);
+	const inherited = Object.setPrototypeOf(new Array(1), Object.assign(Object.create(Array.prototype), { 0: null }));
+	const inheritedDescriptor = Object.setPrototypeOf(new Array(1), Object.assign(Object.create(Array.prototype), { 0: unit }));
+	for (const values of [hole, inherited]) {
+		assert.equal(decodeJsonValue({ tag: 'Choice', values }, descriptor).$tag, 'Err');
+		assert.equal(encodeJsonValue({ $tag: 'Choice', $values: values }, descriptor).$tag, 'Err');
+	}
+	for (const fields of [new Array(1), inheritedDescriptor, { length: 1, 0: unit }, null]) {
+		const malformed = { ...descriptor, variants: { Choice: fields } } as typeof descriptor;
+		assert.equal(decodeJsonValue({ tag: 'Choice', values: [null] }, malformed).$tag, 'Err');
+		assert.equal(encodeJsonValue({ $tag: 'Choice', $values: [undefined] }, malformed).$tag, 'Err');
+	}
+	const own = makeVariant('Choice', [undefined], descriptor.name);
+	assert.deepEqual(decodeJsonValue({ tag: 'Choice', values: [null] }, descriptor), Ok(own));
+	assert.deepEqual(encodeJsonValue(own, descriptor), Ok('{"tag":"Choice","values":[null]}'));
+});
+
+test('JSON tagged encoding does not read the payload for an invalid tag', async () => {
+	const { encodeJsonValue } = await import('../src/json.js');
+	const descriptor = { kind: 'enum', name: 'Choice', variants: { Choice: [] } } as const;
+	let reads = 0;
+	const input = { $tag: 4, get $values() { reads++; throw new Error('unexpected payload read'); } };
+	assert.equal(encodeJsonValue(input, descriptor).$tag, 'Err');
+	assert.equal(reads, 0);
+});
