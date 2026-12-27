@@ -545,3 +545,50 @@ test('public re-exports preserve both field bindings of a generic record under a
 		}
 	});
 });
+
+test('public signature reuse ignores expression-body diagnostic ranges', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const provider = join(root, 'src/value.virune');
+		const files = new Map([
+			[entry, 'import { value } from "./barrel.virune"\npub fn main() -> Int => value()\n'],
+			[join(root, 'src/barrel.virune'), 'pub import { value } from "./value.virune"\n'],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const prefix = 'fn unused() -> Int => 1\n';
+		const signature = 'pub fn value() -> Int => ';
+		const shifted = prefix.replace('=> 1', '=> 12345') + '// shifted 😀\r\n';
+		const base = prefix + signature + '1\n';
+		for (const [label, text, checked, errorBody] of [
+			['cold', base, 3, null],
+			['body length', prefix + signature + '(123)', 1, null],
+			['preceding source length', shifted + signature + '(123)', 1, null],
+			['bad body', shifted + signature + '(false)', 1, '(false)'],
+			['move bad body', prefix + signature + '((false))', 1, '((false))'],
+			['repair without signature change', base, 1, null],
+			['change signature', prefix + 'pub fn value() -> String => "text"\n', 3, null],
+			['restore signature', base, 3, null],
+			['unchanged', base, 0, null],
+		] as const) {
+			files.set(provider, text);
+			const options = { write: false, host };
+			const warm = await builder.build(root, options);
+			const fresh = await buildProject(root, options);
+			assert.equal(warm.stats.checkedModules, checked, label);
+			assert.equal(warm.stats.reusedCheckedModules, 3 - checked, label);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics, label);
+			assert.deepEqual(warm.modules.map(module => [module.source.path, module.diagnostics, module.output]), fresh.modules.map(module => [module.source.path, module.diagnostics, module.output]), label);
+			if (errorBody !== null) {
+				const diagnostic = warm.diagnostics.find(item => item.code === 'L2043');
+				assert.ok(diagnostic, label);
+				assert.equal(warm.modules.find(module => module.source.id === diagnostic.span.fileId)?.source.path, provider, label);
+				const start = text.indexOf(errorBody);
+				assert.deepEqual([diagnostic.span.start.offset, diagnostic.span.end.offset], [start, start + errorBody.length - 1], label);
+			} else {
+				assert.deepEqual(warm.diagnostics.map(item => item.code), label === 'change signature' ? ['L2043'] : [], label);
+			}
+		}
+	});
+});
