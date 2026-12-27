@@ -428,7 +428,7 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 			current = advance(advance(current))
 		}
 		// Only lower names already resolved by the project declaration scope.
-		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
+		if typeOnly && localAliasType(cursor.aliases, localName) == MvpType.ErrorType {
 			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
 		// Only a resolved type binding may repeat within one import.

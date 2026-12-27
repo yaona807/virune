@@ -5790,14 +5790,25 @@ test('imported variants share scope with other imports and validate all enum pay
 			['', 'pub fn Item() -> Int => 1\n'],
 			['', 'pub record Item { i: Int }\n'],
 			[' type', 'pub record Item { i: Int }\n'],
+			[' type', 'pub enum Item { Green, Blue }\n'],
+			[' type', 'pub type Item = Int\n'],
 		] as const) {
 			const edge = 'import' + mode + ' { Item as A } from "./other.virune"\n';
-			const codes = other.includes('record') ? ['L1004', 'L1005'] : ['L1005'];
+			const codes = other.startsWith('pub fn') ? ['L1005'] : ['L1004', 'L1005'];
 			await check(model, direct + edge + read, codes, other);
 			await check(model, edge + direct + read, codes, other);
 			await check(model, direct + edge.replace('as A', 'as Other') + read, [], other);
 		}
-		await check(model, direct.replace('Chosen', 'Chosen, Tag as Rejected') + read, ['L4012']);
+		const hiddenValue = 'import type { item as Chosen } from "./other.virune"\n';
+		for (const visibility of ['pub', 'internal']) {
+			const other = visibility + ' fn item() -> Int => 1\n';
+			await check(model, direct + hiddenValue + read, ['L1005'], other);
+			await check(model, hiddenValue + direct + read, ['L1005'], other);
+		}
+		const rejected = direct.replace('Chosen', 'Chosen, Tag as Rejected');
+		await check(model, rejected + read, ['L4012']);
+		await check(model, rejected + read.replace('Chosen', 'Rejected?'), ['L4012', 'L2040']);
+		await check(model, rejected + read.replace('Chosen', 'List<Rejected>?'), ['L4012', 'L2043', 'L2040']);
 		for (const [trait, payload, codes] of [
 			['Eq', 'Int, Float', ['L2061']],
 			['Eq, Hash', 'List<Result<Int, Float>>', ['L2061', 'L2093']],

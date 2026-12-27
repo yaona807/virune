@@ -851,6 +851,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut hasImports = false
+		let mut typeOnlyValues: List<DirectImportedBinding> = []
 		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
@@ -883,6 +884,16 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						continue
 					}
 					let kind = directProjectExportKind(exports, owner, imported)
+					// A value signature imported through a type-only edge is not
+					// emitted, but it still reserves its local spelling.
+					let internalKind = if typeOnly && kind == "" && importerScope != "" && importerScope == projectPackageScope(owner) then directProjectExportKind(definitions, owner, imported) else ""
+					if typeOnly && (kind != "" && !dataTypeDeclaration(kind) || internalKind != "" && !dataTypeDeclaration(internalKind) && !String.contains(declaration.text, " public")) {
+						typeOnlyValues = List.append(typeOnlyValues, DirectImportedBinding {
+							targetPath: owner,
+							importedName: imported,
+							localName: localName,
+						})
+					}
 					if kind != "" {
 						if kind == "EnumDeclaration" {
 							if hasFieldName(enumNames, imported) {
@@ -939,6 +950,13 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			let declaration = projectAstNodeAt(nodes, id)
 			if dataTypeDeclaration(declaration.kind) {
 				localTypes = List.append(localTypes, declaration.text)
+			}
+		}
+		for binding in typeOnlyValues {
+			if hasFieldName(localTypes, binding.localName) || isGlobalBuiltinValueName(binding.localName) {
+				let span = importedFunctionDiagnosticSpan(modules, binding)
+				let collision = parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(binding.targetPath, collision))
 			}
 		}
 		for id in ids {
@@ -2736,10 +2754,10 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 	return Ok(values)
 }
 
-fn unusedTypeOnlyRecordAliases(sourcePath: String, bindings: List<ImportedScalarAlias>, used: List<ImportedScalarAlias>) -> List<MvpLocalTypeAlias> {
+fn unusedTypeOnlyAliases(sourcePath: String, bindings: List<ImportedScalarAlias>, used: List<ImportedScalarAlias>) -> List<MvpLocalTypeAlias> {
 	let mut aliases: List<MvpLocalTypeAlias> = []
 	for binding in bindings {
-		if binding.importer != sourcePath || !binding.typeOnly || !String.startsWith(binding.target, "$ProjectRecord$") {
+		if binding.importer != sourcePath || !binding.typeOnly || binding.target == "" {
 			continue
 		}
 		let mut referenced = false
@@ -3764,7 +3782,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let aliasesWithRecords = List.concat(aliases, recordAliases)
-		let validationAliases = unusedTypeOnlyRecordAliases(source.path, aliasImports, importedAliases)
+		let validationAliases = unusedTypeOnlyAliases(source.path, aliasImports, importedAliases)
 		let parserAliases = List.concat(aliasesWithRecords, validationAliases)
 		let mut checkedAliases = parserAliases
 		for binding in importedAliases {
