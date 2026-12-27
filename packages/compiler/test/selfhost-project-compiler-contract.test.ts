@@ -5714,6 +5714,92 @@ test('imported record fields retain Unit in nested argument positions', async ()
 	});
 });
 
+test('enum imports bind one declared type and reserve variants in the importing module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('enum-import-recovery', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const read = 'internal fn read(x: Box) -> Bool => consume(x.value)\nfn consume(items: List<Tag>) -> Bool => true\n';
+		const imports = (bindings: string) => 'import { Box, ' + bindings + ' } from "./model.virune"\n';
+		const direct = imports('Tag');
+		for (const [source, codes] of [
+			[imports('Tag, Tag as Tag') + read, []],
+			[imports('Tag as Tag, Tag') + read, []],
+			[imports('Tag, Tag as Other, Tag as Other') + read, ['L4012', 'L4012']],
+			[imports('Tag, Tag as Other, Tag as Other') + read.replace('List<Tag>', 'List<Other>'), ['L4012', 'L4012', 'L2043', 'L2040']],
+			[direct + read.replace('List<Tag>', 'List<Missing>'), ['L2043', 'L2040']],
+			[imports('Tag, Tag as Tag') + read.replace('List<Tag>', 'List<Missing>'), ['L2043', 'L2040']],
+			[direct + 'fn A() -> Int => 0\n' + read, ['L1005']],
+			[direct + 'enum More { A, C }\n' + read, ['L1005']],
+			[direct + 'record A { i: Int }\n' + read, ['L1004', 'L1005']],
+			['fn first() -> Int => 0\n' + direct + read, ['L0002']],
+			[direct + read, []],
+		] as const) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: 'src/main.virune',
+				sources: [
+					{ path: 'src/main.virune', text: source + 'pub fn main() -> Int => 42\n' },
+					{ path: 'src/model.virune', text: 'pub enum Tag { A, B }\npub record Box { value: List<Tag> }\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, source);
+			assert.deepEqual(cold.diagnostics.map(item => item.code), codes, source);
+			assert.equal(cold.accepted, stable.accepted, source);
+			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+		}
+	});
+});
+
+test('record derives check each nested argument across provider revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('nested-derives', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		for (const [field, trait, tag, codes] of [
+			['Result<Tag, String>', 'Eq', '', ['L2061']],
+			['Result<Tag, String>', 'Eq', ' derives Eq', []],
+			['Result<Tag, String>', 'Eq', '', ['L2061']],
+			['List<Result<String, Tag>>', 'Eq, Hash', '', ['L2061', 'L2093']],
+			['List<Result<String, Tag>>', 'Eq, Hash', ' derives Eq, Hash', []],
+			['Map<String, Tag>', 'Eq', '', ['L2061']],
+			['Map<String, Tag>', 'Json', ' derives Json', []],
+			['Map<Int, Tag>', 'Json', ' derives Json', ['L2062']],
+			['Stream<Tag>', 'Json', ' derives Json', ['L2062']],
+		] as const) {
+			const request: ProjectInput = {
+				...input,
+				entryPath: 'src/main.virune',
+				sources: [
+					{ path: 'src/A.virune', text: `pub enum Tag${tag} { A, B }\npub record Box derives ${trait} { value: ${field} }\n` },
+					{ path: 'src/main.virune', text: 'import { Box } from "./A.virune"\ninternal fn keep(x: Box) -> Int => 42\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, field);
+			assert.equal(cold.accepted, stable.accepted, field);
+			assert.deepEqual(cold.diagnostics.map(item => [item.code, item.message, item.span.start.offset]),
+				stable.diagnostics.map(item => [item.code, item.message, item.span.start.offset]), field);
+			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+		}
+	});
+});
+
 test('internal record signatures carry declaration identity and record facts through checked revisions', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {

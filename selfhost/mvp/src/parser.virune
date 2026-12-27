@@ -434,12 +434,19 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 		// Only a resolved type binding may repeat within one import.
 		// Value imports and conflicting local names still reach validateImports.
 		let mut repeated = false
-		if localAliasType(cursor.aliases, localName) != MvpType.ErrorType {
-			for prior in bindings {
-				if prior.importedName == imported.text && prior.localName == localName {
-					repeated = true
-					break
-				}
+		let mut resolvedType = localAliasType(cursor.aliases, localName) != MvpType.ErrorType
+		for prior in bindings {
+			if prior.importedName != imported.text {
+				continue
+			}
+			// A conflicting alias has no local type. The first spelling
+			// still identifies its declaration for duplicate recovery.
+			if !resolvedType && localAliasType(cursor.aliases, prior.localName) != MvpType.ErrorType {
+				resolvedType = true
+			}
+			if resolvedType && prior.localName == localName {
+				repeated = true
+				break
 			}
 		}
 		if !repeated {

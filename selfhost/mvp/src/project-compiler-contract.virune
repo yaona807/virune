@@ -836,7 +836,6 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		let nodes = projectModule.parse.nodes
 		let mut hasImports = false
 		let mut pendingBindings: List<String> = []
-		let mut rejectedAliases: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
 		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
@@ -871,15 +870,14 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					if kind != "" {
 						if kind == "EnumDeclaration" {
 							if hasFieldName(enumNames, imported) {
-								if !hasFieldName(enumLocals, binding.text) {
-									rejectedAliases = List.append(rejectedAliases, localName)
+								if !hasFieldName(enumLocals, importBindingText(imported, localName)) {
 									let message = "Type " + imported + " cannot be imported under multiple local names"
 									conflicts = List.append(conflicts, sourceDiagnostic(projectModule.path, parserDiagnostic("L4012", message, binding.span)))
 								}
 								continue
 							}
 							enumNames = List.append(enumNames, imported)
-							enumLocals = List.append(enumLocals, binding.text)
+							enumLocals = List.append(enumLocals, importBindingText(imported, localName))
 						}
 						if dataTypeDeclaration(kind) {
 							localTypes = List.append(localTypes, localName)
@@ -943,13 +941,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				if List.isNotEmpty(missing) {
 					let parameters = List.concat(localTypes, declarationTypeParameterNames(nodes, declaration))
 					let errors = if function then unavailableFunctionTypes(projectModule, declaration, missing, parameters) else unavailableTypeUses(projectModule, declaration, missing, parameters)
-					let mut recoverable = function
-					for name in missing {
-						if !hasFieldName(rejectedAliases, name) {
-							recoverable = false
-						}
-					}
-					if recoverable && unresolvedOnlyInArguments(nodes, declaration, missing, parameters) {
+					// Recovery depends on the resolved outer type, independently
+					// of whether an argument is absent or was rejected at import.
+					if function && unresolvedOnlyInArguments(nodes, declaration, missing, parameters) {
 						conflicts = List.concat(conflicts, errors)
 					} else {
 						diagnostics = List.concat(diagnostics, errors)
@@ -2013,8 +2007,47 @@ fn directImportedBindings(source: ParsedMvpProjectSource, dependencies: List<Pro
 // An enum import binds its variants in the value namespace even when
 // only the enum type appears in a record field.
 fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut hasValueImports = false
+	for item in source.moduleValue.imports {
+		if List.isNotEmpty(item.bindings) {
+			hasValueImports = true
+			break
+		}
+	}
+	if !hasValueImports {
+		return []
+	}
 	let mut names: List<String> = []
 	let mut conflicts: List<ProjectCompilerDiagnosticV1> = []
+	let mut dataNames: List<String> = []
+	let mut variants: List<String> = []
+	for consumer in modules {
+		if consumer.path != source.path {
+			continue
+		}
+		let nodes = consumer.parse.nodes
+		for id in projectAstNodeAt(nodes, consumer.parse.root).children {
+			let local = projectAstNodeAt(nodes, id)
+			if local.kind == "FunctionDeclaration" || local.kind == "TopLevelValueDeclaration" || local.kind == "ComponentDeclaration" {
+				names = List.append(names, local.text)
+			}
+			if local.kind == "RecordDeclaration" || local.kind == "EnumDeclaration" {
+				dataNames = List.append(dataNames, local.text)
+			}
+			if local.kind == "EnumDeclaration" {
+				for child in local.children {
+					let body = projectAstNodeAt(nodes, child)
+					if body.kind == "EnumBody" {
+						for variantId in body.children {
+							variants = List.append(variants, projectAstNodeAt(nodes, variantId).text)
+						}
+					}
+				}
+			}
+		}
+		break
+	}
+	let mut importedNames: List<String> = []
 	for item in source.moduleValue.imports {
 		let owner = dependencyTargetPath(dependencies, source.path, item.specifier)
 		let mut imported: List<String> = []
@@ -2044,9 +2077,14 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 						}
 						for variantId in body.children {
 							let variant = projectAstNodeAt(nodes, variantId)
-							if hasFieldName(names, variant.text) {
+							importedNames = List.append(importedNames, variant.text)
+							if hasFieldName(dataNames, variant.text) {
+								let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + variant.text, fallbackSpan())
+								conflicts = List.append(conflicts, sourceDiagnostic(owner, duplicate))
+							}
+							if hasFieldName(names, variant.text) || hasFieldName(dataNames, variant.text) {
 								let message = "Name " + variant.text + " is already defined"
-								conflicts = List.append(conflicts, sourceDiagnostic(owner, parserDiagnostic("L1005", message, variant.span)))
+								conflicts = List.append(conflicts, sourceDiagnostic(owner, parserDiagnostic("L1005", message, fallbackSpan())))
 							} else {
 								names = List.append(names, variant.text)
 							}
@@ -2054,6 +2092,20 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 					}
 					break
 				}
+				break
+			}
+		}
+	}
+	if List.isNotEmpty(importedNames) {
+		for name in variants {
+			if hasFieldName(importedNames, name) {
+				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", fallbackSpan())
+				conflicts = List.append(conflicts, sourceDiagnostic(source.path, collision))
+			}
+		}
+		for consumer in modules {
+			if consumer.path == source.path {
+				conflicts = List.concat(conflicts, moduleBinderDiagnostics(consumer, importedNames))
 				break
 			}
 		}
@@ -5049,90 +5101,76 @@ fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, b
 
 // Keep the complete diagnostic spelling beside the declaration or primitive
 // that determines support. A field need not be lowerable to check its traits.
-fn deriveComponent(nodes: List<FrontendAstNode>, id: Int) -> (String, String) {
+// Keep the full display type for diagnostics while checking every argument.
+// An unresolved field must not suppress diagnostics for other resolved fields.
+fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, trait: String) -> (String, Bool) {
 	let node = projectAstNodeAt(nodes, id)
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
-		return (node.text, node.text)
-	}
-	let optional = node.kind == "OptionalTypeReference" && List.length(node.children) == 1
-	let container = node.kind == "GenericTypeReference" && List.length(node.children) == 2 && (node.text == "Option" || node.text == "List" || node.text == "Set")
-	if !optional && !container {
-		return ("", "")
-	}
-	let child = match List.get(node.children, if optional then 0 else 1) {
-		Some(value) => value
-		None => -1
-	}
-	let wrapper = if optional then "Option" else node.text
-	return match deriveComponent(nodes, child) {
-		(name, leaf) => (wrapper + "<" + name + ">", leaf)
-	}
-}
-
-fn recordDeriveComponents(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, scopedRecords: List<String>, parameters: List<String>) -> List<(String, String)>? {
-	let bodyId = match localRecordBody(nodes, [declaration.id], declaration.text) {
-		Some(id) => id
-		None => -1
-	}
-	if bodyId < 0 {
-		return None
-	}
-	let mut components: List<(String, String)> = []
-	let mut names: List<String> = []
-	for id in projectAstNodeAt(nodes, bodyId).children {
-		let field = projectAstNodeAt(nodes, id)
-		if field.kind != "RecordField" || hasFieldName(names, field.text) {
-			return None
-		}
-		names = List.append(names, field.text)
-		let part = match List.get(field.children, 0) {
-			Some(child) => deriveComponent(nodes, child)
-			None => ("", "")
-		}
-		let leaf = match part {
-			(_, name) => name
-		}
-		if !isMvpScalarType(leaf) && leaf != "BigInt" && !hasFieldName(parameters, leaf) && !(hasFieldName(scopedRecords, declaration.text) && hasFieldName(scopedRecords, leaf)) {
-			return None
-		}
-		components = List.append(components, part)
-	}
-	return Some(components)
-}
-
-fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<(String, String)>, parameters: List<String>, trait: String) -> String {
-	for part in components {
-		let fieldType = match part {
-			(name, _) => name
-		}
-		let leaf = match part {
-			(_, name) => name
-		}
+		let leaf = node.text
 		if hasFieldName(parameters, leaf) {
-			return fieldType
+			return (leaf, false)
 		}
 		if isMvpScalarType(leaf) || leaf == "BigInt" {
-			if leaf == "Float" && trait != "Json" || leaf == "BigInt" && trait == "Json" {
-				return fieldType
-			}
-			continue
+			return (leaf, if trait == "Json" then leaf != "BigInt" else leaf != "Float")
 		}
-		let mut declared = false
-		for id in declarations {
-			let dependency = projectAstNodeAt(nodes, id)
+		for declarationId in declarations {
+			let dependency = projectAstNodeAt(nodes, declarationId)
 			if (dependency.kind == "RecordDeclaration" || dependency.kind == "EnumDeclaration") && dependency.text == leaf {
-				declared = hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait)
-				break
+				return (leaf, hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait))
 			}
 		}
-		if !declared {
-			return fieldType
+		return ("", false)
+	}
+	let optional = node.kind == "OptionalTypeReference"
+	let tuple = node.kind == "TupleTypeReference"
+	let wrapper = if optional then "Option" else node.text
+	let first = if optional || tuple then 0 else 1
+	let count = if tuple then List.length(node.children) else builtinGenericTypeArity(wrapper)
+	if (!tuple && !optional && node.kind != "GenericTypeReference") || count < 1 || List.length(node.children) != first + count {
+		return ("", false)
+	}
+	let mut supported = tuple || wrapper == "Option" || wrapper == "List" || wrapper == "Set" || wrapper == "Result" || wrapper == "Map"
+	let mut names: List<String> = []
+	let mut index = first
+	while index < List.length(node.children) {
+		let child = match List.get(node.children, index) {
+			Some(value) => value
+			None => -1
+		}
+		let part = deriveComponent(nodes, child, declarations, parameters, trait)
+		let name = match part {
+			(value, _) => value
+		}
+		if name == "" {
+			return ("", false)
+		}
+		let valid = match part {
+			(_, value) => value
+		}
+		if !valid || trait == "Json" && wrapper == "Map" && index == first && name != "String" {
+			supported = false
+		}
+		names = List.append(names, name)
+		index = index + 1
+	}
+	let argumentText = String.join(names, ", ")
+	let display = if tuple then "(" + argumentText + ")" else wrapper + "<" + argumentText + ">"
+	return (display, supported)
+}
+
+fn firstUnsupportedRecordComponent(nodes: List<FrontendAstNode>, declarations: List<Int>, components: List<Int>, parameters: List<String>, trait: String) -> String {
+	for id in components {
+		let missing = match deriveComponent(nodes, id, declarations, parameters, trait) {
+			(name, valid) => if valid then "" else name
+		}
+		if missing != "" {
+			return missing
 		}
 	}
 	return ""
 }
 
-fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode, scopedRecords: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let clause = recordDeriveClause(nodes, declaration)
 	let traits = recordDerivedTraits(nodes, clause)
@@ -5140,16 +5178,25 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 		return []
 	}
 	let parameters = declarationTypeParameterNames(nodes, declaration)
-	let supported = recordDeriveComponents(nodes, declaration, scopedRecords, parameters)
-	if match supported {
-		Some(_) => false
-		None => true
-	} {
+	let body = match localRecordBody(nodes, [declaration.id], declaration.text) {
+		Some(id) => id
+		None => -1
+	}
+	if body < 0 {
 		return []
 	}
-	let components: List<(String, String)> = match supported {
-		Some(value) => value
-		None => []
+	let mut components: List<Int> = []
+	let mut names: List<String> = []
+	for id in projectAstNodeAt(nodes, body).children {
+		let field = projectAstNodeAt(nodes, id)
+		if field.kind != "RecordField" || hasFieldName(names, field.text) || List.isEmpty(field.children) {
+			return []
+		}
+		names = List.append(names, field.text)
+		components = List.append(components, match List.get(field.children, 0) {
+			Some(child) => child
+			None => -1
+		})
 	}
 	let mut pending: List<(String, String)> = []
 	let mut seen: List<String> = []
@@ -5210,7 +5257,7 @@ fn recordDeriveDiagnostics(projectModule: ProjectLinkModulePayload, declarations
 	return diagnostics
 }
 
-fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<ProjectRecordImport>, aliasImports: List<ImportedScalarAlias>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -5228,15 +5275,9 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, scope: List<
 			nonConstructors = List.append(nonConstructors, item.text)
 		}
 	}
-	let mut scopedRecords: List<String> = []
-	for binding in scope {
-		if binding.owner == projectModule.path && !hasFieldName(scopedRecords, binding.name) {
-			scopedRecords = List.append(scopedRecords, binding.name)
-		}
-	}
 	for node in nodes {
 		if node.kind == "RecordDeclaration" {
-			diagnostics = List.concat(diagnostics, recordDeriveDiagnostics(projectModule, declarations, node, scopedRecords))
+			diagnostics = List.concat(diagnostics, recordDeriveDiagnostics(projectModule, declarations, node))
 			continue
 		}
 		if node.kind == "RecordBody" {
@@ -5763,6 +5804,30 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(parsed.diagnostics) {
 		return checkedReply(rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
 	}
+	// Check source order before linking can reorder imports or remove declarations.
+	for projectModule in parsed.modules {
+		let nodes = projectModule.parse.nodes
+		let mut seenDeclaration = false
+		for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+			let node = projectAstNodeAt(nodes, id)
+			if node.kind == "ImportDeclaration" {
+				if seenDeclaration {
+					let publicImport = String.contains(node.text, " public")
+					let keyword = if publicImport then "pub" else "import"
+					let start = legacyDiagnosticPosition(projectModule.source, node.span.start, false)
+					let width = String.length(keyword) - 1
+					let end = parserPosition(start.offset + width, start.line, start.column + width)
+					let message = if publicImport then "Unexpected token pub" else "Expected EOF, received import"
+					let error = sourceDiagnostic(projectModule.path, parserDiagnostic("L0002", message, parserSpan(start, end)))
+					return checkedReply(rejectedResult(request, [error], emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
+				}
+			} else {
+				if node.kind != "UnsafeModule" {
+					seenDeclaration = true
+				}
+			}
+		}
+	}
 	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
 		entryPath: request.entryPath,
 		modules: linkerModules(parsed.modules),
@@ -5828,7 +5893,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		for value in moduleRecordDiagnostics(projectModule, recordScope, aliasImports) {
+		for value in moduleRecordDiagnostics(projectModule, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		// A hidden dependency carries field identity, not the local alias spelling.
