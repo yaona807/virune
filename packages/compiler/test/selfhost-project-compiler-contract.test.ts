@@ -5790,7 +5790,7 @@ test('imported variants share scope with other imports and validate all enum pay
 			assert.equal(cold.accepted, stable.accepted, source);
 			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
 			if (codes.includes('L4012')) assert.deepEqual(cold.diagnostics[0]?.span, stable.diagnostics[0]?.span);
-			if (codes.includes('L2061') || codes.includes('L2062')) {
+			if (codes.includes('L2061') || codes.includes('L2062') || codes.includes('L4011') || source.includes('enum Mode')) {
 				assert.deepEqual(cold.diagnostics.map(d => [d.sourcePath, d.message, d.span]),
 					stable.diagnostics.map(d => [d.sourcePath, d.message, d.span]), model);
 			}
@@ -5810,6 +5810,30 @@ test('imported variants share scope with other imports and validate all enum pay
 			await check(model, direct + edge + read, codes, other);
 			await check(model, edge + direct + read, codes, other);
 			await check(model, direct + edge.replace('as A', 'as Other') + read, [], other);
+		}
+		for (const mode of ['', ' type']) {
+			const local = 'enum Mode { Read, Off }\n';
+			const provider = 'pub fn f() -> Int => 1\n';
+			const link = 'import' + mode + ' { f as Read } from "./other.virune"\n';
+			await check(model, link + local, ['L1005'], provider);
+			await check(model, link.replace('Read', 'Free') + local, [], provider);
+		}
+		// The leaf's traits and the right to expose it are independent.
+		// Change only its owner, then restore it to exercise cached imports.
+		for (const trait of ['Eq', 'Json']) {
+			const use = 'import { Box } from "./model.virune"\n' + (trait === 'Eq'
+				? 'internal fn same(x: Box) -> Bool => x == x\n'
+				: 'internal fn keep(x: Box) -> Int => 42\n');
+			for (const leaf of ['Inner', 'Local']) {
+				const binding = leaf === 'Inner' ? leaf : 'Inner as Local';
+				const exposed = 'import { ' + binding + ' } from "./other.virune"\n' +
+					'pub enum Tag derives ' + trait + ' { A(' + leaf + '), B }\n' +
+					'pub record Box derives ' + trait + ' { value: Tag }\n';
+				for (const supported of [false, true, false]) {
+					const other = 'pub record Inner' + (supported ? ' derives ' + trait : '') + ' { value: Int }\n';
+					await check(exposed, use, supported ? ['L4011'] : ['L4011', trait === 'Eq' ? 'L2061' : 'L2062'], other);
+				}
+			}
 		}
 		const internal = 'internal fn item() -> Int => 1\n';
 		const edge = 'import { item as A } from "./other.virune"\n';
