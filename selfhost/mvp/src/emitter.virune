@@ -1,6 +1,8 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
 import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 
+import { isUrlMember } from "./builtin-names.virune"
+
 record MvpCheckTransport derives Json {
 	hirModule: MvpHirModule?
 	diagnostics: List<MvpDiagnostic>
@@ -259,7 +261,7 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	if name == "String.join" {
 		return Some("(" + textAt(values, 0) + ").join(" + textAt(values, 1) + ")")
 	}
-	if String.startsWith(name, "Url.") {
+	if isUrlMember(name) {
 		return Some("$" + name + "(" + textAt(values, 0) + ")")
 	}
 	if name == "Debug.format" {
@@ -595,7 +597,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return "undefined"
 	}
 	if expression.kind == "function" {
-		if String.startsWith(expression.text, "Url.") {
+		if isUrlMember(expression.text) {
 			return "$" + expression.text
 		}
 		return emittedFunctionName(context, expression.text)
@@ -736,7 +738,7 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 	}
 	for function in moduleValue.functions {
 		for expression in function.expressions {
-			if (expression.kind == "call" || expression.kind == "function") && String.startsWith(expression.text, "Url.") {
+			if (expression.kind == "call" || expression.kind == "function") && isUrlMember(expression.text) {
 				return "import * as $Url from '@virune/stdlib/url';\n" + code
 			}
 		}

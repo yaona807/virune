@@ -1,4 +1,4 @@
-import type { RecordDeclaration } from '../ast/nodes.js';
+import type { RecordDeclaration, RecordExpression } from '../ast/nodes.js';
 import type { SourceSpan } from '../source.js';
 
 // Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
@@ -10,6 +10,16 @@ export function setRecordDeclarationSpan(node: RecordDeclaration, span: SourceSp
 
 export function recordDeclarationSpanOf(node: RecordDeclaration): SourceSpan {
 	return recordDeclarationSpans.get(node) ?? node.span;
+}
+
+// Keep the legacy field/type-argument anchor on the AST. Unlike a WeakMap, the
+// constructor range must survive cloning before a source-free checkModule call.
+export interface LocatedRecordExpression extends RecordExpression {
+	readonly constructorSpan?: SourceSpan;
+}
+
+export function recordConstructorSpanOf(record: LocatedRecordExpression): SourceSpan {
+	return record.constructorSpan ?? record.span;
 }
 
 const syntaxStarts = new WeakMap<object, number>();
