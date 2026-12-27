@@ -366,6 +366,46 @@ test('JSON record lists enumerate only current own enumerable descriptor fields 
 	}
 });
 
+test('JSON record decoders skip inherited getters even for renamed scalar fields', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString } = await import('../src/index.js');
+	const source = Object.create({ get label() { throw new Error('inherited getter called'); } });
+	const descriptor = {
+		kind: 'record', name: 'Row', fields: { title: { type: { kind: 'string' }, jsonName: 'label' } },
+	} as const;
+	const direct = decodeRecord({ label: decodeString });
+	for (const result of [direct(source), decodeJsonValue(source, descriptor)]) {
+		assert.equal(result.$tag, 'Err');
+		if (result.$tag === 'Err') assert.deepEqual(result.$values[0].map(error => error.path), ['$.label']);
+	}
+	Object.defineProperty(source, 'label', { value: 'own', enumerable: true });
+	assert.equal(direct(source).$tag, 'Ok');
+	assert.equal(decodeJsonValue(source, descriptor).$tag, 'Ok');
+});
+
+test('JSON scalar fields preserve exact values, conversion boundaries and nested errors', async () => {
+	const { decodeJsonValue, makeRecord } = await import('../src/index.js');
+	const row = {
+		kind: 'record', name: 'Sample', fields: {
+			count: { type: { kind: 'int' }, jsonName: 'n' },
+			label: { kind: 'string' }, flag: { kind: 'bool' }, weight: { kind: 'float' },
+			note: { kind: 'option', value: { kind: 'string' } },
+		},
+	} as const;
+	const value = { n: Number.MAX_SAFE_INTEGER, label: '', flag: false, weight: -0, note: 'a' };
+	assert.deepEqual(decodeJsonValue(value, row), Ok(makeRecord({
+		count: value.n, label: '', flag: false, weight: -0, note: Some('a'),
+	}, 'Sample')));
+	const result = decodeJsonValue([value, {
+		n: Number.MAX_SAFE_INTEGER + 1, label: null, flag: 0, weight: '1', note: false,
+	}], { kind: 'list', item: row });
+	assert.equal(result.$tag, 'Err');
+	if (result.$tag === 'Err') {
+		assert.deepEqual(result.$values[0].map(error => error.path), [
+			'$[1].n', '$[1].label', '$[1].flag', '$[1].weight', '$[1].note',
+		]);
+	}
+});
+
 test('JSON records preserve renamed fields, defaults, and strict diagnostic paths', async () => {
 	const { decodeJsonValue, encodeJsonValue } = await import('../src/index.js');
 	const descriptor = {
