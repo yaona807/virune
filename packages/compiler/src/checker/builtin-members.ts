@@ -169,5 +169,7 @@ export function builtinMember(arena: TypeArena, namedTypes: ReadonlyMap<string, 
 			encode: arena.function([t], arena.result(arena.string, jsonErrors), ['T']),
 		},
 	};
-	return table[namespace]?.[member];
+	if (!Object.hasOwn(table, namespace)) return undefined;
+	const members = table[namespace]!;
+	return Object.hasOwn(members, member) ? members[member] : undefined;
 }

@@ -137,6 +137,26 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		const otherCold = other.openFrontendParseSession().parseRevision(input());
 		assert.equal(otherCold.artifactSha256, expectedDigest);
 		assert.equal(otherCold.parsedModules, 2);
+		const firstChecks = materialized.openCheckedProjectSession();
+		const firstFresh = await materialized.compiler.compile(input());
+		assert.equal(firstFresh.accepted, true);
+		assert.deepEqual(firstChecks.compile(input()), firstFresh);
+		const firstWarm = firstChecks.compile(input());
+		assert.equal(firstWarm.stats.reusedCheckedModules, 2);
+		assert.equal(firstWarm.stats.reusedEmittedModules, 2);
+
+		// The same inputs must start cold under the replacement compiler, even
+		// with a live accepted snapshot and body receipts in the first session.
+		const independent = other.openCheckedProjectSession();
+		const independentFresh = await other.compiler.compile(input());
+		assert.deepEqual(independent.compile(input()), independentFresh);
+		const independentEdit = input([entry, edited]);
+		const changedFresh = await other.compiler.compile(independentEdit);
+		const changedWarm = independent.compile(independentEdit);
+		assert.deepEqual({ ...changedWarm, stats: changedFresh.stats }, changedFresh);
+		assert.equal(changedWarm.stats.reusedCheckedModules, 1);
+		assert.equal(changedWarm.stats.reusedEmittedModules, 0);
+
 		const linkedEntry = { ...entry, text: 'import { value } from "./helper.virune"\npub fn main() -> Int { return value()\n}\n' };
 		// Warm one artifact before opening a checked session on the replacement.
 		// Identical source paths and contents must not transfer any receipts.
@@ -156,6 +176,8 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		await other.dispose();
 		assert.throws(() => replacement.compile(requestBeforeSwap), /compiler has been disposed/u);
 		assert.equal(beforeSwap.compile(requestBeforeSwap).stats.reusedCheckedModules, 2);
+		assert.throws(() => independent.compile(independentEdit), /compiler has been disposed/u);
+		assert.deepEqual(firstChecks.compile(input()), firstWarm);
 
 		const projectSession = materialized.openProjectFrontendSession();
 		const checkedSession = materialized.openCheckedProjectSession();
@@ -422,5 +444,42 @@ test('empty diagnostic codes or messages cannot replace cached frontend packets'
 		const repeated = session.parseRevision(original);
 		assert.equal(repeated.reusedParsedModules, 1);
 		assert.deepEqual(repeated.modules, previous.modules);
+	}
+});
+
+test('impossible parser positions never replace valid frontend packets', () => {
+	const start = { offset: 0, line: 1, column: 1 };
+	const end = { offset: 4, line: 2, column: 2 };
+	const changed = { ...helper, text: '🌿\r\nx' };
+	const valid = createFrontendParseSession('c'.repeat(64), () => {
+		const root = { id: 0, kind: 'Module', text: '', span: { start, end }, children: [], documentation: [] };
+		return { $tag: 'Ok', $values: [JSON.stringify({ accepted: true, root: 0, nodes: [root], diagnostics: [] })] };
+	}, () => {});
+	const request = input([{ ...entry, text: changed.text }]);
+	assert.equal(valid.parseRevision(request).parsedModules, 1);
+	assert.equal(valid.parseRevision(request).reusedParsedModules, 1);
+	for (const bad of [
+		{ start, end: { ...end, offset: 5, column: 3 } },
+		{ start, end: { offset: 2, line: 1, column: 3 } },
+		{ start, end: { ...end, column: 0 } },
+		{ start, end: { ...end, line: 0 } },
+		{ start, end: { ...end, column: 3 } },
+		{ start: end, end: start },
+	]) {
+		for (const accepted of [true, false]) {
+			const session = createFrontendParseSession('b'.repeat(64), source => {
+				const corrupt = source === changed.text;
+				const span = corrupt ? { start, end } : { start, end: start };
+				const root = { id: 0, kind: 'Module', text: '', span: corrupt && accepted ? bad : span, children: [], documentation: [] };
+				const diagnostics = corrupt && !accepted ? [{ code: 'L0002', severity: 'error', message: 'invalid', span: bad }] : [];
+				const packet = { accepted: diagnostics.length === 0, root: 0, nodes: [root], diagnostics };
+				return { $tag: 'Ok', $values: [JSON.stringify(packet)] };
+			}, () => {});
+			const before = session.parseRevision(input());
+			assert.throws(() => session.parseRevision(input([entry, changed])), /Malformed Self-host frontend parser/u);
+			const after = session.parseRevision(input());
+			assert.deepEqual(after.modules, before.modules);
+			assert.equal(after.reusedParsedModules, 2);
+		}
 	}
 });

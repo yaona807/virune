@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../src/compiler.js';
+import { checkModule, parseSource, type RecordExpression } from '../src/experimental-api.js';
 import { evaluatePureFunction } from '../src/reference/evaluator.js';
 import { lowerToHir } from '../src/hir/lower.js';
 import { EffectRegistry } from '../src/checker/effect-registry.js';
 import { TypeArena } from '../src/types/types.js';
-import { compileSource as compilePublicSource } from '../src/public-api.js';
+import { compileSource as compilePublicSource, type Diagnostic } from '../src/public-api.js';
 
 const source = (text: string) => ({ id: 1, path: 'test.virune', text });
 
@@ -17,6 +18,66 @@ test('typed HIR records resolved types, symbols, and MIR control flow', () => {
 	assert.ok(hir.symbolReferences.size > 0);
 	assert.equal(hir.mirFunctions.length, 1);
 	assert.ok(hir.mirFunctions[0]!.blocks.some(block => block.terminator.kind === 'branch'));
+});
+
+test('list literal diagnostics include both brackets and all items', () => {
+	for (const [literal, code] of [['[]', 'L2030'], ['[1]', 'L2043'], ['[1, 2]', 'L2043']] as const) {
+		const text = 'fn take(value: String) -> String => value\nfn wrong() -> String => take(' + literal + ')\n';
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(literal);
+		assert.deepEqual(diagnostic.span.start, { offset: start, line: 2, column: start - text.indexOf('fn wrong') + 1 });
+		assert.deepEqual(diagnostic.span.end, { offset: start + literal.length - 1, line: 2, column: start - text.indexOf('fn wrong') + literal.length + 1 });
+	}
+});
+
+test('a record argument of the wrong type highlights the complete constructor', () => {
+	for (const [declaration, literal] of [
+		['record Token { value: Int }', 'Token { value: 42 }'],
+		['record Box<T> { value: T }', 'Box<Int> { value: 42 }'],
+	] as const) {
+		const text = [declaration, 'fn take(value: String) -> String => value', `fn wrong() -> String => take(${literal})`, ''].join('\n');
+		const { diagnostics } = compilePublicSource(source(text), { emit: false });
+		assert.deepEqual(diagnostics.map(d => d.code), ['L2043']);
+		const start = text.indexOf(literal);
+		assert.deepEqual([diagnostics[0]!.span.start.offset, diagnostics[0]!.span.end.offset], [start, start + literal.length - 1]);
+	}
+});
+
+test('record call diagnostics distinguish the constructor from the missing-field anchor after cloning', () => {
+	for (const [declaration, padding, literal, fieldAnchor] of [
+		['record Token { value: Int }', '  ', 'Token {}', '{}'],
+		['record Token { value: Int }', '', 'Token   {}', '{}'],
+		['record Box<T> { value: T }', '', 'Box<Int> {}', '<Int>'],
+	] as const) {
+		const text = [declaration, 'fn take(value: String) -> String => value', `fn wrong() -> String => take(${padding}${literal})`, ''].join('\n');
+		const parsed = parseSource(source(text));
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.ok(parsed.ast);
+		const ctor = text.lastIndexOf(literal);
+		const field = ctor + literal.indexOf(fieldAnchor);
+		const expected = [
+			['L2027', field, field + fieldAnchor.length - 1],
+			['L2043', ctor, ctor + literal.length - 1],
+		];
+		const ranges = (ds: readonly Diagnostic[]) => ds.map(d => [d.code, d.span.start.offset, d.span.end.offset]);
+		assert.deepEqual(ranges(compilePublicSource(source(text), { emit: false }).diagnostics), expected);
+		const ast = structuredClone(parsed.ast);
+		assert.deepEqual(ranges(checkModule(ast).diagnostics.items), expected);
+
+		// Hand-built ASTs without parser metadata retain their supplied diagnostic span.
+		const wrong = ast.declarations.at(-1);
+		assert.ok(wrong?.kind === 'FunctionDeclaration' && wrong.body.kind === 'CallExpression');
+		const argument = wrong.body.arguments[0];
+		assert.ok(argument?.kind === 'RecordExpression');
+		const record: RecordExpression = { kind: argument.kind, id: argument.id, span: argument.span, name: argument.name, typeArguments: argument.typeArguments, entries: argument.entries };
+		const manual = { ...ast, declarations: [...ast.declarations.slice(0, -1), { ...wrong, body: { ...wrong.body, arguments: [record] } }] };
+		assert.deepEqual(ranges(checkModule(manual).diagnostics.items), [
+			['L2027', field, field + fieldAnchor.length - 1],
+			['L2043', field, field + fieldAnchor.length - 1],
+		]);
+	}
 });
 
 test('TypeArena interns composite types and preserves nominal identity', () => {
@@ -349,4 +410,34 @@ test('ordinary comments break documentation association and documentation never 
 	const withDocumentation = compileSource(source('/// Value.\nfn value() -> Int => 1\n'));
 	assert.deepEqual(withDocumentation.diagnostics.filter(item => item.severity === 'error'), []);
 	assert.equal(withDocumentation.output?.code, withoutDocumentation.output?.code);
+});
+
+test('record fields and bindings cannot resolve inherited JavaScript properties as builtin members', () => {
+	for (const [binding, field] of [['constructor', 'name'], ['entry', 'constructor'], ['entry', 'toString'], ['entry', '__proto__']] as const) {
+		const declaration = 'record Entry { ' + field + ': String }\n';
+		const read = 'fn read(' + binding + ': Entry) -> String => ' + binding + '.' + field + '\n';
+		const result = compileSource(source(declaration + read), { emit: false });
+		assert.deepEqual(result.diagnostics, [], read);
+		const invalid = compileSource(source('record Entry { other: String }\n' + read), { emit: false });
+		assert.deepEqual(invalid.diagnostics.map(item => item.code), ['L2014'], read);
+	}
+});
+
+test('builtin namespaces expose only declared members', () => {
+	for (const field of ['constructor', '__proto__', 'toString']) {
+		const result = compileSource(source('fn read() -> String => String.' + field + '\n'), { emit: false });
+		assert.deepEqual(result.diagnostics.map(item => item.code), ['L2014'], field);
+	}
+});
+
+test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
+	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
+		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
+		const result = compileSource(source(text), { emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic, JSON.stringify(result.diagnostics));
+		const start = text.indexOf(pattern);
+		assert.deepEqual(diagnostic.span.start, { offset: start, line: 1, column: start + 1 });
+		assert.deepEqual(diagnostic.span.end, { offset: start + pattern.length - 1, line: 1, column: start + pattern.length + 1 });
+	}
 });
