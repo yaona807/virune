@@ -3446,8 +3446,16 @@ test('project preview rejects a repeated field in an unused record declaration',
 		assert.equal(legacy.accepted, false);
 		assert.ok(legacy.diagnostics.some(item => item.code === 'L1003' && item.message === 'Duplicate field value'));
 		assert.equal(preview.accepted, false);
-		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span.start.line]),
-			[['L1003', 'Duplicate field value', path, 3]]);
+		assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L1003', 'L2081']);
+		assert.deepEqual(preview.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span]),
+			legacy.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span]));
+		for (const type of ['List<Int>', 'Int?', 'List<Int, String>']) {
+			const changed = request('// 😀\r\n' + duplicate.replace('value: Int\n}', 'value: ' + type + '\n}'));
+			const stable = await compileWithLegacyKernel(changed);
+			const actual = await kernel.compile(changed);
+			assert.deepEqual(actual.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span]),
+				stable.diagnostics.map(item => [item.code, item.message, item.sourcePath, item.span]));
+		}
 		assert.deepEqual(preview.emittedModules, []);
 
 		const separate = request('record Invoice {\n value: Int\n}\nrecord Receipt {\n value: Int\n}\npub fn main() -> Int => 42\n');
@@ -5798,6 +5806,24 @@ test('imported variants share scope with other imports and validate all enum pay
 			await check(model, direct + edge + read, codes, other);
 			await check(model, edge + direct + read, codes, other);
 			await check(model, direct + edge.replace('as A', 'as Other') + read, [], other);
+		}
+		const internal = 'internal fn item() -> Int => 1\n';
+		const edge = 'import { item as A } from "./other.virune"\n';
+		await check(model, edge + direct + read, ['L1005'], internal);
+		await check(model, direct + edge + read, ['L1005'], internal);
+		await check(model + internal, direct.replace('Chosen', 'Chosen, item as A') + read, ['L1005']);
+		await check(model + internal, direct.replace('Chosen', 'Chosen, item as Free') + read, []);
+		for (const trait of ['Eq', 'Json']) {
+			const consumer = 'import { Box } from "./model.virune"\n' + (trait === 'Json'
+				? 'internal fn keep(x: Box) -> Int => 42\n'
+				: 'internal fn same(x: Box) -> Bool => x == x\n');
+			const declaration = 'pub record Inner<T> { value: T }\n' +
+				'pub record Good<T> derives ' + trait + ' { value: Int }\n';
+			for (const payload of ['fn(Int) -> Int', 'List<fn(Int) -> Bool>', 'Inner<Int>', 'List<Inner<Int>>', 'Good<Float>']) {
+				const supplier = declaration + 'pub enum Tag derives ' + trait + ' { A(' + payload +
+					'), B }\npub record Box derives ' + trait + ' { value: Tag }\n';
+				await check(supplier, consumer, payload === 'Good<Float>' ? [] : [trait === 'Json' ? 'L2062' : 'L2061']);
+			}
 		}
 		const hiddenValue = 'import type { item as Chosen } from "./other.virune"\n';
 		for (const visibility of ['pub', 'internal']) {

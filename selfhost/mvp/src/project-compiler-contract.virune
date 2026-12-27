@@ -2040,7 +2040,7 @@ fn directImportedBindings(source: ParsedMvpProjectSource, dependencies: List<Pro
 
 // An enum import binds its variants in the value namespace even when
 // only the enum type appears in a record field.
-fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>) -> List<ProjectCompilerDiagnosticV1> {
+fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<ProjectLinkDependency>, modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, packageLinks: List<PackageFunctionLink>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut hasValueImports = false
 	for item in source.moduleValue.imports {
 		if List.isNotEmpty(item.bindings) {
@@ -2085,7 +2085,7 @@ fn importedVariantConflicts(source: ParsedMvpProjectSource, dependencies: List<P
 								dataNames = List.append(dataNames, name)
 							}
 						} else {
-							if kind != "" && !String.contains(local.text, " type") {
+							if !String.contains(local.text, " type") && (kind != "" || hasPackageFunctionLink(packageLinks, source.path, owner, imported, name)) {
 								names = List.append(names, name)
 							}
 						}
@@ -4009,7 +4009,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		// An imported variant collision does not invalidate the declared
 		// types. Preserve independent body diagnostics before rejecting.
-		let conflicts = importedVariantConflicts(source, dependencies, frontendModules, exports)
+		let conflicts = importedVariantConflicts(source, dependencies, frontendModules, exports, packageLinks)
 		if List.isNotEmpty(conflicts) {
 			diagnostics = List.concat(diagnostics, conflicts)
 			continue
@@ -5147,7 +5147,7 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 	return diagnostics
 }
 
-fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, body: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
+fn duplicateRecordFieldDiagnostics(projectModule: ProjectLinkModulePayload, nodes: List<FrontendAstNode>, body: FrontendAstNode) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut names: List<String> = []
 	for fieldId in body.children {
@@ -5156,8 +5156,20 @@ fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, b
 			continue
 		}
 		if hasFieldName(names, field.text) {
-			let error = parserDiagnostic("L1003", "Duplicate field " + field.text, field.span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(path, error))
+			// Legacy fields point at the declared type, excluding the name
+			// and colon. Its offsets are UTF-16 with an inclusive end.
+			let reference = match List.get(field.children, 0) {
+				Some(id) => projectAstNodeAt(nodes, id).span
+				None => field.span
+			}
+			let start = legacyDiagnosticPosition(projectModule.source, reference.start, false)
+			let end = legacyDiagnosticPosition(projectModule.source, reference.end, true)
+			let span = parserSpan(start, end)
+			let error = parserDiagnostic("L1003", "Duplicate field " + field.text, span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
+			// Plain fields also declare their spelling in the JSON namespace.
+			let duplicate = parserDiagnostic("L2081", "Duplicate JSON field name " + field.text, span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, duplicate))
 		} else {
 			names = List.append(names, field.text)
 		}
@@ -5165,10 +5177,18 @@ fn duplicateRecordFieldDiagnostics(path: String, nodes: List<FrontendAstNode>, b
 	return diagnostics
 }
 
-// Keep the complete diagnostic spelling beside the declaration or primitive
-// that determines support. A field need not be lowerable to check its traits.
-// Keep the full display type for diagnostics while checking every argument.
-// An unresolved field must not suppress diagnostics for other resolved fields.
+// Nominal applications get their traits from the declaration. Arguments
+// still contribute to diagnostic spelling, even for phantom parameters.
+fn nominalDeriveSupport(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String, trait: String) -> Bool? {
+	for declarationId in declarations {
+		let dependency = projectAstNodeAt(nodes, declarationId)
+		if (dependency.kind == "RecordDeclaration" || dependency.kind == "EnumDeclaration") && dependency.text == name {
+			return Some(hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait))
+		}
+	}
+	return None
+}
+
 fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int>, parameters: List<String>, trait: String) -> (String, Bool) {
 	let node = projectAstNodeAt(nodes, id)
 	if node.kind == "NamedTypeReference" && List.isEmpty(node.children) {
@@ -5179,26 +5199,30 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 		if isMvpScalarType(leaf) || leaf == "BigInt" {
 			return (leaf, if trait == "Json" then leaf != "BigInt" else leaf != "Float")
 		}
-		for declarationId in declarations {
-			let dependency = projectAstNodeAt(nodes, declarationId)
-			if (dependency.kind == "RecordDeclaration" || dependency.kind == "EnumDeclaration") && dependency.text == leaf {
-				return (leaf, hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, dependency)), trait))
-			}
+		return match nominalDeriveSupport(nodes, declarations, leaf, trait) {
+			Some(valid) => (leaf, valid)
+			None => ("", false)
 		}
-		return ("", false)
 	}
+	let callable = node.kind == "FunctionTypeReference"
 	let optional = node.kind == "OptionalTypeReference"
-	let tuple = node.kind == "TupleTypeReference"
+	let tuple = node.kind == "TupleTypeReference" || node.kind == "TypeList"
 	let wrapper = if optional then "Option" else node.text
-	let first = if optional || tuple then 0 else 1
-	let count = if tuple then List.length(node.children) else builtinGenericTypeArity(wrapper)
-	if (!tuple && !optional && node.kind != "GenericTypeReference") || count < 1 || List.length(node.children) != first + count {
+	let first = if optional || tuple || callable then 0 else 1
+	let builtin = builtinGenericTypeArity(wrapper)
+	let nominal: Bool? = if node.kind == "GenericTypeReference" && builtin < 0 then nominalDeriveSupport(nodes, declarations, wrapper, trait) else None
+	let structural = tuple || optional || node.kind == "GenericTypeReference" && builtin > 0
+	let supportedHead = match nominal {
+		Some(_) => true
+		None => structural || callable
+	}
+	if !supportedHead || callable && List.length(node.children) < 2 || first == 1 && builtin > 0 && List.length(node.children) != first + builtin {
 		return ("", false)
 	}
 	let mut supported = tuple || wrapper == "Option" || wrapper == "List" || wrapper == "Set" || wrapper == "Result" || wrapper == "Map"
 	let mut names: List<String> = []
 	let mut index = first
-	while index < List.length(node.children) {
+	while index < List.length(node.children) && (!callable || index < 2) {
 		let child = match List.get(node.children, index) {
 			Some(value) => value
 			None => -1
@@ -5218,6 +5242,14 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 		}
 		names = List.append(names, name)
 		index = index + 1
+	}
+	if callable {
+		let prefix = if node.text == "async fn" then node.text else "fn"
+		return (prefix + String.join(names, " -> "), false)
+	}
+	supported = match nominal {
+		Some(valid) => valid
+		None => supported
 	}
 	let argumentText = String.join(names, ", ")
 	let display = if tuple then "(" + argumentText + ")" else wrapper + "<" + argumentText + ">"
@@ -5345,7 +5377,7 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports
 			continue
 		}
 		if node.kind == "RecordBody" {
-			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule.path, nodes, node))
+			diagnostics = List.concat(diagnostics, duplicateRecordFieldDiagnostics(projectModule, nodes, node))
 		} else {
 			if node.kind == "RecordExpression" {
 				if hasFieldName(nonConstructors, node.text) {
@@ -5807,7 +5839,7 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, alias
 	return diagnostics
 }
 
-fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn independentDeclarationArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut names: List<String> = []
@@ -5821,12 +5853,12 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 			continue
 		}
 		names = List.append(names, declaration.text)
-		if declaration.kind != "TypeAliasDeclaration" {
-			continue
-		}
+		// Builtin arity does not depend on a valid field table or a valid
+		// sibling declaration. Inspect type nodes only, never derive clauses.
 		for childId in declaration.children {
 			let child = projectAstNodeAt(nodes, childId)
-			if child.kind != "TypeParameters" {
+			let aliasTarget = declaration.kind == "TypeAliasDeclaration" && child.kind != "TypeParameters"
+			if aliasTarget || child.kind == "RecordBody" || child.kind == "EnumBody" {
 				let errors = projectTypeReferenceDiagnostics(projectModule.path, nodes, child, None, [])
 				for value in errors {
 					if value.code == "L2041" {
@@ -5985,7 +6017,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(frontendDiagnostics) {
 		for projectModule in parsed.modules {
 			if hasFieldName(linked.reachableModules, projectModule.path) {
-				frontendDiagnostics = List.concat(frontendDiagnostics, moduleIndependentAliasArityDiagnostics(projectModule))
+				frontendDiagnostics = List.concat(frontendDiagnostics, independentDeclarationArityDiagnostics(projectModule))
 			}
 		}
 		return checkedReply(rejectedResult(request, List.concat(importConflicts, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
