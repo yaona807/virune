@@ -3548,7 +3548,10 @@ fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity>
 	let mut facts: List<MvpVisibleTypeArity> = []
 	for binding in arities {
 		let fact = match binding {
-			(name, arity) => MvpVisibleTypeArity { name: name, arity: arity }
+			(name, arity) => MvpVisibleTypeArity {
+			name: name,
+			arity: arity,
+		}
 		}
 		facts = List.append(facts, fact)
 	}
@@ -5391,8 +5394,16 @@ fn standaloneFrontendDiagnostic(source: String, code: String, message: String, l
 
 fn standaloneMvpDiagnostic(code: String, message: String, location: ParserSpan) -> MvpDiagnostic {
 	let range = MvpSpan {
-		start: MvpPosition { offset: location.start.offset, line: location.start.line, column: location.start.column },
-		end: MvpPosition { offset: location.end.offset, line: location.end.line, column: location.end.column },
+		start: MvpPosition {
+			offset: location.start.offset,
+			line: location.start.line,
+			column: location.start.column,
+		},
+		end: MvpPosition {
+			offset: location.end.offset,
+			line: location.end.line,
+			column: location.end.column,
+		},
 	}
 	return errorDiagnostic(code, message, range)
 }
@@ -5505,7 +5516,11 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 		}
 	} else {
 		let declarations = projectAstNodeAt(nodes, frontend.root).children
-		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let projectModule = ProjectLinkModulePayload {
+			path: "src/main.virune",
+			source: source,
+			parse: frontend,
+		}
 		let mut names: List<String> = []
 		let arities = declaredValidationTypeArities(nodes, declarations)
 		scope = arities
@@ -5543,7 +5558,11 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 	if List.isEmpty(errors) {
 		// Reuse the normal checked declaration and specialization facts;
 		// the standalone entry has no imported declarations to infer.
-		let projectModule = ProjectLinkModulePayload { path: "src/main.virune", source: source, parse: frontend }
+		let projectModule = ProjectLinkModulePayload {
+			path: "src/main.virune",
+			source: source,
+			parse: frontend,
+		}
 		let modules = [projectModule]
 		let fields = localRecordFieldsForPath(modules, projectModule.path, true, true, [], [])?
 		let declarations = localNominalDeclarations(modules, projectModule.path)
