@@ -1310,11 +1310,12 @@ fn collectFunctionSignatureUses(nodes: List<FrontendAstNode>, function: Frontend
 	return names
 }
 
-fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
+fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> List<String> {
 	let mut pending = if dataTypeDeclaration(function.kind) then [function.text] else functionSignatureTypeUses(nodes, function)
 	// Each nominal declaration is visited at most once. Its own type parameters
 	// hide module bindings, even when reached through a generic instantiation.
-	let mut visited: List<Int> = []
+	let mut visited: List<String> = []
+	let mut unavailable: List<String> = []
 	let mut index = 0
 	while index < List.length(pending) {
 		let name = match List.get(pending, index) {
@@ -1322,40 +1323,37 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 			None => ""
 		}
 		index = index + 1
+		// A failed lookup does not stop independent branches. Repeated
+		// paths to the same name have one witness at this import site.
+		if hasFieldName(visited, name) {
+			continue
+		}
+		visited = List.append(visited, name)
 		if hasFieldName(imported, name) {
-			return name
+			unavailable = List.append(unavailable, name)
+			continue
 		}
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
 			if !dataTypeDeclaration(declaration.kind) || declaration.text != name {
 				continue
 			}
-			let mut seen = false
-			for prior in visited {
-				if id == prior {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				visited = List.append(visited, id)
-				let shadowed = declarationTypeParameterNames(nodes, declaration)
-				for childId in declaration.children {
-					let child = projectAstNodeAt(nodes, childId)
-					if declaration.kind == "TypeAliasDeclaration" || child.kind == "RecordBody" || child.kind == "EnumBody" {
-						pending = List.concat(pending, signatureTypeUses(nodes, child, shadowed))
-					}
+			let shadowed = declarationTypeParameterNames(nodes, declaration)
+			for childId in declaration.children {
+				let child = projectAstNodeAt(nodes, childId)
+				if declaration.kind == "TypeAliasDeclaration" || child.kind == "RecordBody" || child.kind == "EnumBody" {
+					pending = List.concat(pending, signatureTypeUses(nodes, child, shadowed))
 				}
 			}
 			break
 		}
 	}
-	return ""
+	return unavailable
 }
 
-fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> String {
+fn exposedImportedTypes(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> List<String> {
 	if List.isEmpty(imported) {
-		return ""
+		return []
 	}
 	for target in modules {
 		if target.path != path {
@@ -1370,7 +1368,13 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 			}
 		}
 	}
-	return ""
+	return []
+}
+
+// Lowering returns one failure. The frontend reports the full set for
+// nominal imports before lowering starts.
+fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> String {
+	return optionText(List.get(exposedImportedTypes(modules, path, name, imported), 0))
 }
 
 // Public nominal roots are checked before lowering, even if the
@@ -1380,8 +1384,8 @@ fn nominalImportDiagnostics(source: ProjectLinkModulePayload, modules: List<Proj
 	let nodes = source.parse.nodes
 	for binding in scope.nominals {
 		let provider = moduleImportScope(scopes, binding.owner)
-		let unavailable = exposedImportedType(modules, binding.owner, binding.name, List.concat(provider.dataNames, provider.unresolvedData))
-		if unavailable != "" {
+		let names = exposedImportedTypes(modules, binding.owner, binding.name, List.concat(provider.dataNames, provider.unresolvedData))
+		for unavailable in names {
 			let declaration = projectAstNodeAt(nodes, binding.importId)
 			for id in declaration.children {
 				let item = projectAstNodeAt(nodes, id)
@@ -6528,10 +6532,12 @@ fn moduleDuplicateTypeDiagnostics(modules: List<ProjectLinkModulePayload>, proje
 	return diagnostics
 }
 
-fn independentDeclarationArityDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+fn independentDeclarationArityDiagnostics(projectModule: ProjectLinkModulePayload, scope: ModuleImportScope) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let localArities = moduleLocalRecordArities(projectModule, false)
+	// A resolved import only shadows the local declaration with the
+	// same spelling. Without a scope, keep deferring imported modules.
+	let localArities = recordAritiesNotShadowedBy(moduleLocalRecordArities(projectModule, scope.path == projectModule.path), scope.dataNames)
 	let mut names: List<String> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
@@ -6722,7 +6728,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(frontendDiagnostics) {
 		for projectModule in parsed.modules {
 			if hasFieldName(linked.reachableModules, projectModule.path) {
-				frontendDiagnostics = List.concat(frontendDiagnostics, independentDeclarationArityDiagnostics(projectModule))
+				frontendDiagnostics = List.concat(frontendDiagnostics, independentDeclarationArityDiagnostics(projectModule, moduleImportScope(importScopes, projectModule.path)))
 			}
 		}
 		return checkedReply(rejectedResult(request, List.concat(importConflicts, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])

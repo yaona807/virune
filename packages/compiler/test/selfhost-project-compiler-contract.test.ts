@@ -6263,6 +6263,28 @@ test('imported variants share scope with other imports and validate all enum pay
 			await check(model, link + local, ['L1005'], provider);
 			await check(model, link.replace('Read', 'Free') + local, [], provider);
 		}
+		// Distinct unavailable leaves need separate witnesses. A shared
+		// dependency is visited once even when Box exposes it twice.
+		const leaves = 'pub record Foreign { v: Int }\npub record Other { v: Int }\n';
+		for (const [child, codes] of [
+			['record Child { x: Foreign, y: Other }', ['L4011', 'L4011']],
+			['enum Child { A(Other), B(Foreign) }', ['L4011', 'L4011']],
+			['record Child { x: Foreign, y: Foreign }', ['L4011']],
+			['record Child { x: Int, y: Int }', []],
+			['record Child { x: Foreign, y: Other }', ['L4011', 'L4011']],
+		] as const) {
+			const provider = 'import { Foreign, Other } from "./other.virune"\npub ' + child
+				+ '\npub record Box { x: Child, y: Child }\n';
+			await check(provider, 'import { Box } from "./model.virune"\n', [...codes], leaves);
+		}
+		// A visibility error in Box does not invalidate an unrelated local
+		// declaration's arity. The imported name must remain in its own scope.
+		for (const type of ['Child<Int>', 'Child', 'Child<Int>']) {
+			const provider = 'import { Foreign } from "./other.virune"\npub record Child { x: Foreign }\n'
+				+ 'pub record Box { x: Child }\nrecord Unused { y: ' + type + ' }\n';
+			await check(provider, 'import { Box } from "./model.virune"\n',
+				type === 'Child' ? ['L4011'] : ['L4011', 'L2041'], leaves);
+		}
 		// The leaf's traits and the right to expose it are independent.
 		// Change only its owner, then restore it to exercise cached imports.
 		for (const trait of ['Eq', 'Json']) {
