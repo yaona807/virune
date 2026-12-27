@@ -6118,6 +6118,51 @@ test('nested generic record layouts respect explicit imports and scalar alias ed
 	});
 });
 
+test('resolved enum and function imports reserve their local names before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('imported-binders', exports.parseFrontendContract, () => {}),
+			exports.compileProjectCheckedV3,
+			{ reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const provider of ['pub enum Item { A, B }', 'pub fn Item() -> Int => 1']) {
+			for (const mode of ['', ' type']) {
+				const header = '// 😀\r\nimport' + mode + ' { Item as chosen } from "./model.virune"\r\n';
+				for (const [body, code] of [
+					['fn read(Item: Int) -> Int => Item', undefined],
+					['fn read(chosen: Int) -> Int => 42', 'L1006'],
+					['fn chosen() -> Int => 42', 'L1005'],
+					['fn f() -> Int {\n let chosen = 42\n return 42\n}', 'L1007'],
+					['fn f() -> Int {\n for chosen in [1] {\n let other = 1\n }\n return 42\n}', 'L1008'],
+					['fn f() -> Int => match Some(42) { Some(chosen) => 42, None => 0 }', 'L1011'],
+					['fn read(Item: Int) -> Int => Item', undefined],
+				] as const) {
+					const request = { ...input, entryPath, sources: [
+						{ path: entryPath, text: header + body + '\r\npub fn main() -> Int => 42\r\n' },
+						{ path: 'src/model.virune', text: provider + '\n' },
+					] };
+					const stable = await compileWithLegacyKernel(request);
+					const cold = compileWithProjectCompilerBoundary(module, request);
+					assert.equal(stable.accepted, code === undefined, body);
+					assert.equal(cold.accepted, stable.accepted, body);
+					assert.deepEqual(cold.diagnostics.map(d => [d.code, d.sourcePath, d.span, d.message]),
+						stable.diagnostics.map(d => [d.code, d.sourcePath, d.span, d.message]), body);
+					assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+					if (code) {
+						assert.equal(cold.diagnostics[0]?.code, code);
+						assert.deepEqual(cold.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
 test('imported variants share scope with other imports and validate all enum payloads', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {

@@ -6193,7 +6193,7 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 	return diagnostics
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, importedNames: List<String>, importedValues: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames = importedNames
@@ -6210,8 +6210,9 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 		let isValue = declaration.kind == "FunctionDeclaration" || declaration.kind == "ComponentDeclaration" || declaration.kind == "TopLevelValueDeclaration"
 		if isValue {
 			let name = declaration.text
-			if hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
-				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", declaration.span)
+			if hasFieldName(dataValueNames, name) || hasFieldName(importedValues, name) || hasFieldName(valueNames, name) {
+				let span = declarationDiagnosticSpan(projectModule.source, nodes, declaration)
+				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", span)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
 			} else {
 				valueNames = List.append(valueNames, name)
@@ -6251,7 +6252,7 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 	}
 	// All top-level values are visible before body checking, including
 	// functions declared after a binding that would shadow their name.
-	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, List.concat(importedNames, valueNames)))
+	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, List.concat(importedNames, List.concat(importedValues, valueNames))))
 }
 
 fn predeclaredProjectTypeName(name: String) -> Bool {
@@ -6601,13 +6602,13 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		// A hidden dependency carries field identity, not the local alias spelling.
-		let mut importedNames = recordImportValueNames(projectModule.path, recordScope)
+		let mut importedNames = List.concat(bindings.dataNames, recordImportValueNames(projectModule.path, recordScope))
 		for binding in aliasImports {
 			if binding.importer == projectModule.path {
 				importedNames = List.append(importedNames, binding.name)
 			}
 		}
-		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames) {
+		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames, bindings.valueNames) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 	}
