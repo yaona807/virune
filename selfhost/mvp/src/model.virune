@@ -892,9 +892,9 @@ fn joinMvpTokenChunks(chunks: List<MvpLexTransport>, start: Int, end: Int) -> Li
 	return List.concat(left, right)
 }
 
-// StringLiteral's escape set is defined by spec/grammar.ebnf; both
-// scanners use it before accepting a token or forwarding a literal to JS.
-pub fn isStringEscapeCharacter(value: String) -> Bool {
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// Keep the compact lexer independently buildable from the frontend model.
+fn isStringEscapeCharacter(value: String) -> Bool {
 	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
 }
 

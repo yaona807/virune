@@ -1,6 +1,4 @@
 //! Lexical model and scanner for the Virune 1.0 self-host frontend.
-import { isStringEscapeCharacter } from "./model.virune"
-
 pub record FrontendPosition derives Eq, Hash, Debug, Json {
 	offset: Int
 	line: Int
@@ -320,6 +318,12 @@ fn scanNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
 		return scanBasedNumber(chars, initial, "binary")
 	}
 	return scanDecimalNumber(chars, initial)
+}
+
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// This lexical model is independently compiled in the frontend kernel.
+fn isStringEscapeCharacter(value: String) -> Bool {
+	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
 }
 
 fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
