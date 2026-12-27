@@ -892,6 +892,12 @@ fn joinMvpTokenChunks(chunks: List<MvpLexTransport>, start: Int, end: Int) -> Li
 	return List.concat(left, right)
 }
 
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// Keep the compact lexer independently buildable from the frontend model.
+fn isStringEscapeCharacter(value: String) -> Bool {
+	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
+}
+
 pub fn lexMvp(source: String) -> MvpLexTransport {
 	let chars = String.codePoints(lowerTypeOnlyDeclarations(source))
 	let mut index = 0
@@ -991,6 +997,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 		if value == "\"" {
 			let mut text = "\""
 			let mut escaped = false
+			let mut escapeStart = start
 			let mut closed = false
 			index = index + 1
 			column = column + 1
@@ -999,8 +1006,12 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					Some(item) => item
 					None => ""
 				}
-				if character == "\n" {
+				if character == "\n" || character == "\r" {
 					break
+				}
+				let startsEscape = character == "\\" && !escaped
+				if startsEscape {
+					escapeStart = lexerPosition(index, line, column)
 				}
 				text = text + character
 				index = index + 1
@@ -1009,7 +1020,10 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					closed = true
 					break
 				}
-				if character == "\\" && !escaped {
+				if escaped && !isStringEscapeCharacter(character) {
+					diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Invalid string escape", span(escapeStart, lexerPosition(index, line, column))))
+				}
+				if startsEscape {
 					escaped = true
 				} else {
 					escaped = false

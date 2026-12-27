@@ -13,6 +13,7 @@ import {
 import { createFrontendParseSession } from '../src/selfhost/frontend-parse-session.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
+import { compileWithSelfhostMvp } from '../src/selfhost/mvp-adapter.js';
 import { projectCompilerResultToKernelOutput as stageKernelOutput } from '../src/selfhost/stage-compiler-facade.js';
 import { createSelfhostProjectKernel, projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 import { stageArtifact } from '../src/selfhost/bootstrap-stage-executor.js';
@@ -2319,6 +2320,218 @@ pub fn main() -> Int {
 			assert.equal(runtime.panic, null);
 			assert.equal(runtime.returnValue, 42);
 		}
+	});
+});
+
+test('byte buffers and fixed-width conversions retain runtime bindings and nominal types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		for (const text of [
+			`fn modify() -> Result<String, BytesError> {
+	let encode = Bytes.toHex
+	let original = Bytes.fromHex("0000")?
+	let byte = Bytes.get(Bytes.fromUtf8("A"), 0)?
+	let mutable = MutableBytes.fromBytes(original)
+	discard MutableBytes.set(mutable, 0, byte)
+	return Ok(encode(original) + encode(MutableBytes.toBytes(mutable)))
+}
+
+pub fn main() -> Bool {
+	let text = match modify() { Ok(value) => value, Err(_) => "" }
+	let high = match UInt8.fromInt(255) { Ok(n) => UInt8.toInt(n), Err(_) => 0 }
+	let overflow = match Int8.fromInt(128) { Ok(_) => false, Err(_) => true }
+	let invalid = match Bytes.fromHex("zz") { Ok(_) => false, Err(_) => true }
+	return text == "00004100" && high == 255 && overflow && invalid
+}
+`,
+			`fn check() -> Result<String, BytesError> {
+	let original = Bytes.fromHex("01020304")?
+	let value = Bytes.readInt32(original, 0, ByteOrder.BigEndian)?
+	let reversed = Bytes.writeInt32(original, 0, value, ByteOrder.LittleEndian)?
+	return Ok(Bytes.toHex(reversed))
+}
+
+pub fn main() -> Bool {
+	return match check() { Ok(value) => value == "04030201", Err(_) => false }
+}
+`,
+		]) {
+			const source = project(text);
+			for (const result of [await compileWithLegacyKernel(source), await kernel.compile(source)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				const runtime = await executeKernelOutputWithNode(source, result);
+				assert.equal(runtime.panic, null);
+				assert.equal(runtime.returnValue, true);
+			}
+		}
+		for (const text of [
+			'fn f(b: Bytes) -> Int => MutableBytes.length(b)',
+			'fn f(n: Int8) -> Int => UInt8.toInt(n)',
+			'fn f(b: Bytes) -> Result<Byte, BytesError> => Bytes.get(b)',
+			'fn f(n: Int) -> Result<Int64, IntegerRangeError> => Int64.fromBigInt(n)',
+			'fn f(b: Bytes) -> Result<Int32, BytesError> => Bytes.readInt32(b, 0, "BigEndian")',
+			'pub fn main() -> Int => Bytes.length<List<Int>>(Bytes.empty())',
+			'// 🚀\npub fn main() -> Bytes => Bytes.fromUtf8("雪", "x")',
+		]) {
+			const source = project(text + '\n');
+			const stable = await compileWithLegacyKernel(source);
+			const actual = await kernel.compile(source);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
+test('byte namespaces preserve predeclared identity across declarations, imports and recovery', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const providerPath = 'src/helper.virune';
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const valid = 'pub fn main() -> Int => Bytes.length(Bytes.empty())';
+		const cases = [
+			{ text: valid, accepted: true },
+			{ text: 'fn Bytes() -> Bool => false\n' + valid, accepted: false },
+			{ text: 'fn MutableBytes() -> Bool => false\npub fn main() -> Int => MutableBytes.length(MutableBytes.fromBytes(Bytes.empty()))', accepted: false },
+			{ text: 'fn ByteOrder() -> Int => 1\npub fn main() -> Bool => ByteOrder.BigEndian != ByteOrder.LittleEndian', accepted: false },
+			{ text: 'fn UInt8() -> Bool => false\npub fn main() -> Bool => match UInt8.fromInt(1) { Ok(_) => true, Err(_) => false }', accepted: false },
+			{ text: '// 🚀\nfn Bytes() -> Int => "wrong"\npub fn main() -> Int => Bytes.length(1)', accepted: false },
+			{ text: 'fn Bytes() -> Int => 7\npub fn main() -> Int => Bytes()', accepted: false },
+			{ text: 'import { make as ByteOrder } from "./helper.virune"\npub fn main() -> ByteOrder => ByteOrder.BigEndian', accepted: false },
+			{ text: 'import { make as UInt64 } from "./helper.virune"\npub fn main() -> Int => Bytes.length(Bytes.empty())', accepted: false },
+			{ text: 'fn BytesHelper() -> Int => 3\nfn UInt128() -> Int => 4\npub fn main() -> Int => BytesHelper() + UInt128() + Bytes.length(Bytes.empty())', accepted: true },
+			{ text: 'fn bytesLength(b: Bytes) -> Int => 7\npub fn main() -> Int => Bytes.length(Bytes.empty()) + bytesLength(Bytes.empty())', accepted: true },
+			{ text: valid, accepted: true },
+			...['Int8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64'].map(name => ({
+				text: `fn ${name}() -> Int => 1\n${valid}`, accepted: false,
+			})),
+			{ text: valid, accepted: true },
+		];
+		for (const { text, accepted } of cases) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: text + '\n' },
+				{ path: providerPath, text: 'pub fn make() -> Bool => true\n' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, accepted, text);
+			assert.equal(fresh.accepted, accepted, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			if (!accepted) {
+				assert.deepEqual(fresh.emittedModules, [], text);
+				assert.ok(stable.diagnostics.some(item => item.code === 'L1005'), text);
+				if (!text.startsWith('import')) {
+					const standalone = await compileWithSelfhostMvp(module, { ...project, sources: [project.sources[0]!] });
+					assert.equal(standalone.accepted, false, text);
+					assert.deepEqual(standalone.emittedModules, []);
+					assert.deepEqual(standalone.diagnostics.map(d => [d.code, d.message]).sort(), stable.diagnostics.map(d => [d.code, d.message]).sort(), text);
+				}
+			} else {
+				const stableRuntime = await executeKernelOutputWithNode(project, stable);
+				const freshRuntime = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(fresh));
+				assert.equal(freshRuntime.panic, null, text);
+				assert.deepEqual(freshRuntime.returnValue, stableRuntime.returnValue, text);
+			}
+			for (let repeat = 0; repeat < 2; repeat++) {
+				const warm = session.compile(project);
+				assert.equal(warm.accepted, fresh.accepted, text);
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics, text);
+				assert.deepEqual(warm.emittedModules, fresh.emittedModules, text);
+			}
+		}
+	});
+});
+
+test('opaque byte order values cannot be used as tagged enum constructor patterns', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = 'pub fn main() -> Bool => match ByteOrder.BigEndian { BigEndian => true, _ => false }\n';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(project);
+		const fresh = await createSelfhostProjectKernel(module).compile(project);
+		const standalone = await compileWithSelfhostMvp(module, project);
+		assert.equal(stable.accepted, false);
+		for (const candidate of [fresh, standalone]) {
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.emittedModules, []);
+			assert.deepEqual(candidate.diagnostics.map(d => [d.code, d.message]), stable.diagnostics.map(d => [d.code, d.message]));
+		}
+	});
+});
+
+test('both lexers reject non-Virune string escapes independently of the consuming function', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const exports = module as GeneratedCompiler & {
+			lexFrontendContract: (text: string) => { $tag: string; $values: readonly [string] };
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const project = (text: string) => ({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		for (const escape of ['q', 'x41', 'u0041', '0', 'b', 'f', 'v', 'u{41}']) {
+			const invalidLiteral = '"雪\\' + escape + '"';
+			for (const expression of [invalidLiteral, `Bytes.toHex(Bytes.fromUtf8(${invalidLiteral}))`, `Url.encodeComponent(${invalidLiteral})`]) {
+				const text = `pub fn main() -> String => ${expression}\n`;
+				const source = project(text);
+				const stable = await compileWithLegacyKernel(source);
+				const fresh = compileWithProjectCompilerBoundary(module, source);
+				const standalone = await compileWithSelfhostMvp(module, source);
+				assert.equal(stable.accepted, false, text);
+				assert.ok(stable.diagnostics.some(d => d.code === 'L0001'), text);
+				for (const candidate of [projectCompilerResultToKernelOutput(fresh), standalone]) {
+					assert.equal(candidate.accepted, false, text);
+					assert.deepEqual(candidate.emittedModules, [], text);
+					assert.ok(candidate.diagnostics.some(d => d.code === 'L0001' && d.message === 'Invalid string escape'), text);
+				}
+				const warm = session.compile(source);
+				assert.equal(warm.accepted, false, text);
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics, text);
+				assert.deepEqual(warm.emittedModules, []);
+				const lexed = JSON.parse(exports.lexFrontendContract(text).$values[0]) as { diagnostics: { code: string; span: { start: { offset: number }; end: { offset: number } } }[] };
+				assert.equal(lexed.diagnostics.length, 1, text);
+				assert.equal(lexed.diagnostics[0]!.code, 'L0001', text);
+				const start = text.indexOf('\\' + escape);
+				assert.equal(lexed.diagnostics[0]!.span.start.offset, start, text);
+				assert.equal(lexed.diagnostics[0]!.span.end.offset, start + 2, text);
+			}
+		}
+		// Escaped \n, \r, \t, a literal backslash followed by q, escaped quote, and Unicode.
+		const literal = '"雪\\n\\r\\t\\\\q\\\""';
+		for (const expression of [literal, `Bytes.toHex(Bytes.fromUtf8(${literal}))`]) {
+			const source = project(`pub fn main() -> String => ${expression}\n`);
+			const stable = await compileWithLegacyKernel(source);
+			const fresh = compileWithProjectCompilerBoundary(module, source);
+			assert.equal(stable.accepted, true);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			for (const candidate of [projectCompilerResultToKernelOutput(fresh), await compileWithSelfhostMvp(module, source)]) {
+				assert.equal(candidate.accepted, true, JSON.stringify(candidate.diagnostics));
+				const actual = await executeKernelOutputWithNode(source, candidate);
+				assert.equal(actual.panic, null);
+				assert.deepEqual(actual.returnValue, (await executeKernelOutputWithNode(source, stable)).returnValue);
+			}
+			const warm = session.compile(source);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+		}
+		// The lexer must leave ordinary interpolation and literal braces intact.
+		const braces = '"{value} {{literal}}"';
+		const lexed = JSON.parse(exports.lexFrontendContract(braces).$values[0]) as { diagnostics: unknown[]; tokens: { text: string }[] };
+		assert.deepEqual(lexed.diagnostics, []);
+		assert.equal(lexed.tokens[0]!.text, braces);
 	});
 });
 
@@ -8269,5 +8482,62 @@ test('complete expression return ranges agree after incremental changes', async 
 				}
 			}
 		}
+	});
+});
+
+test('qualified byte and URL results retain complete expression-body diagnostic ranges', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('qualified-return-body-range', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		for (const [expression, resultType, wrongType] of [
+			['(Bytes.length(Bytes.empty()))', 'Int', 'String'],
+			['(MutableBytes.length(MutableBytes.fromBytes(Bytes.empty())))', 'Int', 'String'],
+			['(if true then Bytes.length(Bytes.empty()) else 1)', 'Int', 'String'],
+			['(Url.encodeComponent("雪"))', 'String', 'Int'],
+		] as const) {
+			for (const type of [resultType, wrongType, wrongType, resultType]) {
+				const text = '// 🚀\r\npub fn main() -> ' + type + ' => ' + expression + '\r\n';
+				const source = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(source);
+				const fresh = compileWithProjectCompilerBoundary(module, source);
+				const warm = session.compile(source);
+				assert.equal(stable.accepted, type === resultType, text);
+				assert.equal(fresh.accepted, stable.accepted, text);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+				if (!fresh.accepted) {
+					const start = text.indexOf(expression);
+					assert.deepEqual(stable.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]), [['L2043', start, start + expression.length - 1]]);
+					assert.deepEqual(fresh.emittedModules, []);
+				} else {
+					const actual = await executeKernelOutputWithNode(source, projectCompilerResultToKernelOutput(fresh));
+					assert.equal(actual.panic, null);
+					assert.deepEqual(actual.returnValue, (await executeKernelOutputWithNode(source, stable)).returnValue);
+				}
+			}
+		}
+		// Independent argument and returned-type errors must both retain their own spans.
+		const expression = '(Bytes.length(42))';
+		const text = '// 🚀\r\npub fn main() -> String => ' + expression + '\r\n';
+		const source = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(source);
+		const fresh = compileWithProjectCompilerBoundary(module, source);
+		const warm = session.compile(source);
+		assert.equal(fresh.accepted, false);
+		assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		const start = text.indexOf(expression);
+		const argument = text.indexOf('42');
+		assert.deepEqual(stable.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]), [
+			['L2043', start, start + expression.length - 1], ['L2043', argument, argument + 1],
+		]);
+		assert.deepEqual(fresh.emittedModules, []);
 	});
 });

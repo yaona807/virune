@@ -9,7 +9,7 @@ import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkPr
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
-import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
+import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpSpan, MvpType, compactTypeName, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, isMvpScalarResultName, parseMvpSourceWithAliasesJson } from "./parser.virune"
@@ -1244,9 +1244,9 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						span: binding.span,
 					}
 					}
-					if binding.localName == "Url" {
+					if isSupportedQualifiedNamespace(binding.localName) {
 						let direct = DirectImportedBinding { targetPath: targetPath, importedName: binding.importedName, localName: binding.localName }
-						let collision = parserDiagnostic("L1005", "Name Url is already defined", importedFunctionDiagnosticSpan(frontendModules, direct))
+						let collision = parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", importedFunctionDiagnosticSpan(frontendModules, direct))
 						diagnostics = List.append(diagnostics, sourceDiagnostic(targetPath, collision))
 						continue
 					}
@@ -3701,7 +3701,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			if value.code == "L1005" && value.message == "Name Url is already defined" {
+			if value.code == "L1005" {
 				// Checker rejects the reserved declaration and continues body
 				// checking. Project source coordinates retain the Legacy anchor.
 				let mut located = false
@@ -3712,7 +3712,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					let nodes = frontendModule.parse.nodes
 					for id in projectAstNodeAt(nodes, frontendModule.parse.root).children {
 						let declaration = projectAstNodeAt(nodes, id)
-						if declaration.kind == "FunctionDeclaration" && declaration.text == "Url" {
+						if declaration.kind == "FunctionDeclaration" && isSupportedQualifiedNamespace(declaration.text) && value.message == "Name " + declaration.text + " is already defined" {
 							let location = declarationDiagnosticSpan(frontendModule.source, nodes, declaration)
 							diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
 							located = true
