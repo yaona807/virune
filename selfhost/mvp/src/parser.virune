@@ -1,5 +1,8 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, compactTypeName, genericArgument, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+
+// Closed signature checks use the same type spelling as the checker.
+import { compactTypeName, genericArgument } from "./model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
