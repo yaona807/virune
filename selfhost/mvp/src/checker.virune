@@ -4808,24 +4808,25 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
 }
 
-fn checkExpectedConditional(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	let conditionSourceId = childAt(node, 0)?
-	let consequentSourceId = childAt(node, 1)?
-	let alternateSourceId = childAt(node, 2)?
-	let condition = checkExpression(conditionSourceId, context, expressions)?
-	if !typesCompatible(condition.valueType, MvpType.BoolType) {
-		let source = sourceExpressionAt(context, conditionSourceId)?
-		return Err(typeMismatch(condition.valueType, MvpType.BoolType, source.span))
+// An expected type supplies missing constructor and layout information.
+// Ordinary branches must be joined before checking the destination.
+fn checkConditionalBranch(id: Int, expected: MvpType?, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	return match expected {
+		Some(value) => checkContextualBranch(id, value, context, expressions)
+		None => checkExpression(id, context, expressions)
 	}
-	let consequent = checkExpectedExpression(consequentSourceId, expectedType, context, condition.expressions)?
-	let alternate = checkExpectedExpression(alternateSourceId, expectedType, context, consequent.expressions)?
-	return Ok(addHir(alternate.expressions, MvpHirExpression {
-		kind: "if",
-		text: node.text,
-		valueType: expectedType,
-		children: [condition.expressionId, consequent.expressionId, alternate.expressionId],
-		span: node.span,
-	}, expectedType))
+}
+
+fn checkContextualBranch(id: Int, expected: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let node = sourceExpressionAt(context, id)?
+	if node.kind == "if" {
+		return checkConditional(node, Some(expected), context, expressions)
+	}
+	// Some has a complete type from its payload. None and the Result
+	// constructors need the destination to supply a missing type argument.
+	let constructor = if node.kind == "identifier" || node.kind == "call" then standardConstructorName(node.text) else ""
+	let contextual = node.kind == "record" || node.kind == "match" || (node.kind == "list" && List.isEmpty(node.children)) || constructor == "None" || constructor == "Ok" || constructor == "Err"
+	return if contextual then checkExpectedExpression(id, expected, context, expressions) else checkExpression(id, context, expressions)
 }
 
 fn checkMatchCoverage(node: MvpExpression, targetSourceId: Int, targetType: MvpType, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
@@ -5190,7 +5191,12 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 		}
 	}
 	if node.kind == "if" {
-		return checkExpectedConditional(node, expectedType, context, expressions)
+		let joined = checkConditional(node, Some(expectedType), context, expressions)?
+		if !assignableValue(joined.valueType, expectedType, true) {
+			let condition = sourceExpressionAt(context, childAt(node, 0)?)?
+			return Err(expectedValueMismatch(joined.valueType, expectedType, if returned then node.span else condition.span, returned, declaredAlias))
+		}
+		return Ok(joined)
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
@@ -5364,7 +5370,7 @@ fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
 	return if assignableValue(left, right, true) then Some(right) else None
 }
 
-fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkConditional(node: MvpExpression, expected: MvpType?, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let conditionSourceId = childAt(node, 0)?
 	let consequentSourceId = childAt(node, 1)?
 	let alternateSourceId = childAt(node, 2)?
@@ -5373,15 +5379,16 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 		let source = sourceExpressionAt(context, conditionSourceId)?
 		return Err(typeMismatch(condition.valueType, MvpType.BoolType, source.span))
 	}
-	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
-	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
+	let consequent = checkConditionalBranch(consequentSourceId, expected, context, condition.expressions)?
+	let alternate = checkConditionalBranch(alternateSourceId, expected, context, consequent.expressions)?
 	let common = commonValueType(consequent.valueType, alternate.valueType)
 	if match common {
 		Some(_) => false
 		None => true
 	} {
-		let source = sourceExpressionAt(context, alternateSourceId)?
-		return Err(typeMismatch(alternate.valueType, consequent.valueType, source.span))
+		let source = sourceExpressionAt(context, conditionSourceId)?
+		let message = "Incompatible result types " + diagnosticTypeName(consequent.valueType) + " and " + diagnosticTypeName(alternate.valueType)
+		return Err(errorDiagnostic("L2042", message, source.span))
 	}
 	let resultType = match common {
 		Some(value) => value
@@ -5940,7 +5947,7 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 		return checkBinary(node, context, expressions)
 	}
 	if node.kind == "if" {
-		return checkConditional(node, context, expressions)
+		return checkConditional(node, None, context, expressions)
 	}
 	if node.kind == "match" {
 		return checkMatch(node, context, expressions)

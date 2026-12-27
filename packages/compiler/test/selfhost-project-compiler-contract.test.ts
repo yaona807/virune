@@ -5227,6 +5227,37 @@ test('checked body receipts reuse only exact emitter inputs and clear on failure
 	});
 });
 
+test('conditional branches join before checking the field alias or return type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const model = 'import type { Item as Field } from "./A.virune"\nrecord Box { value: Field }\n';
+		for (const [body, codes] of [
+			['fn make() -> Box => Box { value: if true then 1 else 2 }', ['L2043']],
+			['fn make() -> Box => Box { value: if true then true else 2 }', ['L2042']],
+			['fn read() -> Int => if true then false else true', ['L2043']],
+			['fn read() -> Int? => if true then 42 else Some(true)', ['L2042']],
+			['fn read() -> Int {\n return if true then Some(1) else Some(2)\n}', ['L2043', 'L2043']],
+			['fn read() -> Int? => if true then 42 else None', []],
+			['fn read() -> List<Int> => if true then [] else [42]', []],
+			['fn read() -> Result<Int, String> => if true then Ok(1) else Err("bad")', []],
+		] as const) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/A.virune', text: 'pub type Item = Bool\n' },
+					{ path: entryPath, text: model + body + '\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, body);
+			assert.equal(candidate.accepted, stable.accepted, body);
+			assert.deepEqual(candidate.diagnostics.map(d => ({ notes: [], ...d })),
+				stable.diagnostics.map(d => ({ notes: [], ...d })), body);
+		}
+	});
+});
+
 test('record assignments retain scalar alias spelling only for the field mismatch', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
