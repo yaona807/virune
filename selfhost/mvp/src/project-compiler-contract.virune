@@ -3747,10 +3747,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				}
 				// The constructor can stay unchanged when the imported record's fields change.
 				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
-				// A field value mismatch preserves the declared record shape.
-				// Structural errors still prevent checking subsequent uses.
+				// Invalid entries do not change the imported declaration. Keep
+				// checking uses against its fields, but stop on invalid type arguments.
 				for item in errors {
-					if item.code != "L2043" {
+					if item.code == "L2046" {
 						return Ok(rejectedLowering(List.concat(diagnostics, errors)))
 					}
 				}
@@ -3889,7 +3889,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			}
-			if value.code == "L2014" {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4964,6 +4964,26 @@ fn legacyDiagnosticPosition(source: String, position: ParserPosition, inclusiveE
 	return parserPosition(position.offset + extraOffset - adjustment, position.line, position.column + extraColumn)
 }
 
+// Operator and postfix nodes can start at the operator rather than the
+// receiver. Recover the full expression before converting the frontend's
+// code-point range to Legacy UTF-16 offsets with an inclusive end.
+fn recordDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, value: FrontendAstNode) -> ParserSpan {
+	let mut first = value
+	while List.isNotEmpty(first.children) {
+		let child = match List.get(first.children, 0) {
+			Some(id) => projectAstNodeAt(nodes, id)
+			None => first
+		}
+		if child.span.start.offset >= first.span.start.offset {
+			break
+		}
+		first = child
+	}
+	let start = legacyDiagnosticPosition(source, first.span.start, false)
+	let end = legacyDiagnosticPosition(source, value.span.end, true)
+	return parserSpan(start, end)
+}
+
 fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNodes: List<FrontendAstNode>, bodyId: Int, expression: FrontendAstNode, arity: Int) -> List<ProjectCompilerDiagnosticV1> {
 	let path = projectModule.path
 	let nodes = projectModule.parse.nodes
@@ -4994,21 +5014,18 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 						Some(id) => projectAstNodeAt(nodes, id)
 						None => entry
 					}
-					let valueSpan = value.span
 					if hasFieldName(supplied, entry.text) {
-						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, valueSpan)))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2025", "Duplicate record field " + entry.text, recordDiagnosticSpan(projectModule.source, nodes, value))))
 					}
 					if !hasFieldName(required, entry.text) {
-						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, valueSpan)))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2026", "Record " + expression.text + " has no field " + entry.text, recordDiagnosticSpan(projectModule.source, nodes, value))))
 					} else {
 						if arity == 0 {
 							let actual = directRecordLiteralType(value)
 							let expected = if actual == "" then "" else declaredRecordPrimitive(declarationNodes, body.children, entry.text)
 							if actual != "" && expected != "" && actual != expected {
 								let message = actual + " cannot be used as " + expected
-								let start = legacyDiagnosticPosition(projectModule.source, valueSpan.start, false)
-								let end = legacyDiagnosticPosition(projectModule.source, valueSpan.end, true)
-								let legacySpan = parserSpan(start, end)
+								let legacySpan = recordDiagnosticSpan(projectModule.source, nodes, value)
 								diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2043", message, legacySpan)))
 							}
 						}
@@ -5018,7 +5035,7 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 			}
 			for name in required {
 				if !hasFieldName(supplied, name) {
-					diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2027", "Missing record field " + name, block.span)))
+					diagnostics = List.append(diagnostics, sourceDiagnostic(path, parserDiagnostic("L2027", "Missing record field " + name, recordDiagnosticSpan(projectModule.source, nodes, block))))
 				}
 			}
 		}

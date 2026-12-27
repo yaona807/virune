@@ -8924,6 +8924,29 @@ test('mixed unavailable result and parameter preserve both import diagnostics in
 	});
 });
 
+test('record field diagnostics match Legacy ranges for local and imported constructors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const declaration = 'pub record Box { value: Int }\n';
+		for (const imported of [false, true]) {
+			for (const fields of ['', 'value: 42, value: 1', 'wrong: 1 + 2', 'wrong: "🐈"', 'value: 42, wrong: (42)']) {
+				const prefix = imported ? 'import { Box } from "./data.virune"\n' : declaration;
+				const text = '//! 🎲\r\n' + prefix + 'pub fn main() -> Int {\nlet b = Box { ' + fields + ' }\nreturn 42\n}\n';
+				const project = { ...input, entryPath, sources: [
+					...(imported ? [{ path: 'src/data.virune', text: declaration }] : []),
+					{ path: entryPath, text },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(legacy.accepted, false);
+				assert.equal(fresh.accepted, false);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('recovered import diagnostics survive structural record validation', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
@@ -8958,14 +8981,7 @@ test('recovered import diagnostics survive structural record validation', async 
 				} else {
 					const code = stage === 'arity' ? 'L2041' : 'L2027';
 					assert.deepEqual(out.diagnostics.map(d => d.code), ['L4011', code]);
-					assert.deepEqual(out.diagnostics[0], legacy.diagnostics[0]);
-					// Imported constructor diagnostics still differ in their existing L2027 start offset.
-					// This regression tests retaining L4011, not changing constructor spans.
-					if (stage === 'arity') {
-						assert.deepEqual(out.diagnostics, legacy.diagnostics);
-					} else {
-						assert.deepEqual(out.diagnostics.map(d => [d.code, d.message, d.sourcePath]), legacy.diagnostics.map(d => [d.code, d.message, d.sourcePath]));
-					}
+					assert.deepEqual(out.diagnostics, legacy.diagnostics);
 					assert.deepEqual(fresh.emittedModules, []);
 				}
 			}
@@ -9316,6 +9332,71 @@ pub fn main() -> Bool {
 				assert.deepEqual(warm.emittedModules, []);
 				assert.equal(warm.diagnostics.find(d => d.code === 'L2041')?.message, stable.diagnostics.find(d => d.code === 'L2041')?.message);
 			}
+		}
+	});
+});
+
+test('imported record entry errors retain declared fields during checking and repair', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-recovery', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [field, fields, result, codes] of [
+			['value', 'value: 42', 'b.value', []],
+			['other', 'value: 42', 'b.value', ['L2027', 'L2026', 'L2014']],
+			['other', 'value: 42', '1 + b.value', ['L2027', 'L2026', 'L2014', 'L2043']],
+			['other', 'value: 42', 'b.other', ['L2027', 'L2026']],
+			['other', '', 'b.value', ['L2027', 'L2014']],
+			['other', 'other: 1, other: 2', 'b.value', ['L2025', 'L2014']],
+			['value', 'value: 42, other: 1', 'b.other', ['L2026', 'L2014']],
+			['value', 'value: 42', 'b.value', []],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/data.virune', text: `pub record Box { ${field}: Int }\n` },
+				{ path: entryPath, text: '//! 🐈\r\nimport { Box } from "./data.virune"\n'
+					+ `pub fn main() -> Int {\nlet b = Box { ${fields} }\nreturn ${result}\n}\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
+			assert.equal(fresh.accepted, codes.length === 0);
+			if (codes.length) assert.deepEqual(warm.emittedModules, []);
+		}
+	});
+});
+
+test('binary operands with invalid record fields preserve Legacy diagnostics without emitting', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [type, expression] of [
+			['Int', '1 + b.bad'], ['Int', 'b.bad - 1'], ['Int', 'b.value / b.bad'],
+			['Int', '1 * b.bad + 1'], ['Int', '1 + 2 * b.bad'], ['Int', '1 + (b.bad)'],
+			['String', '"s" + b.bad'], ['Bool', '1 == b.bad'], ['Bool', 'b.bad < 1'],
+			['Bool', 'true && b.bad'], ['Bool', 'b.bad || false'],
+			['Int', 'b.bad + b.other'], ['Bool', 'b.bad == b.other'],
+			['Bool', 'b.bad < b.other'], ['Bool', 'b.bad && b.other'],
+		]) {
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/data.virune', text: 'pub record Box { value: Int }\n' },
+				{ path: entryPath, text: '//! 🎲\r\nimport { Box } from "./data.virune"\n'
+					+ `pub fn main() -> ${type} {\nlet b = Box { value: 1 }\nreturn ${expression}\n}\n` },
+			] };
+			const legacy = await compileWithLegacyKernel(project);
+			const actual = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(actual.accepted, false, expression);
+			assert.ok(legacy.diagnostics.length >= 2, expression);
+			assert.deepEqual(projectCompilerResultToKernelOutput(actual).diagnostics, legacy.diagnostics, expression);
+			assert.deepEqual(actual.emittedModules, []);
 		}
 	});
 });
