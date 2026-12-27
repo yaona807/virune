@@ -1,3 +1,4 @@
+import { safeName } from '../codegen/helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
@@ -5,7 +6,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import type { FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -47,6 +48,17 @@ export interface ProjectCompilerDiagnosticV1 {
 	readonly sourcePath: string | null;
 	readonly span: ProjectCompilerSpanV1;
 	readonly notes: readonly string[];
+}
+
+export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosticV1): ProjectCompilerSpanV1 {
+	const { span } = diagnostic;
+	// Legacy CST spans include the last token offset but keep the column
+	// exclusive. Preserve the raw project's half-open ranges until this boundary.
+	const tokenRange = diagnostic.code === 'L2013'
+		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
+	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
+		? span.end.offset - 1 : span.end.offset;
+	return { start: { ...span.start }, end: { ...span.end, offset: endOffset } };
 }
 
 export interface ProjectCompilerEmittedModuleV1 {
@@ -128,7 +140,14 @@ export function compileWithProjectCompilerBoundary(
 		module.compileProjectMvp(JSON.stringify(projectCompilerRequest(input))),
 		'Virune project compiler request failed',
 	);
-	return validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+	const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
+	// This one-shot boundary receives no session state, including on rejection.
+	const stats = result.stats;
+	if (stats.reusedParsedModules !== 0 || stats.reusedCheckedModules !== 0
+		|| stats.reusedEmittedModules !== 0 || stats.invalidatedModules !== 0) {
+		throw new SelfhostMvpError('Unexpected cache activity in fresh project compilation');
+	}
+	return result;
 }
 
 function projectCompilerRequest(input: KernelInputV1) {
@@ -160,8 +179,48 @@ function sameProjectRequestCacheKey(
 		});
 }
 
-function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSession) {
-	const revision = parseSession.parseRevision(input);
+// Check the revision before either the unchanged snapshot or a kernel call.
+// The materializer owns the verified parser. Its identity is fixed for this session.
+function bindFrontend(parseSession: FrontendParseSession) {
+	let identity: string | undefined;
+	let previous = new Map<string, { text: string; parseJson: string }>();
+	return (input: KernelInputV1) => {
+		const revision = parseSession.parseRevision(input);
+		const { artifactSha256, parsedModules, reusedParsedModules, modules } = revision;
+		if (revision.schema !== FRONTEND_PARSE_SESSION_VERSION
+			|| typeof artifactSha256 !== 'string' || artifactSha256.length === 0
+			|| (identity !== undefined && identity !== artifactSha256)
+			|| !Number.isInteger(parsedModules) || parsedModules < 0
+			|| !Number.isInteger(reusedParsedModules) || reusedParsedModules < 0
+			|| parsedModules + reusedParsedModules !== input.sources.length
+			|| !Array.isArray(modules) || modules.length !== input.sources.length) {
+			throw new SelfhostMvpError('Inconsistent frontend revision identity, version or coverage');
+		}
+		const frontend = prepareFrontend(input, revision);
+		// The bound parser keeps exactly the preceding revision, keyed by path
+		// and source text. Verify its counters independently before snapshot reuse.
+		const current = new Map<string, { text: string; parseJson: string }>();
+		let reused = 0;
+		for (const packet of frontend.packets) {
+			const prior = previous.get(packet.path);
+			if (prior?.text === packet.text) {
+				if (prior.parseJson !== packet.parseJson) {
+					throw new SelfhostMvpError('Inconsistent frontend revision packet for unchanged source');
+				}
+				reused++;
+			}
+			current.set(packet.path, packet);
+		}
+		if (reused !== reusedParsedModules) {
+			throw new SelfhostMvpError('Inconsistent frontend revision reuse count');
+		}
+		previous = current;
+		identity = artifactSha256;
+		return frontend;
+	};
+}
+
+function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendParseSession['parseRevision']>) {
 	const request = projectCompilerRequest(input);
 	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
 	const packets = request.sources.map(source => {
@@ -180,6 +239,8 @@ function prepareFrontend(input: KernelInputV1, parseSession: FrontendParseSessio
 function validateFrontendCounts(frontend: ReturnType<typeof prepareFrontend>, result: ProjectCompilerResultV1) {
 	if (result.stats.parsedModules !== frontend.parsedModules
 		|| result.stats.reusedParsedModules !== frontend.packets.length - frontend.parsedModules
+		// Only the Host can compare prior receipts and count invalidations.
+		|| result.stats.invalidatedModules !== 0
 		|| result.stats.reusedEmittedModules !== 0) {
 		throw new SelfhostMvpError('Prepared frontend build reuse statistics contradict the Host session');
 	}
@@ -189,10 +250,11 @@ export function createProjectFrontendSession(
 	parseSession: FrontendParseSession,
 	compilePrepared: (request: string) => ViruneResultValue<string>,
 ) {
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const encoded = unwrapResult(compilePrepared(JSON.stringify(frontend)), 'Virune prepared frontend build failed');
 			const result = validateProjectCompilerResult(JSON.parse(encoded) as unknown, input);
 			validateFrontendCounts(frontend, result);
@@ -204,7 +266,11 @@ export function createProjectFrontendSession(
 	};
 }
 
+// Local metadata only. Symbol keys never enter the JSON request or artifact.
+const declarations = Symbol('validated function declarations');
+
 interface CheckedPacket {
+	readonly [declarations]: string | undefined;
 	readonly path: string;
 	readonly text: string;
 	readonly externalJson: string;
@@ -212,6 +278,7 @@ interface CheckedPacket {
 }
 
 interface LoweringParsePacket {
+	readonly [declarations]: string;
 	readonly path: string;
 	readonly text: string;
 	readonly aliasesJson: string;
@@ -242,10 +309,12 @@ export function createCheckedProjectSession(
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
 	let previousBodies: readonly BodyPacket[] = [];
 	let previousPublicAliases = false;
+	let previousAccepted = false;
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
 	} | undefined;
+	const prepare = bindFrontend(parseSession);
 	return {
 		compile(value: unknown): ProjectCompilerResultV1 {
 			const snapshot = acceptedSnapshot;
@@ -254,7 +323,7 @@ export function createCheckedProjectSession(
 			// A rejected or contradictory revision cannot leave body receipts live.
 			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
-			const frontend = prepareFrontend(input, parseSession);
+			const frontend = prepare(input);
 			const key = options.reuseUnchangedResult === true ? projectRequestCacheKey(frontend.request) : undefined;
 			if (snapshot !== undefined && key !== undefined && frontend.parsedModules === 0
 				&& sameProjectRequestCacheKey(snapshot.key, key)) {
@@ -296,7 +365,10 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			const checks = array(reply.checks, '$.checks').map((item, index) => readCheckedPacket(item, sources, prior, index));
+			// Revalidate previously rejected packets when the project becomes accepted.
+			const validated = result.accepted && !previousAccepted ? undefined : prior;
+			const checks = array(reply.checks, '$.checks').map((item, index) =>
+				readCheckedPacket(item, sources, validated, index, result.accepted));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
@@ -307,7 +379,12 @@ export function createCheckedProjectSession(
 				if (nextLoweringParses.length !== (result.accepted ? sources.size : 0)) {
 					throw new SelfhostMvpError('Lowering parse coverage contradicts the compilation result');
 				}
-				for (const packet of nextLoweringParses) {
+				for (const [index, packet] of nextLoweringParses.entries()) {
+					// Both arrays must be canonical and cover every accepted source.
+					const check = checks[index];
+					if (check?.path !== packet.path || check[declarations] !== packet[declarations]) {
+						throw new SelfhostMvpError('Checked function declarations disagree with the lowering parse');
+					}
 					const cached = priorParses.get(packet.path);
 					if (cached?.text === packet.text && cached.aliasesJson === packet.aliasesJson && cached.parsedJson !== packet.parsedJson) {
 						throw new SelfhostMvpError('Lowering parse packet changed for identical parser inputs');
@@ -370,9 +447,6 @@ export function createCheckedProjectSession(
 				}
 				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
 				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
-				if (emittedSources.size !== result.emittedModules.length) {
-					throw new SelfhostMvpError('Duplicate emitted source in module body receipt response');
-				}
 				const nextBodies: BodyPacket[] = [];
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {
@@ -390,7 +464,7 @@ export function createCheckedProjectSession(
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}
-					const emittedBody = checkedEmittedBody(emittedCode);
+					const emittedBody = checkedEmittedBody(emittedCode, body.path);
 					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
 						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
 					}
@@ -401,6 +475,7 @@ export function createCheckedProjectSession(
 			}
 			previousLoweringParses = nextLoweringParses;
 			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
+			previousAccepted = result.accepted;
 			previousPublicAliases = result.accepted && publicAliases;
 			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
@@ -408,7 +483,7 @@ export function createCheckedProjectSession(
 	};
 }
 
-function checkedEmittedBody(code: string): string | undefined {
+function checkedEmittedBody(code: string, path: string): string | undefined {
 	// emitFunction is the first body line, including for exported/async functions.
 	// Its task-context parameter distinguishes it from the preamble FFI helper.
 	// splitLines/appendLines preserve the LF-terminated body exactly.
@@ -416,11 +491,21 @@ function checkedEmittedBody(code: string): string | undefined {
 	const start = first === null ? code.length : first.index + first[0].length;
 	const preamble = code.slice(0, start);
 	if (!preamble.startsWith(BASE_RUNTIME_IMPORT_LINE + '\n')) return;
-	// Only the known modulePreamble and localRecordPrologue shapes may precede
+	// Only the known modulePreamble and record declaration shapes may precede
 	// that boundary. A new output shape keeps ordinary output, but cannot mint
 	// a receipt on the strength of a later function with a matching header.
+	let expectedRecordExport: string | undefined;
 	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
-		if (line === '' || line.startsWith('// record ')
+		const expected = expectedRecordExport;
+		expectedRecordExport = undefined;
+		if (line.startsWith('// record ')) {
+			const name = line.slice('// record '.length);
+			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) return;
+			const identity = JSON.stringify(`project:${path}#${name}`);
+			expectedRecordExport = `export const ${safeName(name)} = Object.freeze({ name: ${JSON.stringify(name)}, typeId: ${identity} });`;
+			continue;
+		}
+		if (line === '' || line === expected
 			|| (line.startsWith('import { ') && line.endsWith(';'))
 			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
 			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
@@ -467,14 +552,101 @@ function readLoweringParsePacket(
 	if (cached?.text === source && cached.aliasesJson === aliasesJson && cached.parsedJson === parsedJson) return cached;
 	const aliases = array(JSON.parse(aliasesJson) as unknown, `${at}.aliasesJson`);
 	if (aliases.length % 2 !== 0) throw new SelfhostMvpError(`${at} must contain alias name/target pairs`);
-	for (const [index, alias] of aliases.entries()) string(alias, `${at}.aliasesJson[${index}]`);
+	for (const [index, alias] of aliases.entries()) text(alias, `${at}.aliasesJson[${index}]`);
 	const parsed = object(JSON.parse(parsedJson) as unknown, `${at}.parsedJson`);
 	exactKeys(parsed, ['parsedModule', 'diagnostics'], `${at}.parsedJson`);
 	if (array(parsed.diagnostics, `${at}.parsedJson.diagnostics`).length !== 0) {
 		throw new SelfhostMvpError(`${at} cannot cache a rejected lowering parse`);
 	}
 	const modulePath = `${at}.parsedJson.parsedModule`;
-	let module = object(parsed.parsedModule, modulePath);
+	const module = successfulModule(parsed.parsedModule, modulePath);
+	exactKeys(module, ['imports', 'functions'], modulePath);
+	array(module.imports, `${modulePath}.imports`);
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
+}
+
+function validateArenaReferences(value: unknown, limit: number, path: string): void {
+	const ids = array(value, path);
+	for (let i = 0; i < ids.length; i++) {
+		const id = ids[i];
+		if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id >= limit) {
+			throw new SelfhostMvpError(`${path}[${i}] must reference an existing arena entry below ${limit}`);
+		}
+	}
+}
+
+// The wire variants in model.virune differ where checking inserts a type.
+// Nested blocks are built before their containing statement in both arenas.
+type StatementLayouts = ReadonlyMap<string, readonly [arity: number, expression: number | null, ...blocks: number[]]>;
+const parsedStatements: StatementLayouts = new Map([
+	['LetValue', [5, 3]], ['AssignValue', [3, 1]], ['ForValue', [4, 1, 2]],
+	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
+	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
+	['DiscardValue', [2, 0]],
+]);
+const checkedStatements: StatementLayouts = new Map([
+	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
+	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
+	['HirBreak', [1, null]], ['HirContinue', [1, null]],
+	['HirDiscard', [2, 0]],
+]);
+
+function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {
+	const statement = object(value, path);
+	exactKeys(statement, ['tag', 'values'], path);
+	const layout = layouts.get(text(statement.tag, `${path}.tag`));
+	const values = array(statement.values, `${path}.values`);
+	if (!layout || values.length !== layout[0]) throw new SelfhostMvpError(`${path} has an invalid statement variant or arity`);
+	const expression = layout[1];
+	if (expression !== null) {
+		const location = `${path}.values[${expression}]`;
+		if (integer(values[expression], location, 0) >= expressions) throw new SelfhostMvpError(`${location} must reference an existing expression`);
+	}
+	for (let i = 2; i < layout.length; i++) {
+		const block = layout[i]!;
+		validateArenaReferences(values[block], index, `${path}.values[${block}]`);
+	}
+}
+
+// checkFunction preserves these fields in order. The expression and statement
+// arenas can differ after checking and are not declaration identity.
+function functionDeclarations(
+	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
+	publicNames?: string[],
+): string {
+	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
+		const path = `${at}.functions[${index}]`;
+		const fn = object(value, path);
+		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
+		// Both builders append parents after their children. Backward edges
+		// alone are sufficient to exclude cycles without a recursive walk.
+		const expressions = array(fn.expressions, `${path}.expressions`);
+		for (let i = 0; i < expressions.length; i++) {
+			const location = `${path}.expressions[${i}]`;
+			const expression = object(expressions[i], location);
+			validateArenaReferences(expression.children, i, `${location}.children`);
+		}
+		const statements = array(fn.statements, `${path}.statements`);
+		for (let i = 0; i < statements.length; i++) {
+			validateStatement(statements[i], layouts, i, expressions.length, `${path}.statements[${i}]`);
+		}
+		validateArenaReferences(fn.statementIds, statements.length, `${path}.statementIds`);
+		const parameters = array(fn.parameters, `${path}.parameters`).map((item, i) => {
+			const location = `${path}.parameters[${i}]`;
+			const parameter = object(item, location);
+			exactKeys(parameter, ['name', 'valueType', 'span'], location);
+			return [text(parameter.name, location), object(parameter.valueType, location), validateSpan(parameter.span, location)];
+		});
+		const name = text(fn.name, path);
+		const isPublic = boolean(fn.isPublic, path);
+		if (isPublic) publicNames?.push(name);
+		return [name, isPublic, boolean(fn.isAsync, path),
+			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
+	}));
+}
+
+function successfulModule(value: unknown, modulePath: string): Record<string, unknown> {
+	let module = object(value, modulePath);
 	// Legacy JSON encodes Optional as value-or-null; self-emitted JSON preserves the tag.
 	if (Object.hasOwn(module, 'tag')) {
 		exactKeys(module, ['tag', 'values'], modulePath);
@@ -484,17 +656,15 @@ function readLoweringParsePacket(
 		}
 		module = object(values[0], `${modulePath}.values[0]`);
 	}
-	exactKeys(module, ['imports', 'functions'], modulePath);
-	array(module.imports, `${modulePath}.imports`);
-	array(module.functions, `${modulePath}.functions`);
-	return { path, text: source, aliasesJson, parsedJson };
+	return module;
 }
 
 function readCheckedPacket(
 	value: unknown,
 	sources: ReadonlyMap<string, string>,
-	prior: ReadonlyMap<string, CheckedPacket>,
+	prior: ReadonlyMap<string, CheckedPacket> | undefined,
 	index: number,
+	accepted: boolean,
 ): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
@@ -504,15 +674,45 @@ function readCheckedPacket(
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
-	const cached = prior.get(path);
+	const cached = prior?.get(path);
 	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);
-	if (checked.hirModule !== null) object(checked.hirModule, `${at}.checkedJson.hirModule`);
-	array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
-	array(checked.exports, `${at}.checkedJson.exports`);
-	return { path, text: source, externalJson, checkedJson };
+	const diagnostics = array(checked.diagnostics, `${at}.checkedJson.diagnostics`);
+	const modulePath = `${at}.checkedJson.hirModule`;
+	let signature: string | undefined;
+	const publicNames: string[] = [];
+	if (diagnostics.length === 0) {
+		const module = successfulModule(checked.hirModule, modulePath);
+		exactKeys(module, ['functions'], modulePath);
+		signature = functionDeclarations(module, modulePath, checkedStatements, publicNames);
+	} else if (accepted) {
+		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
+	} else if (checked.hirModule !== null) {
+		const absent = object(checked.hirModule, modulePath);
+		exactKeys(absent, ['tag', 'values'], modulePath);
+		if (absent.tag !== 'None' || array(absent.values, `${modulePath}.values`).length !== 0) {
+			throw new SelfhostMvpError(`${modulePath} must be absent for a failed check`);
+		}
+	}
+	// sourceExports walks public functions in source order. Failed checks
+	// may still report exports but have no successful HIR to compare.
+	const exportPath = `${at}.checkedJson.exports`;
+	const exported = array(checked.exports, exportPath);
+	if (signature !== undefined && exported.length !== publicNames.length) {
+		throw new SelfhostMvpError(`${exportPath} does not cover public function declarations`);
+	}
+	for (const [i, value] of exported.entries()) {
+		const location = `${exportPath}[${i}]`;
+		const item = object(value, location);
+		exactKeys(item, ['name', 'declarationKind'], location);
+		const name = text(item.name, location);
+		if (item.declarationKind !== 'FunctionDeclaration' || (signature !== undefined && name !== publicNames[i])) {
+			throw new SelfhostMvpError(`${location} contradicts public function declarations`);
+		}
+	}
+	return { path, text: source, externalJson, checkedJson, [declarations]: signature };
 }
 
 function validateProjectCompilerInput(value: unknown): KernelInputV1 {
@@ -607,6 +807,15 @@ function validateProjectCompilerResult(
 	for (const module of emittedModules) {
 		assertRequestSource(module.sourcePath, sourceLengths, '$.emittedModules sourcePath');
 	}
+	if (record.accepted) {
+		const emittedPaths = new Set(emittedModules.map(item => item.sourcePath));
+		if (emittedPaths.size !== emittedModules.length) {
+			throw new SelfhostMvpError('Duplicate emitted source in accepted project result');
+		}
+		if (emittedPaths.size !== sourceLengths.size) {
+			throw new SelfhostMvpError('Accepted project lacks an emitted module for a request source');
+		}
+	}
 	const resolvedByLocation = new Map<string, string | null>();
 	for (const dependency of dependencies) {
 		assertRequestSource(dependency.modulePath, sourceLengths, '$.dependencies modulePath');
@@ -617,6 +826,14 @@ function validateProjectCompilerResult(
 		const previousPath = resolvedByLocation.get(location);
 		if (previousPath !== undefined && previousPath !== dependency.resolvedPath) {
 			throw new SelfhostMvpError('$.dependencies disagree on resolvedPath for the same import location');
+		}
+		if (record.accepted && dependency.sourceKind === 'virune') {
+			if (dependency.resolvedPath === null) {
+				throw new SelfhostMvpError('Accepted project has an unresolved Virune dependency');
+			}
+			if (dependency.modulePath === dependency.resolvedPath) {
+				throw new SelfhostMvpError('Accepted project has a Virune self-import');
+			}
 		}
 		resolvedByLocation.set(location, dependency.resolvedPath);
 	}
@@ -862,10 +1079,18 @@ function sortableInteger(value: number): string {
 }
 
 function assertCanonical<T>(values: readonly T[], key: (value: T) => string, path: string): void {
-	const keys = values.map(key);
-	if (new Set(keys).size !== keys.length) throw new SelfhostMvpError(`${path} must be unique`);
-	const sorted = [...keys].sort(compareText);
-	if (JSON.stringify(keys) !== JSON.stringify(sorted)) throw new SelfhostMvpError(`${path} must be sorted`);
+	let previous: string | undefined;
+	for (const value of values) {
+		const current = key(value);
+		if (previous !== undefined && previous >= current) {
+			// Preserve duplicate diagnostics even for unsorted, non-adjacent repeats.
+			if (previous === current || new Set(values.map(key)).size !== values.length) {
+				throw new SelfhostMvpError(`${path} must be unique`);
+			}
+			throw new SelfhostMvpError(`${path} must be sorted`);
+		}
+		previous = current;
+	}
 }
 
 function compareText(left: string, right: string): number {
@@ -873,9 +1098,10 @@ function compareText(left: string, right: string): number {
 }
 
 function exactKeys(value: Record<string, unknown>, keys: readonly string[], path: string): void {
+	// Object.keys is unique, so equal lengths and inclusion prove the
+	// same key set. Only sort when rendering a validation error.
+	const actual = Object.keys(value);
+	if (actual.length === keys.length && actual.every(key => keys.includes(key))) return;
 	const expected = [...keys].sort(compareText);
-	const actual = Object.keys(value).sort(compareText);
-	if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-		throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
-	}
+	throw new SelfhostMvpError(`${path} keys must be exactly ${expected.join(', ')}`);
 }
