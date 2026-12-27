@@ -216,6 +216,27 @@ test('a rejected binder does not hide the original function during diagnostic re
 	});
 });
 
+test('misplaced imports recover type declarations at token boundaries', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const mode of ['', 'type ', 'js type ']) {
+			for (const clause of ['{ f as Read }', '{ f }', '{ f, g }', '{}', '{\n f as Read\n}', '* as M', 'f']) {
+				const text = '// 😀\r\nenum Mode { Read, Off }\r\nimport ' + mode + clause
+					+ ' from "./B.virune"\r\npub fn main() -> Int => 1\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/B.virune', text: 'pub fn f() -> Int => 1\npub fn g() -> Int => 2\n' },
+					{ path: entryPath, text },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const raw = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(raw.accepted, false);
+				assert.deepEqual(raw.emittedModules, []);
+				assert.deepEqual(projectCompilerResultToKernelOutput(raw).diagnostics, stable.diagnostics, text);
+			}
+		}
+	});
+});
+
 test('failed call recovery uses directional return assignment', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

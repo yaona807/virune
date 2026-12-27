@@ -335,7 +335,8 @@ fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> Pa
 	let end = value.span.end
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
-	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
+	let mismatch = String.startsWith(value.message, "Expected ") && String.contains(value.message, ", received ") || value.message == "Unexpected token pub"
+	if value.code != "L0002" || !missingItem && !missingCloser && !mismatch || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
 	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics

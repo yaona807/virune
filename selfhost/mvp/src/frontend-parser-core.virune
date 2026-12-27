@@ -2651,6 +2651,66 @@ fn parseDeclaration(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreP
 	}
 }
 
+// Once declarations have begun, recovery can resume at a type keyword.
+// A misplaced import may contain a declaration prefix. Report the same
+// token mismatches without consuming a following top-level declaration.
+fn misplacedImportDiagnostics(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreState {
+	let start = stateValue.index
+	if tokenAt(tokens, start).text == "pub" {
+		return addDiagnosticAt(stateValue, tokens, "L0002", "Unexpected token pub", start)
+	}
+	let mut state = addDiagnosticAt(stateValue, tokens, "L0002", "Expected EOF, received import", start)
+	let mut index = start + 1
+	if tokenAt(tokens, index).text == "js" {
+		index = index + 1
+	}
+	if tokenAt(tokens, index).text != "type" {
+		return state
+	}
+	index = index + 1
+	let first = tokenAt(tokens, index)
+	if first.kind != FrontendTokenKind.Identifier {
+		state = addDiagnosticAt(state, tokens, "L0002", "Expected Identifier, received " + first.text, index)
+		index = index + 1
+	}
+	if tokenAt(tokens, index).kind == FrontendTokenKind.NewLine {
+		let resumed = skipNewLines(withIndex(state, index), tokens)
+		if currentKind(resumed, tokens) == FrontendTokenKind.Identifier {
+			state = addDiagnosticAt(state, tokens, "L0002", "Expected EOF, received " + currentText(resumed, tokens), resumed.index)
+		}
+	} else if tokenAt(tokens, index).kind == FrontendTokenKind.Identifier {
+		let next = tokenAt(tokens, index + 1)
+		if next.text != "=" && next.kind != FrontendTokenKind.NewLine && next.kind != FrontendTokenKind.EndOfFile {
+			state = addDiagnosticAt(state, tokens, "L0002", "Expected Equals, received " + next.text, index + 1)
+		}
+	}
+	return state
+}
+
+// Do not enter the import grammar again after recovering in the
+// declaration list. A named clause may span multiple lines.
+fn skipMisplacedImport(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreState {
+	let mut state = misplacedImportDiagnostics(stateValue, tokens)
+	let mut inClause = false
+	while !atEnd(state, tokens) {
+		if currentKind(state, tokens) == FrontendTokenKind.NewLine {
+			let next = skipNewLines(state, tokens)
+			if !inClause || currentKind(next, tokens) == FrontendTokenKind.Keyword {
+				return next
+			}
+			state = next
+			continue
+		}
+		if isText(state, tokens, "{") {
+			inClause = true
+		} else if isText(state, tokens, "}") {
+			inClause = false
+		}
+		state = advance(state)
+	}
+	return state
+}
+
 fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 	let tokens = lexed.tokens
 	let comments = lexed.comments
@@ -2678,6 +2738,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 		state = directive.state
 		children = List.append(children, directive.id)
 	}
+	let mut seenDeclaration = false
 	let mut done = false
 	while !atEnd(state, tokens) && !done {
 		state = skipNewLines(state, tokens)
@@ -2700,12 +2761,17 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 				}
 				let docs = takeDocumentation(state, tokens, false)
 				state = withSignificant(docs.state, true)
+				if seenDeclaration {
+					state = skipMisplacedImport(state, tokens)
+					continue
+				}
 				let imported = parseDetailedImport(state, tokens)
 				state = imported.state
 				if imported.id >= 0 {
 					children = List.append(children, imported.id)
 				}
 			} else {
+				seenDeclaration = true
 				let declaration = parseDeclaration(state, tokens)
 				state = prependNodeChildren(declaration.state, declaration.id, attributeIds)
 				if declaration.id >= 0 {
