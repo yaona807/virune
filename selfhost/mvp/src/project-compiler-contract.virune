@@ -2898,11 +2898,28 @@ fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, decla
 
 // An explicit return is checked at both the value and the annotated function.
 // Only the complete returned expression qualifies, never a nested argument.
+// Binary nodes begin at the operator. Include the left operand in the
+// expression range, retaining any parentheses that surround that operand.
+fn completeExpressionSpan(nodes: List<FrontendAstNode>, expression: FrontendAstNode) -> ParserSpan {
+	let mut current = expression
+	while current.kind == "BinaryExpression" {
+		let left = match List.get(current.children, 0) {
+			Some(id) => id
+			None => -1
+		}
+		if left < 0 || left >= current.id {
+			break
+		}
+		current = projectAstNodeAt(nodes, left)
+	}
+	return parserSpan(current.span.start, expression.span.end)
+}
+
 fn returnedValueSpan(nodes: List<FrontendAstNode>, location: ParserSpan) -> ParserSpan? {
 	for statement in nodes {
 		if statement.kind == "ReturnStatement" {
 			for id in statement.children {
-				let span = projectAstNodeAt(nodes, id).span
+				let span = completeExpressionSpan(nodes, projectAstNodeAt(nodes, id))
 				if span.start.offset <= location.start.offset && location.end.offset <= span.end.offset {
 					return Some(span)
 				}
@@ -2950,7 +2967,8 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 					// strip grouping parentheses from the callee's source span.
 					for bodyId in declaration.children {
 						let body = projectAstNodeAt(nodes, bodyId)
-						if body.kind != "Block" && body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
+						let bodySpan = completeExpressionSpan(nodes, body)
+						if body.kind != "Block" && bodySpan.start.offset <= item.span.start.offset && item.span.end.offset <= bodySpan.end.offset {
 							return [annotated]
 						}
 					}
@@ -4477,7 +4495,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			}
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
-			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
+			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, value.code != "L2013")

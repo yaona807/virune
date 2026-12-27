@@ -143,6 +143,31 @@ test('failed callees keep identifier ranges and independent argument errors', as
 	});
 });
 
+test('failed calls retain independent operand and branch diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const body of [
+			'if true then f() else 0',
+			'if true then 0 else f()',
+			'if true then f() else f()',
+			'if true then f(1) else f(2)',
+			'f() + f()',
+			'f(bad) + f(other)',
+			'f(1) + f(2)',
+			'f() == f()',
+		]) {
+			const text = '// 😀\r\nfn f(v: Bool) -> Bool => v\npub fn main() -> Int => ' + body + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			assert.ok(stable.diagnostics.length >= 2, body);
+			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, body);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
