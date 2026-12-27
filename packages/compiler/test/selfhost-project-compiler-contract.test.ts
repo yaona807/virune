@@ -4172,6 +4172,34 @@ test('delta replies require exact prior packets in the same checked session', as
 		for (const revision of [before, before, request(43), before]) {
 			assert.deepEqual(delta.compile(revision), legacyWire.compile(revision));
 		}
+		// Renaming a provider preserves its text, but not its identity. Only the
+		// unchanged sibling can supply packets on either side of the rename.
+		const move = (file: string): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/base.virune', text: 'pub fn base() -> Int => 40\n' },
+				{ path: 'src/' + file, text: 'pub fn delta() -> Int => 2\n' },
+				{ path: 'src/main.virune', text: 'import { base } from "./base.virune"\n'
+					+ `import { delta } from "./${file}"\npub fn main() -> Int => base() + delta()\n` },
+			],
+		});
+		const moving = open(true);
+		const full = open(false);
+		const original = move('first.virune');
+		const renamed = move('later.virune');
+		for (const [revision, expectedHits] of [[original, 0], [original, 3], [renamed, 1], [original, 1]] as const) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			const warm = moving.compile(revision);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual(warm, full.compile(revision));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedParsedModules, expectedHits);
+			assert.equal(warm.stats.reusedCheckedModules, expectedHits);
+			assert.equal(warm.stats.reusedEmittedModules, 0);
+			const execution = await executeKernelOutputWithNode(revision, projectCompilerResultToKernelOutput(warm));
+			assert.equal(execution.panic, null);
+			assert.equal(execution.returnValue, 42);
+		}
 		mutate = reply => {
 			assert.equal(reply.checks[0]!.checkedJson, '');
 			assert.equal(reply.loweringParses[0]!.parsedJson, '');
