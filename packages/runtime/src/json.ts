@@ -54,7 +54,7 @@ export function decodeRecord<T extends Record<string, unknown>>(
 		const output: Record<string, unknown> = {};
 		const errors: JsonError[] = [];
 		for (const [name, decoder] of Object.entries(fields)) {
-			const result = decoder(source[name], `${path}.${name}`);
+			const result = decoder(getJsonMember(source, name), `${path}.${name}`);
 			if (result.$tag === 'Ok') setJsonMember(output, name, result.$values[0]); else errors.push(...result.$values[0]);
 		}
 		if (options.strict) {
@@ -135,7 +135,7 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
 				acceptedNames?.add(jsonName);
 				if (mapped && rawField.hasDefault === true && !Object.hasOwn(source, jsonName)) { setJsonMember(output, name, rawField.defaultValue); continue; }
-				const decoded = decodeDescriptor(source[jsonName], type, `${path}.${jsonName}`);
+				const decoded = decodeDescriptor(getJsonMember(source, jsonName), type, `${path}.${jsonName}`);
 				if (decoded.$tag === 'Ok') setJsonMember(output, name, decoded.$values[0]); else errors.push(...decoded.$values[0]);
 			}
 			if (acceptedNames !== undefined) for (const name of Object.keys(source)) if (!acceptedNames.has(name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
@@ -159,6 +159,10 @@ function decodeTagged(value: unknown, path: string, variants: Readonly<Record<st
 
 export function decodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): Result<unknown, readonly JsonError[]> {
 	return decodeDescriptor(value, descriptor, '$');
+}
+
+function getJsonMember(source: Record<string, unknown>, key: string): unknown {
+	return Object.hasOwn(source, key) ? source[key] : undefined;
 }
 
 // JSON member names are data. Assignment to __proto__ on an ordinary
@@ -212,7 +216,7 @@ function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 				const mapped = 'type' in rawField;
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
-				const encoded = encodeDescriptor((value as Record<string, unknown>)[name], type, `${path}.${jsonName}`);
+				const encoded = encodeDescriptor(getJsonMember(value as Record<string, unknown>, name), type, `${path}.${jsonName}`);
 				if (encoded.$tag === 'Ok') setJsonMember(output, jsonName, encoded.$values[0]); else errors.push(...encoded.$values[0]);
 			}
 			return errors.length > 0 ? Err(errors) : Ok(output);
