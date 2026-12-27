@@ -510,3 +510,43 @@ test('presentation alone cannot excuse missing output or checker reuse', async (
 		}), error);
 	}
 });
+test('Legacy measured work reconciles with actual Fresh work even when product hashes agree', async () => {
+	const [{ buildProject }, { IncrementalProjectBuilder }] = await Promise.all([
+		import('../packages/compiler/dist/src/project/project.js'),
+		import('../packages/compiler/dist/src/project/incremental.js'),
+	]);
+	const revision = benchmarkRevisions('recovery').find(({ name }) => name === 'malformed-leaf');
+	const cold = structuredClone(revision.input);
+	cold.sources.find(source => source.path === cold.entryPath).text = 'import { value } from "./helper.virune"\npub fn main() -> Int => value() + 1\n';
+	const edit = structuredClone(cold);
+	edit.sources.find(source => source.path === edit.entryPath).text = edit.sources.find(source => source.path === edit.entryPath).text.replace('+ 1', '+ 2');
+	const revisions = [{ name: 'cold', input: cold, accepted: false }, { name: 'entry-edit', input: edit, accepted: false }];
+	const actual = await measureBenchmarkWorkload({ mode: 'legacy', revisions, artifactEvidence: true });
+	assert.equal(actual[1].stats.checkedModules, 1);
+	assert.equal(actual[1].stats.reusedCheckedModules, 0);
+	assert.equal(actual[1].productSha256, actual[1].freshProductSha256);
+
+	const miscounted = (revisions, overrides) => {
+		class MiscountedBuilder extends IncrementalProjectBuilder {
+			calls = 0;
+			async build(...args) {
+				const result = await super.build(...args);
+				if (++this.calls === 1) return result;
+				return { ...result, stats: { ...result.stats, ...overrides } };
+			}
+		}
+		return measureBenchmarkWorkload({
+			mode: 'legacy', revisions, artifactEvidence: true,
+			compiler: { IncrementalProjectBuilder: MiscountedBuilder, buildProject },
+		});
+	};
+	for (const [key, value] of [['parsedModules', 0], ['reusedParsedModules', 2], ['checkedModules', 0],
+		['reusedCheckedModules', 1], ['emittedModules', 1], ['reusedEmittedModules', 1]]) {
+		await assert.rejects(miscounted(revisions, { [key]: value }), /inconsistent Legacy (parsedModules|checkedModules|emittedModules) work/u, key);
+	}
+	const acceptedRevisions = benchmarkRevisions('linked').filter(({ name }) => name === 'cold' || name === 'implementation-edit');
+	for (const overrides of [{ checkedModules: 0, reusedCheckedModules: 2 }, { emittedModules: 0, reusedEmittedModules: 2 }]) {
+		await assert.rejects(miscounted(acceptedRevisions, overrides), /inconsistent Legacy reuse hierarchy/u);
+	}
+});
+
