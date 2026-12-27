@@ -845,6 +845,7 @@ record SignatureOnlyBinding {
 }
 
 record ImportedNominal {
+	bindingId: Int
 	owner: String
 	name: String
 	localName: String
@@ -932,6 +933,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let resolved = if kind == "" && visible && !reexport then internalKind else kind
 					if resolved == "RecordDeclaration" || resolved == "EnumDeclaration" {
 						nominals = List.append(nominals, ImportedNominal {
+							bindingId: bindingId,
 							owner: owner,
 							name: imported,
 							localName: localName,
@@ -3054,7 +3056,27 @@ fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, 
 	return localRecordFieldsForPath(modules, owner, false, false, [], [])
 }
 
-fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> List<MvpLocalRecordField> {
+// An imported record captures the generic layouts available when its
+// fields are bound. A later import may expose that same type independently.
+fn fieldLayoutAvailable(reference: String, owner: String, importer: String, parentId: Int, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>) -> Bool {
+	if parentId < 0 || owner == importer || !String.contains(reference, "<") {
+		return true
+	}
+	let constructor = recordConstructorName(reference)
+	for item in imports {
+		if item.owner == owner && item.name == constructor && item.bindingId < parentId {
+			return true
+		}
+	}
+	for item in scope {
+		if item.owner == owner && item.importer == importer && item.name == reference && item.bindingId >= 0 && item.bindingId < parentId {
+			return true
+		}
+	}
+	return false
+}
+
+fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>, parentId: Int) -> List<MvpLocalRecordField> {
 	let mut visibleName = ""
 	for binding in scope {
 		if binding.importer == importer && binding.key == key && binding.localName != "" {
@@ -3094,7 +3116,10 @@ fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, 
 				return empty
 			}
 		}
-		let rebound = if List.isEmpty(names) then reference else importedTypeSpelling(reference, scope, importer, owner)
+		let resolvedName = if List.isEmpty(names) then reference else importedTypeSpelling(reference, scope, importer, owner)
+		// Percent signs in paths are escaped numerically by recordBindingKey.
+		// The qualifier controls field lookup only, never declaration equality.
+		let rebound = if String.startsWith(resolvedName, "$ProjectRecord$") && !fieldLayoutAvailable(reference, owner, importer, parentId, scope, imports) then "$ProjectRecord$%opaque%" + String.slice(resolvedName, String.length("$ProjectRecord$"), None) else resolvedName
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
 			visibleName: visibleName,
@@ -3344,6 +3369,11 @@ fn selectPackageSignatureRecords(modules: List<ProjectLinkModulePayload>, export
 fn selectPublicSignatureRecords(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, candidates: List<ProjectRecordImport>, dependencies: List<ProjectRecordImport>, existing: List<ProjectRecordImport>) -> Result<List<ProjectRecordImport>, List<JsonError>> {
 	let mut records = existing
 	for value in dependencies {
+		// A direct signature application carries its provider layout through
+		// the imported function, without introducing a local type spelling.
+		if String.contains(value.name, "<") {
+			records = selectScopedRecord(records, value)
+		}
 		let closure = ownedRecordClosure(modules, exports, value.owner, value.name)?
 		// Without a complete layout an exact import already names this
 		// declaration in the caller. Otherwise the provider needs a scoped
@@ -3576,7 +3606,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 										importer: projectModule.path,
 										importId: -1,
 										localName: "",
-										bindingId: -1,
+										bindingId: itemId,
 										owner: owner,
 										name: referenced,
 										key: key,
@@ -3608,7 +3638,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [])?
 								provider = owner
 							}
-							let fields = scopedRecordFieldsInModule(providerFields, owner, declared, key, "", noScope)
+							let fields = scopedRecordFieldsInModule(providerFields, owner, declared, key, "", noScope, [], -1)
 							if List.isNotEmpty(fields) {
 								boundKeys = List.append(boundKeys, key)
 							}
@@ -3738,14 +3768,14 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, imports: List<ImportedNom
 			if String.contains(binding.name, "<") {
 				// A hidden specialization can carry identity through a field,
 				// but its layout depends on the generic declaration in scope.
-				let mut explicit = binding.localName != ""
+				let mut layoutInScope = binding.bindingId >= 0
 				for item in imports {
 					if item.owner == binding.owner && item.name == recordConstructorName(binding.name) {
-						explicit = true
+						layoutInScope = true
 						break
 					}
 				}
-				if !explicit {
+				if !layoutInScope {
 					continue
 				}
 				raw = scopedProviderFields(modules, binding.owner, binding.name, binding.key, path, scope)?
@@ -3756,7 +3786,7 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, imports: List<ImportedNom
 					raw = providerFields
 				}
 			}
-			let selected = scopedRecordFieldsInModule(raw, binding.owner, binding.name, binding.key, path, scope)
+			let selected = scopedRecordFieldsInModule(raw, binding.owner, binding.name, binding.key, path, scope, imports, binding.bindingId)
 			let facts = if List.isEmpty(selected) then emptyRecordFacts(binding, modules) else selected
 			fields = List.concat(fields, facts)
 			seen = List.append(seen, binding.key)

@@ -5815,6 +5815,13 @@ test('nested generic record layouts respect explicit imports and scalar alias ed
 			await check(provider, explicit + read);
 			await check(provider, explicit + read.replace('-> Int', '-> Bool'), 'L2043');
 		}
+		const factory = inner + box + 'pub fn make() -> Good<Int> => Good<Int> { value: 42 }\n';
+		for (const items of ['Box, make', 'make, Box', 'Box, make, Good', 'make, Box, Good as Renamed']) {
+			const link = 'import { ' + items + ' } from "./A.virune"\n';
+			const read = 'internal fn read(x: Box) -> Int => ';
+			await check(factory, link + read + 'make().value\n');
+			await check(factory, link + read + 'x.value.value\n', items.startsWith('Box') ? 'L2014' : undefined);
+		}
 		for (const mode of ['', ' type']) {
 			const link = 'import' + mode + ' { Item as Field } from "./A.virune"\n';
 			const declaration = 'record Box { value: Field }\n';

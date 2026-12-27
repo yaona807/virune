@@ -186,6 +186,11 @@ fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	}
 }
 
+fn nominalComparisonName(name: String) -> String {
+	let prefix = "$ProjectRecord$%opaque%"
+	return if String.startsWith(name, prefix) then "$ProjectRecord$" + String.slice(name, String.length(prefix), None) else compactTypeName(name)
+}
+
 fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 	let actualName = match actual {
 		NamedType(name) => name
@@ -197,8 +202,8 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		TupleType(shape) => shape
 		_ => ""
 	}
-	let left = compactTypeName(actualName)
-	let right = compactTypeName(expectedName)
+	let left = nominalComparisonName(actualName)
+	let right = nominalComparisonName(expectedName)
 	if left == "" || right == "" {
 		return false
 	}
