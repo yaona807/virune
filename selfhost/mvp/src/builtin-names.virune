@@ -76,7 +76,6 @@ pub fn isUrlMember(name: String) -> Bool {
 	return name == "Url.encodeComponent" || name == "Url.decodeComponent" || name == "Url.isValid"
 }
 
-
 // Only namespaces whose qualified values/calls this checker resolves.
 // These names already belong to the Stable global value scope.
 pub fn isFixedIntegerNamespace(name: String) -> Bool {

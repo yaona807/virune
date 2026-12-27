@@ -5212,9 +5212,9 @@ fn checkInferredValidation(node: MvpExpression, expected: MvpType, context: Chec
 	}
 	let failure = match resultPayloadType(expected, "Err") {
 		Some(errors) => match listElementType(errors) {
-			Some(value) => if node.text == "Validation.invalid" then payload.valueType else value
-			None => MvpType.ErrorType
-		}
+		Some(value) => if node.text == "Validation.invalid" then payload.valueType else value
+		None => MvpType.ErrorType
+	}
 		None => MvpType.ErrorType
 	}
 	if item == MvpType.ErrorType || failure == MvpType.ErrorType {
@@ -5225,7 +5225,10 @@ fn checkInferredValidation(node: MvpExpression, expected: MvpType, context: Chec
 		return Err(expectedValueMismatch(actual, expected, node.span, returned))
 	}
 	return match validationSignature(node.text, item, failure, MvpType.ErrorType) {
-		Some(signature) => finishKnownCall(node, signature, CheckedArguments { expressions: payload.expressions, expressionIds: [payload.expressionId] })
+		Some(signature) => finishKnownCall(node, signature, CheckedArguments {
+		expressions: payload.expressions,
+		expressionIds: [payload.expressionId],
+	})
 		None => Err(errorDiagnostic("L1010", "Unknown generic function " + node.text, node.span))
 	}
 }
@@ -5266,7 +5269,10 @@ fn checkValidationCollect(node: MvpExpression, context: CheckContext, expression
 	}
 	let values = checkExpression(childAt(node, 0)?, context, expressions)?
 	return match inferValidationCollectSignature(values.valueType) {
-		Some(signature) => finishKnownCall(node, signature, CheckedArguments { expressions: values.expressions, expressionIds: [values.expressionId] })
+		Some(signature) => finishKnownCall(node, signature, CheckedArguments {
+		expressions: values.expressions,
+		expressionIds: [values.expressionId],
+	})
 		None => Err(errorDiagnostic("L2020", "Cannot infer Validation type arguments", node.span))
 	}
 }
@@ -6524,9 +6530,9 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 	return match result {
 		Ok(_) => result
 		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
-			Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
-			Err(_) => result
-		}
+		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
+		Err(_) => result
+	}
 	}
 }
 
