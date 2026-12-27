@@ -5339,12 +5339,32 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	let rightSourceId = childAt(node, 1)?
 	let left = checkExpression(leftSourceId, context, expressions)?
 	let right = checkExpression(rightSourceId, context, left.expressions)?
-	let resultType = binaryResultType(node, leftSourceId, rightSourceId, left.valueType, right.valueType, context)?
+	let resultType = binaryResultType(node, leftSourceId, rightSourceId, left.valueType, right.valueType, context, false)?
 	return Ok(checkedBinary(node, left, right, resultType))
 }
 
-fn binaryResultType(node: MvpExpression, leftSourceId: Int, rightSourceId: Int, left: MvpType, right: MvpType, context: CheckContext) -> Result<MvpType, MvpDiagnostic> {
-	if node.text == "&&" || node.text == "||" {
+fn logicalOperator(operator: String) -> Bool {
+	return operator == "&&" || operator == "||"
+}
+
+fn equalityOperator(operator: String) -> Bool {
+	return operator == "==" || operator == "!="
+}
+
+fn orderedOperator(operator: String) -> Bool {
+	return operator == "<" || operator == "<=" || operator == ">" || operator == ">="
+}
+
+fn operandTypeName(value: MvpType) -> String {
+	return if value == MvpType.ErrorType then "<invalid>" else diagnosticTypeName(value)
+}
+
+fn operandMismatch(actual: MvpType, expected: MvpType, location: MvpSpan) -> MvpDiagnostic {
+	return errorDiagnostic("L2043", operandTypeName(actual) + " cannot be used as " + operandTypeName(expected), location)
+}
+
+fn binaryResultType(node: MvpExpression, leftSourceId: Int, rightSourceId: Int, left: MvpType, right: MvpType, context: CheckContext, recovering: Bool) -> Result<MvpType, MvpDiagnostic> {
+	if logicalOperator(node.text) {
 		if !typesCompatible(left, MvpType.BoolType) {
 			let source = sourceExpressionAt(context, leftSourceId)?
 			return Err(typeMismatch(left, MvpType.BoolType, source.span))
@@ -5355,32 +5375,38 @@ fn binaryResultType(node: MvpExpression, leftSourceId: Int, rightSourceId: Int, 
 		}
 		return Ok(MvpType.BoolType)
 	}
-	if node.text == "==" || node.text == "!=" {
-		if !typesCompatible(left, right) {
+	// ErrorType suppresses cascades during normal checking. When recovering
+	// failed operands, distinguish a missing type from a known opposite type.
+	let invalid = recovering && (left == MvpType.ErrorType || right == MvpType.ErrorType)
+	let same = if invalid then left == right else typesCompatible(left, right)
+	if equalityOperator(node.text) {
+		if !same {
 			let source = sourceExpressionAt(context, rightSourceId)?
-			return Err(typeMismatch(right, left, source.span))
+			return Err(operandMismatch(right, left, source.span))
 		}
-		if lacksEquality(left, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + traitDiagnosticName(left, context.localRecordFields) + " does not support equality", node.span))
+		if invalid || lacksEquality(left, context.localRecordFields) {
+			let display = if invalid then operandTypeName(left) else traitDiagnosticName(left, context.localRecordFields)
+			return Err(errorDiagnostic("L2049", "Type " + display + " does not support equality", node.span))
 		}
 		return Ok(MvpType.BoolType)
 	}
 	let operandType = preferredType(left, right)
-	if node.text == "<" || node.text == "<=" || node.text == ">" || node.text == ">=" {
-		if !typesCompatible(left, right) || operandType != MvpType.ErrorType && !isOrdered(operandType) {
+	if orderedOperator(node.text) {
+		if invalid || !same || operandType != MvpType.ErrorType && !isOrdered(operandType) {
 			return Err(errorDiagnostic("L2015", "Comparison requires operands of the same ordered type", node.span))
 		}
 		return Ok(MvpType.BoolType)
 	}
-	if !typesCompatible(left, right) {
+	if !same {
 		let source = sourceExpressionAt(context, rightSourceId)?
-		return Err(typeMismatch(right, left, source.span))
+		return Err(operandMismatch(right, left, source.span))
 	}
 	if node.text == "+" && operandType == MvpType.StringType {
 		return Ok(MvpType.StringType)
 	}
-	if operandType != MvpType.ErrorType && !isNumeric(operandType) {
-		return Err(errorDiagnostic("L2016", "Operator " + node.text + " cannot be applied to " + typeName(operandType), node.span))
+	if invalid || operandType != MvpType.ErrorType && !isNumeric(operandType) {
+		let display = if invalid then operandTypeName(operandType) else typeName(operandType)
+		return Err(errorDiagnostic("L2016", "Operator " + node.text + " cannot be applied to " + display, node.span))
 	}
 	return Ok(operandType)
 }
@@ -6344,25 +6370,52 @@ fn failedOperandDiagnostics(node: MvpExpression, context: CheckContext, error: M
 	let expected = if conditional then Some(context.returnType) else missing
 	let left = diagnosticOperand(leftId, expected, context, error)?
 	let right = diagnosticOperand(rightId, expected, context, error)?
-	let diagnostics = List.concat(left.diagnostics, right.diagnostics)
-	if List.isEmpty(diagnostics) {
-		return Ok([error])
+	let mut diagnostics = List.concat(left.diagnostics, right.diagnostics)
+	if conditional {
+		if List.isEmpty(diagnostics) {
+			return Ok([error])
+		}
+		// Legacy folds branch types from left to right. An invalid branch
+		// is assignable to the current type and does not replace it.
+		if left.valueType == MvpType.ErrorType {
+			return Ok(diagnostics)
+		}
+		if right.valueType == MvpType.ErrorType {
+			return Ok(appendResultMismatch(diagnostics, left.valueType, context.returnType, node.span))
+		}
 	}
-	if left.valueType == MvpType.ErrorType || right.valueType == MvpType.ErrorType {
-		return Ok(diagnostics)
+	// Boolean operators have a known result even if their operands fail.
+	// The two logical operands are independently required to be Bool.
+	if !conditional && logicalOperator(node.text) {
+		if left.valueType != MvpType.BoolType {
+			let source = sourceExpressionAt(context, leftId)?
+			diagnostics = List.append(diagnostics, operandMismatch(left.valueType, MvpType.BoolType, source.span))
+		}
+		if right.valueType != MvpType.BoolType {
+			let source = sourceExpressionAt(context, rightId)?
+			diagnostics = List.append(diagnostics, operandMismatch(right.valueType, MvpType.BoolType, source.span))
+		}
+		let logical = appendResultMismatch(diagnostics, MvpType.BoolType, context.returnType, node.span)
+		return Ok(if List.isEmpty(logical) then [error] else logical)
 	}
-	let result = if conditional then conditionalResultType(childAt(node, 0)?, left.valueType, right.valueType, context) else binaryResultType(node, leftId, rightId, left.valueType, right.valueType, context)
-	return match result {
-		Err(issue) => Ok(List.append(diagnostics, issue))
-		Ok(value) => if assignableValue(value, context.returnType, true) then Ok(diagnostics) else Ok(List.append(diagnostics, expectedValueMismatch(value, context.returnType, node.span, true, "")))
+	let result = if conditional then conditionalResultType(childAt(node, 0)?, left.valueType, right.valueType, context) else binaryResultType(node, leftId, rightId, left.valueType, right.valueType, context, true)
+	let recovered = match result {
+		Ok(value) => appendResultMismatch(diagnostics, value, context.returnType, node.span)
+		Err(issue) => if equalityOperator(node.text) || orderedOperator(node.text) then appendResultMismatch(List.append(diagnostics, issue), MvpType.BoolType, context.returnType, node.span) else List.append(diagnostics, issue)
 	}
+	return Ok(if List.isEmpty(recovered) then [error] else recovered)
+}
+
+fn appendResultMismatch(diagnostics: List<MvpDiagnostic>, actual: MvpType, expected: MvpType, location: MvpSpan) -> List<MvpDiagnostic> {
+	return if assignableValue(actual, expected, true) then diagnostics else List.append(diagnostics, expectedValueMismatch(actual, expected, location, true, ""))
 }
 
 // A bad argument does not change a resolved callee's declared result.
 // Recover only for diagnostics, never to construct HIR or accept the call.
 fn failedReturnDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
 	let callFailure = error.code == "L2013" || error.code == "L1010" || error.code == "L2012"
-	if error.code != "L2043" && error.code != "ListAssignment" && !(context.projectDiagnostics && callFailure) {
+	let comparisonFailure = error.code == "L2015" || error.code == "L2049"
+	if error.code != "L2043" && error.code != "ListAssignment" && !(context.projectDiagnostics && (callFailure || comparisonFailure)) {
 		return [error]
 	}
 	return match sourceExpressionAt(context, id) {

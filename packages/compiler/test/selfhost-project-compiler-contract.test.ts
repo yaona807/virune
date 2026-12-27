@@ -168,6 +168,24 @@ test('failed calls retain independent operand and branch diagnostics', async () 
 	});
 });
 
+test('operator and branch diagnostics preserve results when an operand fails', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const body of ['missing() + missing()', 'missing() + 1', '1 + missing()', 'missing() != missing()',
+			'missing() <= missing()', 'missing() || missing()', 'left() && left()', 'right() < right()',
+			'if true then false else missing()', 'if true then missing() else false']) {
+			const text = '// 😀\r\nfn left(v: Int) -> Int => v\nfn right(v: Bool) -> Bool => v\npub fn main() -> Int => ' + body + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.emittedModules, []);
+			assert.ok(stable.diagnostics.length >= 2, body);
+			assert.deepEqual(projectCompilerResultToKernelOutput(result).diagnostics, stable.diagnostics, body);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
