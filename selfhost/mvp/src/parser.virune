@@ -169,6 +169,7 @@ fn statementSpan(value: MvpStatement) -> MvpSpan {
 		BreakValue(valueSpan) => valueSpan
 		ContinueValue(valueSpan) => valueSpan
 		DiscardValue(_, valueSpan) => valueSpan
+		CallStatement(_, valueSpan) => valueSpan
 		ReturnValue(_, valueSpan) => valueSpan
 	}
 }
@@ -771,7 +772,12 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 		let expression = expressionAt(parsedExpression.expressions, parsedExpression.expressionId, start.span)?
 		return Ok(addStatement(consumeLineEnd(parsedExpression.cursor)?, statements, parsedExpression.expressions, MvpStatement.AssignValue(start.text, parsedExpression.expressionId, span(start.span.start, expression.span.end))))
 	}
-	return Err(parseError("MVP supports only let, assignment, if, while, for, break, continue, discard, and return statements", start))
+	let call = parseExpression(cursor, expressions)?
+	let callee = expressionAt(call.expressions, call.expressionId, start.span)?
+	if callee.kind != "call" && callee.kind != "invoke" {
+		return Err(parseError("Expected a statement or a function call", start))
+	}
+	return Ok(addStatement(consumeLineEnd(call.cursor)?, statements, call.expressions, MvpStatement.CallStatement(call.expressionId, span(start.span.start, callee.span.end))))
 }
 
 fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {

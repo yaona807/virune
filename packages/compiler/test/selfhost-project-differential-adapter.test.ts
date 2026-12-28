@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { validateKernelInput, type KernelInputV1 } from '../src/selfhost/contract.js';
+import { projectCompilerResultToKernelOutput as stageOutput } from '../src/selfhost/stage-compiler-facade.js';
 import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
 import {
@@ -453,4 +454,29 @@ test('project differential adapts exclusive offsets without changing raw diagnos
 	assert.deepEqual(output.diagnostics[1]?.span, { start: point, end: point });
 	assert.equal(output.diagnostics[2]?.span.end.offset, exactEnd);
 	assert.equal(raw.span.end.offset, exactEnd);
+});
+
+test('project and stage adapters order coincident kernel ranges after token-end conversion', () => {
+	const start = { offset: 4, line: 1, column: 5 };
+	const end = { offset: 7, line: 1, column: 9 };
+	const value = {
+		code: 'L2097', severity: 'error' as const, sourcePath: input().entryPath,
+		message: 'Unused value', span: { start, end }, notes: ['Keep this note'],
+	};
+	const name = {
+		...value, code: 'L1010', message: 'Unknown name item',
+		span: { start, end: { ...end, offset: 8 } }, notes: [],
+	};
+	const raw = Object.freeze([value, name]);
+	const result = { ...acceptedProjectResult(), accepted: false, emittedModules: [], diagnostics: raw };
+	const differential = projectCompilerResultToKernelOutput(result);
+	const stage = stageOutput(result);
+	for (const output of [differential, stage]) {
+		assert.deepEqual(output.diagnostics.map(item => [item.code, item.span]), [
+			['L1010', { start, end }], ['L2097', { start, end }],
+		]);
+	}
+	assert.equal(differential.diagnostics[1]?.help, undefined);
+	assert.equal(stage.diagnostics[1]?.help, 'Keep this note');
+	assert.deepEqual(raw.map(item => [item.code, item.span.end.offset]), [['L2097', 7], ['L1010', 8]]);
 });

@@ -105,6 +105,7 @@ fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, ex
 			HirWhile(value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
 			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions, collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
 			HirDiscard(value, _) => collectExpressionMatches(value, expressions, ordered)
+			HirCallStatement(value, _) => collectExpressionMatches(value, expressions, ordered)
 			HirReturn(value, _) => collectExpressionMatches(value, expressions, ordered)
 			_ => ordered
 		}
@@ -726,6 +727,7 @@ fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: E
 		HirBreak(_) => prefix + "break;\n"
 		HirContinue(_) => prefix + "continue;\n"
 		HirDiscard(expressionId, _) => prefix + "void " + emitExpression(expressionId, context) + ";\n"
+		HirCallStatement(expressionId, _) => prefix + emitExpression(expressionId, context) + ";\n"
 		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, context) + ";\n"
 	}
 }

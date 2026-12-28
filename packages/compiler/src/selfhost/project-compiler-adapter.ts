@@ -2,6 +2,8 @@ import { safeName } from '../codegen/helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../codegen/runtime-imports.js';
 import {
 	KERNEL_LANGUAGE_VERSION,
+	compareKernelDiagnostics,
+	type KernelDiagnosticV1,
 	normalizeKernelPath,
 	validateKernelInput,
 	type KernelInputV1,
@@ -59,6 +61,39 @@ export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosti
 	const endOffset = diagnostic.sourcePath !== null && tokenRange && span.end.offset > span.start.offset
 		? span.end.offset - 1 : span.end.offset;
 	return { start: { ...span.start }, end: { ...span.end, offset: endOffset } };
+}
+
+export function projectKernelDiagnostics(
+	values: readonly ProjectCompilerDiagnosticV1[],
+	{ includeNotes }: { readonly includeNotes: boolean },
+): KernelDiagnosticV1[] {
+	const diagnostics = values.map((value): KernelDiagnosticV1 => ({
+		code: value.code,
+		severity: value.severity,
+		message: value.message,
+		...(value.sourcePath === null ? {} : { sourcePath: value.sourcePath }),
+		span: projectDiagnosticKernelSpan(value),
+		...(includeNotes && value.notes.length > 0 ? { help: value.notes.join('\n') } : {}),
+	}));
+	// Project order is checked at the boundary. An exclusive end can move
+	// back by one, so only adjacent ranges that now tie can change order.
+	// Preserve the caller's sequence across distinct locations.
+	for (let start = 0; start < diagnostics.length;) {
+		const first = diagnostics[start]!;
+		let end = start + 1;
+		while (end < diagnostics.length) {
+			const next = diagnostics[end]!;
+			if (next.sourcePath !== first.sourcePath || next.span.start.offset !== first.span.start.offset
+				|| next.span.end.offset !== first.span.end.offset) break;
+			end++;
+		}
+		if (end > start + 1) {
+			const group = diagnostics.slice(start, end).sort(compareKernelDiagnostics);
+			for (let i = start; i < end; i++) diagnostics[i] = group[i - start]!;
+		}
+		start = end;
+	}
+	return diagnostics;
 }
 
 export interface ProjectCompilerEmittedModuleV1 {
@@ -669,12 +704,14 @@ const parsedStatements: StatementLayouts = new Map([
 	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
 	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
 	['DiscardValue', [2, 0]],
+	['CallStatement', [2, 0]],
 ]);
 const checkedStatements: StatementLayouts = new Map([
 	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
 	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
 	['HirBreak', [1, null]], ['HirContinue', [1, null]],
 	['HirDiscard', [2, 0]],
+	['HirCallStatement', [2, 0]],
 ]);
 
 function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {
