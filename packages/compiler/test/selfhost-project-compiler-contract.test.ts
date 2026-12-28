@@ -9990,6 +9990,157 @@ test('imported empty record constructors use the provider identity through renam
 	});
 });
 
+test('JSON conversions check every tuple component inside structural types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const type of [
+			'(Bare, Int)', 'List<(Bare, Int)>', '(Int, Bare)?', '(Int, (Bare, String))',
+			'Map<String, (Int, Bare)>', 'Result<Int, (Bare, Int)>', '(fn(Int) -> Int, Int)',
+		]) {
+			for (const signature of [
+				'(raw: ' + type + ') -> Result<String, List<JsonError>> => Json.encode<Unknown>(raw)',
+				'(raw: Unknown) -> Result<' + type + ', List<JsonError>> => Json.decode<' + type + '>(raw)',
+			]) {
+				const text = 'record Bare { id: Int }\nfn convert' + signature + '\npub fn main() -> Int => 1\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(request);
+				assert.equal(legacy.accepted, false, text);
+				assert.equal(legacy.diagnostics[0]?.code, 'L2048', text);
+				for (const actual of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+					assert.deepEqual(actual.diagnostics, legacy.diagnostics, text);
+					assert.equal(actual.accepted, false, text);
+					assert.deepEqual(actual.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('JSON byte and tuple descriptors preserve nested and widened runtime values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [target, expression, tag] of [
+			['(Int, Int)', 'Json.decode<(Int, Int)>([1, 2])', 'Ok'],
+			['(Int, Int)', 'Json.decode<(Int, Int)>([1])', 'Err'],
+			['List<(Int, String)>', 'Json.decode<List<(Int, String)>>([[1, 2]])', 'Err'],
+			['String', 'Json.encode<Unknown>((Some(1), (Some(2), 3)))', 'Ok'],
+			['String', 'Json.encode<Unknown>([(1, Bytes.empty())])', 'Ok'],
+			['Bytes', 'Json.decode<Bytes>("aGk=")', 'Ok'],
+			['Bytes', 'Json.decode<Bytes>("not valid!")', 'Err'],
+			['Bytes', 'Json.decode<Bytes>(123)', 'Err'],
+			['List<Bytes>', 'Json.decode<List<Bytes>>(["aGk="])', 'Ok'],
+			['List<Bytes>', 'Json.decode<List<Bytes>>(["!"])', 'Err'],
+			['String', 'Json.encode<Bytes>(Bytes.empty())', 'Ok'],
+			['String', 'Json.encode<Unknown>(Bytes.empty())', 'Ok'],
+		] as const) {
+			const text = 'pub fn main() -> Result<' + target + ', List<JsonError>> => ' + expression + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, true, text);
+			const expected = await executeKernelOutputWithNode(request, legacy);
+			assert.equal((expected.returnValue as { $tag: string }).$tag, tag, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.deepEqual(await executeKernelOutputWithNode(request, result), expected, text);
+			}
+		}
+	});
+});
+
+
+test('explicit JSON applications resolve source types without relying on a Validation reference', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [target, invalid] of [
+			['Missing', 'Missing'], ['List<Missing>', 'Missing'], ['Future<Int>', 'Future'],
+			['Map<String, Missing>', 'Missing'], ['String<Missing>', 'Missing'],
+			['String<Int>', null], ['List<Int>', null],
+		] as const) {
+			const text = [
+				'fn parse() -> Result<Int, List<JsonError>> {',
+				' let raw = Json.parse("1")?',
+				' let value = Json.decode<' + target + '>(raw)',
+				' return Ok(1)',
+				'}', '',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, invalid === null, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				if (invalid === null) {
+					assert.deepEqual(result.diagnostics, stable.diagnostics);
+				} else {
+					assert.deepEqual(result.emittedModules, []);
+					const issue = stable.diagnostics.find(d => d.code === 'L2040');
+					assert.equal(issue?.message, 'Unknown type ' + invalid);
+					assert.ok(result.diagnostics.some(d => d.code === 'L2040' && d.message === issue?.message), text);
+				}
+			}
+		}
+	});
+});
+
+test('JSON encoding reports a mismatched argument independently of the target derive', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [parameter, value, target] of [
+			['x: Int', 'x', 'List<Bare>'],
+			['x: Int', 'x', 'Map<Int, Int>'],
+		]) {
+			const text = 'record Bare { n: Int }\nfn save(' + parameter + ') -> Result<String, List<JsonError>> => Json.encode<' + target + '>(' + value + ')\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, false, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.emittedModules, []);
+				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			}
+		}
+	});
+});
+test('imported empty record constructors follow the provider identity through JSON derive edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('empty-record-identity', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [traits, name, checks] of [
+			['Eq', 'Empty', 2], ['Json, Eq', 'Empty', 2], ['Json, Eq', 'Empty', 0],
+			['Json, Eq', 'Alias', 1], ['Eq', 'Alias', 2], ['Json, Eq', 'Alias', 2],
+		] as const) {
+			const provider = 'pub record Empty derives ' + traits + ' {}\npub fn make() -> Empty => Empty {}\n';
+			const binding = name === 'Empty' ? name : 'Empty as ' + name;
+			const text = 'import { ' + binding + ', make } from "./helper.virune"\npub fn main() -> Bool => make() == ' + name + ' {}\n';
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: provider }, { path: entryPath, text },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const incremental = session.compile(request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(incremental.accepted, true, JSON.stringify(incremental.diagnostics));
+			assert.deepEqual({ ...incremental, stats: fresh.stats }, fresh);
+			assert.equal(incremental.stats.checkedModules, checks);
+			assert.equal(incremental.stats.reusedCheckedModules, 2 - checks);
+			const actual = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(incremental));
+			assert.deepEqual(actual, await executeKernelOutputWithNode(request, legacy));
+			assert.equal(actual.returnValue, true);
+		}
+	});
+});
+
 test('JSON descriptor selection preserves local record equality with an unrelated import', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

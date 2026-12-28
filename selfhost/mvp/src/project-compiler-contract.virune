@@ -3514,30 +3514,49 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 	return facts
 }
 
-fn validationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String? {
+fn applicationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String? {
 	let expression = List.get(expressions, id)?
 	if expression.kind == "identifier" {
 		return Some(expression.text)
 	}
 	if expression.kind == "field" {
-		let base = validationQualifiedName(expressions, List.get(expression.children, 0)?)?
+		let base = applicationQualifiedName(expressions, List.get(expression.children, 0)?)?
 		return Some(base + "." + expression.text)
 	}
 	return None
 }
 
+fn usesJsonApplication(moduleValue: MvpModule) -> Bool {
+	for function in moduleValue.functions {
+		for node in function.expressions {
+			if node.kind == "typeApply" {
+				for id in node.children {
+					let name = match applicationQualifiedName(function.expressions, id) {
+						Some(value) => value
+						None => ""
+					}
+					if name == "Json.decode" || name == "Json.encode" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Extract only names present in the already parsed type applications. A
 // provider's unused type declaration must not invalidate a checked module.
-fn validationTypeNames(name: String) -> List<String> {
+fn applicationTypeNames(name: String) -> List<String> {
 	let spelling = decomposeMvpTypeSpelling(name)
 	let mut names: List<String> = if spelling.name == "" then [] else [spelling.name]
 	for part in spelling.components {
-		names = List.concat(names, validationTypeNames(part))
+		names = List.concat(names, applicationTypeNames(part))
 	}
 	return names
 }
 
-fn validationTypeScopeReceipt(moduleValue: MvpModule, arities: List<(String, Int)>) -> List<(String, Int)> {
+fn applicationTypeScopeReceipt(moduleValue: MvpModule, arities: List<(String, Int)>) -> List<(String, Int)> {
 	if List.isEmpty(arities) {
 		return []
 	}
@@ -3549,7 +3568,7 @@ fn validationTypeScopeReceipt(moduleValue: MvpModule, arities: List<(String, Int
 			}
 			let missing: String? = None
 			let qualified = match List.get(node.children, 0) {
-				Some(id) => validationQualifiedName(function.expressions, id)
+				Some(id) => applicationQualifiedName(function.expressions, id)
 				None => missing
 			}
 			// If lowering supplied no recognizable callee receipt, keep the
@@ -3563,7 +3582,7 @@ fn validationTypeScopeReceipt(moduleValue: MvpModule, arities: List<(String, Int
 			}
 			if isValidationApplication(name) || name == "Json.decode" || name == "Json.encode" {
 				for argument in splitTypeNames(node.text, 0) {
-					names = List.concat(names, validationTypeNames(argument))
+					names = List.concat(names, applicationTypeNames(argument))
 				}
 			}
 		}
@@ -3601,8 +3620,8 @@ fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity>
 	return facts
 }
 
-fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>, validationTypeArities: List<(String, Int)>) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(validationTypeArities) {
+fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>, applicationArities: List<(String, Int)>) -> Result<String, List<JsonError>> {
+	if List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(applicationArities) {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
@@ -3615,7 +3634,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	for field in fields {
 		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.identityLiteral, if field.declaresEq then "Eq" else ""])?)
 	}
-	for binding in validationTypeArities {
+	for binding in applicationArities {
 		let witness = match binding {
 			(name, arity) => [name, Debug.format(arity)]
 		}
@@ -3750,8 +3769,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		}
 		diagnostics = List.concat(diagnostics, resolution.diagnostics)
-		let validationTypeArities = validationProjectTypeScope(source, frontendModules, dependencies, exports, recordScope)
-		let validationErrors = validationProjectTypeDiagnostics(source, frontendModules, validationTypeArities)
+		let applicationArities = applicationProjectTypeScope(source, frontendModules, dependencies, exports, recordScope)
+		let validationErrors = validationProjectTypeDiagnostics(source, frontendModules, applicationArities)
 		if List.isNotEmpty(validationErrors) {
 			return Ok(rejectedLowering(List.concat(diagnostics, validationErrors), checkedModules, reusedCheckedModules, checks))
 		}
@@ -3846,7 +3865,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases)?
 		let fields = List.concat(importedFields, localFields)
 		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications, validationTypeScopeReceipt(source.moduleValue, validationTypeArities))? else externalJson
+		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications, applicationTypeScopeReceipt(source.moduleValue, applicationArities))? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
@@ -3879,7 +3898,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectRecordsWithTypeArities(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, checkerTypeArities(validationTypeArities), true)?
+			None => checkProjectRecordsWithTypeArities(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, checkerTypeArities(applicationArities), true)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -4918,8 +4937,12 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				None => false
 			}) {
 				let empty = if jsonIdentity then MvpLocalRecordField {
-					recordName: declaration.text, visibleName: "", fieldName: "",
-					typeReference: declaration.text, identityLiteral: identity, declaresEq: declaresEq,
+					recordName: declaration.text,
+					visibleName: "",
+					fieldName: "",
+					typeReference: declaration.text,
+					identityLiteral: identity,
+					declaresEq: declaresEq,
 				} else fieldlessDeclaration(declaration.text, declaresEq)
 				fields = List.append(fields, empty)
 				continue
@@ -5509,7 +5532,7 @@ fn moduleUsesValidation(nodes: List<FrontendAstNode>) -> Bool {
 	return false
 }
 
-fn declaredValidationTypeArities(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<(String, Int)> {
+fn declaredTypeArities(nodes: List<FrontendAstNode>, declarations: List<Int>) -> List<(String, Int)> {
 	let mut arities: List<(String, Int)> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -5520,12 +5543,13 @@ fn declaredValidationTypeArities(nodes: List<FrontendAstNode>, declarations: Lis
 	return arities
 }
 
-fn validationProjectTypeScope(source: ParsedMvpProjectSource, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, recordScope: List<ProjectRecordImport>) -> List<(String, Int)> {
-	if !String.contains(source.text, "Validation") {
+fn applicationProjectTypeScope(source: ParsedMvpProjectSource, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, recordScope: List<ProjectRecordImport>) -> List<(String, Int)> {
+	let json = String.contains(source.text, "Json") && usesJsonApplication(source.moduleValue)
+	if !json && !String.contains(source.text, "Validation") {
 		return []
 	}
 	for projectModule in frontendModules {
-		if projectModule.path != source.path || !moduleUsesValidation(projectModule.parse.nodes) {
+		if projectModule.path != source.path || !json && !moduleUsesValidation(projectModule.parse.nodes) {
 			continue
 		}
 		let nodes = projectModule.parse.nodes
@@ -5552,7 +5576,7 @@ fn validationProjectTypeScope(source: ParsedMvpProjectSource, frontendModules: L
 			importedNames = List.append(importedNames, binding.localName)
 		}
 		let importedArities = directImportedTypeArities(bindings, frontendModules, exports)
-		let localArities = declaredValidationTypeArities(nodes, declarations)
+		let localArities = declaredTypeArities(nodes, declarations)
 		return List.concat(providerKeys, List.concat(importedArities, recordAritiesNotShadowedBy(localArities, importedNames)))
 	}
 	return []
@@ -5588,16 +5612,23 @@ fn validationProjectTypeDiagnostics(source: ParsedMvpProjectSource, frontendModu
 
 pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<String, List<JsonError>> {
 	// A spelling is only a cheap prefilter, never evidence of a type or a call.
-	if !String.contains(source, "Validation") {
+	if !String.contains(source, "Validation") && !String.contains(source, "Json") {
 		return checkMvpJson(encoded)
 	}
 	let parsed = Json.decode<MvpParseTransport>(Json.parse(encoded)?)?
 	if List.isNotEmpty(parsed.diagnostics) {
 		return checkMvpJson(encoded)
 	}
+	let json = match parsed.parsedModule {
+		Some(value) => usesJsonApplication(value)
+		None => false
+	}
+	if !json && !String.contains(source, "Validation") {
+		return checkMvpJson(encoded)
+	}
 	let frontend = Json.decode<FrontendParseResult>(Json.parse(parseFrontendCore(source)?)?)?
 	let nodes = frontend.nodes
-	if !moduleUsesValidation(nodes) {
+	if !json && !moduleUsesValidation(nodes) {
 		return checkMvpJson(encoded)
 	}
 	let mut errors: List<MvpDiagnostic> = []
@@ -5614,7 +5645,7 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 			parse: frontend,
 		}
 		let mut names: List<String> = []
-		let arities = declaredValidationTypeArities(nodes, declarations)
+		let arities = declaredTypeArities(nodes, declarations)
 		scope = arities
 		// These declaration facts now justify generic type applications in
 		// the compact checker. Validate them with the same project rules,

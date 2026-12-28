@@ -437,6 +437,9 @@ fn jsonLiteral(value: String) -> String {
 }
 
 fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext) -> String {
+	if recordInfo.kind == "jsonBytes" {
+		return "{ kind: 'bytes' }"
+	}
 	if recordInfo.kind == "jsonUnknown" {
 		return "{ kind: 'unknown' }"
 	}
@@ -445,6 +448,13 @@ fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext)
 			Some(shape) => shape
 			None => panic("Missing checked JSON leaf descriptor")
 		}
+	}
+	if recordInfo.kind == "jsonTuple" {
+		let mut items: List<String> = []
+		for id in recordInfo.children {
+			items = List.append(items, jsonApplicationDescriptor(expressionAt(context.expressions, id), context))
+		}
+		return "{ kind: 'tuple', items: [" + String.join(items, ", ") + "] }"
 	}
 	if recordInfo.kind == "jsonMap" || recordInfo.kind == "jsonResult" {
 		let first = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 0)), context)
