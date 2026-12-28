@@ -5130,7 +5130,7 @@ fn checkExpectedMatch(node: MvpExpression, expectedType: MvpType, context: Check
 }
 
 fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
+	return checkExpectedValue(expressionId, expectedType, context, expressions, false, true)
 }
 
 // Preserve the origin of a mismatch until project diagnostics are projected.
@@ -5156,21 +5156,40 @@ fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> B
 	}
 }
 
-fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+// An unapplied constructor can use an already validated specialization
+// of the same declaration. Share the name selection with error recovery.
+fn expectedRecordName(node: MvpExpression, expectedType: MvpType, context: CheckContext) -> String? {
+	if node.kind != "record" {
+		return None
+	}
+	let applied = typeName(expectedType)
+	if String.contains(applied, "<") {
+		for field in context.localRecordFields {
+			if field.recordName != applied || field.fieldName == "" {
+				continue
+			}
+			let visible = if field.visibleName != "" then field.visibleName else applied
+			if namedBaseTypeName(visible) == node.text {
+				return Some(applied)
+			}
+		}
+	}
+	return None
+}
+
+// Contextual information can resolve constructors without asserting that
+// every branch already satisfies the destination of the whole expression.
+fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool, validateResult: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
-	// An unapplied constructor can use an already validated specialization
-	// of the same declaration. Never infer from an unrelated use in scope.
 	if node.kind == "record" {
-		let applied = typeName(expectedType)
-		if String.contains(applied, "<") {
-			for field in context.localRecordFields {
-				if field.recordName != applied || field.fieldName == "" {
-					continue
-				}
-				let visible = if field.visibleName != "" then field.visibleName else applied
-				if namedBaseTypeName(visible) == node.text {
-					return checkRecord(node, applied, context, expressions)
-				}
+		let appliedRecord = expectedRecordName(node, expectedType, context)
+		if match appliedRecord {
+			Some(_) => true
+			None => false
+		} {
+			return match appliedRecord {
+				Some(name) => checkRecord(node, name, context, expressions)
+				None => Err(errorDiagnostic("L9001", "Missing contextual record name", node.span))
 			}
 		}
 	}
@@ -5200,12 +5219,12 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Ok(checked) => if !validateResult || assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
-	if !assignableValue(checked.valueType, expectedType, true) {
+	if validateResult && !assignableValue(checked.valueType, expectedType, true) {
 		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
 	}
 	return Ok(checked)
@@ -6559,7 +6578,7 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 // the return keyword. Preserve the existing contextual check and use an
 // independently inferred conditional type only to recover a final mismatch.
 fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	let result = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)
+	let result = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true, true)
 	let node = sourceExpressionAt(context, sourceExpressionId)?
 	if node.kind != "if" || statementSpan.start.offset != node.span.start.offset || statementSpan.end.offset != node.span.end.offset {
 		return result
@@ -6676,15 +6695,108 @@ fn inspectIndexCallArguments(node: MvpExpression, signature: Signature, context:
 		let checked = checkExpectedExpression(child, expected, context, [])
 		diagnostics = match checked {
 			Ok(_) => diagnostics
-			Err(error) => List.concat(diagnostics, recoverIndexOperands(child, context, error, Some(expected)))
+			Err(error) => List.concat(diagnostics, recoverIndexOperands(child, context, error, Some(expected), true, false))
 		}
 		index = index + 1
 	}
 	return Ok(IndexOperand { valueType: signature.returnType, diagnostics: diagnostics })
 }
 
-fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -> Result<IndexOperand, MvpDiagnostic> {
+// Recover the result of the evaluated expression first, then perform
+// the same directional destination check as ordinary expected-value checking.
+fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?, validateResult: Bool, returned: Bool) -> Result<IndexOperand, MvpDiagnostic> {
+	let inspected = inspectIndexOperandValue(id, context, expectedType, validateResult, returned)?
+	if !validateResult {
+		return Ok(inspected)
+	}
+	return match expectedType {
+		Some(expected) => if assignableValue(inspected.valueType, expected, true) then Ok(inspected) else recoveredIndexResultMismatch(id, inspected, expected, context, returned)
+		None => Ok(inspected)
+	}
+}
+
+fn recoveredIndexResultMismatch(id: Int, inspected: IndexOperand, expected: MvpType, context: CheckContext, returned: Bool) -> Result<IndexOperand, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, id)?
+	let diagnostic = expectedValueMismatch(inspected.valueType, expected, node.span, returned)
+	return Ok(IndexOperand { valueType: inspected.valueType, diagnostics: List.append(inspected.diagnostics, diagnostic) })
+}
+
+// Only declarations already available to ordinary record checking can
+// justify the constructed type and the expected types of its field values.
+fn recoveredIndexRecordName(node: MvpExpression, context: CheckContext, expectedType: MvpType?) -> String? {
+	if node.kind != "record" {
+		return None
+	}
+	let specialized: String? = match expectedType {
+		Some(expected) => expectedRecordName(node, expected, context)
+		None => None
+	}
+	let name = match specialized {
+		Some(value) => value
+		None => node.text
+	}
+	for field in context.localRecordFields {
+		if field.recordName == name {
+			return Some(name)
+		}
+	}
+	return None
+}
+
+fn inspectIndexRecordFields(node: MvpExpression, recordName: String, context: CheckContext) -> Result<IndexOperand, MvpDiagnostic> {
+	let mut errors: List<MvpDiagnostic> = []
+	for child in node.children {
+		let field = sourceExpressionAt(context, child)?
+		if field.kind != "recordField" {
+			return Err(errorDiagnostic("L9001", "Record construction contains a non-field child", field.span))
+		}
+		let fieldType = scopedRecordFieldType(recordName, field.text, context.localRecordFields)
+		let expected: MvpType? = if fieldType == MvpType.ErrorType then None else Some(fieldType)
+		let inspected = inspectIndexOperand(childAt(field, 0)?, context, expected, true, false)?
+		errors = List.concat(errors, inspected.diagnostics)
+	}
+	return Ok(IndexOperand { valueType: MvpType.NamedType(recordName), diagnostics: errors })
+}
+
+// Branches receive contextual information for constructors, not a premature
+// destination mismatch. Infer their common result before checking the outer
+// argument/return/field. Legacy retains the first type if either is invalid.
+fn inspectIndexConditional(node: MvpExpression, context: CheckContext, expectedType: MvpType?) -> Result<IndexOperand, MvpDiagnostic> {
+	let conditionId = childAt(node, 0)?
+	let condition = inspectIndexOperand(conditionId, context, None, false, false)?
+	let consequent = inspectIndexOperand(childAt(node, 1)?, context, expectedType, false, false)?
+	let alternate = inspectIndexOperand(childAt(node, 2)?, context, expectedType, false, false)?
+	let mut errors = condition.diagnostics
+	if condition.valueType != MvpType.BoolType {
+		let source = sourceExpressionAt(context, conditionId)?
+		errors = List.append(errors, binaryTypeMismatch(condition.valueType, MvpType.BoolType, source.span, true))
+	}
+	errors = List.concat(List.concat(errors, consequent.diagnostics), alternate.diagnostics)
+	let common: MvpType? = if consequent.valueType == MvpType.ErrorType || alternate.valueType == MvpType.ErrorType then Some(consequent.valueType) else commonValueType(consequent.valueType, alternate.valueType)
+	return match common {
+		Some(value) => Ok(IndexOperand { valueType: value, diagnostics: errors })
+		None => Ok(IndexOperand {
+			valueType: MvpType.ErrorType,
+			diagnostics: List.append(errors, errorDiagnostic("ConditionalResultMismatch", "Incompatible result types " + diagnosticTypeName(consequent.valueType) + " and " + diagnosticTypeName(alternate.valueType), node.span)),
+		})
+	}
+}
+
+fn inspectIndexOperandValue(id: Int, context: CheckContext, expectedType: MvpType?, validateResult: Bool, returned: Bool) -> Result<IndexOperand, MvpDiagnostic> {
+	let node = sourceExpressionAt(context, id)?
+	let recordName = recoveredIndexRecordName(node, context, expectedType)
+	if match recordName {
+		Some(_) => true
+		None => false
+	} {
+		return match recordName {
+			Some(value) => inspectIndexRecordFields(node, value, context)
+			None => Err(errorDiagnostic("L9001", "Missing recovered record declaration", node.span))
+		}
+	}
+	if node.kind == "if" {
+		return inspectIndexConditional(node, context, expectedType)
+	}
 	let declaredCall = recoveredIndexCallSignature(node, context)
 	if match declaredCall {
 		Some(_) => true
@@ -6697,7 +6809,7 @@ fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -
 	}
 	if node.kind == "unary" {
 		let sourceId = childAt(node, 0)?
-		let child = inspectIndexOperand(sourceId, context, None)?
+		let child = inspectIndexOperand(sourceId, context, None, false, false)?
 		let mut diagnostics = child.diagnostics
 		if node.text == "!" {
 			if child.valueType != MvpType.BoolType {
@@ -6712,8 +6824,8 @@ fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -
 		return Ok(IndexOperand { valueType: child.valueType, diagnostics: diagnostics })
 	}
 	if node.kind == "binary" || node.kind == "index" {
-		let left = inspectIndexOperand(childAt(node, 0)?, context, None)?
-		let right = inspectIndexOperand(childAt(node, 1)?, context, None)?
+		let left = inspectIndexOperand(childAt(node, 0)?, context, None, false, false)?
+		let right = inspectIndexOperand(childAt(node, 1)?, context, None, false, false)?
 		let errors = List.concat(left.diagnostics, right.diagnostics)
 		if node.kind == "index" {
 			return Ok(IndexOperand {
@@ -6740,7 +6852,7 @@ fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -
 		}
 	}
 	let checked = match expectedType {
-		Some(value) => checkExpectedExpression(id, value, context, [])
+		Some(value) => checkExpectedValue(id, value, context, [], returned, validateResult)
 		None => checkExpression(id, context, [])
 	}
 	return match checked {
@@ -6755,12 +6867,15 @@ fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -
 	}
 }
 
-fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic, expectedType: MvpType?) -> List<MvpDiagnostic> {
+fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic, expectedType: MvpType?, validateResult: Bool, returned: Bool) -> List<MvpDiagnostic> {
 	return match sourceExpressionAt(context, id) {
-		Ok(node) => if node.kind == "index" || node.kind == "binary" || node.kind == "unary" || (match recoveredIndexCallSignature(node, context) {
+		Ok(node) => if node.kind == "index" || node.kind == "binary" || node.kind == "unary" || node.kind == "if" || (match recoveredIndexCallSignature(node, context) {
 		Some(_) => true
 		None => false
-	}) then match inspectIndexOperand(id, context, expectedType) {
+	}) || (match recoveredIndexRecordName(node, context, expectedType) {
+		Some(_) => true
+		None => false
+	}) then match inspectIndexOperand(id, context, expectedType, validateResult, returned) {
 		Ok(recovered) => if List.isEmpty(recovered.diagnostics) then [failure] else recovered.diagnostics
 		Err(_) => [failure]
 	} else recoverIndexChildren(node, context, failure, expectedType)
@@ -6781,7 +6896,7 @@ fn recoveredArmContext(node: MvpExpression, armId: Int, context: CheckContext) -
 fn inspectMatchArm(node: MvpExpression, armId: Int, context: CheckContext, expectedType: MvpType?) -> Result<IndexOperand, MvpDiagnostic> {
 	let scope = recoveredArmContext(node, armId, context)?
 	let arm = sourceExpressionAt(scope, armId)?
-	return inspectIndexOperand(childAt(arm, 1)?, scope, expectedType)
+	return inspectIndexOperand(childAt(arm, 1)?, scope, expectedType, false, false)
 }
 
 // Match coverage is independent of arm result checking. Reuse the same
@@ -6825,18 +6940,18 @@ fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: Mvp
 			targetFailed = node.kind == "match" && first
 			if node.kind == "match" && !first {
 				errors = match recoveredArmContext(node, childId, context) {
-					Ok(scope) => recoverIndexOperands(childId, scope, failure, expectedType)
+					Ok(scope) => recoverIndexOperands(childId, scope, failure, expectedType, false, false)
 					Err(_) => [failure]
 				}
 			} else {
-				errors = recoverIndexOperands(childId, context, failure, childExpected)
+				errors = recoverIndexOperands(childId, context, failure, childExpected, false, false)
 			}
 			found = true
 		} else {
 			// These expressions have independent children in one lexical
 			// scope. Only revisit siblings skipped after the first failure.
 			if found && (node.kind == "if" || node.kind == "tuple" || node.kind == "list") {
-				errors = match inspectIndexOperand(childId, context, childExpected) {
+				errors = match inspectIndexOperand(childId, context, childExpected, false, false) {
 					Ok(child) => List.concat(errors, child.diagnostics)
 					Err(error) => List.append(errors, error)
 				}
@@ -6915,6 +7030,13 @@ fn indexRecoveryExpected(statement: MvpStatement, context: CheckContext) -> MvpT
 	}
 }
 
+fn indexRecoveryReturned(statement: MvpStatement) -> Bool {
+	return match statement {
+		ReturnValue(_, _) => true
+		_ => false
+	}
+}
+
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	let checked = checkStatementValue(statement, context, statements, expressions)
@@ -6934,7 +7056,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 	return match checked {
 		Ok(value) => Ok(value)
 		Err(errors) => match List.get(errors, 0) {
-		Some(error) => if root >= 0 && List.length(errors) == 1 && recoverableIndexFailure(root, context, error) then Err(recoverIndexOperands(root, context, error, indexRecoveryExpected(statement, context))) else Err(errors)
+		Some(error) => if root >= 0 && List.length(errors) == 1 && recoverableIndexFailure(root, context, error) then Err(recoverIndexOperands(root, context, error, indexRecoveryExpected(statement, context), true, indexRecoveryReturned(statement))) else Err(errors)
 		None => Err(errors)
 	}
 	}

@@ -2463,17 +2463,17 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
-// Legacy anchors incompatible match results to the complete scrutinee CST.
-// The MVP expression arena drops grouping parentheses. Recover the range
-// from the matching frontend node using the owning source and match start.
-fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+// Legacy anchors incompatible branch results to the complete condition or
+// scrutinee CST. The MVP arena drops grouping parentheses; use the owning
+// frontend expression and its first child instead of the compact range.
+fn branchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1, expressionKind: String) -> ProjectCompilerDiagnosticV1 {
 	for source in modules {
 		if source.path != path {
 			continue
 		}
 		let nodes = source.parse.nodes
 		for node in nodes {
-			if node.kind != "MatchExpression" || node.span.start.offset != item.span.start.offset {
+			if node.kind != expressionKind || node.span.start.offset != item.span.start.offset {
 				continue
 			}
 			let target = match List.get(node.children, 0) {
@@ -2485,7 +2485,7 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 		}
 	}
 	// Always project the internal diagnostic code, even if no frontend
-	// match node is available. Do not invent an unrelated source range.
+	// branch node is available. Do not invent an unrelated source range.
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
 	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
@@ -3916,9 +3916,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "MatchResultMismatch" {
+			if value.code == "MatchResultMismatch" || value.code == "ConditionalResultMismatch" {
 				let item = mvpDiagnostic(source.path, value)
-				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
+				let kind = if value.code == "MatchResultMismatch" then "MatchExpression" else "ConditionalExpression"
+				diagnostics = List.append(diagnostics, branchResultDiagnostic(frontendModules, source.path, source.text, item, kind))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {

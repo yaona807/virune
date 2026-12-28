@@ -9834,6 +9834,69 @@ test('index recovery retains contextual branch types, both Boolean operands, and
 	});
 });
 
+test('index recovery validates concrete destination results and all declared record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-destination-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const header = "//! 🚀テスト\r\nfn take(n: Int) -> Int => 0\nfn pass(n: Int) -> Bool => false\nfn takeBool(n: Bool) -> Int => 0\nfn takeMaybe(n: Bool?) -> Int => 0\nrecord Pair {\n first: Int\n second: Int\n}\nrecord MaybePair {\n first: Int\n second: Int?\n}\nrecord Outer {\n value: Pair\n note: Int\n}\nrecord Box<T> {\n first: T\n second: T?\n}\n";
+		for (const [source, codes] of [
+			["fn read(x: List<Int>) -> Int => take(!x[0])", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => take(x[0] == 1)", ["L2121","L2043","L2043"]],
+			["fn read(x: List<Int>) -> Int => take(pass(x[0]))", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => takeBool(!x[0])", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => takeMaybe(!x[0])", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => !x[0]", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n return !x[0]\n}", ["L2043","L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n let y: Int = !x[0]\n return y\n}", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n let mut y: Int = 0\n y = !x[0]\n return y\n}", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: x[0], second: missing }", ["L2121","L1010"]],
+			["fn read(x: List<Int>) -> MaybePair => MaybePair { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: !x[0], second: missing }", ["L2043","L2043","L2121","L1010"]],
+			["fn read(x: List<Int>) -> Outer => Outer { value: Pair { first: x[0], second: missing }, note: absent }", ["L2121","L1010","L1010"]],
+			["fn read(x: List<Int>) -> Int => take(Pair { first: x[0], second: missing })", ["L2043","L2121","L1010"]],
+			["fn read(x: List<Int>) -> Box<Int> => Box { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Box<Int> => Box<Int> { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Int => take(if true then !x[0] else 1)", ["L2042","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: x[0], second: pass(1) }", ["L2121","L2043"]],
+			["fn read(x: List<Int>) -> Int => takeBool(if true then !x[0] else false)", ["L2043","L2121"]],
+		] as const) {
+			const text = header + source + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, false, source);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code).sort(), [...codes].sort(), source);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			const deltaWarm = delta.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, source);
+			assert.deepEqual(deltaWarm, warm, source);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(output.accepted, false, source);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(output.emittedModules, [], source);
+		}
+		const valid = { ...input, entryPath, sources: [{ path: entryPath, text: 'record Pair {\n first: Int\n second: Int\n}\npub fn main() -> Int {\n let p = Pair { first: 42, second: 0 }\n return p.first\n}\n' }] };
+		const fresh = compileWithProjectCompilerBoundary(module, valid);
+		const warm = full.compile(valid);
+		assert.equal(fresh.accepted, true);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.deepEqual(delta.compile(valid), warm);
+		assert.equal((await executeKernelOutputWithNode(valid, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+	});
+});
+
 test('binary operands with invalid record fields preserve Legacy diagnostics without emitting', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
