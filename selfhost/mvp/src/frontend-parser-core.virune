@@ -890,6 +890,46 @@ fn parseCallArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> Cor
 	return addNode(state, tokens, "CallArguments", "()", start, state.index, children, [])
 }
 
+// Type arguments use the declaration grammar. Unlike value arguments,
+// they require one or more types and cannot end with a trailing comma.
+fn parseTypeArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+	let start = stateValue.index
+	let mut state = skipNewLines(advance(stateValue), tokens)
+	let mut children: List<Int> = []
+	while !atEnd(state, tokens) {
+		// A bracket without a type name cannot start a nested application.
+		while isText(state, tokens, "<") {
+			state = advance(addDiagnosticAt(state, tokens, "L0002", "Unexpected token <", state.index))
+		}
+		if isText(state, tokens, ">") {
+			state = addDiagnosticAt(state, tokens, "L0002", "Unexpected token >", state.index)
+			break
+		}
+		let argument = parseTypeReferenceNode(state, tokens)
+		state = skipNewLines(argument.state, tokens)
+		if argument.id >= 0 {
+			children = List.append(children, argument.id)
+			if !isText(state, tokens, ">") && !isText(state, tokens, ",") {
+				state = addDiagnosticAt(state, tokens, "L0002", "Expected Greater, received " + currentText(state, tokens), state.index)
+			}
+		}
+		state = synchronizeAggregateItem(state, tokens, ">")
+		if !isText(state, tokens, ",") {
+			break
+		}
+		state = skipNewLines(advance(state), tokens)
+	}
+	if isText(state, tokens, ">") {
+		state = advance(state)
+	} else {
+		state = addDiagnosticAt(state, tokens, "L0002", "Expected > to end type arguments", state.index)
+	}
+	while isText(state, tokens, ">") {
+		state = advance(addDiagnosticAt(state, tokens, "L0002", "Unexpected token >", state.index))
+	}
+	return addNode(state, tokens, "TypeArguments", "<>", start, state.index, children, [])
+}
+
 fn typeArgumentsFollowedBy(state: CoreState, tokens: List<FrontendToken>, following: String) -> Bool {
 	if !isText(state, tokens, "<") {
 		return false
@@ -922,7 +962,7 @@ fn parsePostfix(stateValue: CoreState, tokens: List<FrontendToken>, start: Int, 
 	let mut done = false
 	while !done && !expressionStop(state, tokens, false) {
 		if typeArgumentsFollowedBy(state, tokens, "(") {
-			let typeArguments = consumeBalanced(state, tokens, "<", ">", "TypeArguments")
+			let typeArguments = parseTypeArguments(state, tokens)
 			state = typeArguments.state
 			let callArguments = parseCallArguments(state, tokens)
 			state = callArguments.state

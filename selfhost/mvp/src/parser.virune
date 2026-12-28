@@ -1019,7 +1019,11 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 			let mut hasUnsupported = false
 			while depth > 0 {
 				let token = tokenAt(scan)
-				if token.kind == MvpTokenKind.EndOfFile || token.kind == MvpTokenKind.NewLine || token.text == "{" || token.text == "}" {
+				if token.kind == MvpTokenKind.NewLine {
+					scan = skipNewLines(scan)
+					continue
+				}
+				if token.kind == MvpTokenKind.EndOfFile || token.text == "{" || token.text == "}" {
 					valid = false
 					break
 				}
@@ -1050,7 +1054,9 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 				let mut spelling = token.text
 				if token.kind == MvpTokenKind.Identifier {
 					let alias = localAliasType(current.aliases, token.text)
-					if alias != MvpType.ErrorType {
+					// An applied alias must first be checked against its declaration.
+					// Substituting a scalar here would hide an arity error.
+					if alias != MvpType.ErrorType && tokenAt(advance(scan)).text != "<" {
 						spelling = typeName(alias)
 					}
 				}

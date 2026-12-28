@@ -1,12 +1,6 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
+import { MvpCheckResult, MvpCompilation, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 import { isUrlMember } from "./builtin-names.virune"
-
-record MvpCheckTransport derives Json {
-	hirModule: MvpHirModule?
-	diagnostics: List<MvpDiagnostic>
-	exports: List<MvpExport>
-}
 
 record EmitContext {
 	isAsync: Bool
@@ -884,7 +878,7 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 
 fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
-	let checked = Json.decode<MvpCheckTransport>(raw)?
+	let checked = Json.decode<MvpCheckResult>(raw)?
 	if List.isNotEmpty(checked.diagnostics) || (match checked.hirModule {
 		Some(_) => false
 		None => true

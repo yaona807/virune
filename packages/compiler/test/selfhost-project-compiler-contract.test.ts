@@ -10084,6 +10084,53 @@ test('explicit JSON applications resolve source types without relying on a Valid
 	});
 });
 
+test('explicit application errors follow nested type spans and retain independent checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, target, operation, codes] of [
+			['', 'Result<Missing, Nothing>', 'decode', ['L2048', 'L2040', 'L2040']],
+			['', 'List<Missing>', 'encode', ['L2040', 'L2043']],
+			['', 'String<Missing>', 'encode', ['L2040', 'L2043']],
+			['', 'Missing?', 'encode', ['L2040']],
+			['', 'List<Byte?>', 'encode', ['L2043']],
+			['', 'List<(Missing, Int)>', 'encode', ['L2040', 'L2043']],
+			['', 'fn(Missing) -> Int', 'encode', ['L2040', 'L2043']],
+			['', 'Validation<Missing, Other>', 'decode', ['L2048', 'L2040', 'L2040']],
+			['', 'List<Int, Int>', 'decode', ['L2048', 'L2041']],
+			['record Box<T> { x: T }', 'Box', 'decode', ['L2048']],
+			['record Item derives Json { n: Int }', 'Item<Int>', 'encode', ['L2041', 'L2043']],
+			['type Item = Int', 'Item<Int>', 'encode', ['L2041']],
+			['type Item = Int', 'List<Item>', 'decode', []],
+			['type Item = Int', 'Item', 'encode', []],
+			['', 'Int, String', 'decode', ['L2046']],
+			['', 'Int\n', 'decode', []],
+			['', 'Int,', 'decode', ['L0002']],
+			['', 'List<>', 'decode', ['L0002']],
+			['', '(Int)', 'decode', ['L0002']],
+			['', 'Int Int', 'decode', ['L0002']],
+			['', 'String??', 'decode', ['L0002']],
+		] as const) {
+			const text = [
+				'// 😀\r', declaration,
+				'fn parse() -> Result<Int, List<JsonError>> {',
+				' let raw = Json.parse("1")?',
+				' let x = Json.' + operation + '<' + target + '>(' + (operation === 'decode' ? 'raw' : '1') + ')',
+				' return Ok(1)',
+				'}', '',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(issue => issue.code), codes, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('JSON encoding reports a mismatched argument independently of the target derive', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

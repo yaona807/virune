@@ -81,6 +81,13 @@ test('aggregate parser emits detailed list, tuple, record, call, and update node
 		const typedCall = first.nodes.find(item => item.kind === 'CallExpression' && item.children.length === 3);
 		assert.ok(typedCall);
 		assert.ok(first.nodes.some(item => item.kind === 'TypeArguments'));
+		const types = first.nodes[typedCall.children[1]!]!;
+		assert.equal(types.kind, 'TypeArguments');
+		assert.equal(types.children.length, 1);
+		const result = first.nodes[types.children[0]!]!;
+		assert.equal(result.kind, 'GenericTypeReference');
+		assert.deepEqual(result.children.map(id => first.nodes[id]!.text), ['Result', 'Int']);
+		assert.equal(aggregateSource.slice(result.span.start.offset, result.span.end.offset), 'Result<Int>');
 		const callArguments = first.nodes.find(item => item.kind === 'CallArguments' && item.children.length === 2);
 		assert.ok(callArguments);
 		const update = first.nodes.find(item => item.kind === 'RecordUpdateExpression');

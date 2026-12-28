@@ -3,6 +3,7 @@ import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind } from
 import { FrontendAstNode, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 
 record DetailState {
+	declaration: Bool
 	index: Int
 	baseId: Int
 	nodes: List<FrontendAstNode>
@@ -70,6 +71,7 @@ fn withIndex(state: DetailState, index: Int) -> DetailState {
 	return DetailState {
 		index: index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: state.nodes,
 		diagnostics: state.diagnostics,
 	}
@@ -79,6 +81,7 @@ fn withNodes(state: DetailState, nodes: List<FrontendAstNode>) -> DetailState {
 	return DetailState {
 		index: state.index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: nodes,
 		diagnostics: state.diagnostics,
 	}
@@ -88,6 +91,7 @@ fn withDiagnostics(state: DetailState, diagnostics: List<ParserDiagnostic>) -> D
 	return DetailState {
 		index: state.index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: state.nodes,
 		diagnostics: diagnostics,
 	}
@@ -191,6 +195,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		state = advance(state)
 		state = skipNewLines(state, tokens)
 		let mut children: List<Int> = []
+		let mut comma = false
+		if !state.declaration && !functionType && isText(state, tokens, ")") {
+			state = addDiagnostic(state, tokens, "Unexpected token )")
+		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ")") {
 			let item = parseTypeReference(state, tokens)
 			state = item.state
@@ -198,9 +206,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				children = List.append(children, item.id)
 			}
 			if isText(state, tokens, ",") {
+				comma = true
 				state = skipNewLines(advance(state), tokens)
-				if functionType && isText(state, tokens, ")") {
-					state = addDiagnostic(state, tokens, "Expected a parameter type")
+				if (functionType || !state.declaration) && isText(state, tokens, ")") {
+					state = addDiagnostic(state, tokens, "Unexpected token )")
 				}
 			} else {
 				if !isText(state, tokens, ")") {
@@ -211,12 +220,18 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				}
 			}
 		}
+		// The detailed declaration AST also represents historical arrow
+		// types and leaves unsupported alias shapes to lowering. In a
+		// standalone reference a bare parenthesized type is a tuple.
+		if !state.declaration && !functionType && !comma && List.length(children) == 1 && isText(state, tokens, ")") {
+			state = addDiagnostic(state, tokens, "Expected Comma, received )")
+		}
 		state = consumeExpected(state, tokens, ")", "after a tuple type")
 		let listKind = if functionType then "TypeList" else "TupleTypeReference"
 		let listText = if functionType then ")" else "()"
 		let tuple = addNode(state, tokens, listKind, listText, listStart, state.index, children, [])
 		state = tuple.state
-		if functionType || isText(state, tokens, "->") {
+		if functionType || state.declaration && isText(state, tokens, "->") {
 			state = consumeExpected(state, tokens, "->", "after function-type parameters")
 			let resultType = parseTypeReference(state, tokens)
 			state = resultType.state
@@ -235,7 +250,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		return tuple
 	}
 	if value.kind != FrontendTokenKind.Identifier && value.kind != FrontendTokenKind.Keyword {
-		state = addDiagnostic(state, tokens, "Expected a type reference")
+		state = addDiagnostic(state, tokens, "Unexpected token " + value.text)
 		return ParsedDetail {
 			state: state,
 			id: -1,
@@ -249,7 +264,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		state = skipNewLines(advance(state), tokens)
 		let mut children: List<Int> = [rootId]
 		if isText(state, tokens, ">") {
-			state = addDiagnostic(state, tokens, "Expected a type reference in generic arguments")
+			state = addDiagnostic(state, tokens, "Unexpected token >")
 		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ">") {
 			let argument = parseTypeReference(state, tokens)
@@ -260,11 +275,11 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
 				if isText(state, tokens, ">") {
-					state = addDiagnostic(state, tokens, "Expected a type reference after , in generic arguments")
+					state = addDiagnostic(state, tokens, "Unexpected token >")
 				}
 			} else {
 				if !isText(state, tokens, ">") {
-					state = addDiagnostic(state, tokens, "Expected , or > in generic arguments")
+					state = addDiagnostic(state, tokens, "Expected Greater, received " + tokenAt(tokens, state.index).text)
 					if !atEnd(state, tokens) {
 						state = advance(state)
 					}
@@ -479,6 +494,7 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 	let mut state = DetailState {
 		index: startIndex,
 		baseId: baseId,
+		declaration: true,
 		nodes: [],
 		diagnostics: [],
 	}
@@ -551,6 +567,7 @@ fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, bas
 	let initial = DetailState {
 		index: startIndex,
 		baseId: baseId,
+		declaration: false,
 		nodes: [],
 		diagnostics: [],
 	}

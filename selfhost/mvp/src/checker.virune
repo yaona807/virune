@@ -1,6 +1,6 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
 import { builtinSourceReferenceArity, builtinSourceTypeArity, builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
-import { boundaryDescriptor, decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
+import { MvpCheckResult, boundaryDescriptor, decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -59,6 +59,7 @@ pub record MvpNominalDeclaration {
 pub record MvpVisibleTypeArity {
 	name: String
 	arity: Int
+	aliasTarget: String
 }
 
 record CheckContext {
@@ -105,10 +106,12 @@ record CheckedBlock {
 	expressions: List<MvpHirExpression>
 }
 
-record MvpCheckResult derives Json {
-	hirModule: MvpHirModule?
-	diagnostics: List<MvpDiagnostic>
-	exports: List<MvpExport>
+// A module cannot re-export imported HIR types in a public signature. Pass
+// the checked payload through unchanged on success. Only the frontend needs
+// to open a rejected packet to locate its type arguments.
+pub record MvpCheckedPacket {
+	accepted: Bool
+	encoded: String
 }
 
 fn zeroSpan() -> MvpSpan {
@@ -1590,15 +1593,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 		return typeFromName("List" + "<" + "MvpExport" + ">")
 	}
 	if base == "MvpCheckResult" && fieldName == "hirModule" {
-		return typeFromName("MvpHirModule" + "?")
-	}
-	if base == "MvpCheckTransport" && fieldName == "diagnostics" {
-		return typeFromName("List" + "<" + "MvpDiagnostic" + ">")
-	}
-	if base == "MvpCheckTransport" && fieldName == "exports" {
-		return typeFromName("List" + "<" + "MvpExport" + ">")
-	}
-	if base == "MvpCheckTransport" && fieldName == "hirModule" {
 		return typeFromName("MvpHirModule" + "?")
 	}
 	if base == "MvpCompilation" && fieldName == "accepted" {
@@ -4371,7 +4365,7 @@ fn jsonApplicationShape(value: MvpType, context: CheckContext, expressions: List
 	return expressions
 }
 
-fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>, callSpan: MvpSpan, recovering: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let sourceId = childAt(node, 0)?
 	let qualifiedNameValue = sourceQualifiedName(sourceId, context)?
 	let qualifiedName = match qualifiedNameValue {
@@ -4383,9 +4377,9 @@ fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<
 	}
 	let typeParts = splitTypeNames(node.text, 0)
 	if List.length(typeParts) != 1 {
-		return Err(errorDiagnostic("L2046", "Expected 1 type arguments, received " + Debug.format(List.length(typeParts)), node.span))
+		return Err(errorDiagnostic("L2046", "Expected 1 type arguments, received " + Debug.format(List.length(typeParts)), callSpan))
 	}
-	let target = resolveApplicationTypeArgument(node.text, context, node.span)?
+	let target = resolveApplicationTypeArgument(node.text, context, node.span, recovering)?
 	// Decode checks the declared target. Encode uses the checked argument.
 	let decoding = qualifiedName == "Json.decode"
 	let arena = if decoding then jsonApplicationShape(target, context, expressions, node.span, true) else expressions
@@ -4765,6 +4759,9 @@ fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> 
 // Check only known nominal declarations. An absent declaration is not evidence
 // of a missing derive (e.g. imported metadata or the standalone MVP path).
 fn missingJson(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bool {
+	if value == MvpType.NamedType("<invalid>") {
+		return true
+	}
 	let name = typeName(value)
 	let base = namedBaseTypeName(name)
 	let representation = match builtinJsonUnderlyingType(name) {
@@ -5372,7 +5369,7 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 // use this directional relation for equality or invariant collection elements.
 // The runtime preserves the original value, just like an explicit annotation.
 fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
-	if typesCompatible(actual, expected) {
+	if expected == MvpType.NamedType("<invalid>") || typesCompatible(actual, expected) {
 		return true
 	}
 	if !allowOptional {
@@ -5541,7 +5538,7 @@ fn resolvedApplicationNominal(name: String, context: CheckContext) -> MvpType {
 
 // Validate the spelling before decoding it; typeFromName is a representation
 // decoder, not a declaration lookup, and may otherwise discard excess arity.
-fn resolveApplicationTypeArgument(name: String, context: CheckContext, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+fn resolveApplicationTypeArgument(name: String, context: CheckContext, location: MvpSpan, recovering: Bool) -> Result<MvpType, MvpDiagnostic> {
 	let spelling = decomposeMvpTypeSpelling(name)
 	let text = compactTypeName(name)
 	if spelling.kind == "invalid" {
@@ -5552,7 +5549,7 @@ fn resolveApplicationTypeArgument(name: String, context: CheckContext, location:
 			Some(value) => value
 			None => ""
 		}
-		let element = resolveApplicationTypeArgument(part, context, location)?
+		let element = resolveApplicationTypeArgument(part, context, location, recovering)?
 		return match optionalType(element) {
 			Some(value) => Ok(value)
 			None => Err(errorDiagnostic("SHP3310", "Unsupported optional type " + text, location))
@@ -5561,7 +5558,7 @@ fn resolveApplicationTypeArgument(name: String, context: CheckContext, location:
 	if spelling.kind == "function" || spelling.kind == "tuple" {
 		let mut elements: List<MvpType> = []
 		for part in spelling.components {
-			elements = List.append(elements, resolveApplicationTypeArgument(part, context, location)?)
+			elements = List.append(elements, resolveApplicationTypeArgument(part, context, location, recovering)?)
 		}
 		if spelling.kind == "tuple" {
 			return Ok(makeTupleType(elements))
@@ -5579,6 +5576,9 @@ fn resolveApplicationTypeArgument(name: String, context: CheckContext, location:
 	let base = spelling.name
 	let arity = visibleApplicationTypeArity(base, context)
 	if arity < 0 {
+		if recovering {
+			return Ok(MvpType.NamedType("<invalid>"))
+		}
 		return Err(errorDiagnostic("L2040", "Unknown type " + base, location))
 	}
 	// Source primitives do not enforce nominal arity. Use the same
@@ -5586,7 +5586,7 @@ fn resolveApplicationTypeArgument(name: String, context: CheckContext, location:
 	if arity == 0 && builtinSourceTypeArity(base) == 0 && builtinSourceReferenceArity(base) < 0 {
 		// Even a primitive application must resolve its nested references.
 		for part in spelling.components {
-			let resolved = resolveApplicationTypeArgument(part, context, location)?
+			let resolved = resolveApplicationTypeArgument(part, context, location, recovering)?
 		}
 		return Ok(typeFromName(base))
 	}
@@ -5594,18 +5594,32 @@ fn resolveApplicationTypeArgument(name: String, context: CheckContext, location:
 	if String.startsWith(base, "$ProjectRecord$") && arity == 0 {
 		return Ok(MvpType.NamedType(base))
 	}
-	if spelling.kind == "named" {
-		if arity > 0 {
-			return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received 0", location))
+	let count = List.length(spelling.components)
+	// Bare nominal references are permitted. Builtin constructors such as
+	// List still need their declared arguments when no brackets are present.
+	if count != arity && (count > 0 || builtinSourceReferenceArity(base) >= 0) {
+		if !recovering {
+			return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received " + Debug.format(count), location))
 		}
-		return Ok(resolvedApplicationNominal(base, context))
+		// Retain the underlying type for independent argument diagnostics
+		// after reporting excess arguments on a non-generic alias.
+		for binding in context.validationTypeArities {
+			if binding.name == base && binding.aliasTarget != "" {
+				return Ok(typeFromName(binding.aliasTarget))
+			}
+		}
+		// Malformed builtin applications have no valid representation.
+		// A nominal declaration still has an identity for diagnostics.
+		if builtinSourceTypeArity(base) >= 0 {
+			return Ok(MvpType.NamedType("<invalid>"))
+		}
 	}
-	if List.length(spelling.components) != arity {
-		return Err(errorDiagnostic("L2041", base + " expects " + Debug.format(arity) + " type arguments, received " + Debug.format(List.length(spelling.components)), location))
+	if spelling.kind == "named" {
+		return Ok(resolvedApplicationNominal(base, context))
 	}
 	let mut names: List<String> = []
 	for part in spelling.components {
-		let element = resolveApplicationTypeArgument(part, context, location)?
+		let element = resolveApplicationTypeArgument(part, context, location, recovering)?
 		names = List.append(names, typeName(element))
 	}
 	// Type references alone need no Eq/Hash proof. Collection construction
@@ -5622,7 +5636,7 @@ fn checkValidationApplication(node: MvpExpression, name: String, typeArguments: 
 	}
 	let mut types: List<MvpType> = []
 	for part in parts {
-		let value = resolveApplicationTypeArgument(part, context, node.span)?
+		let value = resolveApplicationTypeArgument(part, context, node.span, false)?
 		types = List.append(types, value)
 	}
 	let item = match List.get(types, 0) {
@@ -5643,7 +5657,7 @@ fn checkValidationApplication(node: MvpExpression, name: String, typeArguments: 
 	}
 }
 
-fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>, recovering: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let calleeSourceId = childAt(node, 0)?
 	let applied = sourceExpressionAt(context, calleeSourceId)?
 	let mut qualified = ""
@@ -5663,7 +5677,8 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 	}
 	let validation = isValidationApplication(qualified)
-	let callee = if validation then checkValidationApplication(node, qualified, applied.text, context, expressions)? else checkExpression(calleeSourceId, context, expressions)?
+	let json = qualified == "Json.decode" || qualified == "Json.encode"
+	let callee = if validation then checkValidationApplication(node, qualified, applied.text, context, expressions)? else if json then checkTypeApply(applied, context, expressions, node.span, recovering)? else checkExpression(calleeSourceId, context, expressions)?
 	let encoded = functionTypeText(callee.valueType)
 	if match encoded {
 		Some(_) => false
@@ -5694,7 +5709,7 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		let expectedType = typeFromName(expectedName)
 		let checked = checkExpression(sourceId, context, arena)?
 		let encoding = qualified == "Json.encode"
-		if encoding || qualified == "Json.decode" {
+		if json {
 			let target = if encoding then checked.valueType else match resultPayloadType(resultType, "Ok") {
 				Some(value) => value
 				None => MvpType.ErrorType
@@ -5705,6 +5720,11 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 		if !assignableValue(checked.valueType, expectedType, validation || encoding || expectedType == MvpType.NamedType("Unknown")) {
 			let source = sourceExpressionAt(context, sourceId)?
+			if encoding {
+				let actual = traitDiagnosticName(checked.valueType, context.localRecordFields)
+				let expected = traitDiagnosticName(expectedType, context.localRecordFields)
+				return Err(errorDiagnostic("L2043", actual + " cannot be used as " + expected, source.span))
+			}
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
 		arena = checked.expressions
@@ -6421,13 +6441,13 @@ fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<M
 		return checkCall(node, context, expressions)
 	}
 	if node.kind == "typeApply" {
-		return checkTypeApply(node, context, expressions)
+		return checkTypeApply(node, context, expressions, node.span, false)
 	}
 	if node.kind == "field" {
 		return checkField(node, context, expressions)
 	}
 	if node.kind == "invoke" {
-		return checkInvoke(node, context, expressions)
+		return checkInvoke(node, context, expressions, false)
 	}
 	if node.kind == "await" {
 		return checkAwait(node, context, expressions)
@@ -6778,7 +6798,35 @@ fn binaryFieldDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) 
 	return Ok(List.append(errors, errorDiagnostic("L2043", message, right.span)))
 }
 
+// Keep the first error and repeat only the failed invocation for independent
+// diagnostics. A recovered argument never reaches checked code or the cache.
+fn failedApplicationDiagnostics(context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	for node in context.sourceExpressions {
+		if node.kind != "invoke" || node.span.start.offset != error.span.start.offset {
+			continue
+		}
+		let id = match List.get(node.children, 0) {
+			Some(value) => value
+			None => -1
+		}
+		let applied = match List.get(context.sourceExpressions, id) {
+			Some(value) => value
+			None => node
+		}
+		if applied.kind == "typeApply" && applied.span.end.offset == error.span.end.offset {
+			return match checkInvoke(node, context, [], true) {
+				Err(other) => if other == error then [error] else [error, other]
+				Ok(_) => [error]
+			}
+		}
+	}
+	return [error]
+}
+
 fn failedValueDiagnostics(id: Int, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	if error.code == "L2040" || error.code == "L2041" {
+		return failedApplicationDiagnostics(context, error)
+	}
 	if error.code != "L2014" {
 		return [error]
 	}
@@ -7077,14 +7125,14 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+fn checkMvpPayload(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<MvpCheckResult, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
 		Some(_) => false
 		None => true
 	}) {
-		return Json.encode<MvpCheckResult>(MvpCheckResult {
+		return Ok(MvpCheckResult {
 			hirModule: None,
 			diagnostics: parsed.diagnostics,
 			exports: [],
@@ -7096,16 +7144,29 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 	}
 	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
 	if projectDiagnostics || List.isEmpty(checked.diagnostics) {
-		return Json.encode<MvpCheckResult>(checked)
+		return Ok(checked)
 	}
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for item in checked.diagnostics {
 		diagnostics = List.append(diagnostics, if item.code == "ReturnMismatch" then errorDiagnostic("L2043", item.message, item.span) else item)
 	}
-	return Json.encode<MvpCheckResult>(MvpCheckResult {
+	return Ok(MvpCheckResult {
 		hirModule: checked.hirModule,
 		diagnostics: diagnostics,
 		exports: checked.exports,
+	})
+}
+
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+	let checked = checkMvpPayload(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)?
+	return Json.encode<MvpCheckResult>(checked)
+}
+
+pub fn checkStandaloneApplications(encoded: String, fields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, arities: List<MvpVisibleTypeArity>) -> Result<MvpCheckedPacket, List<JsonError>> {
+	let checked = checkMvpPayload(encoded, [], fields, declarations, emptyApplications, arities, false)?
+	return Ok(MvpCheckedPacket {
+		accepted: List.isEmpty(checked.diagnostics),
+		encoded: Json.encode<MvpCheckResult>(checked)?,
 	})
 }
 

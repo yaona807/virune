@@ -170,6 +170,12 @@ pub record MvpExport derives Eq, Debug, Json {
 	declarationKind: String
 }
 
+pub record MvpCheckResult derives Json {
+	hirModule: MvpHirModule?
+	diagnostics: List<MvpDiagnostic>
+	exports: List<MvpExport>
+}
+
 pub record MvpCompilation derives Eq, Debug, Json {
 	accepted: Bool
 	diagnostics: List<MvpDiagnostic>
