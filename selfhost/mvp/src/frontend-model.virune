@@ -806,3 +806,114 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 		diagnostics: diagnostics,
 	}
 }
+
+// The fixed Seed rejects an exported parser signature referring to a token
+// type imported from another module. Keep the transport private to the
+// frontend. Both sides use this codec for the token kind and span layout.
+fn tokenKindIndex(kind: FrontendTokenKind) -> Int {
+	return match kind {
+		Identifier => 0
+		Keyword => 1
+		IntLiteral => 2
+		BigIntLiteral => 3
+		FloatLiteral => 4
+		StringLiteral => 5
+		Symbol => 6
+		NewLine => 7
+		EndOfFile => 8
+	}
+}
+
+fn tokenKindAt(index: Int) -> FrontendTokenKind {
+	return match index {
+		0 => FrontendTokenKind.Identifier
+		1 => FrontendTokenKind.Keyword
+		2 => FrontendTokenKind.IntLiteral
+		3 => FrontendTokenKind.BigIntLiteral
+		4 => FrontendTokenKind.FloatLiteral
+		5 => FrontendTokenKind.StringLiteral
+		6 => FrontendTokenKind.Symbol
+		7 => FrontendTokenKind.NewLine
+		8 => FrontendTokenKind.EndOfFile
+		_ => panic("Unknown frontend token kind")
+	}
+}
+
+pub record FrontendTokenData {
+	texts: List<String>
+	metadata: List<Int>
+}
+
+// Split large inputs to bound the cost of immutable appends on full-file retries.
+fn packTokenRange(tokens: List<FrontendToken>, start: Int, end: Int) -> FrontendTokenData {
+	if end - start > 16 {
+		let middle = start + (end - start) / 2
+		let left = packTokenRange(tokens, start, middle)
+		let right = packTokenRange(tokens, middle, end)
+		return FrontendTokenData {
+			texts: List.concat(left.texts, right.texts),
+			metadata: List.concat(left.metadata, right.metadata),
+		}
+	}
+	let mut texts: List<String> = []
+	let mut metadata: List<Int> = []
+	let mut index = start
+	while index < end {
+		let item = match List.get(tokens, index) {
+			Some(value) => value
+			None => panic("Missing frontend token")
+		}
+		let first = item.span.start
+		let last = item.span.end
+		texts = List.append(texts, item.text)
+		metadata = List.concat(metadata, [tokenKindIndex(item.kind), first.offset, first.line, first.column, last.offset, last.line, last.column])
+		index = index + 1
+	}
+	return FrontendTokenData {
+		texts: texts,
+		metadata: metadata,
+	}
+}
+
+pub fn packFrontendTokens(tokens: List<FrontendToken>, start: Int, end: Int) -> FrontendTokenData {
+	if start < 0 || end < start || end > List.length(tokens) {
+		return panic("Invalid frontend token range")
+	}
+	return packTokenRange(tokens, start, end)
+}
+
+fn metadataAt(values: List<Int>, index: Int) -> Int {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Missing frontend token metadata")
+	}
+}
+
+fn unpackTokenRange(texts: List<String>, metadata: List<Int>, start: Int, end: Int) -> List<FrontendToken> {
+	if end - start > 64 {
+		let middle = start + (end - start) / 2
+		return List.concat(unpackTokenRange(texts, metadata, start, middle), unpackTokenRange(texts, metadata, middle, end))
+	}
+	let mut tokens: List<FrontendToken> = []
+	let mut index = start
+	while index < end {
+		let text = match List.get(texts, index) {
+			Some(value) => value
+			None => panic("Missing frontend token")
+		}
+		let offset = index * 7
+		let kind = tokenKindAt(metadataAt(metadata, offset))
+		let first = frontendPosition(metadataAt(metadata, offset + 1), metadataAt(metadata, offset + 2), metadataAt(metadata, offset + 3))
+		let last = frontendPosition(metadataAt(metadata, offset + 4), metadataAt(metadata, offset + 5), metadataAt(metadata, offset + 6))
+		tokens = List.append(tokens, token(kind, text, first, last))
+		index = index + 1
+	}
+	return tokens
+}
+
+pub fn unpackFrontendTokens(texts: List<String>, metadata: List<Int>) -> List<FrontendToken> {
+	if List.length(metadata) != List.length(texts) * 7 {
+		return panic("Inconsistent frontend token metadata")
+	}
+	return unpackTokenRange(texts, metadata, 0, List.length(texts))
+}
