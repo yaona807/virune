@@ -1,7 +1,7 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { optionalElementType, typeParameterIdentity, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 // Closed signature checks use the same type spelling as the checker.
-import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
+import { compactTypeName, decomposeMvpTypeSpelling, genericArgument, splitTypeNames } from "./model.virune"
 import { isValidationApplication } from "./builtin-names.virune"
 
 pub record MvpLocalTypeAlias {
@@ -10,6 +10,7 @@ pub record MvpLocalTypeAlias {
 }
 
 record Cursor {
+	genericSignature: Bool
 	tokens: List<MvpToken>
 	index: Int
 	aliases: List<MvpLocalTypeAlias>
@@ -206,6 +207,7 @@ fn addStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: Exp
 
 fn advance(cursor: Cursor) -> Cursor {
 	return Cursor {
+		genericSignature: cursor.genericSignature,
 		tokens: cursor.tokens,
 		index: cursor.index + 1,
 		aliases: cursor.aliases,
@@ -360,6 +362,19 @@ fn localAliasType(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
 	return MvpType.ErrorType
 }
 
+fn appliedRecordAlias(aliases: List<MvpLocalTypeAlias>, name: String) -> MvpType {
+	let exact = localAliasType(aliases, name)
+	if exact != MvpType.ErrorType || !String.contains(name, "<") {
+		return exact
+	}
+	let shape = decomposeMvpTypeSpelling(name)
+	let provider = typeName(localAliasType(aliases, shape.name))
+	if shape.kind == "generic" && String.startsWith(provider, "$ProjectRecord$") && !String.contains(provider, "<") {
+		return MvpType.NamedType(provider + "<" + String.join(shape.components, ",") + ">")
+	}
+	return MvpType.ErrorType
+}
+
 fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
@@ -382,8 +397,16 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 	let parsed = mvpScalarType(token.text)
 	if parsed != MvpType.ErrorType {
+		let next = advance(cursor)
+		if tokenAt(next).text == "<" && cursor.genericSignature {
+			let applied = parseNamedType(cursor)?
+			return Ok(ParsedType {
+				cursor: applied.cursor,
+				value: parsed,
+			})
+		}
 		return Ok(ParsedType {
-			cursor: advance(cursor),
+			cursor: next,
 			value: parsed,
 		})
 	}
@@ -394,11 +417,18 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	if alias != MvpType.ErrorType {
 		let next = advance(cursor)
 		if tokenAt(next).text == "<" {
+			if typeName(alias) == typeParameterIdentity(token.text) {
+				let applied = parseNamedType(cursor)?
+				return Ok(ParsedType {
+					cursor: applied.cursor,
+					value: alias,
+				})
+			}
 			// A type import can bind both the constructor and an exact
 			// application. An ordinary alias cannot be applied again.
 			if String.startsWith(typeName(alias), "$ProjectRecord$") {
 				let applied = parseNamedType(cursor)?
-				let resolved = localAliasType(cursor.aliases, applied.text)
+				let resolved = appliedRecordAlias(cursor.aliases, applied.text)
 				if resolved != MvpType.ErrorType {
 					return Ok(ParsedType {
 						cursor: applied.cursor,
@@ -527,7 +557,37 @@ fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
 	})
 }
 
-fn supportedInternalType(value: MvpType) -> Bool {
+fn supportedInternalComponent(value: MvpType, parameters: List<String>) -> Bool {
+	return match optionalElementType(value) {
+		Some(inner) => supportedInternalType(inner, parameters)
+		None => supportedInternalType(value, parameters)
+	}
+}
+
+fn supportedInternalType(value: MvpType, parameters: List<String>) -> Bool {
+	// Binders exist only in the project path. The linker checks names and
+	// visibility, and signature validation checks the constructor's arity.
+	let spelling = typeName(value)
+	if List.isNotEmpty(parameters) && String.contains(spelling, typeParameterIdentity("")) {
+		let shape = decomposeMvpTypeSpelling(spelling)
+		if shape.kind == "named" {
+			for parameter in parameters {
+				if shape.name == parameter {
+					return true
+				}
+			}
+			return false
+		}
+		if shape.kind != "generic" && shape.kind != "tuple" && shape.kind != "optional" && shape.kind != "function" {
+			return false
+		}
+		for part in shape.components {
+			if !supportedInternalComponent(typeFromName(part), parameters) {
+				return false
+			}
+		}
+		return List.isNotEmpty(shape.components)
+	}
 	return match value {
 		ListType(_) => true
 		NamedType(name) => String.startsWith(name, "$ProjectRecord$") || isMvpScalarResultName(name)
@@ -535,7 +595,62 @@ fn supportedInternalType(value: MvpType) -> Bool {
 	}
 }
 
-fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
+// The project frontend owns the ordered binders. Limit their shadowing of
+// aliases to this function; the next declaration starts in module scope.
+record FunctionHeader {
+	cursor: Cursor
+	typeParameters: List<String>
+}
+
+fn functionParametersStart(cursor: Cursor, project: Bool) -> Result<FunctionHeader, MvpDiagnostic> {
+	let mut names: List<String> = []
+	if !project || tokenAt(cursor).text != "<" {
+		return Ok(FunctionHeader {
+			cursor: expectText(cursor, "(")?,
+			typeParameters: names,
+		})
+	}
+	let mut current = skipNewLines(advance(cursor))
+	let mut aliases = cursor.aliases
+	while true {
+		let parameter = tokenAt(current)
+		if parameter.kind != MvpTokenKind.Identifier {
+			return Err(parseError("Expected a type parameter", parameter))
+		}
+		let identity = typeParameterIdentity(parameter.text)
+		names = List.append(names, identity)
+		let mut visible: List<MvpLocalTypeAlias> = []
+		for alias in aliases {
+			if alias.name != parameter.text {
+				visible = List.append(visible, alias)
+			}
+		}
+		aliases = List.append(visible, MvpLocalTypeAlias {
+			name: parameter.text,
+			target: identity,
+		})
+		current = skipNewLines(advance(current))
+		if tokenAt(current).text != "," {
+			break
+		}
+		current = skipNewLines(advance(current))
+		if tokenAt(current).text == ">" {
+			break
+		}
+	}
+	let parameters = expectText(expectText(current, ">")?, "(")?
+	return Ok(FunctionHeader {
+		cursor: Cursor {
+			genericSignature: true,
+			tokens: parameters.tokens,
+			index: parameters.index,
+			aliases: aliases,
+		},
+		typeParameters: names,
+	})
+}
+
+fn parseFunction(cursor: Cursor, project: Bool) -> Result<ParsedFunction, MvpDiagnostic> {
 	let startCursor = skipNewLines(cursor)
 	let startToken = tokenAt(startCursor)
 	let isPublic = startToken.text == "pub"
@@ -548,7 +663,8 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	if nameToken.kind != MvpTokenKind.Identifier {
 		return Err(parseError("Expected function name", nameToken))
 	}
-	let mut current = skipNewLines(expectText(advance(afterFn), "(")?)
+	let header = functionParametersStart(advance(afterFn), project)?
+	let mut current = skipNewLines(header.cursor)
 	let mut parameters: List<MvpParameter> = []
 	if tokenAt(current).text != ")" {
 		while true {
@@ -571,19 +687,26 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
 		let message = "Self-host lowering only supports synchronous internal functions with scalar, scalar List, scalar Result, or resolved record parameters and returns"
-		if isAsync || !supportedInternalType(parsedReturn.value) {
+		if isAsync || !supportedInternalType(parsedReturn.value, header.typeParameters) {
 			return Err(errorDiagnostic("SHP3312", message, startToken.span))
 		}
 		for parameter in parameters {
-			if !supportedInternalType(parameter.valueType) {
+			if !supportedInternalType(parameter.valueType, header.typeParameters) {
 				return Err(errorDiagnostic("SHP3312", message, parameter.span))
 			}
 		}
 	}
-	let equals = tokenAt(parsedReturn.cursor)
-	let greater = tokenAt(advance(parsedReturn.cursor))
+	// Body annotations do not pass through signature validation.
+	let bodyStart = Cursor {
+		genericSignature: false,
+		tokens: parsedReturn.cursor.tokens,
+		index: parsedReturn.cursor.index,
+		aliases: parsedReturn.cursor.aliases,
+	}
+	let equals = tokenAt(bodyStart)
+	let greater = tokenAt(advance(bodyStart))
 	if equals.text == "=" && greater.text == ">" && equals.span.end.offset == greater.span.start.offset {
-		let bodyCursor = expectFatArrow(parsedReturn.cursor)?
+		let bodyCursor = expectFatArrow(bodyStart)?
 		let parsedBody = parseExpression(bodyCursor, emptyExpressionArena())?
 		let expression = expressionAt(parsedBody.expressions, parsedBody.expressionId, tokenAt(bodyCursor).span)?
 		return Ok(ParsedFunction {
@@ -601,7 +724,7 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 			},
 		})
 	}
-	current = expectText(parsedReturn.cursor, "{")?
+	current = expectText(bodyStart, "{")?
 	current = skipNewLines(current)
 	let mut statementIds: List<Int> = []
 	let mut statements: List<MvpStatement> = []
@@ -1310,8 +1433,8 @@ fn parseRecordLiteral(name: ParsedName, expressions: ExpressionArena) -> Result<
 	let afterClose = expectText(current, "}")?
 	return Ok(addExpression(afterClose, arena, MvpExpression {
 		kind: "record",
-		text: match localAliasType(name.cursor.aliases, name.text) {
-			NamedType(identity) => identity
+		text: match appliedRecordAlias(name.cursor.aliases, name.text) {
+			NamedType(identity) => if identity == typeParameterIdentity(name.text) then name.text else identity
 			_ => name.text
 		},
 		literalType: None,
@@ -1667,8 +1790,9 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	return consumeLineEnd(resolved.cursor)
 }
 
-fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Result<MvpModule, MvpDiagnostic> {
+fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, project: Bool) -> Result<MvpModule, MvpDiagnostic> {
 	let mut cursor = skipNewLines(Cursor {
+		genericSignature: false,
 		tokens: tokens,
 		index: 0,
 		aliases: aliases,
@@ -1698,9 +1822,14 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 			cursor = consumeLocalAlias(cursor)?
 			continue
 		}
-		let parsed = parseFunction(cursor)?
+		let parsed = parseFunction(cursor, project)?
 		functions = List.append(functions, parsed.value)
-		cursor = skipNewLines(parsed.cursor)
+		cursor = skipNewLines(Cursor {
+			genericSignature: false,
+			tokens: tokens,
+			index: parsed.cursor.index,
+			aliases: aliases,
+		})
 	}
 	let importValidation = validateImports(imports)?
 	return Ok(MvpModule {
@@ -1709,8 +1838,8 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	})
 }
 
-fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpParseResult {
-	return match parseModule(tokens, aliases) {
+fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, project: Bool) -> MvpParseResult {
+	return match parseModule(tokens, aliases, project) {
 		Ok(value) => MvpParseResult {
 		parsedModule: Some(value),
 		diagnostics: [],
@@ -1724,23 +1853,23 @@ fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpPars
 
 // Keep the source-to-parser path typed without changing the legacy JSON entry points.
 pub fn parseMvpSourceWithAliasesJson(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
-	return parseMvpLexedJson(lexMvp(source), aliases)
+	return parseMvpLexedJson(lexMvp(source), aliases, true)
 }
 
 pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let lexed = Json.decode<MvpLexTransport>(raw)?
-	return parseMvpLexedJson(lexed, aliases)
+	return parseMvpLexedJson(lexed, aliases, false)
 }
 
-fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
+fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>, project: Bool) -> Result<String, List<JsonError>> {
 	if List.isNotEmpty(lexed.diagnostics) {
 		return Json.encode<MvpParseResult>(MvpParseResult {
 			parsedModule: None,
 			diagnostics: lexed.diagnostics,
 		})
 	}
-	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases))
+	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases, project))
 }
 
 pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {
