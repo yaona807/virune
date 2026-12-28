@@ -1,3 +1,4 @@
+import { presentDiagnostics } from '../diagnostics/guidance.js';
 import type * as A from '../ast/nodes.js';
 import {
 	compileSource as compileSourceBase,
@@ -23,14 +24,15 @@ function registerProjectResult(result: ProjectBuildResult): ProjectBuildResult {
 	for (const module of result.modules) {
 		if (module.ast !== undefined && module.semantic !== undefined) registerExternalOperationSnapshot(module.ast, module.semantic);
 	}
-	return result;
+	// Keep the original BuiltModule identities: they carry runtime dependency evidence.
+	return { ...result, diagnostics: presentDiagnostics(result.diagnostics) };
 }
 
 /** Experimental compiler entry point that attaches provider-independent operation evidence. */
 export function compileSource(source: SourceFile, options: CompileOptions = {}): CompileResult {
 	const result = compileSourceBase(source, options);
 	if (result.ast !== undefined && result.semantic !== undefined) registerExternalOperationSnapshot(result.ast, result.semantic);
-	return result;
+	return { ...result, diagnostics: presentDiagnostics(result.diagnostics) };
 }
 
 /** Experimental checker entry point that attaches provider-independent operation evidence. */

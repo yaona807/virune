@@ -1,3 +1,5 @@
+import { diagnosticHelp } from './guidance.js';
+
 export const DIAGNOSTIC_SOURCE = 'virune' as const;
 export const DIAGNOSTIC_SCHEMA_VERSION = 1 as const;
 
@@ -32,8 +34,20 @@ const SPECIFIC_EXPLANATIONS: Readonly<Record<string, string>> = {
 	L0001: 'The lexer found a character sequence that is not valid Virune syntax.',
 	L0002: 'The parser could not match the source against the Virune grammar.',
 	L2043: 'A value was used where an incompatible type was required. Virune performs no implicit numeric or string conversions.',
+	L2076: 'A call requires an effect that the enclosing function did not declare in its uses clause.',
+	L2097: 'A must-use value was ignored instead of being consumed or explicitly discarded.',
+	L2113: 'An open-effect uses * callback crossed a boundary where only non-escaping callbacks are permitted.',
 	L3004: 'A match expression omitted at least one enum, Option, or Result variant.',
 	L4002: 'Virune modules must form an acyclic dependency graph.',
+	L4006: 'A Node.js extern was used from a project that is not targeting the node platform.',
+	L4007: 'An unsafe extern must be declared inside an unsafe module.',
+	L4008: 'An unsafe extern must be located under the project source ffi directory.',
+	L4009: 'An unsafe module must be located under the project source ffi directory.',
+	L4010: 'If a declaration exposes a less-visible type, use a type visible at that boundary. If a Node-only API is unavailable, target node or replace the API.',
+	L4011: 'If an imported signature refers to an unavailable type, use a supported type visible across that boundary. If a browser-only API is unavailable, target browser or replace the API.',
+	L4204: 'Virune could not prove a safe concrete JavaScript interop call or callback shape.',
+	L4212: 'A JavaScript import resolved to TypeScript any and therefore lacks a safe concrete boundary shape.',
+	L4213: 'A safe JavaScript boundary used a type that Virune cannot fully validate.',
 	L5000: 'The CLI or compiler API encountered an unexpected tool-level failure.',
 	L5010: 'The configured entry module or emitted entry file could not be used.',
 	L9001: 'The compiler could not construct its abstract syntax tree after parsing.',
@@ -60,5 +74,7 @@ export function qualifyDiagnosticCode(code: string): `${typeof DIAGNOSTIC_SOURCE
 export function explainDiagnosticCode(code: string): string | undefined {
 	const category = diagnosticCategory(code);
 	if (category === undefined) return undefined;
-	return SPECIFIC_EXPLANATIONS[code] ?? diagnosticCategoryDescription(category);
+	const explanation = SPECIFIC_EXPLANATIONS[code] ?? diagnosticCategoryDescription(category);
+	const help = diagnosticHelp(code);
+	return help === undefined ? explanation : `${explanation}\nhelp: ${help}`;
 }
