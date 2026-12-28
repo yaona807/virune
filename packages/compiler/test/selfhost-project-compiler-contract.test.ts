@@ -6553,6 +6553,12 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('./helper.virune'), '@jsExport\n' + internal), 'L2053');
 		await verify(valid, 42);
 
+		const unicodeRoot = 'src/🦊/node_modules_backup';
+		const scoped = unicodeRoot + '/node_modules/@scope/深';
+		await verify(project(invoke('./helper.virune'), internal, scoped + '/main.virune', scoped + '/helper.virune'), 42);
+		await verify(project(invoke('./node_modules/@scope/深/helper.virune'), internal, unicodeRoot + '/main.virune', scoped + '/helper.virune'), 'L4004');
+		await verify(project(invoke('./🦊/node_modules_backup/helper.virune'), internal, app, unicodeRoot + '/helper.virune'), 42);
+
 		const parent = 'node_modules/@scope/app';
 		const nested = parent + '/node_modules/@scope/library';
 		await verify(project(invoke('../node_modules/library/src/helper.virune'), internal, app, 'node_modules/library/src/helper.virune'), 'L4004');
