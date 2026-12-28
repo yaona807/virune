@@ -250,33 +250,22 @@ fn isRelativeImportLine(line: String) -> Bool {
 }
 
 fn emitPreamble(lines: List<String>) -> String {
-	let mut result = ""
-	let mut runtimeCount = 0
-	let mut relativeCount = 0
+	let mut runtime = ""
+	let mut relative = ""
 	for line in lines {
 		if isRelativeImportLine(line) {
-			relativeCount = relativeCount + 1
+			relative = relative + line + "\n"
 		} else {
-			runtimeCount = runtimeCount + 1
+			runtime = runtime + line + "\n"
 		}
 	}
-	for line in lines {
-		if !isRelativeImportLine(line) {
-			result = result + line + "\n"
-		}
+	if runtime != "" {
+		runtime = runtime + "\n"
 	}
-	if runtimeCount > 0 {
-		result = result + "\n"
+	if relative != "" {
+		relative = relative + "\n"
 	}
-	for line in lines {
-		if isRelativeImportLine(line) {
-			result = result + line + "\n"
-		}
-	}
-	if relativeCount > 0 {
-		result = result + "\n"
-	}
-	return result
+	return runtime + relative
 }
 
 fn emitModule(projectModule: ProjectEmitterModule) -> ProjectEmittedModule {

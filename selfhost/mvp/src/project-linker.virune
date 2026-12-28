@@ -106,8 +106,8 @@ fn charAt(value: String, index: Int) -> String {
 fn directory(path: String) -> String {
 	let mut lastSlash = -1
 	let mut index = 0
-	for character in String.codePoints(path) {
-		if character == "/" {
+	while index < String.length(path) {
+		if charAt(path, index) == "/" {
 			lastSlash = index
 		}
 		index = index + 1
@@ -147,20 +147,19 @@ fn normalizeInteriorDotSegments(path: String) -> String {
 	if !String.contains(path, "/./") {
 		return path
 	}
-	// Keep empty segments and leading/trailing dots. Only /./ collapses.
+	let length = String.length(path)
 	let mut normalized = ""
-	let mut segment = ""
-	for character in String.codePoints(path) {
-		if character == "/" {
-			if normalized == "" || segment != "." {
-				normalized = normalized + segment + "/"
-			}
-			segment = ""
+	let mut index = 0
+	while index < length {
+		if index + 2 < length && String.slice(path, index, Some(index + 3)) == "/./" {
+			// Keep the succeeding slash so adjacent dot segments can also be collapsed.
+			index = index + 2
 		} else {
-			segment = segment + character
+			normalized = normalized + charAt(path, index)
+			index = index + 1
 		}
 	}
-	return normalized + segment
+	return normalized
 }
 
 fn resolveAdditionalDotSegments(base: String, rest: String) -> String? {
@@ -206,27 +205,14 @@ fn candidateViruneImportPath(modulePath: String, specifier: String) -> String? {
 			return None
 		}
 	}
-	if String.startsWith(rest, "../") {
-		// Walk the two prefixes once. Repeatedly slicing the remaining
-		// specifier and parent directory copies both paths at every level.
-		let prefix = String.codePoints(rest)
-		let directoryPoints = String.codePoints(base)
-		let mut end = List.length(directoryPoints)
-		let mut consumed = 0
-		while optionText(List.get(prefix, consumed)) == "." && optionText(List.get(prefix, consumed + 1)) == "." && optionText(List.get(prefix, consumed + 2)) == "/" {
-			if end == 0 {
-				return None
-			}
-			end = end - 1
-			while end > 0 && optionText(List.get(directoryPoints, end)) != "/" {
-				end = end - 1
-			}
-			consumed = consumed + 3
+	while String.startsWith(rest, "../") {
+		if String.length(base) == 0 {
+			return None
 		}
-		base = String.slice(base, 0, Some(end))
-		rest = String.slice(rest, consumed, None)
+		base = parentDirectory(base)
+		rest = String.slice(rest, 3, None)
 	}
-	if rest == "" {
+	if String.length(rest) == 0 {
 		return None
 	}
 	if canResolveAdditionalDotSegments(rest, specifier) {
@@ -409,6 +395,12 @@ fn hasPublicPrefix(characters: List<String>, node: LinkNode) -> Bool {
 	if start < 0 || end < start || end > List.length(characters) || end - start < 4 {
 		return false
 	}
+	return publicPrefixAt(characters, start)
+}
+
+// Both the project linker and standalone signature checker use source
+// offsets in code points, including for declarations after non-BMP text.
+pub fn publicPrefixAt(characters: List<String>, start: Int) -> Bool {
 	if optionText(List.get(characters, start)) != "p" || optionText(List.get(characters, start + 1)) != "u" || optionText(List.get(characters, start + 2)) != "b" {
 		return false
 	}

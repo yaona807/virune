@@ -115,6 +115,71 @@ test('enum derives retain the declared traits, source ranges and body', async ()
 	}
 });
 
+test('function types consume their full signature before the declaration tail', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const source = [
+			'pub type Callback<T> = fn(T, Int) -> Result<T, String>',
+			'type Deferred = async fn() -> Int? uses io, net',
+			'newtype Thunk = fn() -> fn(Int) -> String',
+			'pub fn apply(f: fn(Int) -> String) -> Int => 42',
+			'',
+		].join('\n');
+		const result = parse(loaded.module, source);
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const callback = findNode(result, 'TypeAliasDeclaration', 'Callback');
+		const signature = result.nodes[callback.children.at(-1)!]!;
+		assert.equal(signature.kind, 'FunctionTypeReference');
+		assert.equal(signature.text, 'fn');
+		assert.equal(result.nodes[signature.children[0]!]!.children.length, 2);
+		assert.equal(result.nodes[signature.children[1]!]!.text, 'Result');
+		const deferred = findNode(result, 'FunctionTypeReference', 'async fn');
+		assert.deepEqual(deferred.children.map(id => result.nodes[id]!.kind), ['TypeList', 'OptionalTypeReference', 'UsesClause']);
+		assert.deepEqual(findNode(result, 'UsesClause', 'uses').children.map(id => result.nodes[id]!.text), ['io', 'net']);
+		for (const type of ['fn', 'fn(Int,) -> Int', 'fn() Int', 'fn(Int) ->', 'async fn() -> Int uses', 'fn() -> Int extra']) {
+			const malformed = parse(loaded.module, 'type Bad = ' + type + '\n');
+			assert.equal(malformed.accepted, false, type);
+			assert.ok(malformed.diagnostics.some(item => item.code === 'L0002'), type);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('one optional suffix per type reference preserves explicit nesting', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const source of [
+			'record Box { value: TYPE }\n',
+			'enum Kind { Wrap(TYPE) }\n',
+			'type Alias = TYPE\n',
+			'newtype Wrapper = TYPE\n',
+			'fn take(v: TYPE) -> Int => 1\n',
+			'fn make() -> TYPE => None\n',
+			'fn useLambda() -> Int {\n let f = fn(v: TYPE) => 1\n return 2\n}\n',
+		]) {
+			for (const type of ['Int?', 'Option<Int?>', 'List<Int?>?']) {
+				const result = parse(loaded.module, source.replace('TYPE', type));
+				assert.equal(result.accepted, true, source + type);
+			}
+			const malformed = source.replace('TYPE', 'Int??');
+			const result = parse(loaded.module, malformed);
+			assert.equal(result.accepted, false, malformed);
+			assert.equal(result.diagnostics[0]?.code, 'L0002', malformed);
+			assert.equal(result.diagnostics[0]?.span.start.offset, malformed.indexOf('??') + 1, malformed);
+		}
+		for (const kind of ['type', 'newtype']) {
+			const source = kind + ' Box = Int extra\npub fn after() -> Int => 42\n';
+			const result = parse(loaded.module, source);
+			assert.equal(result.accepted, false);
+			assert.equal(result.diagnostics[0]?.span.start.offset, source.indexOf('extra'));
+			findNode(result, 'FunctionDeclaration', 'after');
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('type declaration headers allow one optional visibility and recover after invalid modifiers', async () => {
 	const loaded = await loadFrontendParser();
 	try {

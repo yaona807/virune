@@ -179,3 +179,22 @@ async function loadSemanticModule(): Promise<{ readonly root: string; readonly m
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as SemanticModule };
 }
+
+test('function semantic types retain parameter and result order without effect nodes', async () => {
+	const loaded = await loadSemanticModule();
+	try {
+		for (const effects of ['', ' uses Console']) {
+			const result = check(loaded.module, 'record Box { callback: fn(Int, String) -> Bool' + effects + ' }\n');
+			assert.deepEqual(result.diagnostics, []);
+			assert.equal(result.accepted, true);
+			const fn = result.types.find(item => item.kind === 'function');
+			assert.ok(fn);
+			assert.deepEqual(fn.arguments.map(id => result.types[id]?.name), ['Int', 'String', 'Bool']);
+			validateReferences(result);
+		}
+		const invalid = check(loaded.module, 'record Box { callback: fn(Missing) -> Int }\n');
+		assert.deepEqual(invalid.diagnostics.map(item => item.code), ['L2040']);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
