@@ -345,7 +345,6 @@ export function createCheckedProjectSession(
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
 	let previousBodies: readonly BodyPacket[] = [];
 	let previousPublicAliases = false;
-	let previousAccepted = false;
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
@@ -356,7 +355,8 @@ export function createCheckedProjectSession(
 			const snapshot = acceptedSnapshot;
 			const priorBodies = previousBodies;
 			acceptedSnapshot = undefined;
-			// A rejected or contradictory revision cannot leave body receipts live.
+			// Drop all body offers before validation. Exceptions and malformed
+			// replies cannot leave an old offer live.
 			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
 			const frontend = prepare(input);
@@ -409,10 +409,8 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			// Revalidate previously rejected packets when the project becomes accepted.
-			const validated = result.accepted && !previousAccepted ? undefined : prior;
 			const checks = array(reply.checks, '$.checks').map((item, index) =>
-				readCheckedPacket(item, sources, validated, index, result.accepted));
+				readCheckedPacket(item, sources, prior, index, result.accepted));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
@@ -494,6 +492,7 @@ export function createCheckedProjectSession(
 				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
 				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
+			const nextBodies: BodyPacket[] = [];
 			if (bodiesEnabled) {
 				const bodies = array(reply.bodies, '$.bodies').map(readBodyPacket);
 				assertCanonical(bodies, packet => packet.path, '$.bodies');
@@ -502,7 +501,6 @@ export function createCheckedProjectSession(
 				}
 				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
 				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
-				const nextBodies: BodyPacket[] = [];
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {
 					const current = currentChecks.get(body.path);
@@ -533,11 +531,21 @@ export function createCheckedProjectSession(
 					// Unknown shapes and valid empty bodies confer no reuse.
 					if (emittedBody) nextBodies.push(body);
 				}
-				previousBodies = nextBodies;
 			}
-			previousLoweringParses = nextLoweringParses;
+			// Rejections return neither bodies nor lowering parses. Only V4
+			// references attest to an exact prior check across the edit. Keep
+			// the old validated packets for those paths, never rejected output.
+			// Alias-dependent rejections lack the required lowering proof.
+			if (!result.accepted && references && !rejectedAliasChecks) {
+				const retained = (packet: { readonly path: string }) =>
+					references.has(packet.path) && reusedChecks.has(packet.path);
+				previousBodies = offeredBodies.filter(retained);
+				previousLoweringParses = previousLoweringParses.filter(retained);
+			} else {
+				previousBodies = nextBodies;
+				previousLoweringParses = nextLoweringParses;
+			}
 			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
-			previousAccepted = result.accepted;
 			previousPublicAliases = result.accepted && publicAliases;
 			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
@@ -748,7 +756,7 @@ function successfulModule(value: unknown, modulePath: string): Record<string, un
 function readCheckedPacket(
 	value: unknown,
 	sources: ReadonlyMap<string, string>,
-	prior: ReadonlyMap<string, CheckedPacket> | undefined,
+	prior: ReadonlyMap<string, CheckedPacket>,
 	index: number,
 	accepted: boolean,
 ): CheckedPacket {
@@ -760,8 +768,12 @@ function readCheckedPacket(
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
-	const cached = prior?.get(path);
-	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
+	const cached = prior.get(path);
+	// A diagnostic in one module does not invalidate successful HIR in
+	// its siblings. Only successful packets have a validated declaration
+	// signature. An accepted reply must never inherit a failed check.
+	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson
+		&& (!accepted || cached[declarations] !== undefined)) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);

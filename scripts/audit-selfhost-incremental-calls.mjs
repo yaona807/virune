@@ -117,6 +117,14 @@ function audit(workload, revisions) {
 			assert.equal(fresh.calls.checkMvpEncoded, warm.calls.checkMvpEncoded + warm.stats.reusedCheckedModules);
 		}
 		if (name === 'repair-constructor') assert.equal(warm.stats.reusedCheckedModules, 2);
+		// A rejected edit reuses a single unaffected sibling in each of
+		// these three-module projects. Its prior validated parse and body
+		// must actually avoid work during repair, with assembly still fresh.
+		if (name === 'repair-constructor' || name === 'middle-repairs-leaf' || name === 'entry-repairs-middle') {
+			assert.equal(warm.calls.parseMvpSourceWithAliasesJson, fresh.calls.parseMvpSourceWithAliasesJson - 1);
+			assert.equal(warm.calls.emitMvp, fresh.calls.emitMvp - 1);
+			assert.equal(warm.stats.reusedEmittedModules, 0);
+		}
 		if (accepted) {
 			const size = input.sources.length;
 			for (const key of names) assert.equal(fresh.calls[key], size, key);

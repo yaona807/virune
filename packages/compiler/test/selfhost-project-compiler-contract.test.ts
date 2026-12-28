@@ -5999,6 +5999,90 @@ test('delta replies require exact prior packets in the same checked session', as
 	});
 });
 
+test('V4 keeps only verified module work across a diagnostic and rechecks emission inputs on repair', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const helper = 'src/base.virune';
+		const entryPath = 'src/main.virune';
+		const revision = (expression: string, name = 'base', prefix = ''): ProjectInput => ({
+			...input, entryPath,
+			sources: [
+				{ path: helper, text: prefix + 'pub fn base() -> Int => 42\n@jsExport\npub fn exposed() -> Int => 7\n' },
+				{ path: entryPath, text: 'import { ' + name + ' } from "./base.virune"\npub fn main() -> Int => ' + expression + '\n' },
+			],
+		});
+		type Packets = { path: string; reused: boolean }[];
+		let offered: string[] = [];
+		let parses: string[] = [];
+		let hits: string[] = [];
+		let corrupt = false;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('verified-repair', compiler.parseFrontendContract, () => {}),
+			encoded => {
+				const sent = JSON.parse(encoded) as { bodies: Packets; loweringParses: Packets };
+				offered = sent.bodies.map(packet => packet.path);
+				parses = sent.loweringParses.map(packet => packet.path);
+				const raw = compiler.compileProjectCheckedV4(encoded);
+				assert.equal(raw.$tag, 'Ok');
+				const reply = JSON.parse(raw.$values[0] as string) as { bodies: Packets };
+				hits = reply.bodies.filter(body => body.reused).map(body => body.path);
+				if (!corrupt) return raw;
+				return { ...raw, $values: [JSON.stringify({ ...reply, bodies: sent.bodies })] };
+			},
+			{ reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+		);
+		const build = (request: ProjectInput, accepted: boolean) => {
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const current = session.compile(request);
+			assert.equal(fresh.accepted, accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...current, stats: fresh.stats }, fresh);
+			assert.equal(current.stats.reusedEmittedModules, 0);
+			if (!accepted) {
+				assert.deepEqual(current.emittedModules, []);
+				assert.deepEqual(hits, []);
+			}
+		};
+
+		const ok = revision('base()');
+		const broken = revision('false');
+		build(ok, true);
+		build(broken, false);
+		build(broken, false);
+		build(revision('base() + 1'), true);
+		assert.deepEqual(offered, [helper]);
+		assert.deepEqual(parses, [helper]);
+		assert.deepEqual(hits, [helper]);
+
+		// A reverse import changes native exports without touching the helper.
+		build(broken, false);
+		build(revision('exposed()', 'exposed'), true);
+		assert.deepEqual(offered, [helper]);
+		assert.deepEqual(hits, []);
+
+		// A syntax error supplies no references. Public alias edits require
+		// lowering evidence, which rejected replies cannot provide.
+		build(revision('('), false);
+		build(ok, true);
+		assert.deepEqual(offered, []);
+		assert.deepEqual(parses, []);
+		const alias = 'pub type Count = Int\n';
+		build(revision('base()', 'base', alias), true);
+		build(revision('false', 'base', alias), false);
+		build(ok, true);
+		assert.deepEqual(offered, []);
+		assert.deepEqual(parses, []);
+
+		corrupt = true;
+		assert.throws(() => session.compile(broken), /body receipts must cover/u);
+		corrupt = false;
+		build(ok, true);
+		assert.deepEqual(offered, []);
+	});
+});
+
 test('checked body receipts reuse only exact emitter inputs and clear on failure', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
