@@ -477,38 +477,3 @@ function exactKeys(value: Record<string, unknown>, allowed: readonly string[], p
 	allowedKeys(value, allowed, path);
 	requiredKeys(value, allowed, path);
 }
-
-export function compareKernelDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	// Follow the project diagnostic key, including nested spans with a shared start.
-	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
-		|| left.span.start.offset - right.span.start.offset
-		|| left.span.end.offset - right.span.end.offset
-		|| left.span.start.line - right.span.start.line
-		|| left.span.start.column - right.span.start.column
-		|| left.span.end.line - right.span.end.line
-		|| left.span.end.column - right.span.end.column
-		|| compareText(left.code, right.code)
-		|| compareText(left.message, right.message);
-}
-
-// Match the project boundary independently of locale and ICU version.
-function compareText(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
-}
-
-// Conversion changes only end offsets. Reorder ties within each contiguous
-// source/start group, preserving the caller's order between distinct locations.
-export function orderConvertedDiagnostics(values: KernelDiagnosticV1[]): KernelDiagnosticV1[] {
-	for (let start = 0; start < values.length;) {
-		const first = values[start]!;
-		let end = start + 1;
-		while (end < values.length && values[end]!.sourcePath === first.sourcePath
-			&& values[end]!.span.start.offset === first.span.start.offset) end++;
-		if (end > start + 1) {
-			const group = values.slice(start, end).sort(compareKernelDiagnostics);
-			for (let index = start; index < end; index++) values[index] = group[index - start]!;
-		}
-		start = end;
-	}
-	return values;
-}

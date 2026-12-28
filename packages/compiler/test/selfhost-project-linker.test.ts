@@ -20,6 +20,7 @@ type ParseResult = {
 	readonly diagnostics: readonly unknown[];
 };
 type ParserApi = {
+	readonly compileProjectMvp: (request: string) => ViruneResult<string>;
 	readonly parseFrontendContract: (source: string) => ViruneResult<string>;
 };
 type LinkerApi = {
@@ -76,6 +77,33 @@ test('project linker extracts imports and public declarations from parser AST', 
 		]);
 		assert.deepEqual(result.reachableModules, ['src/helper.virune', 'src/main.virune']);
 		assert.deepEqual(result.unreachableModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('typed project linking agrees with standalone JSON on imports, declaration offsets and missing modules', async () => {
+	const loaded = await loadLinker();
+	try {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: '// 😀\nfn hidden() -> Int => 1\npub fn value() -> Int => hidden()\n' };
+		const main = { path: entryPath, text: 'import { value } from "./helper.virune"\npub fn main() -> Int => value()\n' };
+		for (const sources of [[helper, main], [main]]) {
+			const standalone = link(loaded, entryPath, sources.map(({ path, text }) => ({
+				path, source: text, parse: parse(loaded.parser, text),
+			})));
+			const reply = loaded.parser.compileProjectMvp(JSON.stringify({
+				contractVersion: '1', languageVersion: '1.0', platform: 'node', entryPath, sources,
+				emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
+			}));
+			assert.equal(reply.$tag, 'Ok');
+			const integrated = JSON.parse(reply.$values[0]) as Pick<LinkResult, 'accepted' | 'dependencies' | 'exportedSymbols' | 'diagnostics'>;
+			assert.equal(integrated.accepted, sources.length === 2);
+			assert.equal(integrated.accepted, standalone.accepted);
+			assert.deepEqual(integrated.dependencies, standalone.dependencies);
+			assert.deepEqual(integrated.exportedSymbols, standalone.exportedSymbols);
+			assert.deepEqual(integrated.diagnostics.map(d => d.code), standalone.diagnostics.map(d => d.code));
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -150,23 +178,38 @@ test('project linker canonicalizes metadata and reachability independently of mo
 	}
 });
 
-test('project linker orders reverse and interleaved names and keeps one edge per target', async () => {
+test('project linker keeps stable canonical order for ordered, reversed and interleaved inputs', async () => {
 	const loaded = await loadLinker();
 	try {
 		const names = Array.from({ length: 33 }, (_, i) => 'f' + String(i).padStart(2, '0'));
+		const modulePath = (name: string) => 'src/' + (name.endsWith('0') ? '深🦊/' : 'a/') + name + '.virune';
+		const specifier = (name: string) => './' + modulePath(name).slice(4);
 		const modules = names.map(name => {
-			const source = `pub fn ${name}() -> Int => 1\n`;
-			return { path: `src/${name}.virune`, source, parse: parse(loaded.parser, source) };
+			const source = `// 🍑\npub fn ${name}() -> Int => 1\n`;
+			return { path: modulePath(name), source, parse: parse(loaded.parser, source) };
 		});
-		for (const order of [[...names].reverse(), names.map((_, i) => names[(i * 7) % names.length])]) {
-			const source = order.map(name => `import { ${name} } from "./${name}.virune"\n`).join('')
-				+ 'import { f10 as again } from "./f10.virune"\n'
-				+ order.map(name => `pub fn use${name}() -> Int => ${name}()\n`).join('');
-			const path = 'src/main.virune';
-			const result = link(loaded, path, [{ path, source, parse: parse(loaded.parser, source) }, ...modules.slice().reverse()]);
+		const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+		const path = 'src/main.virune';
+		const orderedNames = [...names].sort((a, b) => compare(specifier(a), specifier(b)));
+		const expectedExports = [
+			...names.map(name => ({ modulePath: modulePath(name), name, declarationKind: 'FunctionDeclaration' })),
+			...names.map(name => ({ modulePath: path, name: 'use' + name, declarationKind: 'FunctionDeclaration' })),
+		].sort((a, b) => compare(a.modulePath, b.modulePath) || compare(a.name, b.name));
+		for (const order of [orderedNames, [...orderedNames].reverse(), names.map((_, i) => names[(i * 7) % names.length]!)]) {
+			const imports = order.map(name => `import { ${name} } from "${specifier(name)}"\n`);
+			imports.splice(imports.findIndex(line => line.includes('f10')), 0, `import { f10 as again } from "${specifier('f10')}"\n`);
+			const source = imports.join('') + order.map(name => `pub fn use${name}() -> Int => ${name}()\n`).join('');
+			const entry = { path, source, parse: parse(loaded.parser, source) };
+			const input = [entry, ...modules];
+			if (order === orderedNames) input.sort((a, b) => compare(a.path, b.path));
+			else input.reverse();
+			const before = JSON.stringify(input);
+			const result = link(loaded, path, input);
+			assert.equal(JSON.stringify(input), before);
 			assert.equal(result.accepted, true);
-			assert.deepEqual(result.dependencies.map(edge => edge.specifier), names.map(name => './' + name + '.virune'));
-			assert.deepEqual(result.exportedSymbols.map(symbol => symbol.name), [...names, ...names.map(name => 'use' + name)]);
+			assert.deepEqual(result.diagnostics, []);
+			assert.deepEqual(result.dependencies.map(edge => edge.specifier), orderedNames.map(specifier));
+			assert.deepEqual(result.exportedSymbols, expectedExports);
 		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
@@ -272,6 +315,41 @@ test('project linker resolves only existing targets while distinguishing missing
 		assert.deepEqual(withHelper.diagnostics.map(item => item.code), ['SHP2106', 'SHP2103']);
 		assert.deepEqual(withHelper.dependencies.map(item => item.resolvedPath), [null, 'src/helper.virune', path]);
 		assert.deepEqual(withHelper.reachableModules, ['src/helper.virune', path]);
+		const folder = 'src/🦊/' + '深'.repeat(128);
+		const entry = folder + '/main.virune';
+		const target = folder + '/nested/.hidden/helper.virune';
+		const nested = 'import { helper } from "./nested/././.hidden/./helper.virune"\npub fn main() -> Int => helper()\n';
+		const resolved = link(loaded, entry, [
+			{ path: entry, source: nested, parse: parse(loaded.parser, nested) },
+			{ path: target, source: helper, parse: parse(loaded.parser, helper) },
+		]);
+		assert.deepEqual(resolved.diagnostics, []);
+		assert.deepEqual(resolved.dependencies.map(item => item.resolvedPath), [target]);
+
+		for (const name of ['.hidden', '..hidden', '...']) {
+			const partial = folder + '/a/b/main.virune';
+			const provider = folder + '/' + name + '/helper.virune';
+			const text = `import { helper } from "../../${name}/helper.virune"\npub fn main() -> Int => helper()\n`;
+			const linked = link(loaded, partial, [
+				{ path: partial, source: text, parse: parse(loaded.parser, text) },
+				{ path: provider, source: helper, parse: parse(loaded.parser, helper) },
+			]);
+			assert.deepEqual(linked.diagnostics, []);
+			assert.deepEqual(linked.dependencies.map(item => item.resolvedPath), [provider]);
+		}
+
+		const depth = 64;
+		const deep = '🦊/'.repeat(depth) + 'main.virune';
+		for (const extra of [0, 1]) {
+			const relative = './' + '../'.repeat(depth + extra) + 'helper.virune';
+			const text = `import { helper } from "${relative}"\npub fn main() -> Int => helper()\n`;
+			const linked = link(loaded, deep, [
+				{ path: deep, source: text, parse: parse(loaded.parser, text) },
+				{ path: 'helper.virune', source: helper, parse: parse(loaded.parser, helper) },
+			]);
+			assert.deepEqual(linked.dependencies.map(item => item.resolvedPath), [extra ? null : 'helper.virune']);
+			assert.deepEqual(linked.diagnostics.map(item => item.code), extra ? ['SHP2106'] : []);
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

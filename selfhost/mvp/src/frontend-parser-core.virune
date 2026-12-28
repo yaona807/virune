@@ -461,12 +461,10 @@ fn decodePattern(tokens: List<FrontendToken>, index: Int, baseId: Int) -> Result
 
 fn loadPattern(state: CoreState, tokens: List<FrontendToken>) -> Result<PatternTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24)
+	let window = parserTokenWindow(tokens, state.index, 24, "=>")
 	let bounded = decodePattern(window, 0, baseId)
-	// The delegate does not rewind and peeks one token ahead for integer ranges.
-	// Keep two real tokens unread so that peek cannot see the artificial end.
 	let hit: PatternTransport? = match bounded {
-		Ok(value) => if value.nextIndex > 0 && value.nextIndex + 1 < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
 		Err(_) => None
 	}
 	return match hit {
@@ -597,11 +595,10 @@ fn decodeLambdaHeader(tokens: List<FrontendToken>, index: Int, baseId: Int) -> R
 
 fn loadLambdaHeader(state: CoreState, tokens: List<FrontendToken>) -> Result<LambdaHeaderTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 32)
+	let window = parserTokenWindow(tokens, state.index, 32, "=>")
 	let bounded = decodeLambdaHeader(window, 0, baseId)
-	// The delegate advances monotonically and may peek one token ahead at an async type.
 	let hit: LambdaHeaderTransport? = match bounded {
-		Ok(value) => if value.nextIndex > 0 && value.nextIndex + 1 < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
 		Err(_) => None
 	}
 	return match hit {
@@ -1506,25 +1503,100 @@ fn decodeTypeReference(tokens: List<FrontendToken>, index: Int, baseId: Int) -> 
 	return Json.decode<DetailedDeclarationTransport>(raw)
 }
 
-fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int) -> List<FrontendToken> {
+// Scan without copying. Extend the initial window only when the closing
+// brace and the required lookahead fit within the wider bound.
+fn wideDeclarationEnd(tokens: List<FrontendToken>, start: Int, fallback: Int) -> Int {
+	let limit = start + 512
+	let mut index = fallback
+	while index < limit && index < List.length(tokens) {
+		if tokenAt(tokens, index).text == "}" {
+			index = index + 1
+			while index < limit && index < List.length(tokens) && tokenAt(tokens, index).kind == FrontendTokenKind.NewLine {
+				index = index + 1
+			}
+			return if index + 2 <= limit || List.length(tokens) <= limit then limit else fallback
+		}
+		index = index + 1
+	}
+	return fallback
+}
+
+// A lambda header or a pattern normally ends at =>. Keep the arrow
+// and the following token for lookahead. A truncated parse is retried.
+fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, boundary: String) -> List<FrontendToken> {
 	let mut window: List<FrontendToken> = []
 	let mut index = start
-	let end = start + limit
+	let mut end = start + limit
 	while index < end && index < List.length(tokens) {
-		window = List.append(window, tokenAt(tokens, index))
+		let token = tokenAt(tokens, index)
+		window = List.append(window, token)
 		index = index + 1
+		if boundary != "" && token.text == boundary {
+			// Declarations consume their delimiter and trailing newlines.
+			// Include the next cursor and one lookahead for completeParserWindow.
+			let mut remaining = if boundary == "=>" then 1 else 2
+			while remaining > 0 && index < end && index < List.length(tokens) {
+				let next = tokenAt(tokens, index)
+				window = List.append(window, next)
+				index = index + 1
+				if boundary == "=>" || remaining == 1 || next.kind != FrontendTokenKind.NewLine {
+					remaining = remaining - 1
+				}
+			}
+			return window
+		}
+		if index == end && end == start + limit && boundary == "}" {
+			end = wideDeclarationEnd(tokens, start, end)
+		}
 	}
 	return window
 }
 
+// Delegates advance monotonically and inspect at most one token beyond
+// the cursor. With both tokens present, even a diagnostic is final. A
+// window ending at the real EOF is already the entire remaining input.
+fn completeParserWindow(start: Int, count: Int, total: Int, nextIndex: Int) -> Bool {
+	return nextIndex > 0 && nextIndex < count && (start + count == total || nextIndex + 1 < count)
+}
+
+// Keep the optional suffix and two lookahead tokens. This is only a
+// transport bound. The delegate still owns syntax and incomplete windows retry.
+fn typeWindowLimit(tokens: List<FrontendToken>, start: Int) -> Int {
+	let limit = 24
+	if tokenAt(tokens, start).kind != FrontendTokenKind.Identifier {
+		return limit
+	}
+	let next = tokenAt(tokens, start + 1).text
+	if next == "?" {
+		return 4
+	}
+	if next != "<" {
+		return limit
+	}
+	let mut depth = 1
+	let mut offset = 2
+	while offset + 4 < limit && start + offset < List.length(tokens) {
+		let text = tokenAt(tokens, start + offset).text
+		if text == "<" {
+			depth = depth + 1
+		}
+		if text == ">" {
+			depth = depth - 1
+			if depth == 0 {
+				return offset + 4
+			}
+		}
+		offset = offset + 1
+	}
+	return limit
+}
+
 fn loadTypeReference(state: CoreState, tokens: List<FrontendToken>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24)
+	let window = parserTokenWindow(tokens, state.index, typeWindowLimit(tokens, state.index), "")
 	let bounded = decodeTypeReference(window, 0, baseId)
-	// The delegate never rewinds its cursor. A clean result which leaves
-	// one real token unread never observed the synthetic end of the window.
 	let hit: DetailedDeclarationTransport? = match bounded {
-		Ok(value) => if value.nextIndex > 0 && value.nextIndex < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
 		Err(_) => None
 	}
 	return match hit {
@@ -2315,11 +2387,11 @@ fn decodeDetailedDeclaration(tokens: List<FrontendToken>, index: Int, baseId: In
 fn loadDetailedDeclaration(state: CoreState, tokens: List<FrontendToken>, kind: String, documentation: List<String>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
 	let documentationEncoded = Json.encode<List<String>>(documentation)?
-	let window = parserTokenWindow(tokens, state.index, 64)
+	let boundary = if kind == "RecordDeclaration" || kind == "EnumDeclaration" then "}" else "\n"
+	let window = parserTokenWindow(tokens, state.index, 64, boundary)
 	let bounded = decodeDetailedDeclaration(window, 0, baseId, kind, documentationEncoded)
-	// The declaration parser never rewinds or reads past the current cursor.
 	let hit: DetailedDeclarationTransport? = match bounded {
-		Ok(value) => if value.nextIndex > 0 && value.nextIndex < List.length(window) && List.isEmpty(value.diagnostics) then Some(value) else None
+		Ok(value) => if completeParserWindow(state.index, List.length(window), List.length(tokens), value.nextIndex) then Some(value) else None
 		Err(_) => None
 	}
 	return match hit {

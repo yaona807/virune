@@ -1,5 +1,5 @@
 //! Module declaration, import, export, and graph collection for the self-host compiler.
-import { FrontendAstNode, FrontendParseResult } from "./frontend-parser-model.virune"
+import { FrontendParseResult } from "./frontend-parser-model.virune"
 
 pub record ProjectLinkModule derives Eq, Debug, Json {
 	path: String
@@ -234,7 +234,23 @@ fn optionText(value: String?) -> String {
 	}
 }
 
-fn importSourceText(node: FrontendAstNode, nodes: List<FrontendAstNode>) -> String {
+// Linker-owned input. Keep the full frontend AST out of signature dependencies.
+pub record LinkNode {
+	id: Int
+	kind: String
+	text: String
+	start: Int
+	end: Int
+	children: List<Int>
+}
+
+pub record LinkModule {
+	path: String
+	source: String
+	nodes: List<LinkNode>
+}
+
+fn importSourceText(node: LinkNode, nodes: List<LinkNode>) -> String {
 	for childId in node.children {
 		for child in nodes {
 			if child.id == childId && child.kind == "ImportSource" {
@@ -261,38 +277,70 @@ fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency)
 	return !left.public && right.public
 }
 
-fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {
-	let appendAtEnd = match List.last(values) {
-		Some(last) => !dependencyLessThan(value, last)
-		None => true
+fn dependencyAt(values: List<ProjectLinkDependency>, index: Int) -> ProjectLinkDependency {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Invalid linker sort range")
 	}
-	if appendAtEnd {
-		return List.append(values, value)
+}
+
+// Recursively merge adjacent sorted ranges. Pick the left item on equal
+// keys, preserving the original stable order before deduplication.
+fn sortDependencyRange(values: List<ProjectLinkDependency>, start: Int, end: Int) -> List<ProjectLinkDependency> {
+	if end <= start {
+		return []
 	}
-	// Insert after equal keys to preserve source order. Rebuilding the
-	// prefix one List.append at a time copies it on every iteration.
-	let mut low = 0
-	let mut high = List.length(values)
-	while low < high {
-		let middle = low + (high - low) / 2
-		let current = match List.get(values, middle) {
-			Some(item) => item
-			None => panic("Invalid insertion range")
-		}
-		if dependencyLessThan(value, current) {
-			high = middle
+	if end - start == 1 {
+		return [dependencyAt(values, start)]
+	}
+	let middle = start + (end - start) / 2
+	let left = sortDependencyRange(values, start, middle)
+	let right = sortDependencyRange(values, middle, end)
+	let leftCount = List.length(left)
+	let rightCount = List.length(right)
+	let mut leftIndex = 0
+	let mut rightIndex = 0
+	let mut result: List<ProjectLinkDependency> = []
+	while leftIndex < leftCount && rightIndex < rightCount {
+		let a = dependencyAt(left, leftIndex)
+		let b = dependencyAt(right, rightIndex)
+		if dependencyLessThan(b, a) {
+			result = List.append(result, b)
+			rightIndex = rightIndex + 1
 		} else {
-			low = middle + 1
+			result = List.append(result, a)
+			leftIndex = leftIndex + 1
 		}
 	}
-	return List.concat(List.append(List.take(values, low), value), List.drop(values, low))
+	while leftIndex < leftCount {
+		result = List.append(result, dependencyAt(left, leftIndex))
+		leftIndex = leftIndex + 1
+	}
+	while rightIndex < rightCount {
+		result = List.append(result, dependencyAt(right, rightIndex))
+		rightIndex = rightIndex + 1
+	}
+	return result
+}
+
+fn sortDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
+	// Already ordered input needs neither an insertion nor a copied sort.
+	let mut previous: ProjectLinkDependency? = None
+	for value in values {
+		let unordered = match previous {
+			Some(last) => dependencyLessThan(value, last)
+			None => false
+		}
+		if unordered {
+			return sortDependencyRange(values, 0, List.length(values))
+		}
+		previous = Some(value)
+	}
+	return values
 }
 
 fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
-	let mut ordered: List<ProjectLinkDependency> = []
-	for value in values {
-		ordered = insertDependency(ordered, value)
-	}
+	let ordered = sortDependencies(values)
 	// The graph records edges. Import declarations and bindings are checked
 	// separately in the original source AST.
 	let mut result: List<ProjectLinkDependency> = []
@@ -320,46 +368,73 @@ fn exportedSymbolLessThan(left: ProjectLinkExport, right: ProjectLinkExport) -> 
 	return left.declarationKind < right.declarationKind
 }
 
-fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExport) -> List<ProjectLinkExport> {
-	let appendAtEnd = match List.last(values) {
-		Some(last) => !exportedSymbolLessThan(value, last)
-		None => true
+fn exportedSymbolAt(values: List<ProjectLinkExport>, index: Int) -> ProjectLinkExport {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Invalid linker sort range")
 	}
-	if appendAtEnd {
-		return List.append(values, value)
-	}
-	// Insert after equal keys to preserve source order. Rebuilding the
-	// prefix one List.append at a time copies it on every iteration.
-	let mut low = 0
-	let mut high = List.length(values)
-	while low < high {
-		let middle = low + (high - low) / 2
-		let current = match List.get(values, middle) {
-			Some(item) => item
-			None => panic("Invalid insertion range")
-		}
-		if exportedSymbolLessThan(value, current) {
-			high = middle
-		} else {
-			low = middle + 1
-		}
-	}
-	return List.concat(List.append(List.take(values, low), value), List.drop(values, low))
 }
 
-fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {
+// Recursively merge adjacent sorted ranges. Pick the left item on equal
+// keys, preserving the original stable order before deduplication.
+fn sortExportedSymbolRange(values: List<ProjectLinkExport>, start: Int, end: Int) -> List<ProjectLinkExport> {
+	if end <= start {
+		return []
+	}
+	if end - start == 1 {
+		return [exportedSymbolAt(values, start)]
+	}
+	let middle = start + (end - start) / 2
+	let left = sortExportedSymbolRange(values, start, middle)
+	let right = sortExportedSymbolRange(values, middle, end)
+	let leftCount = List.length(left)
+	let rightCount = List.length(right)
+	let mut leftIndex = 0
+	let mut rightIndex = 0
 	let mut result: List<ProjectLinkExport> = []
-	for value in values {
-		result = insertExportedSymbol(result, value)
+	while leftIndex < leftCount && rightIndex < rightCount {
+		let a = exportedSymbolAt(left, leftIndex)
+		let b = exportedSymbolAt(right, rightIndex)
+		if exportedSymbolLessThan(b, a) {
+			result = List.append(result, b)
+			rightIndex = rightIndex + 1
+		} else {
+			result = List.append(result, a)
+			leftIndex = leftIndex + 1
+		}
+	}
+	while leftIndex < leftCount {
+		result = List.append(result, exportedSymbolAt(left, leftIndex))
+		leftIndex = leftIndex + 1
+	}
+	while rightIndex < rightCount {
+		result = List.append(result, exportedSymbolAt(right, rightIndex))
+		rightIndex = rightIndex + 1
 	}
 	return result
 }
 
-fn collectDependencies(projectModule: ProjectLinkModule, modules: List<ProjectLinkModule>) -> List<ProjectLinkDependency> {
+fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {
+	// Already ordered input needs neither an insertion nor a copied sort.
+	let mut previous: ProjectLinkExport? = None
+	for value in values {
+		let unordered = match previous {
+			Some(last) => exportedSymbolLessThan(value, last)
+			None => false
+		}
+		if unordered {
+			return sortExportedSymbolRange(values, 0, List.length(values))
+		}
+		previous = Some(value)
+	}
+	return values
+}
+
+fn collectDependencies(projectModule: LinkModule, modules: List<LinkModule>) -> List<ProjectLinkDependency> {
 	let mut dependencies: List<ProjectLinkDependency> = []
-	for node in projectModule.parse.nodes {
+	for node in projectModule.nodes {
 		if node.kind == "ImportDeclaration" {
-			let rawSpecifier = importSourceText(node, projectModule.parse.nodes)
+			let rawSpecifier = importSourceText(node, projectModule.nodes)
 			if String.length(rawSpecifier) > 0 {
 				let sourceKind = if String.startsWith(node.text, "javascript") then "javascript" else "virune"
 				let specifier = unquote(rawSpecifier)
@@ -381,12 +456,18 @@ fn declarationKind(kind: String) -> Bool {
 	return kind == "FunctionDeclaration" || kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" || kind == "ExternDeclaration" || kind == "TopLevelValueDeclaration"
 }
 
-fn hasPublicPrefix(characters: List<String>, node: FrontendAstNode) -> Bool {
-	let start = node.span.start.offset
-	let end = node.span.end.offset
+fn hasPublicPrefix(characters: List<String>, node: LinkNode) -> Bool {
+	let start = node.start
+	let end = node.end
 	if start < 0 || end < start || end > List.length(characters) || end - start < 4 {
 		return false
 	}
+	return publicPrefixAt(characters, start)
+}
+
+// Both the project linker and standalone signature checker use source
+// offsets in code points, including for declarations after non-BMP text.
+pub fn publicPrefixAt(characters: List<String>, start: Int) -> Bool {
 	if optionText(List.get(characters, start)) != "p" || optionText(List.get(characters, start + 1)) != "u" || optionText(List.get(characters, start + 2)) != "b" {
 		return false
 	}
@@ -394,10 +475,10 @@ fn hasPublicPrefix(characters: List<String>, node: FrontendAstNode) -> Bool {
 	return separator == " " || separator == "\t"
 }
 
-fn collectExports(projectModule: ProjectLinkModule) -> List<ProjectLinkExport> {
+fn collectExports(projectModule: LinkModule) -> List<ProjectLinkExport> {
 	let mut exports: List<ProjectLinkExport> = []
 	let characters = String.codePoints(projectModule.source)
-	for node in projectModule.parse.nodes {
+	for node in projectModule.nodes {
 		if !declarationKind(node.kind) {
 			continue
 		}
@@ -412,7 +493,7 @@ fn collectExports(projectModule: ProjectLinkModule) -> List<ProjectLinkExport> {
 	return exports
 }
 
-fn moduleExists(modules: List<ProjectLinkModule>, path: String) -> Bool {
+fn moduleExists(modules: List<LinkModule>, path: String) -> Bool {
 	for projectModule in modules {
 		if projectModule.path == path {
 			return true
@@ -421,7 +502,7 @@ fn moduleExists(modules: List<ProjectLinkModule>, path: String) -> Bool {
 	return false
 }
 
-fn resolveViruneImport(modulePath: String, specifier: String, modules: List<ProjectLinkModule>) -> String? {
+fn resolveViruneImport(modulePath: String, specifier: String, modules: List<LinkModule>) -> String? {
 	return match candidateViruneImportPath(modulePath, specifier) {
 		Some(path) => if moduleExists(modules, path) then Some(path) else None
 		None => None
@@ -480,10 +561,10 @@ fn collectReachable(dependencies: List<ProjectLinkDependency>, current: String, 
 	return result
 }
 
-fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkDependency>) -> List<ProjectLinkDiagnostic> {
+fn graphDiagnostics(entryPath: String, modules: List<LinkModule>, dependencies: List<ProjectLinkDependency>) -> List<ProjectLinkDiagnostic> {
 	let mut diagnostics: List<ProjectLinkDiagnostic> = []
-	if !moduleExists(request.modules, request.entryPath) {
-		diagnostics = List.append(diagnostics, linkDiagnostic("SHP2101", "Project entry module does not exist", Some(request.entryPath), None))
+	if !moduleExists(modules, entryPath) {
+		diagnostics = List.append(diagnostics, linkDiagnostic("SHP2101", "Project entry module does not exist", Some(entryPath), None))
 	}
 	for dependency in dependencies {
 		if dependency.sourceKind == "virune" {
@@ -514,18 +595,18 @@ fn graphDiagnostics(request: ProjectLinkRequest, dependencies: List<ProjectLinkD
 	return diagnostics
 }
 
-pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
+pub fn linkModules(entryPath: String, modules: List<LinkModule>) -> ProjectLinkResult {
 	let mut diagnostics: List<ProjectLinkDiagnostic> = []
 	let mut dependencies: List<ProjectLinkDependency> = []
 	let mut exportedSymbols: List<ProjectLinkExport> = []
 	let mut seenModules: List<String> = []
-	for projectModule in request.modules {
+	for projectModule in modules {
 		if containsText(seenModules, projectModule.path) {
 			diagnostics = List.append(diagnostics, linkDiagnostic("SHP2100", "Duplicate project module " + projectModule.path, Some(projectModule.path), None))
 		} else {
 			seenModules = List.append(seenModules, projectModule.path)
 		}
-		for dependency in collectDependencies(projectModule, request.modules) {
+		for dependency in collectDependencies(projectModule, modules) {
 			dependencies = List.append(dependencies, dependency)
 		}
 		for exported in collectExports(projectModule) {
@@ -533,13 +614,13 @@ pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
 		}
 	}
 	let sortedDependencies = canonicalDependencies(dependencies)
-	for diagnostic in graphDiagnostics(request, sortedDependencies) {
+	for diagnostic in graphDiagnostics(entryPath, modules, sortedDependencies) {
 		diagnostics = List.append(diagnostics, diagnostic)
 	}
-	let reachableSet: List<String> = if moduleExists(request.modules, request.entryPath) then collectReachable(sortedDependencies, request.entryPath, emptyTextList()) else emptyTextList()
+	let reachableSet: List<String> = if moduleExists(modules, entryPath) then collectReachable(sortedDependencies, entryPath, emptyTextList()) else emptyTextList()
 	let mut reachableModules: List<String> = []
 	let mut unreachableModules: List<String> = []
-	for projectModule in request.modules {
+	for projectModule in modules {
 		if containsText(reachableSet, projectModule.path) {
 			reachableModules = List.append(reachableModules, projectModule.path)
 		} else {
@@ -554,6 +635,31 @@ pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
 		unreachableModules: sortTexts(unreachableModules),
 		diagnostics: diagnostics,
 	}
+}
+
+pub fn linkProject(request: ProjectLinkRequest) -> ProjectLinkResult {
+	let mut result: List<LinkModule> = []
+	for projectModule in request.modules {
+		let mut nodes: List<LinkNode> = []
+		for node in projectModule.parse.nodes {
+			if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
+				nodes = List.append(nodes, LinkNode {
+					id: node.id,
+					kind: node.kind,
+					text: node.text,
+					start: node.span.start.offset,
+					end: node.span.end.offset,
+					children: node.children,
+				})
+			}
+		}
+		result = List.append(result, LinkModule {
+			path: projectModule.path,
+			source: projectModule.source,
+			nodes: nodes,
+		})
+	}
+	return linkModules(request.entryPath, result)
 }
 
 fn decodeProjectLinkRequest(encoded: String) -> Result<ProjectLinkRequest, List<JsonError>> {
