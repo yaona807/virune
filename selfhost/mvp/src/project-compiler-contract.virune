@@ -15,7 +15,7 @@ import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition,
 import { MvpCompilation, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, compactTypeName, decomposeMvpTypeSpelling, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName, splitTypeNames } from "./model.virune"
 import { MvpLocalTypeAlias, isMvpScalarType, isMvpScalarResultName, parseMvpSourceWithAliasesJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
-import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
+import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, LinkModule, LinkNode, linkModules } from "./project-linker.virune"
 import { ProjectSemanticDiagnostic, ProjectSemanticModule, ProjectSemanticReference, ProjectSemanticRequest, ProjectSemanticResult, ProjectSemanticSymbol, checkProjectSemantics } from "./project-semantic.virune"
 
 record ProjectCompilerCapabilityV1 derives Eq, Debug, Json {
@@ -195,11 +195,6 @@ record ProjectLinkModulePayload derives Json {
 	path: String
 	source: String
 	parse: FrontendParseResult
-}
-
-record ProjectLinkRequestPayload derives Json {
-	entryPath: String
-	modules: List<ProjectLinkModulePayload>
 }
 
 record ProjectParseSummary {
@@ -2466,6 +2461,34 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
+// Legacy anchors incompatible match results to the complete scrutinee CST.
+// The MVP expression arena drops grouping parentheses. Recover the range
+// from the matching frontend node using the owning source and match start.
+fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	for source in modules {
+		if source.path != path {
+			continue
+		}
+		let nodes = source.parse.nodes
+		for node in nodes {
+			if node.kind != "MatchExpression" || node.span.start.offset != item.span.start.offset {
+				continue
+			}
+			let target = match List.get(node.children, 0) {
+				Some(id) => projectAstNodeAt(nodes, id)
+				None => node
+			}
+			let location = recordDiagnosticSpan(text, nodes, target)
+			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+		}
+	}
+	// Always project the internal diagnostic code, even if no frontend
+	// match node is available. Do not invent an unrelated source range.
+	let start = legacyDiagnosticPosition(text, item.span.start, false)
+	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
+	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+}
+
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
 	for provider in modules {
 		if provider.path != binding.targetPath {
@@ -3889,6 +3912,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, !tokenRange)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+				continue
+			}
+			if value.code == "MatchResultMismatch" {
+				let item = mvpDiagnostic(source.path, value)
+				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
@@ -6011,26 +6039,26 @@ fn moduleIndependentAliasArityDiagnostics(projectModule: ProjectLinkModulePayloa
 	return diagnostics
 }
 
-fn linkerModules(modules: List<ProjectLinkModulePayload>) -> List<ProjectLinkModulePayload> {
-	let mut result: List<ProjectLinkModulePayload> = []
+fn typedLinkerModules(modules: List<ProjectLinkModulePayload>) -> List<LinkModule> {
+	let mut result: List<LinkModule> = []
 	for projectModule in modules {
-		let mut nodes: List<FrontendAstNode> = []
-		// The linker reads declaration nodes and import-source children, not
-		// expression or body nodes. Keep original IDs, order, and spans.
+		let mut nodes: List<LinkNode> = []
 		for node in projectModule.parse.nodes {
 			if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
-				nodes = List.append(nodes, node)
+				nodes = List.append(nodes, LinkNode {
+					id: node.id,
+					kind: node.kind,
+					text: node.text,
+					start: node.span.start.offset,
+					end: node.span.end.offset,
+					children: node.children,
+				})
 			}
 		}
-		result = List.append(result, ProjectLinkModulePayload {
+		result = List.append(result, LinkModule {
 			path: projectModule.path,
 			source: projectModule.source,
-			parse: FrontendParseResult {
-				accepted: projectModule.parse.accepted,
-				root: projectModule.parse.root,
-				nodes: nodes,
-				diagnostics: projectModule.parse.diagnostics,
-			},
+			nodes: nodes,
 		})
 	}
 	return result
@@ -6040,13 +6068,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	if !List.isEmpty(parsed.diagnostics) {
 		return checkedReply(rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
 	}
-	let linkRequest = Json.encode<ProjectLinkRequestPayload>(ProjectLinkRequestPayload {
-		entryPath: request.entryPath,
-		modules: linkerModules(parsed.modules),
-	})?
-	let linkEncoded = linkProjectJson(linkRequest)?
-	let linkRaw = Json.parse(linkEncoded)?
-	let linked = Json.decode<ProjectLinkResult>(linkRaw)?
+	let linked = linkModules(request.entryPath, typedLinkerModules(parsed.modules))
 	let dependencies = compilerDependencies(linked.dependencies)
 	let exportedSymbols = compilerExports(linked.exportedSymbols)
 	if !linked.accepted {

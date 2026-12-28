@@ -6553,6 +6553,12 @@ test('self-host links scalar internal functions only within their declaring pack
 		await verify(project(invoke('./helper.virune'), '@jsExport\n' + internal), 'L2053');
 		await verify(valid, 42);
 
+		const unicodeRoot = 'src/🦊/node_modules_backup';
+		const scoped = unicodeRoot + '/node_modules/@scope/深';
+		await verify(project(invoke('./helper.virune'), internal, scoped + '/main.virune', scoped + '/helper.virune'), 42);
+		await verify(project(invoke('./node_modules/@scope/深/helper.virune'), internal, unicodeRoot + '/main.virune', scoped + '/helper.virune'), 'L4004');
+		await verify(project(invoke('./🦊/node_modules_backup/helper.virune'), internal, app, unicodeRoot + '/helper.virune'), 42);
+
 		const parent = 'node_modules/@scope/app';
 		const nested = parent + '/node_modules/@scope/library';
 		await verify(project(invoke('../node_modules/library/src/helper.virune'), internal, app, 'node_modules/library/src/helper.virune'), 'L4004');
@@ -8506,6 +8512,95 @@ test('optional values preserve Future elements and callable return types through
 					assert.equal(candidate.diagnostics[0]?.code, stable.diagnostics[0]?.code, text);
 					assert.deepEqual(candidate.emittedModules, []);
 				}
+			}
+		}
+	});
+});
+
+test('project match result mismatches preserve Legacy target ranges through edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('match-result-diagnostics', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const valid = 'pub fn read(x: Int?) -> Int => match x { Some(n) => n, None => 0 }';
+		const main = '// 🍑\nimport { read } from "./helper.virune"\npub fn main() -> Int => read(Some(42))\n';
+		const cases = [
+			{ source: valid, target: '', types: '' },
+			{ source: 'pub fn read(x: Int?) -> Int => match x { Some(n) => n, None => false }', target: 'x', types: 'Int and Bool' },
+			{ source: 'pub fn read(x: Int?) -> Int => match x { None => false, Some(n) => n }', target: 'x', types: 'Bool and Int' },
+			{ source: '// 😀\r\npub fn read(x: Int?) -> Int => match (x) { Some(n) => n, None => false }\r\n', target: '(x)', types: 'Int and Bool' },
+			{ source: 'pub fn read(x: Int?) -> Int => match ( (x)) { Some(n) => n, None => false }', target: '( (x))', types: 'Int and Bool' },
+			{ source: 'pub fn read(x: Int?) -> Int => match x { Some(n) => match (x) { Some(m) => m, None => false }, None => 0 }', target: '(x)', types: 'Int and Bool' },
+			{ source: 'pub fn read(x: Int?) -> Int {\n for n in [1] {\n  let value = match (x) { Some(k) => k, None => false }\n }\n return 0\n}', target: '(x)', types: 'Int and Bool' },
+			{ source: 'pub fn read(x: Int?) -> Int {\n while false {\n  let value = match (x) { Some(n) => n, None => false }\n }\n return 0\n}', target: '(x)', types: 'Int and Bool' },
+			{ source: valid, target: '', types: '' },
+		];
+		for (const row of cases) {
+			const text = row.source + '\n';
+			const request = { ...input, entryPath, sources: [{ path: helperPath, text }, { path: entryPath, text: main }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			assert.deepEqual(delta.compile(request), warm, text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			// Repeat rejected as well as accepted revisions. V4 packet references
+			// must preserve the same diagnostics and recovery as full V3 replies.
+			const repeated = full.compile(request);
+			assert.deepEqual(delta.compile(request), repeated, text);
+			assert.deepEqual({ ...repeated, stats: fresh.stats }, fresh, text);
+			const kernel = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(legacy.accepted, row.target === '', text);
+			assert.equal(kernel.accepted, legacy.accepted, text);
+			assert.deepEqual(kernel.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+			if (row.target === '') {
+				assert.equal((await executeKernelOutputWithNode(request, kernel)).returnValue, 42, text);
+			} else {
+				assert.deepEqual(kernel.emittedModules, [], text);
+				assert.equal(legacy.diagnostics.length, 1, text);
+				const issue = legacy.diagnostics[0]!;
+				assert.equal(issue.code, 'L2042', text);
+				assert.equal(issue.message, 'Incompatible result types ' + row.types, text);
+				assert.equal(issue.sourcePath, helperPath, text);
+				assert.equal(text.slice(issue.span.start.offset, issue.span.end.offset + 1), row.target, text);
+			}
+		}
+	});
+});
+
+test('match mismatch diagnostics preserve standalone mode and optional result joins', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const target of ['x', '(x)']) {
+			const text = 'fn read(x: Int?) -> Int => match ' + target + ' { Some(n) => n, None => false }\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const standalone = await compileWithSelfhostMvp(module, request);
+			assert.equal(standalone.accepted, false, text);
+			assert.equal(standalone.diagnostics[0]?.code, 'L2043', text);
+			assert.equal(standalone.diagnostics[0]?.message, 'Match arms must produce the same type', text);
+			assert.deepEqual(standalone.emittedModules, [], text);
+		}
+		for (const arms of ['true => 1, false => opt', 'true => opt, false => 1']) {
+			const text = 'fn read(x: Bool, opt: Int?) -> Int? => match x { ' + arms + ' }\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, request));
+			const standalone = await compileWithSelfhostMvp(module, request);
+			assert.equal(legacy.accepted, true, text);
+			for (const result of [fresh, standalone]) {
+				assert.equal(result.accepted, true, text);
+				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
 			}
 		}
 	});
