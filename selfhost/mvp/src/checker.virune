@@ -4700,7 +4700,13 @@ fn checkJsonTypeSpelling(spellingValue: String, context: CheckContext, location:
 		return Ok(Unit)
 	}
 	let base = spelling.name
-	let expected = visibleValidationTypeArity(base, context)
+	// Local nominal declarations already carry their source arities. The
+	// Validation scope is deliberately optional for other declarations.
+	let declaredArity = match declarationFor(MvpType.NamedType(base), context.declarations) {
+		Some(declaration) => declaration.arity
+		None => -1
+	}
+	let expected = if declaredArity >= 0 then declaredArity else visibleValidationTypeArity(base, context)
 	// The project scope receipt contains the visible declarations; the
 	// standalone MVP may not supply it, so do not invent absent facts there.
 	if expected < 0 && List.isNotEmpty(context.validationTypeArities) {
@@ -5067,7 +5073,32 @@ fn checkInferredArgument(sourceId: Int, expected: MvpType, context: CheckContext
 	return Ok(checked)
 }
 
-fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+// Standard variant payloads retain their existing compatibility relation.
+// Only a return-boundary mismatch reports the inferred enclosing type.
+fn checkExpectedVariantPayload(node: MvpExpression, expectedType: MvpType, expectedPayload: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, allowOptional: Bool, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
+	let sourceId = childAt(node, 0)?
+	let checked = checkExpression(sourceId, context, expressions)?
+	if assignableValue(checked.valueType, expectedPayload, allowOptional) {
+		return Ok(checked)
+	}
+	if !returned {
+		let source = sourceExpressionAt(context, sourceId)?
+		return Err(expectedValueMismatch(checked.valueType, expectedPayload, source.span, false))
+	}
+	// Infer only the supplied side. The other Result parameter is contextual.
+	let constructorName = standardConstructorName(node.text)
+	let payload = diagnosticTypeName(checked.valueType)
+	let expectedName = typeName(expectedType)
+	let mut actualName = "Option<" + payload + ">"
+	if constructorName == "Ok" || constructorName == "Err" {
+		let success = if constructorName == "Ok" then payload else diagnosticTypeName(typeFromName(typeArgumentName(expectedName, 0)))
+		let failure = if constructorName == "Err" then payload else diagnosticTypeName(typeFromName(typeArgumentName(expectedName, 1)))
+		actualName = "Result<" + success + ", " + failure + ">"
+	}
+	return Err(expectedValueMismatch(MvpType.NamedType(actualName), expectedType, node.span, true))
+}
+
+fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>, returned: Bool) -> Result<CheckedExpression, MvpDiagnostic> {
 	let constructorName = standardConstructorName(node.text)
 	if constructorName == "None" {
 		if node.kind != "identifier" || List.isNotEmpty(node.children) {
@@ -5093,8 +5124,7 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
-		let sourceId = childAt(node, 0)?
-		let checked = checkInferredArgument(sourceId, expectedPayload, context, expressions, true)?
+		let checked = checkExpectedVariantPayload(node, expectedType, expectedPayload, context, expressions, true, returned)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	if constructorName == "Ok" || constructorName == "Err" {
@@ -5112,10 +5142,9 @@ fn checkExpectedVariant(node: MvpExpression, expectedType: MvpType, context: Che
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
-		let sourceId = childAt(node, 0)?
 		// Result parameters are invariant. Inferring the payload cannot introduce
 		// a new optional layer beneath the enclosing Result.
-		let checked = checkInferredArgument(sourceId, expectedPayload, context, expressions, false)?
+		let checked = checkExpectedVariantPayload(node, expectedType, expectedPayload, context, expressions, false, returned)?
 		return Ok(checkedStandardVariant(node, constructorName, expectedType, [checked.expressionId], checked.expressions))
 	}
 	return Err(errorDiagnostic("L9001", "Unknown standard variant constructor " + node.text, node.span))
@@ -5329,7 +5358,7 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	}
 	let constructorName = standardConstructorName(node.text)
 	if constructorName != "" && (node.kind == "identifier" || node.kind == "call") {
-		return checkExpectedVariant(node, expectedType, context, expressions)
+		return checkExpectedVariant(node, expectedType, context, expressions, returned)
 	}
 	// Only empty lists inherit the expected type. Infer nonempty lists
 	// before assignment so unresolved constructor arguments stay visible.
@@ -5595,9 +5624,9 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(List.length(expectedNames)) + " arguments, received " + Debug.format(argumentCount), node.span))
 	}
 	if qualified == "Json.decode" || qualified == "Json.encode" {
-		let arguments = splitTypeNames(applied.text, 0)
-		if List.length(arguments) != 1 {
-			return Err(errorDiagnostic("L2046", "Expected 1 type arguments, received " + Debug.format(List.length(arguments)), node.span))
+		let typeParts = splitTypeNames(applied.text, 0)
+		if List.length(typeParts) != 1 {
+			return Err(errorDiagnostic("L2046", "Expected 1 type arguments, received " + Debug.format(List.length(typeParts)), node.span))
 		}
 		let checkedArity = checkJsonTypeSpelling(applied.text, context, applied.span)?
 		let target = typeFromName(applied.text)
