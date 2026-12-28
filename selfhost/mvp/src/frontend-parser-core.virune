@@ -2485,9 +2485,76 @@ fn detailedDeclarationFailure(stateValue: CoreState, tokens: List<FrontendToken>
 	}
 }
 
+fn consumeRecordToken(state: CoreState, tokens: List<FrontendToken>, text: String, context: String) -> CoreState {
+	if isText(state, tokens, text) {
+		return advance(state)
+	}
+	let failed = addDiagnosticAt(state, tokens, "L0002", "Expected " + text + " " + context, state.index)
+	return if atEnd(failed, tokens) then failed else advance(failed)
+}
+
+fn parseRecordBody(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+	let start = stateValue.index
+	let mut state = skipNewLines(consumeRecordToken(stateValue, tokens, "{", "to begin a record declaration"), tokens)
+	let mut fields: List<Int> = []
+	while !atEnd(state, tokens) && !isText(state, tokens, "}") {
+		let fieldStart = state.index
+		let mut attributes: List<Int> = []
+		while isText(state, tokens, "@") {
+			let attribute = parseAttribute(state, tokens)
+			state = attribute.state
+			attributes = List.append(attributes, attribute.id)
+		}
+		let name = currentText(state, tokens)
+		if currentKind(state, tokens) != FrontendTokenKind.Identifier {
+			state = addDiagnosticAt(state, tokens, "L0002", "Expected a record field name", state.index)
+		}
+		if !atEnd(state, tokens) {
+			state = advance(state)
+		}
+		state = consumeRecordToken(state, tokens, ":", "after a record field name")
+		let fieldType = parseTypeReferenceNode(state, tokens)
+		state = fieldType.state
+		// Keep the annotation at its established index. Attribute argument
+		// nodes use the same expression grammar as declaration attributes.
+		let children = if fieldType.id >= 0 then List.concat([fieldType.id], attributes) else attributes
+		if isText(state, tokens, ",") {
+			state = advance(state)
+		}
+		let field = addNode(state, tokens, "RecordField", name, fieldStart, state.index, children, [])
+		state = field.state
+		fields = List.append(fields, field.id)
+		state = skipNewLines(state, tokens)
+	}
+	state = consumeRecordToken(state, tokens, "}", "to end a record declaration")
+	return addNode(state, tokens, "RecordBody", "", start, state.index, fields, [])
+}
+
+fn parseRecordDeclaration(stateValue: CoreState, tokens: List<FrontendToken>, header: DetailedDeclarationTransport) -> CoreParsedNode {
+	// The header root is provisional. Append only its children, keeping
+	// postorder IDs contiguous even when the body spans node chunks.
+	let mut prefix: List<FrontendAstNode> = []
+	for node in header.nodes {
+		if node.id != header.root {
+			prefix = List.append(prefix, node)
+			continue
+		}
+		let start = mergeDetailedDeclaration(stateValue, DetailedDeclarationTransport {
+			nextIndex: header.nextIndex,
+			nodes: prefix,
+			diagnostics: header.diagnostics,
+			root: header.root,
+		})
+		let body = parseRecordBody(start.state, tokens)
+		let state = skipNewLines(body.state, tokens)
+		return addNode(state, tokens, "RecordDeclaration", node.text, stateValue.index, state.index, List.append(node.children, body.id), node.documentation)
+	}
+	return detailedDeclarationFailure(stateValue, tokens)
+}
+
 fn parseDetailedDeclaration(stateValue: CoreState, tokens: List<FrontendToken>, kind: String, documentation: List<String>) -> CoreParsedNode {
 	return match loadDetailedDeclaration(stateValue, tokens, kind, documentation) {
-		Ok(value) => mergeDetailedDeclaration(stateValue, value)
+		Ok(value) => if kind == "RecordDeclaration" then parseRecordDeclaration(stateValue, tokens, value) else mergeDetailedDeclaration(stateValue, value)
 		Err(_) => detailedDeclarationFailure(stateValue, tokens)
 	}
 }

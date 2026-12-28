@@ -7869,27 +7869,50 @@ test('preview validates derives for a closed primitive record using explicit Opt
 test('decoding JSON keeps nested member order and does not overwrite the parsed input', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
-		const json = '{"items":[{"constructor":3,"__proto__":4,"label":"ok"}],"flag":{"tag":"Some","values":[1]}}';
-		const text = [
-			'record Item derives Json { constructor: Int, __proto__: Int, label: String }',
-			'record Envelope derives Json { items: List<Item>, flag: Int? }',
-			'@jsExport',
-			'pub fn main() -> Result<String, List<JsonError>> {',
-			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
-			'	let first = Json.decode<Envelope>(raw)?',
-			'	let second = Json.decode<Envelope>(raw)?',
-			'	let a = Json.encode<Envelope>(first)?',
-			'	let b = Json.encode<Envelope>(second)?',
-			'	return Ok(a + b)',
-			'}',
-			'',
-		].join('\n');
-		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
-		const preview = await createSelfhostProjectKernel(module).compile(project);
-		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
-		const actual = await executeKernelOutputWithNode(project, preview);
-		assert.equal(actual.panic, null);
-		assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: [json + json] });
+		const prefix = '{"items":[{"constructor":3,"__proto__":4,"label":"ok"}],"flag":';
+		const tagged = prefix + '{"tag":"Some","values":[1]}}';
+		for (const [json, flag, accepted] of [
+			[tagged, 'Flag', true],
+			[prefix + '1}', 'Int?', true],
+			[prefix + 'null}', 'Int?', true],
+			[tagged, 'Int?', false],
+		] as const) {
+			const text = [
+				'record Item derives Json { constructor: Int, __proto__: Int, label: String }',
+				'record Flag derives Json { tag: String, values: List<Int> }',
+				'record Envelope derives Json { items: List<Item>, flag: ' + flag + ' }',
+				'@jsExport',
+				'pub fn main() -> Result<String, List<JsonError>> {',
+				// Separate adjacent closing braces in the source literal so that
+				// both lexers pass the same valid JSON to the runtime.
+				'	let raw = Json.parse(' + JSON.stringify(json.replaceAll('}}', '} }')) + ')?',
+				'	let first = Json.decode<Envelope>(raw)?',
+				'	let second = Json.decode<Envelope>(raw)?',
+				'	let a = Json.encode<Envelope>(first)?',
+				'	let b = Json.encode<Envelope>(second)?',
+				'	return Ok(a + b)',
+				'}',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const preview = await createSelfhostProjectKernel(module).compile(project);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+			const expected = await executeKernelOutputWithNode(project, stable);
+			const actual = await executeKernelOutputWithNode(project, preview);
+			assert.deepEqual(actual, expected);
+			assert.equal(actual.panic, null);
+			if (accepted) {
+				assert.deepEqual(actual.returnValue, { $tag: 'Ok', $values: [json + json] });
+			} else {
+				// An optional Int decodes from a number or null. A tagged object
+				// must fail at the field instead of passing through unchecked.
+				assert.deepEqual(actual.returnValue, { $tag: 'Err', $values: [[{
+					path: '$.flag', expected: 'Int', actual: 'object', message: 'Expected Int at $.flag, received object',
+				}]] });
+			}
+		}
 	});
 });
 
@@ -10269,13 +10292,236 @@ test('Unknown input cannot newly enable unchecked imported, nested or recursive 
 			const expected = await executeKernelOutputWithNode(request, stable);
 			assert.equal((expected.returnValue as { $tag: string }).$tag, 'Err', source);
 			const preview = await kernel.compile(request);
-			if (preview.accepted) {
-				assert.deepEqual(await executeKernelOutputWithNode(request, preview), expected, source);
-			} else {
-				assert.deepEqual(preview.emittedModules, []);
-				assert.ok(preview.diagnostics.some(item =>
-					item.code === 'L2043' && item.message.includes('Unknown') && item.message.includes('JsonValue'),
-				), JSON.stringify(preview.diagnostics));
+			assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+			assert.deepEqual(await executeKernelOutputWithNode(request, preview), expected, source);
+		}
+	});
+});
+
+test('checked JSON descriptors apply nested defaults, enum payloads and strict names at runtime', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const leaf = 'record Leaf derives Json { @jsonName("num") @jsonDefault(99) n: Int }';
+		const pair = leaf + '\nrecord Box derives Json { a: Leaf, b: Leaf }';
+		const tagged = leaf + '\nenum Cell derives Json { Value(Leaf), Empty }\nrecord Box derives Json { item: Cell }';
+		const defaults = 'record Box derives Json { @jsonDefault([1, 2]) a: List<Int>, @jsonDefault((1, true)) b: (Int, Bool) }';
+		const renamed = 'record Box derives Json { @jsonName("</script>") @jsonDefault("</script>") name: String }';
+		for (const [declaration, json, tag] of [
+			[pair, '{"a":{}, "b":{"num":7} }', 'Ok'],
+			[pair, '{"a":{}, "b":{"num":false} }', 'Err'],
+			['@json(strict)\n' + pair, '{"a":{"extra":1}, "b":{} }', 'Err'],
+			[tagged, '{"item":{"tag":"Value","values":[{}]} }', 'Ok'],
+			[tagged, '{"item":{"tag":"Value","values":[{"num":true}]} }', 'Err'],
+			[defaults, '{}', 'Ok'],
+			[defaults, '{"a":[false]}', 'Err'],
+			[renamed, '{}', 'Ok'],
+			['record Data<T> derives Json { n: Int }\ntype Box = Data<String>', '{"n":true}', 'Err'],
+			['enum Data derives Json { Value(Int) }\ntype Box = Data', '{"tag":"Value","values":[3]}', 'Ok'],
+			['record Box derives Json { @jsonName("__proto__") n: Int }', '{"__proto__":"bad"}', 'Err'],
+			['record Box derives Json { @jsOptional n: Int? }', '{}', 'Err'],
+			['record Box derives Json { @jsOptional n: Int? }', '{"n":2}', 'Ok'],
+			['record Box derives Json { @jsonDefault(Some(1)) n: Int? }', '{}', 'Ok'],
+			['record Box derives Json { @jsonDefault(Ok(1)) n: Result<Int, String> }', '{}', 'Ok'],
+		] as const) {
+			const text = [
+				declaration,
+				'fn roundTrip(raw: Unknown) -> Result<String, List<JsonError>> {',
+				' let value = Json.decode<Box>(raw)?',
+				' return Json.encode<Box>(value)',
+				'}',
+				'@jsExport',
+				'pub fn main() -> Result<String, List<JsonError>> {',
+				' let raw = Json.parse(' + JSON.stringify(json) + ')?',
+				' return roundTrip(raw)',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const expected = await executeKernelOutputWithNode(request, stable);
+			assert.equal((expected.returnValue as { $tag: string }).$tag, tag, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.deepEqual(await executeKernelOutputWithNode(request, result), expected, text);
+				if (declaration === renamed) assert.doesNotMatch(result.emittedModules[0]!.code, /<\/script>/iu);
+			}
+		}
+	});
+});
+
+test('field attribute diagnostics keep declaration scope, UTF-16 spans and independent failures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const declaration of [
+			'record Unused<T> derives Json { @jsonDefault("str") n: Int, v: T }',
+			'record Unused { @jsonDefault("bad") n: Int }',
+			'record Unused derives Json { @jsonName(21) @jsonDefault(false) n: Int }',
+			'record Unused derives Json { @jsonName("🚀") @jsonDefault("☔") n: Int }',
+			'record Unused derives Json { @jsonName("a") n: Int, a: List<Int> }',
+			'record Unused derives Json { @jsonDefault(Some(1, 2)) n: Int? }',
+			'record Unused derives Json { @jsonDefault([1, "two"]) n: List<Int> }',
+			'record Unused derives Json { @jsonDefault(unknown()) n: Int }',
+			'record Unused derives Json { @jsonDefault(Other { x: 1 }) n: Int }',
+			'record Unused derives Json { @what n: Int }',
+			'record Unused derives Json { @jsOptional(true) n: Int }',
+			'record Unused derives Json { @jsonName("x") @jsonName("y") n: String }',
+			'type Count = Int\nrecord Unused derives Json { @jsonDefault(false) n: Count }',
+		]) {
+			const text = declaration + '\npub fn main() -> Int => 0\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, false, declaration);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, declaration);
+				assert.deepEqual(result.emittedModules, []);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, declaration);
+			}
+		}
+	});
+});
+
+test('checked JSON sessions follow the declaring module across nested record and enum edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('json-payload-edits', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [top, json, dependency, typeOnly] of [
+			['Packet', '{"item":{"n":7} }', 'pub record Leaf derives Json { n: T }\npub record Packet derives Json { item: Leaf }'],
+			['Cell', '{"tag":"Value","values":[7]}', 'pub enum Cell derives Json { Value(T), Empty }'],
+			['Cell', '{"tag":"Value","values":[7]}', 'pub type Count = T\npub enum Cell derives Json { Value(Count), Empty }', true],
+			['Cell', '{"tag":"Value","values":[{"n":7}]}', 'pub record Leaf derives Json { n: T }\npub type Data = Leaf\npub enum Cell derives Json { Value(Data) }'],
+			['Packet', '{"item":{"tag":"Value","values":[7]} }', 'pub enum Cell derives Json { Value(T), Empty }\npub record Packet derives Json { item: Cell }'],
+		] as const) {
+			const text = [
+				(typeOnly ? 'import type' : 'import') + ' { ' + top + ' as Box } from "./helper.virune"',
+				'record Leaf derives Json { n: Bool }',
+				'fn decode(raw: Unknown) -> Result<Box, List<JsonError>> => Json.decode<Box>(raw)',
+				'@jsExport',
+				'pub fn main() -> Result<String, List<JsonError>> {',
+				' let raw = Json.parse(' + JSON.stringify(json) + ')?',
+				' let value = decode(raw)?',
+				' return Json.encode<Box>(value)',
+				'}',
+				'',
+			].join('\n');
+			for (const [type, tag, checks] of [['Int', 'Ok', 2], ['Int', 'Ok', 0], ['String', 'Err', 2], ['Int', 'Ok', 2]] as const) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: dependency.replace('T', type) + '\n' }, { path: entryPath, text },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const cold = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+				assert.equal(warm.accepted, true, JSON.stringify(warm.diagnostics));
+				assert.deepEqual({ ...warm, stats: cold.stats }, cold, text);
+				assert.equal(warm.stats.checkedModules, checks, text);
+				const expected = await executeKernelOutputWithNode(request, stable);
+				assert.equal((expected.returnValue as { $tag: string }).$tag, tag, text);
+				assert.deepEqual(await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm)), expected, text);
+			}
+		}
+	});
+});
+
+test('record derives validate the imported enum in the declaring scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const request = { ...input, entryPath, sources: [
+			{ path: 'src/helper.virune', text: 'pub enum Cell { Value(Int), Empty }\n' },
+			{ path: entryPath, text: [
+				'import { Cell } from "./helper.virune"',
+				'record Box derives Json { x: Cell }',
+				'pub fn main() -> Int => 0',
+				'',
+			].join('\n') },
+		] };
+		const stable = await compileWithLegacyKernel(request);
+		assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2062']);
+		const rejected = await kernel.compile(request);
+		assert.equal(rejected.accepted, false);
+		assert.deepEqual(rejected.emittedModules, []);
+		assert.deepEqual(rejected.diagnostics, stable.diagnostics);
+	});
+});
+
+test('generic application traits follow the binding phase without changing direct references', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const enumeration = 'enum Data<T> derives Json { Value(Int) }';
+		const declaration = 'record Data<T> derives Json { n: Int }';
+		const container = 'record Container derives Json { d: Data<String> }';
+		for (const [source, argument, codes] of [
+			[enumeration + '\ntype Box = Data<String>', 'Box', ['L2048']],
+			[enumeration + '\ntype Box = Data<String>', 'Data<String>', []],
+			[container + '\n' + declaration, 'Container', ['L2062']],
+			[declaration + '\n' + container, 'Container', []],
+			[enumeration + '\n' + container, 'Container', ['L2062']],
+		] as const) {
+			const text = source + '\nfn decode(x: Unknown) -> Result<' + argument + ', List<JsonError>> => Json.decode<' + argument + '>(x)\npub fn main() -> Int => 0\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('type aliases preserve the applied provider and the complete wrapper structure', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const data = 'record Data derives Json { n: Int }';
+		const imported = 'import { Data as Item } from "./helper.virune"';
+		for (const [declarations, type, payload, codes, provider] of [
+			[data + '\ntype Box = List<Option<Data>>', 'Box', '[null,{"n":7}]', []],
+			[data + '\ntype Box = List<Data?>', 'Box', '[{"n":false}]', []],
+			[data + '\ntype Box = List<Data>?', 'Box', '[{"n":7}]', []],
+			[data + '\ntype Box = Data<Int>', 'Box', '{}', ['L2041']],
+			[imported + '\ntype Box = Item<String>', 'Box', '{"tag":"Value","values":[1]}', ['L2048'], 'pub enum Data<T> derives Json { Value(Int) }'],
+			[imported, 'Item<String>', '{"tag":"Value","values":[1]}', [], 'pub enum Data<T> derives Json { Value(Int) }'],
+			[imported + '\ntype Box = Item<String>', 'Box', '{"n":7}', [], 'pub record Data<T> derives Json { n: Int }'],
+		] as const) {
+			const text = [
+				'// 😀', declarations,
+				'fn decode(raw: Unknown) -> Result<' + type + ', List<JsonError>> => Json.decode<' + type + '>(raw)',
+				'@jsExport',
+				'pub fn main() -> Result<Int, List<JsonError>> {',
+				' let raw = Json.parse(' + JSON.stringify(payload) + ')?',
+				' let value = decode(raw)?',
+				' return Ok(42)',
+				'}',
+				'',
+			].join('\n');
+			const sources = [...(provider ? [{ path: 'src/helper.virune', text: provider + '\n' }] : []), { path: entryPath, text }];
+			const request = { ...input, entryPath, sources };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, JSON.stringify(stable.diagnostics));
+			for (const result of [await kernel.compile(request), ...(!provider ? [await compileWithSelfhostMvp(module, request)] : [])]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				if (!stable.accepted) {
+					assert.deepEqual(result.emittedModules, []);
+					continue;
+				}
+				const expected = await executeKernelOutputWithNode(request, stable);
+				assert.equal((expected.returnValue as { $tag: string }).$tag, payload.includes('false') ? 'Err' : 'Ok');
+				assert.deepEqual(await executeKernelOutputWithNode(request, result), expected, text);
 			}
 		}
 	});

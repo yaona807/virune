@@ -413,41 +413,6 @@ fn parseDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedD
 	return addNode(state, tokens, "Derives", "", start, state.index, traits, [])
 }
 
-fn parseRecordBody(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
-	let start = stateValue.index
-	let mut state = consumeExpected(stateValue, tokens, "{", "to begin a record declaration")
-	state = skipNewLines(state, tokens)
-	let mut fields: List<Int> = []
-	while !atEnd(state, tokens) && !isText(state, tokens, "}") {
-		let fieldStart = state.index
-		let name = tokenAt(tokens, state.index).text
-		if tokenAt(tokens, state.index).kind == FrontendTokenKind.Identifier {
-			state = advance(state)
-		} else {
-			state = addDiagnostic(state, tokens, "Expected a record field name")
-			if !atEnd(state, tokens) {
-				state = advance(state)
-			}
-		}
-		state = consumeExpected(state, tokens, ":", "after a record field name")
-		let fieldType = parseTypeReference(state, tokens)
-		state = fieldType.state
-		let mut fieldChildren: List<Int> = []
-		if fieldType.id >= 0 {
-			fieldChildren = List.append(fieldChildren, fieldType.id)
-		}
-		let field = addNode(state, tokens, "RecordField", name, fieldStart, state.index, fieldChildren, [])
-		state = field.state
-		fields = List.append(fields, field.id)
-		if isText(state, tokens, ",") {
-			state = advance(state)
-		}
-		state = skipNewLines(state, tokens)
-	}
-	state = consumeExpected(state, tokens, "}", "to end a record declaration")
-	return addNode(state, tokens, "RecordBody", "", start, state.index, fields, [])
-}
-
 fn parseEnumBody(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
 	let start = stateValue.index
 	let mut state = consumeExpected(stateValue, tokens, "{", "to begin an enum declaration")
@@ -500,12 +465,12 @@ fn parseEnumBody(stateValue: DetailState, tokens: List<FrontendToken>) -> Parsed
 				}
 			}
 		}
-		let variant = addNode(state, tokens, "EnumVariant", name, variantStart, state.index, payload, [])
-		state = variant.state
-		variants = List.append(variants, variant.id)
 		if isText(state, tokens, ",") {
 			state = advance(state)
 		}
+		let variant = addNode(state, tokens, "EnumVariant", name, variantStart, state.index, payload, [])
+		state = variant.state
+		variants = List.append(variants, variant.id)
 		state = skipNewLines(state, tokens)
 	}
 	state = consumeExpected(state, tokens, "}", "to end an enum declaration")
@@ -564,28 +529,26 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 		state = traitList.state
 		children = List.append(children, traitList.id)
 	}
-	if kind == "RecordDeclaration" {
-		let body = parseRecordBody(state, tokens)
+	if kind == "EnumDeclaration" {
+		let body = parseEnumBody(state, tokens)
 		state = skipNewLines(body.state, tokens)
 		children = List.append(children, body.id)
 	} else {
-		if kind == "EnumDeclaration" {
-			let body = parseEnumBody(state, tokens)
-			state = skipNewLines(body.state, tokens)
-			children = List.append(children, body.id)
+		if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
+			state = consumeExpected(state, tokens, "=", "before an underlying type")
+			let underlying = parseTypeReference(state, tokens)
+			state = underlying.state
+			if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
+				state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
+			}
+			state = consumeDeclarationLine(state, tokens)
+			if underlying.id >= 0 {
+				children = List.append(children, underlying.id)
+			}
 		} else {
-			if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
-				state = consumeExpected(state, tokens, "=", "before an underlying type")
-				let underlying = parseTypeReference(state, tokens)
-				state = underlying.state
-				if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
-					state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
-				}
-				state = consumeDeclarationLine(state, tokens)
-				if underlying.id >= 0 {
-					children = List.append(children, underlying.id)
-				}
-			} else {
+			// Record fields can contain expressions. Return the header
+			// and the exact opening brace cursor to the core parser.
+			if kind != "RecordDeclaration" {
 				state = consumeDeclarationLine(state, tokens)
 			}
 		}

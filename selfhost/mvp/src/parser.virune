@@ -426,7 +426,10 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 }
 
 fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
-	let parsed = parseBaseType(cursor)?
+	return parseOptionalSuffix(parseBaseType(cursor)?)
+}
+
+fn parseOptionalSuffix(parsed: ParsedType) -> Result<ParsedType, MvpDiagnostic> {
 	if tokenAt(parsed.cursor).text != "?" {
 		return Ok(parsed)
 	}
@@ -986,20 +989,20 @@ fn parseUnary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpr
 	return parsePostfix(cursor, expressions)
 }
 
-fn validationTypeApplication(base: MvpExpression, expressions: ExpressionArena) -> Bool {
+fn typeApplicationName(base: MvpExpression, expressions: ExpressionArena) -> String {
 	if base.kind == "identifier" {
-		return isValidationApplication(base.text)
+		return base.text
 	}
 	if base.kind != "field" {
-		return false
+		return ""
 	}
 	let ownerId = match List.get(base.children, 0) {
 		Some(value) => value
 		None => -1
 	}
 	return match expressionEntry(expressions, ownerId) {
-		Some(owner) => owner.kind == "identifier" && isValidationApplication(owner.text + "." + base.text)
-		None => false
+		Some(owner) => if owner.kind == "identifier" then owner.text + "." + base.text else ""
+		None => ""
 	}
 }
 
@@ -1020,6 +1023,8 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 				break
 			}
 			let base = expressionAt(arena, expressionId, tokenAt(current).span)?
+			let name = typeApplicationName(base, arena)
+			let resolvesInChecker = isValidationApplication(name) || name == "Json.encode" || name == "Json.decode"
 			let mut scan = advance(current)
 			let mut depth = 1
 			let mut typeText = ""
@@ -1058,10 +1063,11 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 					unsupported = token
 					hasUnsupported = true
 				}
-				// Use the same resolved type as an annotation, including aliases
-				// represented by scalar, list and tuple variants of MvpType.
+				// Preserve declaration bindings until the checker has the
+				// full application scope. Collection lowering still consumes
+				// the resolved spelling directly.
 				let mut spelling = token.text
-				if token.kind == MvpTokenKind.Identifier {
+				if !resolvesInChecker && token.kind == MvpTokenKind.Identifier {
 					let alias = localAliasType(current.aliases, token.text)
 					// An applied alias must first be checked against its declaration.
 					// Substituting a scalar here would hide an arity error.
@@ -1075,7 +1081,7 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 			if !valid || tokenAt(advance(scan)).text != "(" {
 				break
 			}
-			if hasUnsupported && validationTypeApplication(base, arena) {
+			if hasUnsupported && isValidationApplication(name) {
 				return Err(parseError("MVP does not support async or effectful Validation type arguments", unsupported))
 			}
 			let close = tokenAt(scan)
@@ -1622,15 +1628,15 @@ fn parseLocalAliasTarget(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 	let elementCursor = skipNewLines(expectText(advance(cursor), "<")?)
 	let elementToken = tokenAt(elementCursor)
-	let afterClose = expectText(advance(elementCursor), ">")?
-	let element = mvpScalarType(elementToken.text)
-	let resolved = if wrapper == "List" then listType(element) else optionalType(element)
+	let parsed = parseLocalAliasTarget(elementCursor)?
+	let afterClose = expectText(parsed.cursor, ">")?
+	let resolved = if wrapper == "List" then listType(parsed.value) else optionalType(parsed.value)
 	return match resolved {
-		Some(value) => Ok(ParsedType {
+		Some(value) => parseOptionalSuffix(ParsedType {
 		cursor: afterClose,
 		value: value,
 	})
-		None => Err(parseError("Expected primitive " + wrapper + " element type", elementToken))
+		None => Err(parseError("Unsupported " + wrapper + " element type", elementToken))
 	}
 }
 

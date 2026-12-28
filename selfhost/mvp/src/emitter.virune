@@ -1,5 +1,5 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-import { MvpCheckResult, MvpCompilation, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
+import { MvpCheckResult, MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 import { isUrlMember } from "./builtin-names.virune"
 
 record EmitContext {
@@ -423,9 +423,20 @@ fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "(" + receiver + ")." + expression.text
 }
 
+// Preserve a quoted string's value when embedding record identities,
+// field metadata and defaults in generated JavaScript.
+pub fn escapeDescriptorLiteral(encoded: String) -> String {
+	let mut escaped: List<String> = []
+	for character in String.codePoints(encoded) {
+		let value = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == " " then "\\u2028" else if character == " " then "\\u2029" else character
+		escaped = List.append(escaped, value)
+	}
+	return String.join(escaped, "")
+}
+
 fn jsonLiteral(value: String) -> String {
 	return match Json.encode<String>(value) {
-		Ok(code) => code
+		Ok(code) => escapeDescriptorLiteral(code)
 		Err(_) => panic("Cannot encode descriptor name")
 	}
 }
@@ -463,10 +474,41 @@ fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext)
 		let prefix = if recordInfo.kind == "jsonList" then "{ kind: 'list', item: " else if recordInfo.kind == "jsonSet" then "{ kind: 'set', item: " else "{ kind: 'option', value: "
 		return prefix + nested + " }"
 	}
+	if recordInfo.kind == "jsonEnum" {
+		let mut variants: List<String> = []
+		for id in recordInfo.children {
+			let variant = expressionAt(context.expressions, id)
+			let mut parts: List<String> = []
+			for child in variant.children {
+				parts = List.append(parts, jsonApplicationDescriptor(expressionAt(context.expressions, child), context))
+			}
+			variants = List.append(variants, "[" + jsonLiteral(variant.text) + "]: [" + String.join(parts, ", ") + "]")
+		}
+		return "{ kind: 'enum', name: " + jsonLiteral(typeName(recordInfo.valueType)) + ", typeId: " + recordInfo.text + ", variants: { " + String.join(variants, ", ") + " } }"
+	}
 	let mut fields: List<String> = []
 	for id in recordInfo.children {
 		let field = expressionAt(context.expressions, id)
-		let descriptor = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(field, 0)), context)
+		let mut descriptor = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(field, 0)), context)
+		if List.length(field.children) > 1 {
+			let mut properties = ["type: " + descriptor]
+			let mut index = 1
+			while index < List.length(field.children) {
+				let child = childAt(field, index)
+				let property = expressionAt(context.expressions, child)
+				if property.kind == "jsonName" {
+					properties = List.append(properties, "jsonName: " + jsonLiteral(property.text))
+				} else {
+					if property.kind == "jsOptional" {
+						properties = List.append(properties, "missingAsNone: true, omitWhenNone: true")
+					} else {
+						properties = List.append(properties, "hasDefault: true, defaultValue: " + emitExpression(child, context))
+					}
+				}
+				index = index + 1
+			}
+			descriptor = "{ " + String.join(properties, ", ") + " }"
+		}
 		fields = List.append(fields, "[" + jsonLiteral(field.text) + "]: " + descriptor)
 	}
 	let name = typeName(recordInfo.valueType)
@@ -715,6 +757,12 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "local" {
 		return localBindingName(expression.text)
 	}
+	if expression.kind == "nominalVariant" {
+		let variant = expressionAt(context.expressions, childAt(expression, 0))
+		let payloads = emitArguments(variant.children, context)
+		let factory = if context.projectRuntimeVariants then "makeVariant" else "$runtime.makeVariant"
+		return factory + "(" + jsonLiteral(variant.text) + ", [" + String.join(payloads, ", ") + "], " + expression.text + ")"
+	}
 	if expression.kind == "variant" {
 		return emitVariant(expression, context)
 	}
@@ -862,7 +910,7 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 			if (expression.kind == "call" || expression.kind == "function") && isUrlMember(expression.text) {
 				needsUrl = true
 			}
-			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall") {
+			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" || expression.kind == "nominalVariant") {
 				needsRuntime = true
 			}
 		}
@@ -876,32 +924,27 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 	return code
 }
 
+// Keep the envelope independent of the selected code generator. Both
+// paths transport diagnostics and exports from the model declaration.
+fn encodeCompilation(accepted: Bool, diagnostics: List<MvpDiagnostic>, code: String, exports: List<MvpExport>) -> Result<String, List<JsonError>> {
+	return Json.encode<MvpCompilation>(MvpCompilation {
+		accepted: accepted,
+		diagnostics: diagnostics,
+		codeBody: code,
+		exports: exports,
+	})
+}
+
 fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let checked = Json.decode<MvpCheckResult>(raw)?
-	if List.isNotEmpty(checked.diagnostics) || (match checked.hirModule {
-		Some(_) => false
-		None => true
-	}) {
-		return Json.encode<MvpCompilation>(MvpCompilation {
-			accepted: false,
-			diagnostics: checked.diagnostics,
-			codeBody: "",
-			exports: checked.exports,
-		})
+	if List.isNotEmpty(checked.diagnostics) {
+		return encodeCompilation(false, checked.diagnostics, "", checked.exports)
 	}
-	let hir = match checked.hirModule {
-		Some(value) => value
-		None => MvpHirModule {
-		functions: [],
+	return match checked.hirModule {
+		None => encodeCompilation(false, checked.diagnostics, "", checked.exports)
+		Some(hir) => encodeCompilation(true, checked.diagnostics, emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports), checked.exports)
 	}
-	}
-	return Json.encode<MvpCompilation>(MvpCompilation {
-		accepted: true,
-		diagnostics: [],
-		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports),
-		exports: checked.exports,
-	})
 }
 
 pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {
