@@ -5942,7 +5942,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	let mut expressionArena = expressions
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for sourceStatementId in sourceStatementIds {
-		let statementContext = CheckContext {
+		let checked = checkStatement(sourceStatementId, CheckContext {
 			isAsync: context.isAsync,
 			declarations: context.declarations,
 			localRecordFields: context.localRecordFields,
@@ -5952,8 +5952,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 			loopDepth: context.loopDepth,
 			sourceExpressions: context.sourceExpressions,
 			sourceStatements: context.sourceStatements,
-		}
-		let checked = checkStatement(sourceStatementId, statementContext, statementArena, expressionArena)
+		}, statementArena, expressionArena)
 		checkedStatementIds = match checked {
 			Ok(value) => List.append(checkedStatementIds, value.statementId)
 			Err(_) => checkedStatementIds
@@ -5975,7 +5974,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		}
 		diagnostics = match checked {
 			Ok(_) => diagnostics
-			Err(errors) => List.concat(diagnostics, recoverStatementErrors(sourceStatementId, errors, statementContext))
+			Err(errors) => List.concat(diagnostics, errors)
 		}
 	}
 	if List.isNotEmpty(diagnostics) {
@@ -6154,7 +6153,7 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 // it from an optional, collection or callback payload.
 fn namedCallMustUse(name: String, fields: List<MvpLocalRecordField>) -> Bool? {
 	let base = namedBaseTypeName(name)
-	if base == "Result" || base == "Stream" || base == "FileHandle" {
+	if base == "Result" || base == "Stream" || base == "FileHandle" || base == "MutableBytes" {
 		return Some(true)
 	}
 	for field in fields {
@@ -6185,6 +6184,15 @@ fn checkUnusedCall(checked: CheckedExpression, valueSpan: MvpSpan, context: Chec
 }
 
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	// Recover while the enclosing statement's bindings are still in scope.
+	let checked = checkStatementBody(statementId, context, statements, expressions)
+	return match checked {
+		Ok(_) => checked
+		Err(errors) => Err(recoverStatementErrors(statementId, errors, context))
+	}
+}
+
+fn checkStatementBody(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	return match statement {
 		LetValue(name, mutable, annotation, expressionId, valueSpan) => statementDiagnostics(checkLet(name, mutable, annotation, expressionId, valueSpan, context, statements, expressions))

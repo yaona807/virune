@@ -3690,19 +3690,18 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			// Emit callee and must-use spans in the same coordinates as other
-			// source diagnostics. No further offset conversion is needed by the host.
-			if value.code == "L2097" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
-				let location = mvpDiagnostic(source.path, value).span
-				let start = legacyDiagnosticPosition(source.text, location.start, false)
-				let end = legacyDiagnosticPosition(source.text, location.end, true)
-				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
-				continue
-			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
 				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
+			} else {
+				if value.code == "L2097" || value.code == "L2023" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+					let location = mvpDiagnostic(source.path, value).span
+					let start = legacyDiagnosticPosition(source.text, location.start, false)
+					let end = legacyDiagnosticPosition(source.text, location.end, true)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+					continue
+				}
 			}
 			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
 		}

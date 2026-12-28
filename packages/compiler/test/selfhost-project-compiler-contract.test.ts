@@ -208,6 +208,43 @@ test('call statements use declared attributes and preserve invocation semantics'
 	});
 });
 
+test('call statements keep declared types distinct from async results across signatures and wrappers', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const future = 'record Future<T> { id: T }';
+		for (const [declaration, type, statement, code] of [
+			[future, 'Future<Int>', 'step(x)', undefined],
+			[future, 'Future<Int>', 'let callback = step\n callback(x)', undefined],
+			[future, 'Future<Int>', '(step)(x)', undefined],
+			['@mustUse\n' + future, 'Future<Int>', 'let callback = step\n callback(x)', 'L2097'],
+			[future, 'Future<Int>', 'work()', 'L2097'],
+			[future, 'Future<Int>', 'let callback = work\n callback()', 'L2097'],
+			[future, 'Future<Int>', 'let v = Some(x)\n return match v {\n Some(item) => await item\n None => 2\n }', 'L2023'],
+			[future, 'Future<Int>', 'let v = Some(work())\n return match v {\n Some(item) => await item\n None => 2\n }', undefined],
+			['', 'MutableBytes', 'step(x)', 'L2097'],
+			['', 'MutableBytes', 'let callback = step\n callback(x)', 'L2097'],
+			['', 'MutableBytes', 'discard step(x)', undefined],
+			['', 'Bytes', 'step(x)', undefined],
+		] as const) {
+			const body = statement.includes('return ') ? statement : statement + '\n return 1';
+			const text = [
+				'// 😀', declaration, 'fn step(x: ' + type + ') -> ' + type + ' => x',
+				'async fn work() -> Int => 1', 'async fn runIt(x: ' + type + ') -> Int {',
+				' ' + body, '}', 'pub fn main() -> Int => 1', '',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, code === undefined, text);
+			assert.equal(legacy.diagnostics[0]?.code, code, text);
+			assert.equal(result.accepted, legacy.accepted, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			if (code !== undefined) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
 test('changing only the imported must-use attribute rechecks the caller under its visible type name', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {
