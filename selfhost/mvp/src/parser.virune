@@ -1010,6 +1010,15 @@ fn parsePostfix(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	let mut arena = parsed.expressions
 	while tokenAt(current).text == "[" || tokenAt(current).text == "." || tokenAt(current).text == "(" || tokenAt(current).text == "?" || tokenAt(current).text == "<" {
 		if tokenAt(current).text == "<" {
+			// Use token spans here, since a parenthesized expression does
+			// not necessarily include its closing delimiter in the arena.
+			let adjacent = match List.get(current.tokens, current.index - 1) {
+				Some(previous) => previous.span.end.offset == tokenAt(current).span.start.offset
+				None => false
+			}
+			if !adjacent {
+				break
+			}
 			let base = expressionAt(arena, expressionId, tokenAt(current).span)?
 			let mut scan = advance(current)
 			let mut depth = 1

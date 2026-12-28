@@ -896,18 +896,23 @@ fn parseTypeArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> Cor
 	let start = stateValue.index
 	let mut state = skipNewLines(advance(stateValue), tokens)
 	let mut children: List<Int> = []
+	let mut complete = true
 	while !atEnd(state, tokens) {
 		// A bracket without a type name cannot start a nested application.
 		while isText(state, tokens, "<") {
+			complete = false
 			state = advance(addDiagnosticAt(state, tokens, "L0002", "Unexpected token <", state.index))
 		}
 		if isText(state, tokens, ">") {
+			complete = false
 			state = addDiagnosticAt(state, tokens, "L0002", "Unexpected token >", state.index)
 			break
 		}
 		let argument = parseTypeReferenceNode(state, tokens)
 		state = skipNewLines(argument.state, tokens)
-		if argument.id >= 0 {
+		if argument.id < 0 {
+			complete = false
+		} else {
 			children = List.append(children, argument.id)
 			if !isText(state, tokens, ">") && !isText(state, tokens, ",") {
 				state = addDiagnosticAt(state, tokens, "L0002", "Expected Greater, received " + currentText(state, tokens), state.index)
@@ -925,13 +930,18 @@ fn parseTypeArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> Cor
 		state = addDiagnosticAt(state, tokens, "L0002", "Expected > to end type arguments", state.index)
 	}
 	while isText(state, tokens, ">") {
-		state = advance(addDiagnosticAt(state, tokens, "L0002", "Unexpected token >", state.index))
+		// A complete type list expects the call opener. After a malformed
+		// item synchronize at the next unmatched closing angle instead.
+		let message = if complete then "Expected LParen, received >" else "Unexpected token >"
+		state = advance(addDiagnosticAt(state, tokens, "L0002", message, state.index))
 	}
 	return addNode(state, tokens, "TypeArguments", "<>", start, state.index, children, [])
 }
 
 fn typeArgumentsFollowedBy(state: CoreState, tokens: List<FrontendToken>, following: String) -> Bool {
-	if !isText(state, tokens, "<") {
+	// The call/record suffix must touch the preceding token. A separated
+	// less-than token belongs to a comparison, even if it ends in >(…).
+	if !isText(state, tokens, "<") || state.index == 0 || tokenAt(tokens, state.index - 1).span.end.offset != tokenAt(tokens, state.index).span.start.offset {
 		return false
 	}
 	let mut index = state.index
@@ -1458,8 +1468,7 @@ fn parsePrimary(stateValue: CoreState, tokens: List<FrontendToken>, stopAtBrace:
 	}
 	if !stopAtBrace && currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, start + 1).text == "<" {
 		let first = String.slice(text, 0, Some(1))
-		let adjacent = tokenAt(tokens, start).span.end.offset == tokenAt(tokens, start + 1).span.start.offset
-		if first >= "A" && first <= "Z" && adjacent && typeArgumentsFollowedBy(advance(state), tokens, "{") {
+		if first >= "A" && first <= "Z" && typeArgumentsFollowedBy(advance(state), tokens, "{") {
 			let reference = parseTypeReferenceNode(state, tokens)
 			if reference.id < 0 || !isText(reference.state, tokens, "{") {
 				return reference
@@ -1680,7 +1689,7 @@ fn parseTypeReferenceNode(stateValue: CoreState, tokens: List<FrontendToken>) ->
 	let start = stateValue.index
 	let name = tokenAt(tokens, start)
 	let next = tokenAt(tokens, start + 1)
-	if name.kind == FrontendTokenKind.Identifier && next.text != "<" && next.text != "?" {
+	if name.kind == FrontendTokenKind.Identifier && name.text != "_" && next.text != "<" && next.text != "?" {
 		let state = advance(stateValue)
 		return addNode(state, tokens, "NamedTypeReference", name.text, start, state.index, [], [])
 	}

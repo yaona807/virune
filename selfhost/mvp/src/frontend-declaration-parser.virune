@@ -169,7 +169,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	let mut state = stateValue
 	let start = state.index
 	let value = tokenAt(tokens, state.index)
-	if value.text == "[" {
+	if state.declaration && value.text == "[" {
 		state = advance(state)
 		let element = parseTypeReference(state, tokens)
 		state = consumeExpected(element.state, tokens, "]", "after a list type")
@@ -224,7 +224,11 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		// types and leaves unsupported alias shapes to lowering. In a
 		// standalone reference a bare parenthesized type is a tuple.
 		if !state.declaration && !functionType && !comma && List.length(children) == 1 && isText(state, tokens, ")") {
-			state = addDiagnostic(state, tokens, "Expected Comma, received )")
+			// Without a comma there is no tuple to attach to the caller.
+			return ParsedDetail {
+				state: advance(addDiagnostic(state, tokens, "Expected Comma, received )")),
+				id: -1,
+			}
 		}
 		state = consumeExpected(state, tokens, ")", "after a tuple type")
 		let listKind = if functionType then "TypeList" else "TupleTypeReference"
@@ -249,7 +253,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		}
 		return tuple
 	}
-	if value.kind != FrontendTokenKind.Identifier && value.kind != FrontendTokenKind.Keyword {
+	if (value.kind != FrontendTokenKind.Identifier || value.text == "_") && !(state.declaration && value.kind == FrontendTokenKind.Keyword) {
 		state = addDiagnostic(state, tokens, "Unexpected token " + value.text)
 		return ParsedDetail {
 			state: state,
@@ -263,6 +267,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	if isText(state, tokens, "<") {
 		state = skipNewLines(advance(state), tokens)
 		let mut children: List<Int> = [rootId]
+		let mut insertedClose = false
 		if isText(state, tokens, ">") {
 			state = addDiagnostic(state, tokens, "Unexpected token >")
 		}
@@ -271,6 +276,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 			state = argument.state
 			if argument.id >= 0 {
 				children = List.append(children, argument.id)
+			} else {
+				if !state.declaration && !isText(state, tokens, ",") && !isText(state, tokens, ">") {
+					return argument
+				}
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
@@ -279,14 +288,37 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				}
 			} else {
 				if !isText(state, tokens, ">") {
-					state = addDiagnostic(state, tokens, "Expected Greater, received " + tokenAt(tokens, state.index).text)
+					// Do not consume a statement or declaration boundary during
+					// recovery. The caller must still be able to parse the next item.
+					let current = tokenAt(tokens, state.index)
+					if current.kind == FrontendTokenKind.NewLine || atEnd(state, tokens) || current.text == "}" || current.text == "=" {
+						return ParsedDetail {
+							state: addDiagnostic(state, tokens, "Expected > after generic arguments"),
+							id: -1,
+						}
+					}
+					state = addDiagnostic(state, tokens, "Expected Greater, received " + current.text)
+					// An optional suffix can follow the enclosing generic.
+					// Recover a missing close without consuming this suffix.
+					if !state.declaration && isText(state, tokens, "?") {
+						insertedClose = true
+						break
+					}
+					if !state.declaration && tokenAt(tokens, state.index + 1).text != ">" {
+						return ParsedDetail {
+							state: state,
+							id: -1,
+						}
+					}
 					if !atEnd(state, tokens) {
 						state = advance(state)
 					}
 				}
 			}
 		}
-		state = consumeExpected(state, tokens, ">", "after generic arguments")
+		if !insertedClose {
+			state = consumeExpected(state, tokens, ">", "after generic arguments")
+		}
 		let generic = addNode(state, tokens, "GenericTypeReference", value.text, start, state.index, children, [])
 		state = generic.state
 		rootId = generic.id

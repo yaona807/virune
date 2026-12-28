@@ -337,7 +337,7 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 }
 
 fn parserTokenMismatch(value: ParserDiagnostic) -> Bool {
-	return value.code == "L0002" && (String.startsWith(value.message, "Unexpected token ") || String.startsWith(value.message, "Expected Greater, received ") || String.startsWith(value.message, "Expected Comma, received "))
+	return value.code == "L0002" && (String.startsWith(value.message, "Unexpected token ") || String.startsWith(value.message, "Expected ") && String.contains(value.message, ", received "))
 }
 
 fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {

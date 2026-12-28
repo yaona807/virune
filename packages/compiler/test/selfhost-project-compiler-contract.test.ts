@@ -10110,6 +10110,12 @@ test('explicit application errors follow nested type spans and retain independen
 			['', '(Int)', 'decode', ['L0002']],
 			['', 'Int Int', 'decode', ['L0002']],
 			['', 'String??', 'decode', ['L0002']],
+			['', 'List<String??>', 'decode', ['L0002', 'L0002']],
+			['', '(Int) -> String', 'decode', ['L0002']],
+			['', 'List<1>', 'decode', ['L0002', 'L0002']],
+			['', '[Int]', 'decode', ['L0002']],
+			['', 'false', 'decode', ['L0002']],
+			['', '_', 'decode', ['L0002']],
 		] as const) {
 			const text = [
 				'// 😀\r', declaration,
@@ -10126,6 +10132,23 @@ test('explicit application errors follow nested type spans and retain independen
 				assert.equal(result.accepted, stable.accepted, text);
 				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
 				if (!stable.accepted) assert.deepEqual(result.emittedModules, []);
+			}
+		}
+		// Separating '<' from the previous token makes it a comparison.
+		// A generic descriptor cannot turn that expression into a valid call.
+		for (const target of ['Int', 'List<Int>', 'Int?', '(Int, String)']) {
+			const text = [
+				'fn read(raw: Unknown) -> Result<Int, List<JsonError>> {',
+				' let x = Json.decode <' + target + '>(raw)',
+				' return Ok(1)',
+				'}', '',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, false, text);
+			for (const result of [await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.emittedModules, []);
 			}
 		}
 	});
