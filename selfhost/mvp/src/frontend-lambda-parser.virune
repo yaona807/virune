@@ -1,5 +1,5 @@
 //! Canonical Virune 1.0 lambda-header parser for the self-host frontend.
-import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind } from "./frontend-model.virune"
+import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind, unpackFrontendTokens } from "./frontend-model.virune"
 import { FrontendAstNode, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 
 record LambdaState {
@@ -397,4 +397,8 @@ pub fn parseLambdaHeaderJson(tokensEncoded: String, startIndex: Int, baseId: Int
 	let tokensRaw = Json.parse(tokensEncoded)?
 	let tokens = Json.decode<List<FrontendToken>>(tokensRaw)?
 	return Json.encode<LambdaHeaderTransport>(parseLambdaHeader(tokens, startIndex, baseId))
+}
+
+pub fn parseLambdaHeaderTokens(texts: List<String>, metadata: List<Int>, startIndex: Int, baseId: Int) -> Result<String, List<JsonError>> {
+	return Json.encode<LambdaHeaderTransport>(parseLambdaHeader(unpackFrontendTokens(texts, metadata), startIndex, baseId))
 }

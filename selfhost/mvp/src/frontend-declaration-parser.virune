@@ -1,5 +1,5 @@
 //! Detailed declaration and type-reference parser for the self-host frontend.
-import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind } from "./frontend-model.virune"
+import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind, unpackFrontendTokens } from "./frontend-model.virune"
 import { FrontendAstNode, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 
 record DetailState {
@@ -575,4 +575,12 @@ pub fn parseDetailedDeclarationJson(tokensEncoded: String, startIndex: Int, base
 	let documentationRaw = Json.parse(documentationEncoded)?
 	let documentation = Json.decode<List<String>>(documentationRaw)?
 	return Json.encode<DetailedDeclarationTransport>(parseDetailed(tokens, startIndex, baseId, kind, documentation))
+}
+
+pub fn parseTypeReferenceTokens(texts: List<String>, metadata: List<Int>, startIndex: Int, baseId: Int) -> Result<String, List<JsonError>> {
+	return Json.encode<DetailedDeclarationTransport>(parseTypeReferenceTransport(unpackFrontendTokens(texts, metadata), startIndex, baseId))
+}
+
+pub fn parseDetailedDeclarationTokens(texts: List<String>, metadata: List<Int>, startIndex: Int, baseId: Int, kind: String, documentation: List<String>) -> Result<String, List<JsonError>> {
+	return Json.encode<DetailedDeclarationTransport>(parseDetailed(unpackFrontendTokens(texts, metadata), startIndex, baseId, kind, documentation))
 }
