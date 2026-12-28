@@ -737,7 +737,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 	}
 	let call = parseExpression(cursor, expressions)?
 	let callee = expressionAt(call.expressions, call.expressionId, start.span)?
-	if callee.kind != "call" {
+	if callee.kind != "call" && callee.kind != "invoke" {
 		return Err(parseError("Expected a statement or a function call", start))
 	}
 	return Ok(addStatement(consumeLineEnd(call.cursor)?, statements, call.expressions, MvpStatement.CallStatement(call.expressionId, span(start.span.start, callee.span.end))))

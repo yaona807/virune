@@ -1,5 +1,5 @@
 //! Deterministic local must-use classification and value-consumption analysis.
-import { FrontendAstNode, FrontendParseResult, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult, ParserPosition, ParserSpan, parserPosition, parserSpan, attributeArgumentCount, hasDeclarationAttribute } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticPosition, SemanticSpan, SemanticType, semanticDiagnostic, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson } from "./frontend-semantic.virune"
@@ -226,33 +226,12 @@ fn lookupType(name: String, span: SemanticSpan, semantics: FrontendSemanticResul
 	}
 }
 
-fn validMustUseTarget(kind: String) -> Bool {
+pub fn validMustUseTarget(kind: String) -> Bool {
 	return kind == "RecordDeclaration" || kind == "EnumDeclaration" || kind == "NewtypeDeclaration"
 }
 
 fn declarationNode(kind: String) -> Bool {
 	return validMustUseTarget(kind) || kind == "TypeAliasDeclaration" || kind == "FunctionDeclaration" || kind == "ExternDeclaration" || kind == "TestDeclaration" || kind == "TopLevelValueDeclaration"
-}
-
-fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
-	let mut count = 0
-	for childId in attribute.children {
-		let child = nodeAt(parse.nodes, childId)
-		if child.kind == "CallArguments" {
-			count = count + List.length(child.children)
-		}
-	}
-	return count
-}
-
-fn hasMustUseAttribute(declaration: FrontendAstNode, parse: FrontendParseResult) -> Bool {
-	for childId in declaration.children {
-		let child = nodeAt(parse.nodes, childId)
-		if child.kind == "Attribute" && child.text == "mustUse" {
-			return true
-		}
-	}
-	return false
 }
 
 fn validateMustUseAttributes(parse: FrontendParseResult, diagnosticsValue: List<SemanticDiagnostic>) -> List<SemanticDiagnostic> {
@@ -280,7 +259,7 @@ fn collectMustUseDeclarations(parse: FrontendParseResult, semantics: FrontendSem
 	let mut values: List<SemanticMustUseDeclaration> = []
 	for declaration in semantics.declarations {
 		let node = nodeAt(parse.nodes, declaration.sourceNodeId)
-		if validMustUseTarget(node.kind) && hasMustUseAttribute(node, parse) {
+		if validMustUseTarget(node.kind) && hasDeclarationAttribute(node, parse, "mustUse") {
 			values = List.append(values, SemanticMustUseDeclaration {
 				declarationId: declaration.id,
 				name: declaration.name,

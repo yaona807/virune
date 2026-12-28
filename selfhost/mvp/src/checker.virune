@@ -36,6 +36,7 @@ pub record MvpLocalRecordField {
 	typeReference: String
 	identityLiteral: String
 	declaresEq: Bool
+	declaresMustUse: Bool
 }
 
 pub record MvpDeclaredVariant {
@@ -5227,6 +5228,9 @@ fn tupleElementTypes(value: MvpType) -> List<MvpType> {
 fn traitDiagnosticName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
 	let name = typeName(value)
 	for field in fields {
+		if field.recordName == name && field.visibleName != "" {
+			return diagnosticRecordNames(field.visibleName)
+		}
 		if field.recordName == name && field.fieldName == "" && field.typeReference != "" {
 			return field.typeReference
 		}
@@ -5889,16 +5893,16 @@ fn recoverStatementErrors(statementId: Int, errors: List<MvpDiagnostic>, context
 	// Nested blocks recover their own errors with their own bindings.
 	let root = match List.get(context.sourceStatements, statementId) {
 		Some(statement) => match statement {
-			LetValue(_, _, _, id, _) => id
-			AssignValue(_, id, _) => id
-			ForValue(_, id, _, _) => id
-			WhileValue(id, _, _) => id
-			IfValue(id, _, _, _) => id
-			CallStatement(id, _) => id
-			DiscardValue(id, _) => id
-			ReturnValue(id, _) => id
-			_ => -1
-		}
+		LetValue(_, _, _, id, _) => id
+		AssignValue(_, id, _) => id
+		ForValue(_, id, _, _) => id
+		WhileValue(id, _, _) => id
+		IfValue(id, _, _, _) => id
+		CallStatement(id, _) => id
+		DiscardValue(id, _) => id
+		ReturnValue(id, _) => id
+		_ => -1
+	}
 		None => -1
 	}
 	let mut recovered: List<MvpDiagnostic> = []
@@ -6123,22 +6127,36 @@ fn sourceStatementErrors(context: CheckContext, statementId: Int) -> Result<MvpS
 	}
 }
 
+// Consumption is a property of the outer resolved type. Never inherit
+// it from an optional, collection or callback payload.
+fn namedCallMustUse(name: String, fields: List<MvpLocalRecordField>) -> Bool? {
+	let base = namedBaseTypeName(name)
+	if base == "Result" || base == "Stream" || base == "FileHandle" {
+		return Some(true)
+	}
+	for field in fields {
+		if field.recordName == name {
+			return Some(field.declaresMustUse)
+		}
+	}
+	// A missing nominal declaration is not proof of an ordinary result.
+	return if isGlobalBuiltinValueName(base) then Some(false) else None
+}
+
 fn checkUnusedCall(checked: CheckedExpression, valueSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	let base = match checked.valueType {
-		FutureType(_) => "Future"
-		NamedType(name) => namedBaseTypeName(name)
-		_ => ""
+	let required = match checked.valueType {
+		FutureType(_) => Some(true)
+		NamedType(name) => namedCallMustUse(name, context.localRecordFields)
+		_ => Some(false)
 	}
-	if base == "Result" || base == "Future" || base == "Stream" || base == "FileHandle" {
-		return Err([errorDiagnostic("L2097", "Value of type " + diagnosticTypeName(checked.valueType) + " must be used; bind it, return it, await it, handle it, or write discard", valueSpan)])
-	}
-	// Named declarations do not yet carry @mustUse across the MVP boundary.
-	let unresolved = match checked.valueType {
-		NamedType(_) => base != "Option"
-		_ => false
-	}
-	if unresolved {
+	if match required {
+		Some(_) => false
+		None => true
+	} {
 		return Err([errorDiagnostic("L0002", "MVP cannot verify unused nominal call results", valueSpan)])
+	}
+	if required == Some(true) {
+		return Err([errorDiagnostic("L2097", "Value of type " + traitDiagnosticName(checked.valueType, context.localRecordFields) + " must be used; bind it, return it, await it, handle it, or write discard", valueSpan)])
 	}
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirCallStatement(checked.expressionId, valueSpan)))
 }
@@ -6152,9 +6170,9 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 		WhileValue(conditionId, bodyStatementIds, valueSpan) => checkWhile(conditionId, bodyStatementIds, valueSpan, context, statements, expressions)
 		IfValue(conditionId, consequentStatementIds, alternateStatementIds, valueSpan) => checkIf(conditionId, consequentStatementIds, alternateStatementIds, valueSpan, context, statements, expressions)
 		CallStatement(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
-			Err(diagnostic) => Err([diagnostic])
-			Ok(checked) => checkUnusedCall(checked, valueSpan, context, statements)
-		}
+		Err(diagnostic) => Err([diagnostic])
+		Ok(checked) => checkUnusedCall(checked, valueSpan, context, statements)
+	}
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
