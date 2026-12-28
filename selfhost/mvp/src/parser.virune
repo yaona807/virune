@@ -1232,18 +1232,14 @@ fn parseListLiteral(cursor: Cursor, expressions: ExpressionArena) -> Result<Pars
 	}))
 }
 
-fn looksLikeRecordLiteral(cursor: Cursor) -> Bool {
-	if tokenAt(cursor).text != "{" {
-		return false
-	}
-	let first = skipNewLines(advance(cursor))
-	if tokenAt(first).text == "}" {
-		return true
-	}
-	if tokenAt(first).kind != MvpTokenKind.Identifier {
-		return false
-	}
-	return tokenAt(advance(first)).text == ":"
+fn identifierValue(cursor: Cursor, expressions: ExpressionArena, name: String, location: MvpSpan) -> ParsedExpression {
+	return addExpression(cursor, expressions, MvpExpression {
+		kind: "identifier",
+		text: name,
+		literalType: None,
+		children: [],
+		span: location,
+	})
 }
 
 fn parseRecordLiteral(name: ParsedName, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
@@ -1256,8 +1252,9 @@ fn parseRecordLiteral(name: ParsedName, expressions: ExpressionArena) -> Result<
 			if field.kind != MvpTokenKind.Identifier {
 				return Err(parseError("Expected record field name", field))
 			}
-			current = skipNewLines(expectText(advance(current), ":")?)
-			let parsedValue = parseExpression(current, arena)?
+			// The short form { field } reads the same local as { field: field }.
+			let afterField = advance(current)
+			let parsedValue = if tokenAt(afterField).text == ":" then parseExpression(skipNewLines(advance(afterField)), arena)? else identifierValue(afterField, arena, field.text, field.span)
 			let value = expressionAt(parsedValue.expressions, parsedValue.expressionId, field.span)?
 			let parsedField = addExpression(parsedValue.cursor, parsedValue.expressions, MvpExpression {
 				kind: "recordField",
@@ -1532,26 +1529,24 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	if token.kind == MvpTokenKind.Identifier {
 		let name = parseQualifiedName(cursor)?
 		let afterName = name.cursor
-		if tokenAt(afterName).text == "<" && name.span.end.offset == tokenAt(afterName).span.start.offset {
-			let applied = match parseNamedType(cursor) {
-				Ok(value) => value
-				Err(_) => name
+		let next = tokenAt(afterName)
+		// A dotted path is a field access, never the start of a record.
+		if (next.text == "{" || next.text == "<") && name.text == token.text && isUppercaseStart(name.text) {
+			if next.text == "{" {
+				return parseRecordLiteral(name, expressions)
 			}
-			if looksLikeRecordLiteral(applied.cursor) {
-				return parseRecordLiteral(applied, expressions)
+			if name.span.end.offset == next.span.start.offset {
+				let applied = match parseNamedType(cursor) {
+					Ok(value) => value
+					Err(_) => name
+				}
+				if tokenAt(applied.cursor).text == "{" {
+					return parseRecordLiteral(applied, expressions)
+				}
 			}
 		}
-		if looksLikeRecordLiteral(afterName) {
-			return parseRecordLiteral(name, expressions)
-		}
-		if tokenAt(afterName).text != "(" {
-			return Ok(addExpression(afterName, expressions, MvpExpression {
-				kind: "identifier",
-				text: name.text,
-				literalType: None,
-				children: [],
-				span: name.span,
-			}))
+		if next.text != "(" {
+			return Ok(identifierValue(afterName, expressions, name.text, name.span))
 		}
 		let mut current = skipNewLines(advance(afterName))
 		let mut arena = expressions
