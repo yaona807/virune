@@ -320,6 +320,109 @@ test('JSON and FFI preserve Bytes, collection semantics, and nominal runtime typ
 	assert.equal(ffi.$type, 'test:Payload');
 });
 
+test('JSON record decoders preserve own fields and nominal metadata without inheriting object properties', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString, makeRecord } = await import('../src/index.js');
+	const fields = { ['__proto__']: 'text', constructor: 'other' };
+	const plain = decodeRecord({ ['__proto__']: decodeString, constructor: decodeString })(fields);
+	assert.deepEqual(plain, Ok(makeRecord(fields)));
+	const descriptor = {
+		kind: 'record', name: 'Names', typeId: 'model:Names',
+		fields: { ['__proto__']: { kind: 'string' }, constructor: { kind: 'string' } },
+	} as const;
+	const result = decodeJsonValue(fields, descriptor);
+	assert.equal(result.$tag, 'Ok');
+	if (result.$tag === 'Ok') {
+		const value = result.$values[0];
+		const expected = makeRecord(fields, descriptor.typeId);
+		assert.deepEqual(value, expected);
+		assert.equal(Object.getPrototypeOf(value), null);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(value, '$type'), Object.getOwnPropertyDescriptor(expected, '$type'));
+	}
+	const unnamed = decodeJsonValue(fields, { kind: 'record', name: descriptor.name, fields: descriptor.fields });
+	assert.equal(unnamed.$tag, 'Ok');
+	if (unnamed.$tag === 'Ok') {
+		const fallback = makeRecord(fields, descriptor.name);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(unnamed.$values[0], '$type'), Object.getOwnPropertyDescriptor(fallback, '$type'));
+	}
+});
+
+test('JSON record lists enumerate only current own enumerable descriptor fields in order', async () => {
+	const { decodeJsonValue } = await import('../src/index.js');
+	const fields = Object.assign(Object.create({ inherited: { kind: 'string' } }), {
+		label: { type: { kind: 'string' }, jsonName: 'display' },
+		count: { kind: 'int' },
+	});
+	Object.defineProperty(fields, 'hidden', { value: { kind: 'bool' } });
+	const descriptor = { kind: 'list', item: { kind: 'record', name: 'Row', strict: true, fields } } as const;
+	const rows = [{ display: 'a', count: 0 }, { display: 'b', count: 1 }];
+	assert.equal(decodeJsonValue(rows, descriptor).$tag, 'Ok');
+	fields.enabled = { kind: 'bool' };
+	const result = decodeJsonValue([rows[0], { display: false, count: 1.5, extra: true }], descriptor);
+	assert.equal(result.$tag, 'Err');
+	if (result.$tag === 'Err') {
+		assert.deepEqual(result.$values[0].map(error => error.path), [
+			'$[0].enabled', '$[1].display', '$[1].count', '$[1].enabled', '$[1].extra',
+		]);
+	}
+});
+
+test('JSON record decoders skip inherited getters even for renamed scalar fields', async () => {
+	const { decodeJsonValue, decodeRecord, decodeString } = await import('../src/index.js');
+	const source = Object.create({ get label() { throw new Error('inherited getter called'); } });
+	const descriptor = {
+		kind: 'record', name: 'Row', fields: { title: { type: { kind: 'string' }, jsonName: 'label' } },
+	} as const;
+	const direct = decodeRecord({ label: decodeString });
+	for (const result of [direct(source), decodeJsonValue(source, descriptor)]) {
+		assert.equal(result.$tag, 'Err');
+		if (result.$tag === 'Err') assert.deepEqual(result.$values[0].map(error => error.path), ['$.label']);
+	}
+	Object.defineProperty(source, 'label', { value: 'own', enumerable: true });
+	assert.equal(direct(source).$tag, 'Ok');
+	assert.equal(decodeJsonValue(source, descriptor).$tag, 'Ok');
+});
+
+test('JSON scalar fields preserve exact values, conversion boundaries and nested errors', async () => {
+	const { decodeJsonValue, makeRecord } = await import('../src/index.js');
+	const row = {
+		kind: 'record', name: 'Sample', fields: {
+			count: { type: { kind: 'int' }, jsonName: 'n' },
+			label: { kind: 'string' }, flag: { kind: 'bool' }, weight: { kind: 'float' },
+			note: { kind: 'option', value: { kind: 'string' } },
+		},
+	} as const;
+	const value = { n: Number.MAX_SAFE_INTEGER, label: '', flag: false, weight: -0, note: 'a' };
+	assert.deepEqual(decodeJsonValue(value, row), Ok(makeRecord({
+		count: value.n, label: '', flag: false, weight: -0, note: Some('a'),
+	}, 'Sample')));
+	const result = decodeJsonValue([value, {
+		n: Number.MAX_SAFE_INTEGER + 1, label: null, flag: 0, weight: '1', note: false,
+	}], { kind: 'list', item: row });
+	assert.equal(result.$tag, 'Err');
+	if (result.$tag === 'Err') {
+		assert.deepEqual(result.$values[0].map(error => error.path), [
+			'$[1].n', '$[1].label', '$[1].flag', '$[1].weight', '$[1].note',
+		]);
+	}
+});
+
+test('JSON record decoding uses the descriptors present at the start of each record', async () => {
+	const { decodeJsonValue, makeRecord } = await import('../src/index.js');
+	let textRead = false;
+	const fields = {
+		label: { kind: 'string' } as const,
+		get value(): { kind: 'string' } | { kind: 'int' } {
+			return textRead ? { kind: 'string' } : { kind: 'int' };
+		},
+	};
+	const source = {
+		get label() { textRead = true; return 'initial'; },
+		value: 7,
+	};
+	const descriptor = { kind: 'record', name: 'Pair', fields } as const;
+	assert.deepEqual(decodeJsonValue(source, descriptor), Ok(makeRecord({ label: 'initial', value: 7 }, 'Pair')));
+});
+
 test('JSON records preserve renamed fields, defaults, and strict diagnostic paths', async () => {
 	const { decodeJsonValue, encodeJsonValue } = await import('../src/index.js');
 	const descriptor = {
