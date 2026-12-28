@@ -123,6 +123,7 @@ pub record ProjectCheckedReplyV3 derives Json {
 }
 
 record ProjectSessionCache {
+	deltaReply: Bool
 	checkEnabled: Bool
 	parseEnabled: Bool
 	bodyEnabled: Bool
@@ -1469,14 +1470,15 @@ fn modulePreamble(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvp
 	return Ok(lines)
 }
 
-fn rejectedLowering(diagnostics: List<ProjectCompilerDiagnosticV1>) -> ProjectLoweringSummary {
+// Early diagnostics discard output, but completed checker work still counts.
+fn rejectedLowering(diagnostics: List<ProjectCompilerDiagnosticV1>, checkedModules: Int, reusedCheckedModules: Int, checks: List<ProjectCheckPacketV1>) -> ProjectLoweringSummary {
 	let modules: List<ProjectEmitterModule> = []
 	return ProjectLoweringSummary {
 		diagnostics: diagnostics,
 		modules: modules,
-		checkedModules: 0,
-		reusedCheckedModules: 0,
-		checks: [],
+		checkedModules: checkedModules,
+		reusedCheckedModules: reusedCheckedModules,
+		checks: checks,
 		loweringParses: [],
 		bodies: [],
 	}
@@ -3638,10 +3640,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let aliasesJson = if cache.parseEnabled then loweringAliasKey(parserAliases, importedAliases)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
-		if match priorParse {
+		let parseHit = match priorParse {
 			Some(_) => true
 			None => false
-		} {
+		}
+		if parseHit {
 			loweringHits = List.append(loweringHits, source.path)
 		}
 		let parsedEncoded = match priorParse {
@@ -3673,14 +3676,14 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					path: source.path,
 					text: source.text,
 					aliasesJson: aliasesJson,
-					parsedJson: parsedEncoded,
+					parsedJson: if cache.deltaReply && parseHit then "" else parsedEncoded,
 				})
 			}
 			parsedSources = appendParsedMvpProjectSource(parsedSources, source, parsedEncoded, parsed.parsedModule)
 		}
 	}
 	if !List.isEmpty(diagnostics) {
-		return Ok(rejectedLowering(diagnostics))
+		return Ok(rejectedLowering(diagnostics, 0, 0, []))
 	}
 	let mut modules: List<ProjectEmitterModule> = []
 	let mut checkedModules = 0
@@ -3695,7 +3698,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			Err(values) => values
 		}
 		if !List.isEmpty(importErrors) {
-			return Ok(rejectedLowering(List.concat(diagnostics, importErrors)))
+			return Ok(rejectedLowering(List.concat(diagnostics, importErrors), checkedModules, reusedCheckedModules, checks))
 		}
 		let noSignatures: List<ProjectExternalSignature> = []
 		let resolution = match imported {
@@ -3709,7 +3712,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let validationTypeArities = validationProjectTypeScope(source, frontendModules, dependencies, exports, recordScope)
 		let validationErrors = validationProjectTypeDiagnostics(source, frontendModules, validationTypeArities)
 		if List.isNotEmpty(validationErrors) {
-			return Ok(rejectedLowering(List.concat(diagnostics, validationErrors)))
+			return Ok(rejectedLowering(List.concat(diagnostics, validationErrors), checkedModules, reusedCheckedModules, checks))
 		}
 		let mut importedTypes: List<String> = []
 		if List.isNotEmpty(source.moduleValue.imports) || List.isNotEmpty(recordScope) {
@@ -3743,7 +3746,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// names are visible independently of runtime imports.
 				let hiddenErrors = hiddenRecordDependencyDiagnostics(frontendModule, bindings, exports, recordScope, aliasNames)
 				if List.isNotEmpty(hiddenErrors) {
-					return Ok(rejectedLowering(List.concat(diagnostics, hiddenErrors)))
+					return Ok(rejectedLowering(List.concat(diagnostics, hiddenErrors), checkedModules, reusedCheckedModules, checks))
 				}
 				// The constructor can stay unchanged when the imported record's fields change.
 				let errors = directImportedRecordLiteralDiagnostics(bindings, frontendModule, frontendModules, exports)
@@ -3751,7 +3754,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// checking uses against its fields, but stop on invalid type arguments.
 				for item in errors {
 					if item.code == "L2046" {
-						return Ok(rejectedLowering(List.concat(diagnostics, errors)))
+						return Ok(rejectedLowering(List.concat(diagnostics, errors), checkedModules, reusedCheckedModules, checks))
 					}
 				}
 				diagnostics = List.concat(diagnostics, errors)
@@ -3783,7 +3786,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// for a local-only failure. Only mixed failing scopes need disambiguation.
 				if List.isNotEmpty(importedArities) {
 					if List.isEmpty(locals) || List.isNotEmpty(moduleAnnotationDiagnostics(frontendModule, importedArities)) {
-						return Ok(rejectedLowering(List.concat(diagnostics, arityErrors)))
+						return Ok(rejectedLowering(List.concat(diagnostics, arityErrors), checkedModules, reusedCheckedModules, checks))
 					}
 				}
 				diagnostics = List.concat(diagnostics, arityErrors)
@@ -3796,7 +3799,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		for binding in recordScope {
 			if binding.importer == source.path && hasRecordDeclaration(records, binding.owner, binding.name) && !hasPackageRecordShape(binding, frontendModules, importedFields) {
 				let missing = loweringDiagnostic(source.path, "SHP3301", "Missing checked field types for internal record " + binding.name)
-				return Ok(rejectedLowering(List.append(diagnostics, missing)))
+				return Ok(rejectedLowering(List.append(diagnostics, missing), checkedModules, reusedCheckedModules, checks))
 			}
 		}
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases)?
@@ -3809,7 +3812,21 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
 		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
 		let noCached: String? = None
-		let cached = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		let jsExports = projectJsExports(frontendModules, source)
+		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
+		let jsExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(jsExports.names)? else ""
+		let nativeExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(nativeExports)? else ""
+		let candidate = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		let bodyHit = match candidate {
+			Some(_) => if cache.bodyEnabled then cachedBodyCode(cache.bodies, source.path, jsExportsJson, nativeExportsJson) else noCached
+			None => noCached
+		}
+		// A V4 key without HIR is sufficient only for a verified body hit.
+		// Reverse imports can change emitter inputs even for identical checks.
+		let cached = match bodyHit {
+			Some(_) => candidate
+			None => if cache.deltaReply && optionText(candidate) == "" then noCached else candidate
+		}
 		let reused = match cached {
 			Some(_) => true
 			None => false
@@ -3828,18 +3845,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				path: source.path,
 				text: source.text,
 				externalJson: checkKey,
-				checkedJson: checkedJson,
+				checkedJson: if cache.deltaReply && reused then "" else checkedJson,
 			})
-		}
-		let jsExports = projectJsExports(frontendModules, source)
-		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
-		let jsExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(jsExports.names)? else ""
-		let nativeExportsJson = if cache.bodyEnabled then Json.encode<List<String>>(nativeExports)? else ""
-		// The existing successful checker cache hit is the proof of identical
-		// checkedJson. Recompute the other two inputs, including reverse imports.
-		let mut bodyHit: String? = None
-		if cache.bodyEnabled && reused {
-			bodyHit = cachedBodyCode(cache.bodies, source.path, jsExportsJson, nativeExportsJson)
 		}
 		let compilation = match bodyHit {
 			Some(codeBody) => MvpCompilation {
@@ -4270,6 +4277,7 @@ pub fn compileProjectCheckedFrontend(encoded: String) -> Result<ProjectCheckedRe
 
 fn sessionCacheV1(enabled: Bool, checks: List<ProjectCheckPacketV1>) -> ProjectSessionCache {
 	return ProjectSessionCache {
+		deltaReply: false,
 		checkEnabled: enabled,
 		parseEnabled: false,
 		bodyEnabled: false,
@@ -4290,6 +4298,7 @@ pub fn compileProjectCheckedFrontendV2(encoded: String) -> Result<ProjectChecked
 		})
 	}
 	let reply = compilePreparedFrontend(build.frontend, ProjectSessionCache {
+		deltaReply: false,
 		checkEnabled: true,
 		parseEnabled: true,
 		bodyEnabled: false,
@@ -4305,9 +4314,21 @@ pub fn compileProjectCheckedFrontendV2(encoded: String) -> Result<ProjectChecked
 }
 
 pub fn compileProjectCheckedFrontendV3(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	return compileCheckedFrontendVersion(encoded, false)
+}
+
+// V4 keeps the V3 envelope but reserves an empty checkedJson or parsedJson
+// for a reference to the corresponding validated request packet. A full
+// JSON document is never empty. Source, path and key remain explicit.
+pub fn compileProjectCheckedFrontendV4(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	return compileCheckedFrontendVersion(encoded, true)
+}
+
+fn compileCheckedFrontendVersion(encoded: String, deltaReply: Bool) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	let schema = if deltaReply then "virune.selfhost.project-checked.v4" else "virune.selfhost.project-checked.v3"
 	let raw = Json.parse(encoded)?
 	let build = Json.decode<ProjectCheckedFrontendBuildV3>(raw)?
-	if build.schema != "virune.selfhost.project-checked.v3" || !validCheckPacketOrder(build.checks) || !validLoweringParseOrder(build.loweringParses) {
+	if build.schema != schema || !validCheckPacketOrder(build.checks) || !validLoweringParseOrder(build.loweringParses) {
 		return checkedReply(rejectedFrontendBuild(build.frontend.request)?, [])
 	}
 	let mut previousPath = ""
@@ -4318,6 +4339,7 @@ pub fn compileProjectCheckedFrontendV3(encoded: String) -> Result<ProjectChecked
 		previousPath = body.path
 	}
 	return compilePreparedFrontend(build.frontend, ProjectSessionCache {
+		deltaReply: deltaReply,
 		checkEnabled: true,
 		parseEnabled: true,
 		bodyEnabled: true,

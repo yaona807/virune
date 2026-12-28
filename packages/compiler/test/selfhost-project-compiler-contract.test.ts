@@ -5863,6 +5863,142 @@ test('checker recovers through nested blocks without leaking their bindings', as
 	});
 });
 
+test('delta replies require exact prior packets in the same checked session', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		type Reply = {
+			checks: { checkedJson: string; externalJson: string }[];
+			loweringParses: { parsedJson: string; aliasesJson: string }[];
+		};
+		let mutate: ((reply: Reply) => void) | undefined;
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('same-verified-stage', compiler.parseFrontendContract, () => {}),
+			encoded => {
+				const sent = JSON.parse(encoded) as { checks: { path: string; checkedJson: string }[]; bodies: { path: string }[] };
+				assert.equal(encoded, JSON.stringify(sent), 'checked transport preserves canonical escaping and key order');
+				for (const check of sent.checks) {
+					assert.equal(check.checkedJson === '', deltaReply && sent.bodies.some(body => body.path === check.path));
+				}
+				const raw = deltaReply ? compiler.compileProjectCheckedV4(encoded) : compiler.compileProjectCheckedV3(encoded);
+				assert.equal(raw.$tag, 'Ok');
+				const reply = JSON.parse(raw.$values[0] as string) as Reply;
+				mutate?.(reply);
+				return { ...raw, $values: [JSON.stringify(reply)] };
+			},
+			{ reuseModuleBodies: true, deltaReply },
+		);
+		const request = (value: number) => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [{ path: 'src/main.virune', text: 'pub fn main() -> Int => ' + value + '\n' }],
+		});
+		// Changing a reverse import changes native export generation for
+		// unchanged source. A key-only check cannot supply HIR on that miss.
+		const reverse = (name: string): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/helper.virune', text: 'pub fn base() -> Int => 42\n@jsExport\npub fn exposed() -> Int => 7\n' },
+				{ path: 'src/main.virune', text: `import { ${name} } from "./helper.virune"\npub fn main() -> Int => ${name}()\n` },
+			],
+		});
+		const reverseSession = open(true);
+		for (const [name, hits] of [['base', 0], ['exposed', 0], ['exposed', 2], ['base', 0]] as const) {
+			const revision = reverse(name);
+			const output = reverseSession.compile(revision);
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(output.accepted, true);
+			assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
+			assert.equal(output.stats.reusedCheckedModules, hits);
+		}
+		const quoted = open(true);
+		const withHelper = (value: number): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/helper.virune', text: '// "😀"\\path\r\npub fn answer() -> Int => ' + value + '\n' },
+				{ path: 'src/main.virune', text: 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer()\n' },
+			],
+		});
+		for (const revision of [withHelper(42), request(1), withHelper(43), withHelper(42)]) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			for (const output of [quoted.compile(revision), quoted.compile(revision)]) {
+				assert.deepEqual({ ...output, stats: fresh.stats }, fresh);
+			}
+		}
+		// Exercise separators across empty, partial and complete cache inputs
+		// with a large two-byte string inside a packet (not just the header).
+		const wide = withHelper(44);
+		const padded = { ...wide, sources: wide.sources.map((source, index) => index === 0
+			? { ...source, text: '// ' + '😀"\\'.repeat(2048) + '\r\n' + source.text }
+			: source) };
+		const malformed = { ...padded, sources: [padded.sources[0]!, { path: 'src/main.virune', text: 'pub fn main(\n' }] };
+		const repaired = open(true);
+		for (const revision of [padded, padded, malformed, padded, request(0), padded]) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(fresh.accepted, revision !== malformed);
+			assert.deepEqual({ ...repaired.compile(revision), stats: fresh.stats }, fresh);
+		}
+		const before = request(42);
+		const legacyWire = open(false);
+		const delta = open(true);
+		for (const revision of [before, before, request(43), before]) {
+			assert.deepEqual(delta.compile(revision), legacyWire.compile(revision));
+		}
+		// Renaming a provider preserves its text, but not its identity. Only the
+		// unchanged sibling can supply packets on either side of the rename.
+		const move = (file: string): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/base.virune', text: 'pub fn base() -> Int => 40\n' },
+				{ path: 'src/' + file, text: 'pub fn delta() -> Int => 2\n' },
+				{ path: 'src/main.virune', text: 'import { base } from "./base.virune"\n'
+					+ `import { delta } from "./${file}"\npub fn main() -> Int => base() + delta()\n` },
+			],
+		});
+		const moving = open(true);
+		const full = open(false);
+		const original = move('first.virune');
+		const renamed = move('later.virune');
+		for (const [revision, expectedHits] of [[original, 0], [original, 3], [renamed, 1], [original, 1]] as const) {
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			const warm = moving.compile(revision);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual(warm, full.compile(revision));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.equal(warm.stats.reusedParsedModules, expectedHits);
+			assert.equal(warm.stats.reusedCheckedModules, expectedHits);
+			assert.equal(warm.stats.reusedEmittedModules, 0);
+			const execution = await executeKernelOutputWithNode(revision, projectCompilerResultToKernelOutput(warm));
+			assert.equal(execution.panic, null);
+			assert.equal(execution.returnValue, 42);
+		}
+		mutate = reply => {
+			assert.equal(reply.checks[0]!.checkedJson, '');
+			assert.equal(reply.loweringParses[0]!.parsedJson, '');
+		};
+		assert.equal(delta.compile(before).stats.reusedCheckedModules, 1);
+		for (const alter of [
+			(reply: Reply) => { reply.checks[0]!.checkedJson = ''; },
+			(reply: Reply) => { reply.loweringParses[0]!.parsedJson = ''; },
+		]) {
+			mutate = alter;
+			assert.throws(() => open(true).compile(before), /no matching prior packet/);
+			assert.throws(() => delta.compile(request(43)), /no matching prior packet/);
+			assert.throws(() => open(false).compile(before));
+		}
+		// Expanding a reference must not bypass normal packet shape checks.
+		mutate = reply => { Object.assign(reply.checks[0]!, { unexpected: true }); };
+		assert.throws(() => delta.compile(before), /keys must be exactly/);
+		mutate = reply => { reply.checks[0]!.externalJson += ' '; };
+		assert.throws(() => delta.compile(before), /no matching prior packet/);
+		mutate = reply => { reply.loweringParses[0]!.aliasesJson += ' '; };
+		assert.throws(() => delta.compile(before), /no matching prior packet/);
+	});
+});
+
 test('checked body receipts reuse only exact emitter inputs and clear on failure', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const exports = module as GeneratedCompiler & {
