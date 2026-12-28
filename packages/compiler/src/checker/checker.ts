@@ -19,7 +19,7 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
-import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
+import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
@@ -446,7 +446,7 @@ export class TypeChecker {
 		else this.checkBlock(declaration.body as A.BlockStatement, scope);
 		this.#currentFunction = previous; this.#loopDepth = previousLoopDepth;
 		const inferred = context.returnType ?? this.commonType(context.returnTypes, declaration.span);
-		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.span);
+		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.expressionBody ? expressionBodySpanOf(declaration) : declaration.span);
 		if (!declaration.expressionBody) {
 			const controlFlow = analyzeControlFlow(declaration.body as A.BlockStatement, this.arena);
 			if (inferred !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', `Function ${declaration.name} does not return on every path`, declaration.span);
@@ -1868,7 +1868,10 @@ export class TypeChecker {
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
-			if (!this.isAssignable(argumentType, substituted)) this.typeMismatch(argumentType, substituted, argument.span);
+			if (!this.isAssignable(argumentType, substituted)) {
+				const span = argument.kind === 'RecordExpression' ? recordConstructorSpanOf(argument) : argument.span;
+				this.typeMismatch(argumentType, substituted, span);
+			}
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
