@@ -314,7 +314,7 @@ fn parseTypeGroup(cursor: Cursor, callable: Bool) -> Result<ParsedType, MvpDiagn
 					break
 				}
 				let next = advance(end)
-				if tokenAt(advance(next)).text == ":" || tokenAt(next).kind != MvpTokenKind.Identifier {
+				if tokenAt(advance(next)).text == ":" || tokenAt(next).kind != MvpTokenKind.Identifier && tokenAt(next).text != "*" {
 					break
 				}
 			}

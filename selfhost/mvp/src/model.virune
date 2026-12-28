@@ -512,6 +512,74 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 	return None
 }
 
+pub record MvpTypeBinding {
+	name: String
+	target: String
+}
+
+// Apply a name environment at complete type boundaries. A name in an
+// imported signature and a record parameter obey the same wrapper rules.
+pub fn bindTypeSpelling(name: String, bindings: List<MvpTypeBinding>) -> String {
+	if List.isEmpty(bindings) {
+		return name
+	}
+	let application = String.contains(name, "<")
+	let canonical = if application then compactTypeName(name) else name
+	for binding in bindings {
+		if binding.name == name || application && compactTypeName(binding.name) == canonical {
+			return binding.target
+		}
+	}
+	if String.startsWith(name, "fn(") {
+		let mut parameters: List<String> = []
+		for parameter in functionParameterNames(name) {
+			parameters = List.append(parameters, bindTypeSpelling(parameter, bindings))
+		}
+		let result = bindTypeSpelling(functionReturnName(name), bindings)
+		return callbackTypeName(parameters, result, callbackEffects(name))
+	}
+	let end = String.length(name) - 1
+	if end > 0 && String.slice(name, end, None) == "?" {
+		return bindTypeSpelling(String.slice(name, 0, Some(end)), bindings) + "?"
+	}
+	if !application {
+		return name
+	}
+	let mut argumentsList: List<String> = []
+	let mut changed = false
+	let mut index = 0
+	while true {
+		let argument = match genericArgument(name, index) {
+			Some(item) => item
+			None => ""
+		}
+		if argument == "" {
+			break
+		}
+		let resolved = bindTypeSpelling(argument, bindings)
+		if resolved != argument {
+			changed = true
+		}
+		argumentsList = List.append(argumentsList, resolved)
+		index = index + 1
+	}
+	return if changed then recordConstructorName(name) + "<" + String.join(argumentsList, ",") + ">" else name
+}
+
+pub fn recordConstructorName(name: String) -> String {
+	if !String.contains(name, "<") {
+		return name
+	}
+	let mut base = ""
+	for character in String.codePoints(name) {
+		if character == "<" {
+			break
+		}
+		base = base + character
+	}
+	return base
+}
+
 pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
 	// Parentheses distinguish an optional callable from an optional return.

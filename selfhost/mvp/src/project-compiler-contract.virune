@@ -7,7 +7,7 @@
 import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkProjectBindings } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
-import { callbackEffects, callbackTypeName, insertCallbackEffect } from "./model.virune"
+import { MvpTypeBinding, bindTypeSpelling, recordConstructorName, callbackEffects, callbackTypeName, insertCallbackEffect } from "./model.virune"
 import { parseProjectSourceJson } from "./parser.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
@@ -856,7 +856,14 @@ record ImportedNominal {
 	importId: Int
 }
 
+record ImportedSignatureRoot {
+	owner: String
+	name: String
+	importId: Int
+}
+
 record ModuleImportScope {
+	roots: List<ImportedSignatureRoot>
 	diagnosticImports: List<MvpImport>
 	unresolvedData: List<String>
 	dataDiagnostics: List<ProjectCompilerDiagnosticV1>
@@ -875,6 +882,7 @@ fn moduleImportScope(scopes: List<ModuleImportScope>, path: String) -> ModuleImp
 		}
 	}
 	return ModuleImportScope {
+		roots: [],
 		diagnosticImports: [],
 		unresolvedData: [],
 		dataDiagnostics: [],
@@ -996,6 +1004,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut hasImports = false
+		let mut roots: List<ImportedSignatureRoot> = []
 		let mut signatures: List<SignatureOnlyBinding> = []
 		let mut ordinaryAliases: List<DirectImportedBinding> = []
 		let mut nominals: List<ImportedNominal> = []
@@ -1083,6 +1092,13 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						signatures = List.append(signatures, SignatureOnlyBinding {
 							name: localName,
 							offset: binding.span.start.offset,
+						})
+					}
+					if nominal || typeOnly && kind == "FunctionDeclaration" {
+						roots = List.append(roots, ImportedSignatureRoot {
+							owner: owner,
+							name: imported,
+							importId: id,
 						})
 					}
 					if nominal {
@@ -1281,6 +1297,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		}
 		if hasImports || List.isNotEmpty(unresolvedArguments) || List.isNotEmpty(unresolvedData) {
 			imports = List.append(imports, ModuleImportScope {
+				roots: roots,
 				diagnosticImports: diagnosticImports,
 				nominals: nominals,
 				path: projectModule.path,
@@ -1352,25 +1369,6 @@ fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: 
 // A public function may expose a type declared in its own module, but not
 // one imported from a third module. Resolve the provider's bindings, not
 // the consumer's spellings, before reusing or emitting its signature.
-fn importedDataNames(provider: ParsedMvpProjectSource, records: List<ProjectRecordImport>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<String> {
-	let mut names: List<String> = []
-	// Explicit type imports retain their local spelling even without runtime
-	// bindings. Implicit signature dependencies introduce no local names.
-	for recordBinding in records {
-		if recordBinding.importer == provider.path && recordBinding.importId >= 0 && recordBinding.localName != "" {
-			names = List.append(names, recordBinding.localName)
-		}
-	}
-	for binding in directImportedBindings(provider, dependencies) {
-		for exported in exports {
-			if exported.modulePath == binding.targetPath && exported.name == binding.importedName && dataTypeDeclaration(exported.declarationKind) {
-				names = List.append(names, binding.localName)
-			}
-		}
-	}
-	return names
-}
-
 fn signatureTypeUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typeParameters: List<String>) -> List<String> {
 	return collectSignatureUses(nodes, node, typeParameters, false)
 }
@@ -1475,12 +1473,12 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 	return optionText(List.get(exposedImportedTypes(modules, path, name, imported), 0))
 }
 
-// Public nominal roots are checked before lowering, even if the
-// provider independently fails derive checking.
-fn nominalImportDiagnostics(source: ProjectLinkModulePayload, modules: List<ProjectLinkModulePayload>, scopes: List<ModuleImportScope>, scope: ModuleImportScope) -> List<ProjectCompilerDiagnosticV1> {
+// Check public signatures before lowering can erase a type-only binding.
+// This never introduces the function into the value namespace.
+fn signatureImportDiagnostics(source: ProjectLinkModulePayload, modules: List<ProjectLinkModulePayload>, scopes: List<ModuleImportScope>, scope: ModuleImportScope) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = source.parse.nodes
-	for binding in scope.nominals {
+	for binding in scope.roots {
 		let provider = moduleImportScope(scopes, binding.owner)
 		let names = exposedImportedTypes(modules, binding.owner, binding.name, List.concat(provider.dataNames, provider.unresolvedData))
 		for unavailable in names {
@@ -1517,44 +1515,13 @@ fn unavailableSignatureType(source: ParsedMvpProjectSource, importValue: MvpImpo
 // Each nested application can itself be a closed provider binding.
 // Resolve that complete type before visiting the arguments of a wrapper.
 fn importedTypeSpelling(name: String, scope: List<ProjectRecordImport>, importer: String, owner: String) -> String {
-	let application = String.contains(name, "<")
-	let canonical = if application then compactTypeName(name) else name
+	let mut bindings: List<MvpTypeBinding> = []
 	for binding in scope {
-		if binding.importer == importer && binding.owner == owner && (binding.name == name || application && compactTypeName(binding.name) == canonical) {
-			return binding.key
+		if binding.importer == importer && binding.owner == owner {
+			bindings = List.append(bindings, MvpTypeBinding { name: binding.name, target: binding.key })
 		}
 	}
-	if String.startsWith(name, "fn(") {
-		let mut parameters: List<String> = []
-		for parameter in functionParameterNames(name) {
-			parameters = List.append(parameters, importedTypeSpelling(parameter, scope, importer, owner))
-		}
-		let result = importedTypeSpelling(functionReturnName(name), scope, importer, owner)
-		return callbackTypeName(parameters, result, callbackEffects(name))
-	}
-	let end = String.length(name) - 1
-	if end > 0 && String.slice(name, end, None) == "?" {
-		return importedTypeSpelling(String.slice(name, 0, Some(end)), scope, importer, owner) + "?"
-	}
-	if !application {
-		return name
-	}
-	let mut argumentsList: List<String> = []
-	let mut changed = false
-	let mut index = 0
-	while true {
-		let argument = optionText(genericArgument(name, index))
-		if argument == "" {
-			break
-		}
-		let resolved = importedTypeSpelling(argument, scope, importer, owner)
-		if resolved != argument {
-			changed = true
-		}
-		argumentsList = List.append(argumentsList, resolved)
-		index = index + 1
-	}
-	return if changed then recordConstructorName(name) + "<" + String.join(argumentsList, ",") + ">" else name
+	return bindTypeSpelling(name, bindings)
 }
 
 fn nominalTypeName(value: MvpType) -> String {
@@ -1611,7 +1578,7 @@ fn internalSignatureTypeInScope(value: MvpType, records: List<ProjectRecordImpor
 	return false
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, diagnosticImports: List<MvpImport>, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
+fn importedSignatures(projectModule: ParsedMvpProjectSource, scopes: List<ModuleImportScope>, diagnosticImports: List<MvpImport>, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<List<ProjectExternalSignature>, ProjectCompilerDiagnosticV1> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	let imports = if List.isEmpty(diagnosticImports) then projectModule.moduleValue.imports else List.concat(projectModule.moduleValue.imports, diagnosticImports)
 	for importValue in imports {
@@ -1633,7 +1600,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, diagnosticImports: 
 				},
 			}
 			}
-			let imported = importedDataNames(target, records, dependencies, exports)
+			let imported = moduleImportScope(scopes, targetPath).dataNames
 			for binding in importValue.bindings {
 				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
 				let functionValue = findImportableFunction(target.moduleValue.functions, binding.importedName, packageAccess)
@@ -2057,7 +2024,7 @@ fn supportsDataAliases(projectModule: ProjectLinkModulePayload, declarations: Li
 	let exported = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
 	let aliases = recordFieldAliases(projectModule, declarations, !exported)
 	return match localRecordBody(nodes, declarations, declaration.text) {
-		Some(body) => List.isNotEmpty(localFieldsFromRecord(nodes, body, declaration.text, "", false, [], false, false, aliases))
+		Some(body) => List.isNotEmpty(localFieldsFromRecord(nodes, body, declaration.text, "", false, [], false, false, aliases, None))
 		None => false
 	}
 }
@@ -3297,15 +3264,24 @@ fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, 
 
 // An imported record captures the generic layouts available when its
 // fields are bound. A later import may expose that same type independently.
-fn fieldLayoutAvailable(modules: List<ProjectLinkModulePayload>, parent: String, reference: String, owner: String, importer: String, parentId: Int, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>) -> Bool {
+// Preserve the declaration key, but hide a layout which had not yet
+// been completed at the point where this field was resolved. An empty
+// owner denotes a name in the module currently being checked.
+fn opaqueRecordReference(name: String) -> String {
+	let marker = "$ProjectRecord$"
+	let key = if String.startsWith(name, marker) then String.slice(name, String.length(marker), None) else "$" + compactTypeName(name) + "$"
+	return marker + "%opaque%" + key
+}
+
+fn fieldLayoutAvailable(modules: List<ProjectLinkModulePayload>, parent: ProjectRecordImport, reference: String, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>) -> Bool {
 	if !String.contains(reference, "<") {
 		return true
 	}
 	let constructor = recordConstructorName(reference)
-	if owner == importer {
+	if parent.owner == parent.importer {
 		// The field captures the layout available at its own declaration.
 		for provider in modules {
-			if provider.path != owner {
+			if provider.path != parent.owner {
 				continue
 			}
 			let nodes = provider.parse.nodes
@@ -3315,7 +3291,7 @@ fn fieldLayoutAvailable(modules: List<ProjectLinkModulePayload>, parent: String,
 					if declaration.text == constructor {
 						return true
 					}
-					if declaration.text == parent {
+					if declaration.text == parent.name {
 						return false
 					}
 				}
@@ -3323,23 +3299,27 @@ fn fieldLayoutAvailable(modules: List<ProjectLinkModulePayload>, parent: String,
 		}
 		return true
 	}
-	if parentId < 0 {
+	if parent.bindingId < 0 {
 		return true
 	}
 	for item in imports {
-		if item.owner == owner && item.name == constructor && item.bindingId < parentId {
+		if item.importId == parent.importId && item.owner == parent.owner && item.name == constructor && item.bindingId < parent.bindingId {
 			return true
 		}
 	}
 	for item in scope {
-		if item.owner == owner && item.importer == importer && item.name == reference && item.bindingId >= 0 && item.bindingId < parentId {
+		if item.importId == parent.importId && item.owner == parent.owner && item.importer == parent.importer && item.name == reference && item.bindingId >= 0 && item.bindingId < parent.bindingId {
 			return true
 		}
 	}
 	return false
 }
 
-fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>, parentId: Int) -> List<MvpLocalRecordField> {
+fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, fields: List<MvpLocalRecordField>, parent: ProjectRecordImport, scope: List<ProjectRecordImport>, imports: List<ImportedNominal>) -> List<MvpLocalRecordField> {
+	let owner = parent.owner
+	let name = parent.name
+	let key = parent.key
+	let importer = parent.importer
 	let mut visibleName = ""
 	for binding in scope {
 		if binding.importer == importer && binding.key == key && binding.localName != "" {
@@ -3381,8 +3361,9 @@ fn scopedRecordFieldsInModule(modules: List<ProjectLinkModulePayload>, fields: L
 		}
 		let resolvedName = if List.isEmpty(names) then reference else importedTypeSpelling(reference, scope, importer, owner)
 		// Percent signs in paths are escaped numerically by recordBindingKey.
-		// The qualifier controls field lookup only, never declaration equality.
-		let rebound = if String.startsWith(resolvedName, "$ProjectRecord$") && !fieldLayoutAvailable(modules, name, reference, owner, importer, parentId, scope, imports) then "$ProjectRecord$%opaque%" + String.slice(resolvedName, String.length("$ProjectRecord$"), None) else resolvedName
+		// Layout and derived traits are frozen here. Nominal comparisons
+		// still use the underlying declaration.
+		let rebound = if String.startsWith(resolvedName, "$ProjectRecord$") && !fieldLayoutAvailable(modules, parent, reference, scope, imports) then opaqueRecordReference(resolvedName) else resolvedName
 		selected = List.append(selected, MvpLocalRecordField {
 			recordName: key,
 			visibleName: visibleName,
@@ -3485,20 +3466,6 @@ fn referenceSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode) -> Str
 		index = index + 1
 	}
 	return if tuple then "$Tuple<" + compactTypeName(String.join(args, ",")) + ">" else node.text + "<" + String.join(args, ", ") + ">"
-}
-
-fn recordConstructorName(name: String) -> String {
-	if !String.contains(name, "<") {
-		return name
-	}
-	let mut base = ""
-	for character in String.codePoints(name) {
-		if character == "<" {
-			break
-		}
-		base = base + character
-	}
-	return base
 }
 
 fn signatureRecordNames(exports: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> List<String> {
@@ -3877,7 +3844,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 								if key != "" {
 									signatureDependencies = selectScopedRecord(signatureDependencies, ProjectRecordImport {
 										importer: projectModule.path,
-										importId: -1,
+										importId: declaration.id,
 										localName: "",
 										bindingId: itemId,
 										owner: owner,
@@ -3905,18 +3872,6 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							// An empty record still carries its declaration visibility.
 							boundKeys = List.append(boundKeys, key)
 						}
-						// An unused same-name import does not depend on the provider layout.
-						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, local)) {
-							if provider != owner {
-								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [])?
-								provider = owner
-							}
-							let fields = scopedRecordFieldsInModule(modules, providerFields, owner, declared, key, "", noScope, [], -1)
-							// A fieldless declaration also has a complete layout.
-							if List.isNotEmpty(fields) || declaredRecordFieldCount(modules, owner, declared) == 0 {
-								boundKeys = List.append(boundKeys, key)
-							}
-						}
 						let candidate = ProjectRecordImport {
 							importer: projectModule.path,
 							importId: declaration.id,
@@ -3925,6 +3880,18 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							owner: owner,
 							name: declared,
 							key: if definition.declarationKind == "EnumDeclaration" then local else key,
+						}
+						// An unused same-name import does not depend on the provider layout.
+						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, local)) {
+							if provider != owner {
+								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [])?
+								provider = owner
+							}
+							let fields = scopedRecordFieldsInModule(modules, providerFields, candidate, noScope, [])
+							// A fieldless declaration also has a complete layout.
+							if List.isNotEmpty(fields) || declaredRecordFieldCount(modules, owner, declared) == 0 {
+								boundKeys = List.append(boundKeys, key)
+							}
 						}
 						if definition.declarationKind == "EnumDeclaration" {
 							let mut repeated = false
@@ -3971,7 +3938,11 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		}
 		candidates = List.concat(candidates, enumBindings)
 		for binding in candidates {
-			if hasFieldName(internalSignatureNames, binding.localName) && projectPackageScope(binding.owner) == projectPackageScope(binding.importer) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
+			let internalUse = hasFieldName(internalSignatureNames, binding.localName) && projectPackageScope(binding.owner) == projectPackageScope(binding.importer)
+			// A named field can prevent an otherwise visible record from
+			// having a standalone layout. Resolve its dependencies together.
+			let needsClosure = !hasFieldName(boundKeys, binding.key) && referencesRecordName(nodes, binding.localName) && hasRecordDeclaration(exports, binding.owner, binding.name)
+			if (internalUse || needsClosure) && !isGenericRecordProvider(modules, binding.owner, binding.name) {
 				let closure = ownedRecordClosure(modules, exports, binding.owner, binding.name)?
 				for name in closure {
 					let key = recordBindingKey(modules, binding.owner, name)
@@ -4070,7 +4041,7 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, imports: List<ImportedNom
 					raw = providerFields
 				}
 			}
-			let selected = scopedRecordFieldsInModule(modules, raw, binding.owner, binding.name, binding.key, path, scope, imports, binding.bindingId)
+			let selected = scopedRecordFieldsInModule(modules, raw, binding, scope, imports)
 			let facts = if List.isEmpty(selected) then emptyRecordFacts(binding, modules) else selected
 			fields = List.concat(fields, facts)
 			seen = List.append(seen, binding.key)
@@ -4157,7 +4128,7 @@ fn emptyRecordApplications(modules: List<ProjectLinkModulePayload>, path: String
 }
 
 // Local declarations are already covered by the exact source receipt.
-fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: String) -> List<MvpNominalDeclaration> {
+fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpNominalDeclaration>, List<JsonError>> {
 	let mut facts: List<MvpNominalDeclaration> = []
 	for provider in modules {
 		if provider.path != path {
@@ -4176,7 +4147,25 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 			for child in declaration.children {
 				let body = projectAstNodeAt(nodes, child)
 				if body.kind == "RecordBody" && List.isNotEmpty(parameters) {
-					templateFields = localFieldsFromRecord(nodes, child, declaration.text, "", false, parameters, true, true, [])
+					let identity = recordIdentityLiteral(path, declaration.text)?
+					for fieldId in body.children {
+						let field = projectAstNodeAt(nodes, fieldId)
+						let reference = match List.get(field.children, 0) {
+							Some(annotation) => referenceSpelling(nodes, projectAstNodeAt(nodes, annotation))
+							None => ""
+						}
+						if reference != "" {
+							templateFields = List.append(templateFields, MvpLocalRecordField {
+								recordName: declaration.text,
+								visibleName: "",
+								fieldName: field.text,
+								typeReference: reference,
+								declaredAlias: "",
+								identityLiteral: identity,
+								declaresEq: hasFieldName(traits, "Eq"),
+							})
+						}
+					}
 				}
 				if body.kind == "EnumBody" {
 					for item in body.children {
@@ -4198,7 +4187,7 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 		}
 		break
 	}
-	return facts
+	return Ok(facts)
 }
 
 fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
@@ -4213,7 +4202,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 		witnesses = List.append(witnesses, Json.encode<List<String>>([alias.name, alias.target])?)
 	}
 	for field in fields {
-		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.identityLiteral, if field.declaresEq then "Eq" else ""])?)
+		witnesses = List.append(witnesses, Json.encode<List<String>>([field.recordName, field.fieldName, field.typeReference, field.declaredAlias, field.identityLiteral, if field.declaresEq then "Eq" else ""])?)
 	}
 	// A versioned receipt key only; the checker still receives the unchanged signature list.
 	return Json.encode<List<String>>(witnesses)
@@ -4334,7 +4323,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut bodies: List<ProjectBodyPacketV1> = []
 	for source in parsedSources {
 		let scope = moduleImportScope(importScopes, source.path)
-		let imported = importedSignatures(source, scope.diagnosticImports, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
+		let imported = importedSignatures(source, importScopes, scope.diagnosticImports, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
@@ -4467,7 +4456,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectBindings(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, true, rejected)?
+			None => checkProjectBindings(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path)?, emptyApplications, true, rejected)?
 		}
 		if cache.checkEnabled && List.isEmpty(rejectedBinders) {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -5054,6 +5043,19 @@ fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 	}
 }
 
+// Invalid callback effects in function signatures still leave enough
+// structure to check their bodies. Invalid type declarations do not.
+fn effectInFunction(projectModule: ProjectLinkModulePayload, issue: ProjectCompilerDiagnosticV1) -> Bool {
+	let nodes = projectModule.parse.nodes
+	for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+		let node = projectAstNodeAt(nodes, id)
+		if node.kind == "FunctionDeclaration" && node.span.start.offset <= issue.span.start.offset && issue.span.start.offset < node.span.end.offset {
+			return true
+		}
+	}
+	return false
+}
+
 fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let nodes = projectModule.parse.nodes
@@ -5322,7 +5324,7 @@ fn recordDerivedTraits(nodes: List<FrontendAstNode>, clause: FrontendAstNode?) -
 	return traits
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, declaresEq: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>) -> List<MvpLocalRecordField> {
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, declaresEq: Bool, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>, completed: List<String>?) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -5340,12 +5342,16 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			return []
 		}
 		let annotation = projectAstNodeAt(nodes, annotationId)
-		let declaredAlias = if annotation.kind == "NamedTypeReference" && List.isEmpty(annotation.children) && annotation.text != typeReference && isMvpScalarType(typeReference) then annotation.text else ""
+		let hidden = match completed {
+			Some(namesInScope) => annotation.kind == "GenericTypeReference" && hasFieldName(knownRecords, typeReference) && !hasFieldName(namesInScope, annotation.text)
+			None => false
+		}
+		let declaredAlias = if annotation.kind == "NamedTypeReference" && List.isEmpty(annotation.children) && annotation.text != typeReference && isMvpScalarType(typeReference) && !String.contains(name, "<") then annotation.text else ""
 		fields = List.append(fields, MvpLocalRecordField {
 			recordName: name,
 			visibleName: "",
 			fieldName: field.text,
-			typeReference: typeReference,
+			typeReference: if hidden then opaqueRecordReference(typeReference) else typeReference,
 			declaredAlias: declaredAlias,
 			identityLiteral: identityLiteral,
 			declaresEq: declaresEq,
@@ -5434,7 +5440,7 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 		if List.length(bindings) != List.length(parameters) {
 			continue
 		}
-		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, declaresEq, [], true, true, bindings))
+		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, declaresEq, [], true, true, bindings, None))
 	}
 	return fields
 }
@@ -5506,6 +5512,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	}
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut knownRecords: List<String> = []
+	let mut completed: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if uniqueNames && declaration.kind == "EnumDeclaration" {
@@ -5531,6 +5538,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 		})
 		let identity = if emitIdentity || hasAlias then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 		if generic {
+			completed = List.append(completed, declaration.text)
 			for application in applications {
 				fields = match application {
 					(owner, closed) => if owner == id then List.concat(fields, closed) else fields
@@ -5545,7 +5553,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				continue
 			}
 			let legacy: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false, false, fieldAliases)
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, declaresEq, knownRecords, false, false, fieldAliases, None)
 				None => []
 			}
 			if !List.isEmpty(legacy) {
@@ -5553,8 +5561,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				knownRecords = List.append(knownRecords, declaration.text)
 			} else {
 				// The checker can use additional facts without changing the emitted record shape.
+				// Imported shapes are completed in the consuming import environment.
+				let visible: List<String>? = if uniqueNames && List.isNotEmpty(applications) then Some(completed) else None
 				let extra: List<MvpLocalRecordField> = match body {
-					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaresEq, declaredRecords, true, allowExplicitOption && List.isEmpty(traits), aliases)
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", declaresEq, declaredRecords, true, allowExplicitOption && List.isEmpty(traits), aliases, visible)
 					None => []
 				}
 				fields = List.concat(fields, extra)
@@ -5883,7 +5893,8 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 	if !supportedHead || callable && List.length(node.children) < 2 || first == 1 && builtin > 0 && List.length(node.children) != first + builtin {
 		return deriveFact(if wrapper == "" then "<invalid>" else wrapper, None, false)
 	}
-	let mut supported = tuple || wrapper == "Option" || wrapper == "List" || wrapper == "Set" || wrapper == "Result" || wrapper == "Map"
+	let validation = wrapper == "Validation"
+	let mut supported = validation || tuple || wrapper == "Option" || wrapper == "List" || wrapper == "Set" || wrapper == "Result" || wrapper == "Map"
 	let mut unresolved = false
 	let mut names: List<String> = []
 	let mut index = first
@@ -5906,14 +5917,14 @@ fn deriveComponent(nodes: List<FrontendAstNode>, id: Int, declarations: List<Int
 		} {
 			unresolved = true
 		}
-		names = List.append(names, part.display)
+		names = List.append(names, if validation && index == first + 1 then "List<" + part.display + ">" else part.display)
 		index = index + 1
 	}
 	if callable {
 		return deriveFact(deriveFunctionDisplay(nodes, node, names), Some(false), false)
 	}
 	let argumentText = String.join(names, ", ")
-	let display = if tuple then "(" + argumentText + ")" else wrapper + "<" + argumentText + ">"
+	let display = if tuple then "(" + argumentText + ")" else (if validation then "Result" else wrapper) + "<" + argumentText + ">"
 	if !structural {
 		return deriveFact(display, nominal, false)
 	}
@@ -6868,13 +6879,17 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		for value in functionTypeEffectDiagnostics(projectModule) {
-			frontendDiagnostics = List.append(frontendDiagnostics, value)
+			if value.code == "L2085" && effectInFunction(projectModule, value) {
+				recoverable = List.append(recoverable, value)
+			} else {
+				frontendDiagnostics = List.append(frontendDiagnostics, value)
+			}
 		}
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		let bindings = moduleImportScope(importScopes, projectModule.path)
-		frontendDiagnostics = List.concat(frontendDiagnostics, nominalImportDiagnostics(projectModule, parsed.modules, importScopes, bindings))
+		frontendDiagnostics = List.concat(frontendDiagnostics, signatureImportDiagnostics(projectModule, parsed.modules, importScopes, bindings))
 		let deriveScope = DeriveScope { unresolved: bindings.unresolvedData, modules: parsed.modules, imports: bindings.nominals }
 		for value in moduleRecordDiagnostics(projectModule, aliasImports, deriveScope) {
 			// Missing fields invalidate construction, not the record identity.
@@ -6902,7 +6917,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	for source in parsed.modules {
 		if String.contains(source.source, "*") && containsOpenCallback(source.parse.nodes, projectAstNodeAt(source.parse.nodes, source.parse.root)) {
-			frontendDiagnostics = List.concat(frontendDiagnostics, signatureEscapeDiagnostics(parsed.modules, importScopes))
+			recoverable = List.concat(recoverable, signatureEscapeDiagnostics(parsed.modules, importScopes))
 			break
 		}
 	}
