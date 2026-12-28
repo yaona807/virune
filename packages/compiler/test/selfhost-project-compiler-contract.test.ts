@@ -2003,6 +2003,37 @@ test('generic record arguments keep source ranges, provider identity and the fir
 	});
 });
 
+test('inferred and imported records use the constructor identity when reading escaped fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const field of ['default', 'class', 'value']) {
+			const record = 'record Cell<T> { ' + field + ': T }\n';
+			for (const imported of [false, true]) {
+				const name = imported ? 'Payload' : 'Cell';
+				const prefix = imported ? 'import { Cell as Payload } from "./model.virune"\n' : record;
+				for (const constructor of [name, name + '<Int>']) {
+					const text = prefix + 'pub fn main() -> Int {\n let cell = ' + constructor + ' { ' + field + ': 42 }\n return cell.' + field + '\n}\n';
+					const request = { ...input, entryPath, sources: [
+						{ path: entryPath, text },
+						...(imported ? [{ path: 'src/model.virune', text: 'pub ' + record }] : []),
+					] };
+					const stable = await compileWithLegacyKernel(request);
+					const result = await kernel.compile(request);
+					assert.deepEqual(stable.diagnostics, [], text);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+					assert.equal(result.accepted, true, text);
+					assert.deepEqual(result.dependencies, stable.dependencies, text);
+					assert.deepEqual(result.exportedSymbols, stable.exportedSymbols, text);
+					for (const output of [stable, result]) {
+						assert.equal((await executeKernelOutputWithNode(request, output)).returnValue, 42, text);
+					}
+				}
+			}
+		}
+	});
+});
+
 test('generic function visibility rechecks contextual records even with an unchanged erased signature', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {

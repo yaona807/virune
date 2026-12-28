@@ -4046,7 +4046,7 @@ fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpTy
 	return value
 }
 
-fn scopedRecordFieldType(name: String, fieldName: String, context: CheckContext) -> MvpType {
+fn scopedRecordFieldType(name: String, fieldName: String, context: CheckContext, declaration: MvpNominalDeclaration?) -> MvpType {
 	let localFields = context.localRecordFields
 	let mut hasLocalRecord = false
 	for field in localFields {
@@ -4060,8 +4060,8 @@ fn scopedRecordFieldType(name: String, fieldName: String, context: CheckContext)
 	if hasLocalRecord {
 		return MvpType.ErrorType
 	}
-	return match declarationFor(MvpType.NamedType(name), context.declarations) {
-		Some(declaration) => declaredFieldType(declaration, name, fieldName, localFields)
+	return match declaration {
+		Some(item) => declaredFieldType(item, name, fieldName, localFields)
 		None => if context.projectDiagnostics then MvpType.ErrorType else bindVisibleRecord(namedFieldType(name, fieldName), localFields)
 	}
 }
@@ -4094,11 +4094,12 @@ fn isTypeParameter(name: String, context: CheckContext) -> Bool {
 }
 
 fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpression, context: CheckContext) -> Result<CheckedExpression, MvpDiagnostic> {
+	let declaration = declarationFor(target.valueType, context.declarations)
 	let fieldType = if target.valueType == MvpType.ErrorType then MvpType.ErrorType else if fieldName == "length" && (match listElementType(target.valueType) {
 		Some(_) => true
 		None => false
 	}) then MvpType.IntType else match target.valueType {
-		NamedType(name) => scopedRecordFieldType(name, fieldName, context)
+		NamedType(name) => scopedRecordFieldType(name, fieldName, context, declaration)
 		_ => MvpType.ErrorType
 	}
 	if fieldType == MvpType.ErrorType {
@@ -4106,7 +4107,7 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		return Err(errorDiagnostic("L2014", "Type " + owner + " has no field " + fieldName, node.span))
 	}
 	let hasLocalIdentity = match target.valueType {
-		NamedType(name) => localRecordIdentity(name, context.localRecordFields) != ""
+		NamedType(name) => recordIdentity(name, declaration, context.localRecordFields) != ""
 		_ => false
 	}
 	return Ok(addHir(target.expressions, MvpHirExpression {
@@ -7131,7 +7132,16 @@ fn contextualRecordBindings(declaration: MvpNominalDeclaration, expected: MvpTyp
 	return result
 }
 
-fn localRecordIdentity(name: String, fields: List<MvpLocalRecordField>) -> String {
+// An inferred application need not have a precomputed field layout.
+// Constructors and member reads must choose the same representation.
+fn recordIdentity(name: String, declaration: MvpNominalDeclaration?, fields: List<MvpLocalRecordField>) -> String {
+	let identity = match declaration {
+		Some(item) => if item.fieldCount == 0 || List.isNotEmpty(item.typeParameters) then item.identityLiteral else ""
+		None => ""
+	}
+	if identity != "" {
+		return identity
+	}
 	for field in fields {
 		if field.recordName == name {
 			return field.identityLiteral
@@ -7165,7 +7175,7 @@ fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, e
 			None => ""
 		}
 		if pattern == "" {
-			let target = scopedRecordFieldType(recordName, source.text, context)
+			let target = scopedRecordFieldType(recordName, source.text, context, declaration)
 			let checked = checkRecordField(source, context, arena, target)?
 			expressionIds = List.append(expressionIds, checked.expressionId)
 			arena = checked.expressions
@@ -7200,10 +7210,7 @@ fn checkRecord(node: MvpExpression, recordName: String, context: CheckContext, e
 		components = List.append(components, argument)
 	}
 	let valueType = MvpType.NamedType(if infer then recordName + "<" + String.join(components, ",") + ">" else recordName)
-	let identity = match declaration {
-		Some(item) => if List.isNotEmpty(item.typeParameters) || item.fieldCount == 0 then item.identityLiteral else localRecordIdentity(recordName, context.localRecordFields)
-		None => localRecordIdentity(recordName, context.localRecordFields)
-	}
+	let identity = recordIdentity(recordName, declaration, context.localRecordFields)
 	return Ok(addHir(arena, MvpHirExpression {
 		kind: if identity == "" then "record" else "projectRecord",
 		text: if identity == "" then recordName else identity,
