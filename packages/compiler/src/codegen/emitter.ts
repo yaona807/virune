@@ -142,7 +142,18 @@ export class JavaScriptEmitter {
 			return;
 		}
 		if (declaration.items.length === 0) { this.#writer.line(`import ${JSON.stringify(source)};`); return; }
-		const items = declaration.items.map(item => {
+		let bindings = declaration.items;
+		if (declaration.sourceKind === 'virune' && !declaration.public && bindings.length > 1) {
+			// Identical type imports can name one local binding several times.
+			// ESM permits only one declaration for that binding.
+			const importedByLocal = new Map<string, string>();
+			bindings = bindings.filter(item => {
+				if (importedByLocal.get(item.local) === item.imported) return false;
+				importedByLocal.set(item.local, item.imported);
+				return true;
+			});
+		}
+		const items = bindings.map(item => {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
 			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
