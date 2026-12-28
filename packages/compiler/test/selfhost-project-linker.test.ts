@@ -416,11 +416,14 @@ function link(
 	return JSON.parse(encoded.$values[0]) as LinkResult;
 }
 
-async function loadLinker(): Promise<{
-	readonly root: string;
-	readonly parser: ParserApi;
-	readonly linker: LinkerApi;
-}> {
+type LinkerOutputFile = {
+	readonly relativePath: string;
+	readonly code: string;
+};
+
+let linkerOutputFiles: readonly LinkerOutputFile[] | undefined;
+
+async function buildLinkerOutputFiles(): Promise<readonly LinkerOutputFile[]> {
 	const result = await buildProject(mvpRoot, {
 		write: false,
 		additionalEntries: ['src/project-linker.virune'],
@@ -428,15 +431,30 @@ async function loadLinker(): Promise<{
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 
-	await mkdir(temporaryRoot, { recursive: true });
-	const root = await mkdtemp(join(temporaryRoot, 'selfhost-project-linker-'));
 	const configuredOutDir = resolve(mvpRoot, 'dist');
-	const outputPaths: string[] = [];
+	const files: LinkerOutputFile[] = [];
 	for (const built of result.modules) {
 		if (built.output === undefined || built.outputPath === undefined) continue;
-		const outputPath = join(root, relative(configuredOutDir, built.outputPath));
+		files.push({ relativePath: relative(configuredOutDir, built.outputPath), code: built.output.code });
+	}
+	return files;
+}
+
+async function loadLinker(): Promise<{
+	readonly root: string;
+	readonly parser: ParserApi;
+	readonly linker: LinkerApi;
+}> {
+	// The fixture inputs are fixed. Cache emitted strings only, after a successful build;
+	// each test still materializes, checks, and imports its own compiler and linker.
+	const files = linkerOutputFiles ??= await buildLinkerOutputFiles();
+	await mkdir(temporaryRoot, { recursive: true });
+	const root = await mkdtemp(join(temporaryRoot, 'selfhost-project-linker-'));
+	const outputPaths: string[] = [];
+	for (const file of files) {
+		const outputPath = join(root, file.relativePath);
 		await mkdir(dirname(outputPath), { recursive: true });
-		await writeFile(outputPath, built.output.code);
+		await writeFile(outputPath, file.code);
 		outputPaths.push(outputPath);
 	}
 	for (const outputPath of outputPaths.sort()) await execFileAsync(process.execPath, ['--check', outputPath]);
