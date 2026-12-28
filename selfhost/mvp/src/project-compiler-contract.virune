@@ -2461,6 +2461,34 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
+// Legacy anchors incompatible match results to the complete scrutinee CST.
+// The MVP expression arena drops grouping parentheses. Recover the range
+// from the matching frontend node using the owning source and match start.
+fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	for source in modules {
+		if source.path != path {
+			continue
+		}
+		let nodes = source.parse.nodes
+		for node in nodes {
+			if node.kind != "MatchExpression" || node.span.start.offset != item.span.start.offset {
+				continue
+			}
+			let target = match List.get(node.children, 0) {
+				Some(id) => projectAstNodeAt(nodes, id)
+				None => node
+			}
+			let location = recordDiagnosticSpan(text, nodes, target)
+			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+		}
+	}
+	// Always project the internal diagnostic code, even if no frontend
+	// match node is available. Do not invent an unrelated source range.
+	let start = legacyDiagnosticPosition(text, item.span.start, false)
+	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
+	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+}
+
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
 	for provider in modules {
 		if provider.path != binding.targetPath {
@@ -3884,6 +3912,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, !tokenRange)
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+				continue
+			}
+			if value.code == "MatchResultMismatch" {
+				let item = mvpDiagnostic(source.path, value)
+				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
