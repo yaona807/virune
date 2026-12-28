@@ -220,9 +220,8 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				}
 			}
 		}
-		// The detailed declaration AST also represents historical arrow
-		// types and leaves unsupported alias shapes to lowering. In a
-		// standalone reference a bare parenthesized type is a tuple.
+		// Declaration annotations also represent historical arrow types.
+		// A parenthesized application argument must be a tuple.
 		if !state.declaration && !functionType && !comma && List.length(children) == 1 && isText(state, tokens, ")") {
 			// Without a comma there is no tuple to attach to the caller.
 			return ParsedDetail {
@@ -522,6 +521,11 @@ fn consumeDeclarationLine(stateValue: DetailState, tokens: List<FrontendToken>) 
 }
 
 fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind: String, documentation: List<String>) -> DetailedDeclarationTransport {
+	// Type arguments and annotation types share the same recursive
+	// grammar but differ on declaration-only spellings.
+	if kind == "TypeArgument" {
+		return parseTypeReferenceAt(tokens, startIndex, baseId, false)
+	}
 	let start = startIndex
 	let mut state = DetailState {
 		index: startIndex,
@@ -595,11 +599,11 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 	}
 }
 
-fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, baseId: Int) -> DetailedDeclarationTransport {
+fn parseTypeReferenceAt(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, declaration: Bool) -> DetailedDeclarationTransport {
 	let initial = DetailState {
 		index: startIndex,
 		baseId: baseId,
-		declaration: false,
+		declaration: declaration,
 		nodes: [],
 		diagnostics: [],
 	}
@@ -610,6 +614,10 @@ fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, bas
 		diagnostics: parsed.state.diagnostics,
 		root: parsed.id,
 	}
+}
+
+fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, baseId: Int) -> DetailedDeclarationTransport {
+	return parseTypeReferenceAt(tokens, startIndex, baseId, true)
 }
 
 pub fn parseTypeReferenceJson(tokensEncoded: String, startIndex: Int, baseId: Int) -> Result<String, List<JsonError>> {

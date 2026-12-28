@@ -908,7 +908,7 @@ fn parseTypeArguments(stateValue: CoreState, tokens: List<FrontendToken>) -> Cor
 			state = addDiagnosticAt(state, tokens, "L0002", "Unexpected token >", state.index)
 			break
 		}
-		let argument = parseTypeReferenceNode(state, tokens)
+		let argument = parseTypeReferenceInContext(state, tokens, false)
 		state = skipNewLines(argument.state, tokens)
 		if argument.id < 0 {
 			complete = false
@@ -1686,6 +1686,10 @@ fn typeReferenceFailure(stateValue: CoreState, tokens: List<FrontendToken>) -> C
 }
 
 fn parseTypeReferenceNode(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreParsedNode {
+	return parseTypeReferenceInContext(stateValue, tokens, true)
+}
+
+fn parseTypeReferenceInContext(stateValue: CoreState, tokens: List<FrontendToken>, declaration: Bool) -> CoreParsedNode {
 	let start = stateValue.index
 	let name = tokenAt(tokens, start)
 	let next = tokenAt(tokens, start + 1)
@@ -1693,7 +1697,8 @@ fn parseTypeReferenceNode(stateValue: CoreState, tokens: List<FrontendToken>) ->
 		let state = advance(stateValue)
 		return addNode(state, tokens, "NamedTypeReference", name.text, start, state.index, [], [])
 	}
-	return match loadTypeReference(stateValue, tokens) {
+	let reference = if declaration then loadTypeReference(stateValue, tokens) else loadDetailedDeclaration(stateValue, tokens, "TypeArgument", [])
+	return match reference {
 		Ok(value) => mergeTypeReference(stateValue, value)
 		Err(_) => typeReferenceFailure(stateValue, tokens)
 	}
