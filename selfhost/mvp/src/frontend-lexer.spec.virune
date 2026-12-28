@@ -1,4 +1,26 @@
 import { lexFrontend } from "./frontend-lexer.virune"
+import { packFrontendTokens, scanFrontend, unpackFrontendTokens } from "./frontend-model.virune"
+
+test "frontend token windows retain every token kind and original span" {
+	let source = "pub fn f(x: Int) -> Int {\r\n\tlet s = \"🌸\"\r\n\tlet n = 42n\r\n\tlet pi = 3.14\r\n\treturn 1\r\n}\r\n"
+	for input in ["", source, source + source + source] {
+		let scan = scanFrontend(input)
+		expect(List.isEmpty(scan.diagnostics))
+		let tokens = scan.tokens
+		let end = List.length(tokens)
+		let value = packFrontendTokens(tokens, 0, end)
+		expect(unpackFrontendTokens(value.texts, value.metadata) == tokens)
+		let empty = packFrontendTokens(tokens, end, end)
+		expect(List.isEmpty(unpackFrontendTokens(empty.texts, empty.metadata)))
+		if end > 2 {
+			let prefix = packFrontendTokens(tokens, 0, 2)
+			let tail = packFrontendTokens(tokens, 2, end)
+			let first = unpackFrontendTokens(prefix.texts, prefix.metadata)
+			let rest = unpackFrontendTokens(tail.texts, tail.metadata)
+			expect(List.concat(first, rest) == tokens)
+		}
+	}
+}
 
 fn encoded(source: String) -> String {
 	return match lexFrontend(source) {

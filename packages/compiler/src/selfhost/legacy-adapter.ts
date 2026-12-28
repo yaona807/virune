@@ -4,6 +4,7 @@ import type { Diagnostic, DiagnosticFix, RelatedDiagnostic } from '../diagnostic
 import { buildProject, type BuiltModule, type ProjectBuildStats, type ProjectHost } from '../project/project.js';
 import type { SourceSpan } from '../source.js';
 import {
+	compareKernelDiagnostics,
 	KERNEL_CONTRACT_VERSION,
 	KERNEL_LANGUAGE_VERSION,
 	KernelContractError,
@@ -43,7 +44,7 @@ export async function compileWithLegacyKernel(value: unknown): Promise<KernelOut
 		includeConfigEntry: true,
 	});
 	const sourcePaths = new Map(result.modules.map(module => [module.source.id, toKernelPath(module.source.path)]));
-	const diagnostics = result.diagnostics.map(diagnostic => toKernelDiagnostic(diagnostic, sourcePaths)).sort(compareDiagnostics);
+	const diagnostics = result.diagnostics.map(diagnostic => toKernelDiagnostic(diagnostic, sourcePaths)).sort(compareKernelDiagnostics);
 	const output: KernelOutputV1 = {
 		contractVersion: KERNEL_CONTRACT_VERSION,
 		languageVersion: KERNEL_LANGUAGE_VERSION,
@@ -206,19 +207,6 @@ function resolveRelativeKernelImport(modulePath: string, specifier: string): str
 	const parentSegments = modulePath.split('/').slice(0, -1);
 	try { return normalizeKernelPath([...parentSegments, ...specifier.split('/')].join('/'), '$specifier'); }
 	catch { return undefined; }
-}
-
-function compareDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	// Follow the project diagnostic key, including nested spans with a shared start.
-	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
-		|| left.span.start.offset - right.span.start.offset
-		|| left.span.end.offset - right.span.end.offset
-		|| left.span.start.line - right.span.start.line
-		|| left.span.start.column - right.span.start.column
-		|| left.span.end.line - right.span.end.line
-		|| left.span.end.column - right.span.end.column
-		|| compareText(left.code, right.code)
-		|| compareText(left.message, right.message);
 }
 
 // Match the project boundary independently of locale and ICU version.
