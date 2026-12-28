@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildProject } from '../src/project/project.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { createSelfhostMvpKernel, type SelfhostMvpModule } from '../src/selfhost/mvp-adapter.js';
 import type { KernelInputV1 } from '../src/selfhost/contract.js';
 
@@ -62,6 +63,46 @@ test('generic Json type arguments lower to executable generated code', async () 
 		assert.equal(invalid.$tag, 'Err');
 		assert.equal(invalid.$values.length, 1);
 		assert.ok(Array.isArray(invalid.$values[0]));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('standalone plain JSON encoding preserves Legacy list shapes at the generated JS boundary', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const request = input('pub fn main(values: List<List<Int>>) -> Result<String, List<JsonError>> => Json.encode<List<List<Int>>>(values)\n');
+		const preview = await createSelfhostMvpKernel(loaded.module).compile(request);
+		const legacy = await compileWithLegacyKernel(request);
+		assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+		assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+		const loadGenerated = async (name: string, code: string) => {
+			const path = join(loaded.root, name + '.mjs');
+			await writeFile(path, code);
+			return await import(pathToFileURL(path).href) as { readonly main: (value: unknown) => unknown };
+		};
+		const selfhost = await loadGenerated('plain-selfhost', preview.emittedModules[0]!.code);
+		const stable = await loadGenerated('plain-legacy', legacy.emittedModules[0]!.code);
+		const innerSparse: unknown[] = [];
+		innerSparse[2] = 3;
+		const outerSparse: unknown[] = [];
+		outerSparse[1] = innerSparse;
+		const customJson = [1];
+		Object.defineProperty(customJson, 'toJSON', { value: () => [999] });
+		// These are direct host values, not unchecked Virune source casts.
+		for (const value of [
+			[[1, 2], [3]], [], outerSparse, 'not a list', [[1], 'not an inner list'],
+			[[1n]], [[{ $tag: 'Some', $values: [1] }]], [customJson],
+		]) {
+			assert.deepEqual(selfhost.main(value), stable.main(value));
+		}
+		let reads = 0;
+		const accessor: unknown[] = [];
+		Object.defineProperty(accessor, 0, { enumerable: true, get: () => { reads++; return 2; } });
+		const selfhostValue = selfhost.main([accessor]);
+		assert.equal(reads, 1);
+		assert.deepEqual(selfhostValue, stable.main([accessor]));
+		assert.equal(reads, 2);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

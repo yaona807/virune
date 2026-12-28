@@ -471,6 +471,24 @@ fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext)
 	return "{ kind: 'record', name: " + jsonLiteral(name) + ", typeId: " + identity + ", fields: { " + String.join(fields, ", ") + " }" + strict + " }"
 }
 
+// Standalone code historically emits JSON.stringify directly. Only
+// descriptor trees with unchanged primitive leaves and lists can take this
+// route; Unit, Unknown and all nominal/tagged/collection shapes still use
+// the checked runtime encoder.
+fn plainJsonEncodingShape(info: MvpHirExpression, context: EmitContext) -> Bool {
+	if info.kind == "jsonLeaf" {
+		return info.valueType == MvpType.BoolType || info.valueType == MvpType.IntType || info.valueType == MvpType.FloatType || info.valueType == MvpType.StringType
+	}
+	return info.kind == "jsonList" && plainJsonEncodingShape(expressionAt(context.expressions, childAt(info, 0)), context)
+}
+
+// Dense ordinary lists of unchanged primitive values stringify exactly
+// as the checked encoder's dense copy. Verify that representation once;
+// unusual host values (including holes or accessors) use the runtime path.
+fn emitPlainJsonEncode(value: String, descriptor: String) -> String {
+	return "((input, shape) => { const plain = (value, shape) => { if (shape.kind === 'list') { if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Object.hasOwn(value, 'forEach') || Object.hasOwn(value, 'toJSON') || Object.hasOwn(Array.prototype, 'toJSON')) return false; for (let index = 0; index < value.length; index++) { const item = Object.getOwnPropertyDescriptor(value, index); if (!item || !Object.hasOwn(item, 'value') || !plain(item.value, shape.item)) return false; } return true; } return shape.kind === 'string' ? typeof value === 'string' : shape.kind === 'bool' ? typeof value === 'boolean' : typeof value === 'number'; }; if (!plain(input, shape)) return encodeJsonValue(input, shape); try { return ({$tag: \"Ok\", $values: [JSON.stringify(input)]}); } catch (error) { return encodeJsonValue(input, shape); } })(" + value + ", " + descriptor + ")"
+}
+
 fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	let calleeId = childAt(expression, 0)
 	let calleeExpression = expressionAt(context.expressions, calleeId)
@@ -705,7 +723,11 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "jsonEncode" {
 		let value = emitExpression(childAt(expression, 0), context)
 		let info = expressionAt(context.expressions, childAt(expression, 1))
-		return "encodeJsonValue(" + value + ", " + jsonApplicationDescriptor(info, context) + ")"
+		let descriptor = jsonApplicationDescriptor(info, context)
+		if !context.projectRuntimeVariants && plainJsonEncodingShape(info, context) {
+			return emitPlainJsonEncode(value, descriptor)
+		}
+		return "encodeJsonValue(" + value + ", " + descriptor + ")"
 	}
 	if expression.kind == "invoke" {
 		return emitInvoke(expression, context)
