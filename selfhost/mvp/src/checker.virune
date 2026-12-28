@@ -2,9 +2,6 @@
 import { builtinGenericTypeArity, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType } from "./model.virune"
 
-// Keep the payload operation table shared with the emitter.
-import { payloadRuntimeName } from "./builtin-names.virune"
-
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
 	diagnostics: List<MvpDiagnostic>
@@ -4528,7 +4525,37 @@ fn checkBoundCall(node: MvpExpression, binding: Binding, context: CheckContext, 
 	}, resultType))
 }
 
-fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+// Only operations with a checked payload signature may reach emission.
+fn payloadRuntimeName(name: String) -> String {
+	if name == "Option.map" {
+		return "optionMap"
+	}
+	if name == "Option.filter" {
+		return "optionFilter"
+	}
+	if name == "Option.unwrapOr" {
+		return "optionUnwrapOr"
+	}
+	if name == "Result.map" {
+		return "resultMap"
+	}
+	if name == "Result.unwrapOr" {
+		return "resultUnwrapOr"
+	}
+	return ""
+}
+
+fn checkedPayloadCall(node: MvpExpression, runtimeName: String, valueType: MvpType, receiver: CheckedExpression, argument: CheckedExpression) -> CheckedExpression {
+	return addHir(argument.expressions, MvpHirExpression {
+		kind: "payloadCall",
+		text: runtimeName,
+		valueType: valueType,
+		children: [receiver.expressionId, argument.expressionId],
+		span: node.span,
+	}, valueType)
+}
+
+fn checkPayloadCall(node: MvpExpression, runtimeName: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 2 {
 		return Err(errorDiagnostic("L2013", "Expected 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
@@ -4541,41 +4568,39 @@ fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: Lis
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	if item == MvpType.ErrorType || (isResult && !String.startsWith(shape, "Result<")) {
+	if item == MvpType.ErrorType || isResult && !String.startsWith(shape, "Result<") {
 		let expected = if isResult then "Result<T, E>" else "Option<T>"
 		let source = sourceExpressionAt(context, first)?
 		return Err(typeMismatch(receiver.valueType, MvpType.NamedType(expected), source.span))
 	}
 	let second = childAt(node, 1)?
+	if node.text == "Option.unwrapOr" || node.text == "Result.unwrapOr" {
+		let fallback = checkInferredArgument(second, item, context, receiver.expressions, true)?
+		return Ok(checkedPayloadCall(node, runtimeName, item, receiver, fallback))
+	}
 	let argument = checkExpression(second, context, receiver.expressions)?
 	let source = sourceExpressionAt(context, second)?
 	let mut output = item
-	if node.text == "Option.unwrapOr" || node.text == "Result.unwrapOr" {
-		// Generic arguments are inferred before unification. Preserve the
-		// directional optional conversion without contextualizing [] or None.
-		if !assignableValue(argument.valueType, item, true) {
-			return Err(typeMismatch(argument.valueType, item, source.span))
-		}
+	let signature = match functionTypeText(argument.valueType) {
+		Some(text) => text
+		None => ""
+	}
+	let parameters = functionParameterNames(signature)
+	let parameter = match List.get(parameters, 0) {
+		Some(name) => typeFromName(name)
+		None => MvpType.ErrorType
+	}
+	let filter = node.text == "Option.filter"
+	let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
+	if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || filter && mapped != MvpType.BoolType {
+		let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
+		let expected = "fn(" + typeName(item) + ")->" + resultName
+		return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))
+	}
+	if filter {
+		output = receiver.valueType
 	} else {
-		let signature = match functionTypeText(argument.valueType) {
-			Some(text) => text
-			None => ""
-		}
-		let parameters = functionParameterNames(signature)
-		let parameter = match List.get(parameters, 0) {
-			Some(name) => typeFromName(name)
-			None => MvpType.ErrorType
-		}
-		let filter = node.text == "Option.filter"
-		let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
-		if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || (filter && mapped != MvpType.BoolType) {
-			let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
-			let expected = "fn(" + typeName(item) + ")->" + resultName
-			return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))
-		}
-		if filter {
-			output = receiver.valueType
-		} else if isResult {
+		if isResult {
 			let failure = match genericArgument(shape, 1) {
 				Some(name) => name
 				None => ""
@@ -4594,7 +4619,7 @@ fn checkPayloadCall(node: MvpExpression, context: CheckContext, expressions: Lis
 			}
 		}
 	}
-	return Ok(checkedBuiltinCall(node, output, [receiver.expressionId, argument.expressionId], argument.expressions))
+	return Ok(checkedPayloadCall(node, runtimeName, output, receiver, argument))
 }
 
 fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4643,8 +4668,9 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "Debug.format" {
 		return checkDebugFormatCall(node, context, expressions)
 	}
-	if payloadRuntimeName(node.text) != "" {
-		return checkPayloadCall(node, context, expressions)
+	let payload = payloadRuntimeName(node.text)
+	if payload != "" {
+		return checkPayloadCall(node, payload, context, expressions)
 	}
 	if node.text == "panic" {
 		return checkPanicCall(node, context, expressions)
