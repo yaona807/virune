@@ -197,7 +197,9 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 		];
 		const checkCounts = [
 			[2, 0], [0, 2], [1, 1], [2, 0], [1, 1],
-			[1, 2], [0, 2], [0, 0], [2, 0],
+			// A malformed helper leaves one importer to check for diagnostics.
+			// Neither module can reuse a checked result on repair.
+			[1, 2], [0, 2], [1, 0], [2, 0],
 		];
 		const invalidated = [0, 0, 1, 2, 1, 0, 0, 0, 0];
 		for (const [index, revision] of revisions.entries()) {
@@ -224,6 +226,16 @@ test('verified Virune frontend parses only changed modules and matches fresh par
 				`checker work at revision ${index}`,
 			);
 			assert.equal(checked.stats.invalidatedModules, invalidated[index]);
+			if (revision.sources.includes(malformed)) {
+				const legacy = await compileWithLegacyKernel(request);
+				const output = projectCompilerResultToKernelOutput(checked);
+				const importer = output.diagnostics.filter(item => item.sourcePath === entry.path);
+				assert.deepEqual(importer.map(item => item.code), ['L1010', 'L2012']);
+				assert.deepEqual(importer, legacy.diagnostics.filter(item => item.sourcePath === entry.path));
+				assert.deepEqual(output.dependencies, legacy.dependencies);
+				assert.deepEqual(output.exportedSymbols, legacy.exportedSymbols);
+				assert.deepEqual(checked.emittedModules, []);
+			}
 			const unchanged = index === 1;
 			assert.equal(checked.stats.reusedEmittedModules, unchanged ? fresh.stats.emittedModules : 0);
 			assert.equal(checked.stats.emittedModules, unchanged ? 0 : fresh.stats.emittedModules);
