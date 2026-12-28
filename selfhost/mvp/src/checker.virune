@@ -4318,7 +4318,8 @@ fn checkTypeApply(node: MvpExpression, context: CheckContext, expressions: List<
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	let arena = jsonApplicationShape(typeFromName(node.text), context, expressions, node.span, true)
+	// Decode targets the declared result; encode follows its checked argument at the call site.
+	let arena = if qualifiedName == "Json.decode" then jsonApplicationShape(typeFromName(node.text), context, expressions, node.span, true) else expressions
 	let metadata: List<Int> = if List.length(arena) == List.length(expressions) then [] else [List.length(arena) - 1]
 	let signature = if qualifiedName == "Json.decode" && List.isNotEmpty(metadata) then MvpType.NamedType("fn(Unknown)->Result<" + typeName(typeFromName(node.text)) + ",List<JsonError>>") else valueType
 	return Ok(addHir(arena, MvpHirExpression {
@@ -5649,8 +5650,18 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
-		expressionIds = List.append(expressionIds, checked.expressionId)
 		arena = checked.expressions
+		if qualified == "Json.encode" {
+			let shaped = jsonApplicationShape(checked.valueType, context, arena, node.span, true)
+			if List.length(shaped) > List.length(arena) {
+				let resultType = typeFromName(functionReturnName(text))
+				return Ok(addHir(shaped, MvpHirExpression {
+					kind: "jsonEncode", text: "", valueType: resultType,
+					children: [checked.expressionId, List.length(shaped) - 1], span: node.span,
+				}, resultType))
+			}
+		}
+		expressionIds = List.append(expressionIds, checked.expressionId)
 		index = index + 1
 	}
 	let resultType = typeFromName(functionReturnName(text))

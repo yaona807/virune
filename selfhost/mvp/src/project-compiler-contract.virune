@@ -4878,11 +4878,13 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			}
 			fields = List.concat(fields, closed)
 		} else {
-			if uniqueNames && (match body {
+			// An importer constructs the same empty record as its provider, including its tag.
+			let jsonIdentity = identity != "" && hasFieldName(traits, "Json")
+			if (uniqueNames || jsonIdentity) && (match body {
 				Some(bodyId) => List.isEmpty(projectAstNodeAt(nodes, bodyId).children)
 				None => false
 			}) {
-				let empty = if identity != "" && hasFieldName(traits, "Json") then MvpLocalRecordField {
+				let empty = if jsonIdentity then MvpLocalRecordField {
 					recordName: declaration.text, visibleName: "", fieldName: "",
 					typeReference: declaration.text, identityLiteral: identity, declaresEq: declaresEq,
 				} else fieldlessDeclaration(declaration.text, declaresEq)

@@ -9762,6 +9762,58 @@ test('closed JSON descriptors validate empty records and retain their constructo
 	});
 });
 
+test('standalone and project JSON lowering use checked input and output shapes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [text, wanted] of [
+			['fn read(raw: Unknown) -> Result<Int,List<JsonError>> => Json.decode<Int>(raw)\npub fn main() -> Bool => match read("bad") { Ok(_) => false, Err(_) => true }', true],
+			['fn read(raw: Unknown) -> Result<Int,List<JsonError>> => Json.decode<Int>(raw)\npub fn main() -> Int => match read(42) { Ok(n) => n, Err(_) => 0 }', 42],
+			['pub fn main() -> Result<String,List<JsonError>> => Json.encode<Unknown>(Some(1))', { $tag: 'Ok', $values: ['1'] }],
+			['pub fn main() -> Result<String,List<JsonError>> => Json.encode<Unknown>([Some(1)])', { $tag: 'Ok', $values: ['[1]'] }],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const expected = await executeKernelOutputWithNode(request, stable);
+			assert.deepEqual(expected.returnValue, wanted, text);
+			for (const out of [await compileWithSelfhostMvp(module, request), await kernel.compile(request)]) {
+				assert.equal(out.accepted, true, JSON.stringify(out.diagnostics));
+				assert.deepEqual(await executeKernelOutputWithNode(request, out), expected, text);
+			}
+		}
+	});
+});
+
+test('imported empty record constructors use the provider identity through renaming', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('empty-record-identity', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		for (const prefix of ['', 'pub fn earlier() -> Int => 1\n', '']) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/provider.virune', text: prefix + 'pub record Empty derives Json, Eq {}\npub fn make() -> Empty => Empty {}\n' },
+				{ path: entryPath, text: 'import { Empty as Alias, make } from "./provider.virune"\npub fn main() -> Bool => make() == Alias {}\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			const expected = await executeKernelOutputWithNode(request, stable);
+			assert.equal(expected.returnValue, true);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.equal(fresh.accepted, true, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual(await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm)), expected);
+		}
+	});
+});
+
 test('JSON descriptor selection preserves local record equality with an unrelated import', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

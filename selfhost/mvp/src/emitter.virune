@@ -480,10 +480,9 @@ fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
 	}
-	if context.projectRuntimeVariants && calleeExpression.kind == "function" && List.length(calleeExpression.children) == 1 && List.length(argumentValues) == 1 && (calleeExpression.text == "Json.decode" || calleeExpression.text == "Json.encode") {
+	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(calleeExpression.children) == 1 && List.length(argumentValues) == 1 {
 		let info = expressionAt(context.expressions, childAt(calleeExpression, 0))
-		let operation = if calleeExpression.text == "Json.decode" then "decodeJsonValue" else "encodeJsonValue"
-		return operation + "(" + textAt(argumentValues, 0) + ", " + jsonApplicationDescriptor(info, context) + ")"
+		return "decodeJsonValue(" + textAt(argumentValues, 0) + ", " + jsonApplicationDescriptor(info, context) + ")"
 	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
 		return emitJsonDecode(textAt(argumentValues, 0))
@@ -702,6 +701,11 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "field" || expression.kind == "projectField" {
 		return emitField(expression, context)
+	}
+	if expression.kind == "jsonEncode" {
+		let value = emitExpression(childAt(expression, 0), context)
+		let info = expressionAt(context.expressions, childAt(expression, 1))
+		return "encodeJsonValue(" + value + ", " + jsonApplicationDescriptor(info, context) + ")"
 	}
 	if expression.kind == "invoke" {
 		return emitInvoke(expression, context)
