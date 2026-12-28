@@ -6624,8 +6624,8 @@ fn booleanBinaryOperator(operator: String) -> Bool {
 }
 
 // Ordinary compatibility treats ErrorType as a wildcard to avoid cascades.
-// Legacy binary operators instead compare the actual invalid-operand types.
-fn invalidBinaryOperands(node: MvpExpression, left: MvpType, right: MvpType, context: CheckContext) -> Result<IndexOperand, MvpDiagnostic> {
+// Legacy compares invalid operands and checks both Boolean operands independently.
+fn recoveredBinaryDiagnostics(node: MvpExpression, left: MvpType, right: MvpType, context: CheckContext) -> Result<IndexOperand, MvpDiagnostic> {
 	let lhs = sourceExpressionAt(context, childAt(node, 0)?)?
 	let rhs = sourceExpressionAt(context, childAt(node, 1)?)?
 	let mut errors: List<MvpDiagnostic> = []
@@ -6676,14 +6676,14 @@ fn inspectIndexCallArguments(node: MvpExpression, signature: Signature, context:
 		let checked = checkExpectedExpression(child, expected, context, [])
 		diagnostics = match checked {
 			Ok(_) => diagnostics
-			Err(error) => List.concat(diagnostics, recoverIndexOperands(child, context, error))
+			Err(error) => List.concat(diagnostics, recoverIndexOperands(child, context, error, Some(expected)))
 		}
 		index = index + 1
 	}
 	return Ok(IndexOperand { valueType: signature.returnType, diagnostics: diagnostics })
 }
 
-fn inspectIndexOperand(id: Int, context: CheckContext) -> Result<IndexOperand, MvpDiagnostic> {
+fn inspectIndexOperand(id: Int, context: CheckContext, expectedType: MvpType?) -> Result<IndexOperand, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, id)?
 	let declaredCall = recoveredIndexCallSignature(node, context)
 	if match declaredCall {
@@ -6697,7 +6697,7 @@ fn inspectIndexOperand(id: Int, context: CheckContext) -> Result<IndexOperand, M
 	}
 	if node.kind == "unary" {
 		let sourceId = childAt(node, 0)?
-		let child = inspectIndexOperand(sourceId, context)?
+		let child = inspectIndexOperand(sourceId, context, None)?
 		let mut diagnostics = child.diagnostics
 		if node.text == "!" {
 			if child.valueType != MvpType.BoolType {
@@ -6712,8 +6712,8 @@ fn inspectIndexOperand(id: Int, context: CheckContext) -> Result<IndexOperand, M
 		return Ok(IndexOperand { valueType: child.valueType, diagnostics: diagnostics })
 	}
 	if node.kind == "binary" || node.kind == "index" {
-		let left = inspectIndexOperand(childAt(node, 0)?, context)?
-		let right = inspectIndexOperand(childAt(node, 1)?, context)?
+		let left = inspectIndexOperand(childAt(node, 0)?, context, None)?
+		let right = inspectIndexOperand(childAt(node, 1)?, context, None)?
 		let errors = List.concat(left.diagnostics, right.diagnostics)
 		if node.kind == "index" {
 			return Ok(IndexOperand {
@@ -6721,8 +6721,8 @@ fn inspectIndexOperand(id: Int, context: CheckContext) -> Result<IndexOperand, M
 				diagnostics: List.append(errors, errorDiagnostic("L2121", "Index access requires a proven index facet", node.span)),
 			})
 		}
-		if left.valueType == MvpType.ErrorType || right.valueType == MvpType.ErrorType {
-			let op = invalidBinaryOperands(node, left.valueType, right.valueType, context)?
+		if node.text == "&&" || node.text == "||" || left.valueType == MvpType.ErrorType || right.valueType == MvpType.ErrorType {
+			let op = recoveredBinaryDiagnostics(node, left.valueType, right.valueType, context)?
 			return Ok(IndexOperand {
 				valueType: op.valueType,
 				diagnostics: List.concat(errors, op.diagnostics),
@@ -6739,27 +6739,31 @@ fn inspectIndexOperand(id: Int, context: CheckContext) -> Result<IndexOperand, M
 		})
 		}
 	}
-	return match checkExpression(id, context, []) {
+	let checked = match expectedType {
+		Some(value) => checkExpectedExpression(id, value, context, [])
+		None => checkExpression(id, context, [])
+	}
+	return match checked {
 		Ok(value) => Ok(IndexOperand {
 		valueType: value.valueType,
 		diagnostics: [],
 	})
 		Err(error) => Ok(IndexOperand {
 		valueType: MvpType.ErrorType,
-		diagnostics: recoverIndexChildren(node, context, error),
+		diagnostics: recoverIndexChildren(node, context, error, expectedType),
 	})
 	}
 }
 
-fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic) -> List<MvpDiagnostic> {
+fn recoverIndexOperands(id: Int, context: CheckContext, failure: MvpDiagnostic, expectedType: MvpType?) -> List<MvpDiagnostic> {
 	return match sourceExpressionAt(context, id) {
 		Ok(node) => if node.kind == "index" || node.kind == "binary" || node.kind == "unary" || (match recoveredIndexCallSignature(node, context) {
 		Some(_) => true
 		None => false
-	}) then match inspectIndexOperand(id, context) {
+	}) then match inspectIndexOperand(id, context, expectedType) {
 		Ok(recovered) => if List.isEmpty(recovered.diagnostics) then [failure] else recovered.diagnostics
 		Err(_) => [failure]
-	} else recoverIndexChildren(node, context, failure)
+	} else recoverIndexChildren(node, context, failure, expectedType)
 		Err(_) => [failure]
 	}
 }
@@ -6774,18 +6778,45 @@ fn recoveredArmContext(node: MvpExpression, armId: Int, context: CheckContext) -
 }
 
 // Each arm inherits the target's scope but introduces its own bindings.
-fn inspectMatchArm(node: MvpExpression, armId: Int, context: CheckContext) -> Result<IndexOperand, MvpDiagnostic> {
+fn inspectMatchArm(node: MvpExpression, armId: Int, context: CheckContext, expectedType: MvpType?) -> Result<IndexOperand, MvpDiagnostic> {
 	let scope = recoveredArmContext(node, armId, context)?
 	let arm = sourceExpressionAt(scope, armId)?
-	return inspectIndexOperand(childAt(arm, 1)?, scope)
+	return inspectIndexOperand(childAt(arm, 1)?, scope, expectedType)
 }
 
-fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: MvpDiagnostic) -> List<MvpDiagnostic> {
+// Match coverage is independent of arm result checking. Reuse the same
+// coverage check, even after an arm failed, when its scrutinee is valid.
+fn recoveredMatchCoverage(node: MvpExpression, context: CheckContext) -> Result<Unit, MvpDiagnostic> {
+	let targetId = childAt(node, 0)?
+	let target = checkExpression(targetId, context, [])?
+	return checkMatchCoverage(node, targetId, target.valueType, context)
+}
+
+fn appendUniqueIndexDiagnostic(errors: List<MvpDiagnostic>, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	for existing in errors {
+		if existing.code == error.code && existing.message == error.message && existing.span == error.span {
+			return errors
+		}
+	}
+	return List.append(errors, error)
+}
+
+fn appendRecoveredCoverage(node: MvpExpression, context: CheckContext, errors: List<MvpDiagnostic>) -> List<MvpDiagnostic> {
+	return match recoveredMatchCoverage(node, context) {
+		Ok(_) => errors
+		Err(error) => appendUniqueIndexDiagnostic(errors, error)
+	}
+}
+
+fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: MvpDiagnostic, expectedType: MvpType?) -> List<MvpDiagnostic> {
 	let mut first = true
 	let mut found = false
 	let mut targetFailed = false
 	let mut errors: List<MvpDiagnostic> = [failure]
 	for childId in node.children {
+		// Only result branches inherit the enclosing expected type. A
+		// conditional's condition, match pattern and ordinary operands do not.
+		let childExpected: MvpType? = if !first && (node.kind == "if" || node.kind == "matchArm") then expectedType else None
 		let contains = match sourceExpressionAt(context, childId) {
 			Ok(child) => child.span.start.offset <= failure.span.start.offset && failure.span.end.offset <= child.span.end.offset
 			Err(_) => false
@@ -6794,24 +6825,24 @@ fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: Mvp
 			targetFailed = node.kind == "match" && first
 			if node.kind == "match" && !first {
 				errors = match recoveredArmContext(node, childId, context) {
-					Ok(scope) => recoverIndexOperands(childId, scope, failure)
+					Ok(scope) => recoverIndexOperands(childId, scope, failure, expectedType)
 					Err(_) => [failure]
 				}
 			} else {
-				errors = recoverIndexOperands(childId, context, failure)
+				errors = recoverIndexOperands(childId, context, failure, childExpected)
 			}
 			found = true
 		} else {
 			// These expressions have independent children in one lexical
 			// scope. Only revisit siblings skipped after the first failure.
 			if found && (node.kind == "if" || node.kind == "tuple" || node.kind == "list") {
-				errors = match inspectIndexOperand(childId, context) {
+				errors = match inspectIndexOperand(childId, context, childExpected) {
 					Ok(child) => List.concat(errors, child.diagnostics)
 					Err(error) => List.append(errors, error)
 				}
 			}
 			if found && node.kind == "match" && !targetFailed {
-				errors = match inspectMatchArm(node, childId, context) {
+				errors = match inspectMatchArm(node, childId, context, expectedType) {
 					Ok(child) => List.concat(errors, child.diagnostics)
 					Err(error) => List.append(errors, error)
 				}
@@ -6819,7 +6850,7 @@ fn recoverIndexChildren(node: MvpExpression, context: CheckContext, failure: Mvp
 		}
 		first = false
 	}
-	return errors
+	return if node.kind == "match" && found && !targetFailed then appendRecoveredCoverage(node, context, errors) else errors
 }
 
 // Recovery must stay in the value subtree. A statement-level failure
@@ -6870,6 +6901,20 @@ fn checkStatementValue(statement: MvpStatement, context: CheckContext, statement
 	}
 }
 
+// Reuse the expectation already supplied by statement checking; this does
+// not resolve annotations or evaluate a skipped initializer or assignment.
+fn indexRecoveryExpected(statement: MvpStatement, context: CheckContext) -> MvpType? {
+	return match statement {
+		LetValue(_, _, annotation, _, _) => annotation
+		ReturnValue(_, _) => Some(context.returnType)
+		AssignValue(name, _, _) => match findBinding(context.bindings, name) {
+			Some(binding) => Some(binding.valueType)
+			None => None
+		}
+		_ => None
+	}
+}
+
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	let statement = sourceStatementErrors(context, statementId)?
 	let checked = checkStatementValue(statement, context, statements, expressions)
@@ -6889,7 +6934,7 @@ fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpH
 	return match checked {
 		Ok(value) => Ok(value)
 		Err(errors) => match List.get(errors, 0) {
-		Some(error) => if root >= 0 && List.length(errors) == 1 && recoverableIndexFailure(root, context, error) then Err(recoverIndexOperands(root, context, error)) else Err(errors)
+		Some(error) => if root >= 0 && List.length(errors) == 1 && recoverableIndexFailure(root, context, error) then Err(recoverIndexOperands(root, context, error, indexRecoveryExpected(statement, context))) else Err(errors)
 		None => Err(errors)
 	}
 	}

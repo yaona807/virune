@@ -9771,6 +9771,69 @@ test('index recovery preserves earlier statement errors and checks later typed c
 	});
 });
 
+test('index recovery retains contextual branch types, both Boolean operands, and independent match coverage', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-contextual-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const header = '//! 🚀テスト\r\nfn take(value: Int?) -> Int => 0\n';
+		for (const [source, codes, ascii] of [
+			['fn read(x: List<Int>) -> Int? => if true then x[0] else None', ['L2121']],
+			['fn read(x: List<Int>) -> Int? => if false then None else x[0]', ['L2121']],
+			['fn read(x: List<Int>) -> List<Int> => if true then x[0] else []', ['L2121']],
+			['fn read(x: List<Int>) -> Int => take(if true then x[0] else None)', ['L2121']],
+			['fn read(x: List<Int>) -> Int? {\n let y: Int? = if true then x[0] else None\n return y\n}', ['L2121']],
+			['fn read(x: List<Int>) -> Int? {\n let mut y: Int? = None\n y = if true then x[0] else None\n return y\n}', ['L2121']],
+			['fn read(x: Int?) -> Int? => match x { Some(i) => i[0], None => None }', ['L2121']],
+			['fn read(x: List<Int>) -> Int => x[1 && 2]', ['L2121', 'L2043', 'L2043']],
+			['fn read(x: List<Int>) -> Int => x[1 || 2]', ['L2121', 'L2043', 'L2043']],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i[0] }', ['L2121', 'L3004']],
+			['fn read(x: List<Int>, n: Int) -> Int => match n { 0 => x[0] }', ['L2121', 'L3005']],
+			// The ordinary coverage path must use the same coordinates, with
+			// and without supplementary Unicode before the declaring source.
+			['fn read(x: Int?) -> Int => match x { Some(i) => i }', ['L3004']],
+			['fn read(n: Int) -> Int => match n { 0 => 0 }', ['L3005']],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i[0] }', ['L2121', 'L3004'], true],
+			['fn read(x: List<Int>, n: Int) -> Int => match n { 0 => x[0] }', ['L2121', 'L3005'], true],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i }', ['L3004'], true],
+			['fn read(n: Int) -> Int => match n { 0 => 0 }', ['L3005'], true],
+		] as const) {
+			const text = (ascii ? header.replace('🚀テスト', 'ascii') : header) + source + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, false, source);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code).sort(), [...codes].sort(), source);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			const deltaWarm = delta.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, source);
+			assert.deepEqual(deltaWarm, warm, source);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(output.accepted, false, source);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(output.emittedModules, [], source);
+		}
+		const valid = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => 42\n' }] };
+		const fresh = compileWithProjectCompilerBoundary(module, valid);
+		const warm = full.compile(valid);
+		assert.equal(fresh.accepted, true);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.deepEqual(delta.compile(valid), warm);
+		assert.equal((await executeKernelOutputWithNode(valid, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+	});
+});
+
 test('binary operands with invalid record fields preserve Legacy diagnostics without emitting', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
