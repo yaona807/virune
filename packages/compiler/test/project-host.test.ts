@@ -90,6 +90,225 @@ test('incremental build reuses unchanged parse, type-check, and emit results', a
 	});
 });
 
+test('an unchanged dependency reuses a check only if the checker actually ran', async () => {
+	const root = resolve('virtual-legacy-check-reuse');
+	const entry = join(root, 'src/main.virune');
+	const dependency = join(root, 'src/value.virune');
+	const files = new Map([
+		[join(root, 'virune.json'), JSON.stringify({
+			languageVersion: '1.0',
+			platform: 'node',
+			sourceDir: 'src',
+			outDir: 'dist',
+			entry: 'src/main.virune',
+			target: 'es2022',
+			sourceMap: false,
+			sourcesContent: true,
+		})],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const content = files.get(path);
+		if (content === undefined) throw new Error('missing ' + path);
+		return content;
+	} };
+	const source = 'import { value } from "./value.virune"\npub fn main() -> Int => value() + ';
+	const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+	for (const [body, hasCheck, diagnosticCode] of [
+		['pub fn value( -> Int {\n', false, 'L0002'],
+		['pub fn value() -> Int => "wrong"\n', true, 'L2043'],
+		['pub fn value() -> Int => 5\n', true, undefined],
+	] as const) {
+		const builder = new IncrementalProjectBuilder();
+		files.set(dependency, body);
+		files.set(entry, source + '1\n');
+		const initial = await builder.build(root, { write: false, host });
+		const initialDependency = initial.modules.find(module => module.source.path === dependency);
+		assert.ok(initialDependency);
+		assert.equal(initialDependency.semantic !== undefined, hasCheck);
+		assert.ok(diagnosticCode
+			? initial.diagnostics.some(diagnostic => diagnostic.code === diagnosticCode)
+			: initial.diagnostics.length === 0);
+		files.set(entry, source + '2\n');
+		const fresh = await buildProject(root, { write: false, host });
+		const edited = await builder.build(root, { write: false, host });
+		assert.deepEqual(edited.diagnostics, fresh.diagnostics);
+		assert.deepEqual(edited.modules.map(module => module.output), fresh.modules.map(module => module.output));
+		assert.equal(edited.stats.reusedParsedModules, 1);
+		assert.equal(edited.stats.reusedCheckedModules, Number(hasCheck));
+		assert.equal(edited.stats.checkedModules + edited.stats.reusedCheckedModules, fresh.stats.checkedModules);
+	}
+});
+
+test('cached imported diagnostics follow provider source positions through re-exports', async () => {
+	const root = resolve('virtual-legacy-diagnostic-position-reuse');
+	const a = join(root, 'src/a.virune');
+	const b = join(root, 'src/b.virune');
+	const bridge = join(root, 'src/bridge.virune');
+	const helper = join(root, 'src/helper.virune');
+	const entry = join(root, 'src/main.virune');
+	const aText = 'pub record Box { value: List<Int, String> }\n';
+	const bText = 'pub record Other { value: Int, value: Bool }\n';
+	const helperText = 'pub fn value() -> Int => 1\n';
+	const sources = new Map([
+		[join(root, 'virune.json'), JSON.stringify({
+			languageVersion: '1.0',
+			platform: 'node',
+			sourceDir: '.',
+			outDir: 'dist',
+			entry: 'src/main.virune',
+			target: 'es2022',
+			sourceMap: false,
+			sourcesContent: true,
+		})],
+		[a, aText], [b, bText], [helper, helperText],
+		[bridge, 'pub import type {Box} from "./a.virune"\npub import type {Other} from "./b.virune"\n'],
+		[entry, 'import type {Box, Other} from "./bridge.virune"\nimport { value } from "./helper.virune"\npub fn main() -> Int => value()\n'],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const text = sources.get(resolve(path));
+		if (text === undefined) throw Object.assign(new Error('Virtual source not found'), { code: 'ENOENT' });
+		return text;
+	} };
+	const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+	const builder = new IncrementalProjectBuilder();
+	for (const [label, changed, text, parsed, checked, emitted, aLine, bLine] of [
+		['cold', null, null, 5, 5, 1, 1, 1],
+		['unchanged', null, null, 0, 0, 0, 1, 1],
+		['shift provider a', a, '// shifted 😀\r\n' + aText, 1, 3, 0, 2, 1],
+		['unchanged shifted a', null, null, 0, 0, 0, 2, 1],
+		['edit unrelated helper body', helper, helperText.replace('=> 1', '=> 42'), 1, 1, 1, 2, 1],
+		['shift provider b', b, '// changed 🧪\r\n' + bText, 1, 3, 0, 2, 2],
+	] as const) {
+		if (changed !== null && text !== null) sources.set(changed, text);
+		const options = { write: false, host };
+		const warm = await builder.build(root, options);
+		const fresh = await buildProject(root, options);
+		assert.deepEqual(warm.diagnostics, fresh.diagnostics, label);
+		const products = (build: typeof fresh) => build.modules.map(module => [module.source.path, module.diagnostics, module.outputPath, module.output]);
+		assert.deepEqual(products(warm), products(fresh), label);
+		assert.deepEqual(warm.stats, {
+			parsedModules: parsed,
+			reusedParsedModules: 5 - parsed,
+			checkedModules: checked,
+			reusedCheckedModules: 5 - checked,
+			emittedModules: emitted,
+			reusedEmittedModules: 1 - emitted,
+			invalidatedModules: 0,
+		}, label);
+		const paths = new Map(warm.modules.map(module => [module.source.id, module.source.path]));
+		for (const consumer of [bridge, entry]) {
+			const module = warm.modules.find(module => module.source.path === consumer);
+			assert.ok(module);
+			assert.deepEqual(module.diagnostics.map(diagnostic => [
+				diagnostic.code, paths.get(diagnostic.span.fileId), diagnostic.span.start.line, diagnostic.span.end.line,
+			]), [['L2041', a, aLine, aLine], ['L1003', b, bLine, bLine]], label);
+		}
+	}
+});
+
+test('changing the project root invalidates checked and emitted results at the same source path', async () => {
+	await withProject(async root => {
+		const nested = join(root, 'src', 'nested');
+		const source = join(nested, 'src', 'shared.virune');
+		await mkdir(join(nested, 'src'), { recursive: true });
+		// The project configs and the additional entry's absolute path and
+		// text are identical; only the interpretation of its root changes.
+		await writeFile(join(nested, 'virune.json'), await readFile(join(root, 'virune.json'), 'utf8'), 'utf8');
+		await writeFile(source, 'pub record Item { value: Int }\npub fn make() -> Item => Item { value: 42 }\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const options = { write: false, includeConfigEntry: false, additionalEntries: [source] };
+
+		for (const [index, [projectRoot, sourcePath, outputPath, recheck]] of ([
+			[root, 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), true],
+			[root + '/.', 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), false],
+			[nested, 'src/shared.virune', join(nested, 'dist', 'shared.js'), true],
+			[nested + '/.', 'src/shared.virune', join(nested, 'dist', 'shared.js'), false],
+			[root, 'src/nested/src/shared.virune', join(root, 'dist', 'nested', 'src', 'shared.js'), true],
+		] as const).entries()) {
+			const cold = await buildProject(projectRoot, options);
+			const warm = await builder.build(projectRoot, options);
+			assert.deepEqual(cold.diagnostics, []);
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.config, cold.config);
+			assert.equal(cold.modules.length, 1);
+			assert.equal(warm.modules.length, 1);
+			const fresh = cold.modules[0]!;
+			const cached = warm.modules[0]!;
+			assert.equal(fresh.source.path, source);
+			assert.deepEqual(cached.source, fresh.source);
+			assert.equal(fresh.outputPath, outputPath);
+			assert.equal(cached.outputPath, fresh.outputPath);
+			assert.ok(fresh.output);
+			assert.deepEqual(cached.output, fresh.output);
+			const map = JSON.parse(fresh.output.map) as { sources: string[] };
+			assert.deepEqual(map.sources, [sourcePath]);
+			for (const built of [fresh, cached]) {
+				const semantic = built.semantic;
+				assert.ok(semantic);
+				const typeId = semantic.namedTypes.get('Item');
+				assert.ok(typeId !== undefined);
+				const named = semantic.arena.get(typeId);
+				assert.equal(named.kind, 'named');
+				if (named.kind !== 'named') throw new Error('expected a nominal record');
+				assert.equal(named.definitionId, 'project:' + sourcePath + '#Item');
+			}
+			// Exact unchanged source text can still reuse its parsed AST.
+			// Root-specific checking and emission, however, must be rebuilt.
+			assert.deepEqual(warm.stats, {
+				parsedModules: index === 0 ? 1 : 0,
+				reusedParsedModules: index === 0 ? 0 : 1,
+				checkedModules: recheck ? 1 : 0,
+				reusedCheckedModules: recheck ? 0 : 1,
+				emittedModules: recheck ? 1 : 0,
+				reusedEmittedModules: recheck ? 0 : 1,
+				invalidatedModules: 0,
+			});
+		}
+	});
+});
+
+test('changing the root rechecks internal import visibility for identical resolved dependencies', async () => {
+	await withProject(async root => {
+		const nested = join(root, 'src', 'nested');
+		const caller = join(root, 'src', 'caller.virune');
+		const provider = join(nested, 'src', 'shared.virune');
+		await mkdir(join(nested, 'src'), { recursive: true });
+		await writeFile(join(nested, 'virune.json'), await readFile(join(root, 'virune.json'), 'utf8'), 'utf8');
+		await writeFile(caller, 'import { answer } from "./nested/src/shared.virune"\npub fn main() -> Int => answer()\n', 'utf8');
+		await writeFile(provider, 'internal fn answer() -> Int => 42\n', 'utf8');
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const options = { write: false, includeConfigEntry: false, additionalEntries: [caller] };
+		// Same files and relative dependency, but the caller is outside the
+		// nested project's package. Rejection and its import diagnostics may
+		// only be reused inside the same normalized root.
+		for (const [index, [projectRoot, visible, recheck]] of ([
+			[root, true, true], [nested, false, true], [nested + '/.', false, false], [root, true, true],
+		] as const).entries()) {
+			const fresh = await buildProject(projectRoot, options);
+			const warm = await builder.build(projectRoot, options);
+			assert.equal(fresh.modules.length, 2);
+			if (visible) assert.deepEqual(fresh.diagnostics, []);
+			else assert.ok(fresh.diagnostics.some(diagnostic => diagnostic.code === 'L4004'));
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			const product = (result: typeof fresh) => result.modules.map(({ source, output, outputPath, diagnostics }) =>
+				({ source, output, outputPath, diagnostics }));
+			assert.deepEqual(product(warm), product(fresh));
+			assert.equal(warm.modules.filter(module => module.output !== undefined).length, visible ? 2 : 1);
+			assert.deepEqual(warm.stats, {
+				parsedModules: index === 0 ? 2 : 0,
+				reusedParsedModules: index === 0 ? 0 : 2,
+				checkedModules: recheck ? 2 : 0,
+				reusedCheckedModules: recheck ? 0 : 2,
+				emittedModules: recheck ? (visible ? 2 : 1) : 0,
+				reusedEmittedModules: recheck ? 0 : (visible ? 2 : 1),
+				invalidatedModules: 0,
+			});
+		}
+	});
+});
+
 test('implementation-only changes do not re-check dependent modules', async () => {
 	await withProject(async root => {
 		const entry = join(root, 'src/main.virune');
@@ -322,6 +541,53 @@ test('public re-exports preserve both field bindings of a generic record under a
 				const warm = await builder.build(root, { write: false, host });
 				assert.deepEqual(warm.diagnostics, cold.diagnostics);
 				assert.deepEqual(warm.modules.map(module => module.output), cold.modules.map(module => module.output));
+			}
+		}
+	});
+});
+
+test('public signature reuse ignores expression-body diagnostic ranges', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const provider = join(root, 'src/value.virune');
+		const files = new Map([
+			[entry, 'import { value } from "./barrel.virune"\npub fn main() -> Int => value()\n'],
+			[join(root, 'src/barrel.virune'), 'pub import { value } from "./value.virune"\n'],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const prefix = 'fn unused() -> Int => 1\n';
+		const signature = 'pub fn value() -> Int => ';
+		const shifted = prefix.replace('=> 1', '=> 12345') + '// shifted 😀\r\n';
+		const base = prefix + signature + '1\n';
+		for (const [label, text, checked, errorBody] of [
+			['cold', base, 3, null],
+			['body length', prefix + signature + '(123)', 1, null],
+			['preceding source length', shifted + signature + '(123)', 1, null],
+			['bad body', shifted + signature + '(false)', 1, '(false)'],
+			['move bad body', prefix + signature + '((false))', 1, '((false))'],
+			['repair without signature change', base, 1, null],
+			['change signature', prefix + 'pub fn value() -> String => "text"\n', 3, null],
+			['restore signature', base, 3, null],
+			['unchanged', base, 0, null],
+		] as const) {
+			files.set(provider, text);
+			const options = { write: false, host };
+			const warm = await builder.build(root, options);
+			const fresh = await buildProject(root, options);
+			assert.equal(warm.stats.checkedModules, checked, label);
+			assert.equal(warm.stats.reusedCheckedModules, 3 - checked, label);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics, label);
+			assert.deepEqual(warm.modules.map(module => [module.source.path, module.diagnostics, module.output]), fresh.modules.map(module => [module.source.path, module.diagnostics, module.output]), label);
+			if (errorBody !== null) {
+				const diagnostic = warm.diagnostics.find(item => item.code === 'L2043');
+				assert.ok(diagnostic, label);
+				assert.equal(warm.modules.find(module => module.source.id === diagnostic.span.fileId)?.source.path, provider, label);
+				const start = text.indexOf(errorBody);
+				assert.deepEqual([diagnostic.span.start.offset, diagnostic.span.end.offset], [start, start + errorBody.length - 1], label);
+			} else {
+				assert.deepEqual(warm.diagnostics.map(item => item.code), label === 'change signature' ? ['L2043'] : [], label);
 			}
 		}
 	});

@@ -14,6 +14,7 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
+import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
@@ -235,6 +236,9 @@ export async function buildProject(
 	const entry = resolve(root, config.entry);
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
+	// A reused parse proves exact source identity, including trivia and positions.
+	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
+	const unchangedDiagnosticSources = new Set<FileId>([0]);
 	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
 	const visiting = new Set<string>();
@@ -258,6 +262,7 @@ export async function buildProject(
 		if (cached?.sourceHash === sourceHash) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
+			unchangedDiagnosticSources.add(parsed.source.id);
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
 			mutableStats.parsedModules++;
@@ -289,7 +294,7 @@ export async function buildProject(
 	const interfaceHashes = new Map<string, string>();
 	const reexportTypes = new WeakMap<ExportEntry, string>();
 	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
-	const configFingerprint = contentHash(JSON.stringify({ config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
+	const configFingerprint = contentHash(JSON.stringify({ root, config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
 	let cloneId = -1;
@@ -306,10 +311,12 @@ export async function buildProject(
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		const cached = cache?.get(path);
-		if (cached?.buildFingerprint === buildFingerprint) {
+		if (cached?.buildFingerprint === buildFingerprint
+			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
+			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
-			mutableStats.reusedCheckedModules++;
+			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
 			if (cached.built.output !== undefined) {
 				mutableStats.reusedEmittedModules++;
 				if (write && cached.built.outputPath !== undefined) await writeEmitOutput(cached.built.outputPath, cached.built.output, config.sourceMap);
@@ -395,6 +402,12 @@ export async function buildProject(
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
 
+function diagnosticSourcesUnchanged(diagnostic: Diagnostic, sources: ReadonlySet<FileId>): boolean {
+	return sources.has(diagnostic.span.fileId)
+		&& !(diagnostic.related?.some(item => !sources.has(item.span.fileId)) ?? false)
+		&& !(diagnostic.fixes?.some(item => item.span !== undefined && !sources.has(item.span.fileId)) ?? false);
+}
+
 function contentHash(value: string): string {
 	return createHash('sha256').update(value).digest('hex');
 }
@@ -454,7 +467,8 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 function publicSignatureAst(declaration: A.Declaration): unknown {
 	switch (declaration.kind) {
 		case 'FunctionDeclaration': {
-			const { body: _body, expressionBody: _expressionBody, attributes, ...signature } = declaration;
+			// The complete source range follows the implementation, not the interface.
+			const { body: _body, expressionBody: _expressionBody, expressionBodySpan: _expressionBodySpan, attributes, ...signature } = declaration as LocatedFunctionDeclaration;
 			return attributes.some(attribute => attribute.name === 'jsExport') ? { ...signature, jsExport: true } : signature;
 		}
 		case 'ComponentDeclaration': {

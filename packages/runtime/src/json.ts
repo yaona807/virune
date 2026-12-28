@@ -1,4 +1,4 @@
-import { Err, Ok, makeRecord, makeVariant, type Result } from './core.js';
+import { Err, Ok, makeVariant, type Result } from './core.js';
 import { ViruneMap, ViruneSet } from './collections.js';
 import { bytesFromBase64, bytesToBase64 } from './bytes.js';
 
@@ -51,18 +51,18 @@ export function decodeRecord<T extends Record<string, unknown>>(
 	return (value, path = '$') => {
 		if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, 'record', value);
 		const source = value as Record<string, unknown>;
-		const output: Record<string, unknown> = {};
+		const output: Record<string, unknown> = Object.create(null);
 		const errors: JsonError[] = [];
 		for (const [name, decoder] of Object.entries(fields)) {
-			const result = decoder(source[name], `${path}.${name}`);
-			if (result.$tag === 'Ok') setJsonMember(output, name, result.$values[0]); else errors.push(...result.$values[0]);
+			const result = decoder(getJsonMember(source, name), `${path}.${name}`);
+			if (result.$tag === 'Ok') output[name] = result.$values[0]; else errors.push(...result.$values[0]);
 		}
 		if (options.strict) {
 			for (const name of Object.keys(source)) {
 				if (!Object.hasOwn(fields, name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
 			}
 		}
-		return errors.length > 0 ? Err(errors) : Ok(makeRecord(output) as T);
+		return errors.length > 0 ? Err(errors) : Ok(output as T);
 	};
 }
 
@@ -127,19 +127,22 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 		}
 		case 'record': {
 			if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, descriptor.name, value);
-			const source = value as Record<string, unknown>; const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
+			const source = value as Record<string, unknown>; const output: Record<string, unknown> = Object.create(null); const errors: JsonError[] = [];
 			const acceptedNames = descriptor.strict === true ? new Set<string>() : undefined;
 			for (const [name, rawField] of Object.entries(descriptor.fields)) {
 				const mapped = 'type' in rawField;
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
 				acceptedNames?.add(jsonName);
-				if (mapped && rawField.hasDefault === true && !Object.hasOwn(source, jsonName)) { setJsonMember(output, name, rawField.defaultValue); continue; }
-				const decoded = decodeDescriptor(source[jsonName], type, `${path}.${jsonName}`);
-				if (decoded.$tag === 'Ok') setJsonMember(output, name, decoded.$values[0]); else errors.push(...decoded.$values[0]);
+				if (mapped && rawField.hasDefault === true && !Object.hasOwn(source, jsonName)) { output[name] = rawField.defaultValue; continue; }
+				const decoded = decodeDescriptor(getJsonMember(source, jsonName), type, `${path}.${jsonName}`);
+				if (decoded.$tag === 'Ok') output[name] = decoded.$values[0]; else errors.push(...decoded.$values[0]);
 			}
 			if (acceptedNames !== undefined) for (const name of Object.keys(source)) if (!acceptedNames.has(name)) errors.push({ path: `${path}.${name}`, expected: 'no additional field', actual: actualType(source[name]), message: `Unexpected field ${name} at ${path}` });
-			return errors.length > 0 ? Err(errors) : Ok(makeRecord(output, descriptor.typeId ?? descriptor.name));
+			if (errors.length > 0) return Err(errors);
+			// The decoder owns this record; attach its nominal metadata without copying its fields.
+			Object.defineProperty(output, '$type', { value: descriptor.typeId ?? descriptor.name, enumerable: false });
+			return Ok(output);
 		}
 		case 'result': return decodeTagged(value, path, { Ok: [descriptor.value], Err: [descriptor.error] });
 		case 'enum': return decodeTagged(value, path, descriptor.variants, descriptor.typeId ?? descriptor.name);
@@ -148,17 +151,31 @@ function decodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 
 function decodeTagged(value: unknown, path: string, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>, typeId?: string): Result<unknown, readonly JsonError[]> {
 	if (value === null || typeof value !== 'object' || Array.isArray(value)) return failure(path, 'tagged enum object', value);
-	const source = value as Record<string, unknown>; const tag = source.tag; const values = source.values;
+	const source = value as Record<string, unknown>; const tag = getJsonMember(source, 'tag'); const values = getJsonMember(source, 'values');
 	if (typeof tag !== 'string' || !Array.isArray(values)) return failure(path, '{ tag: String, values: List }', value);
-	const descriptors = variants[tag];
-	if (descriptors === undefined || descriptors.length !== values.length) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` }]);
+	const descriptors = taggedDescriptors(variants, tag, values);
+	if (descriptors === undefined) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` }]);
 	const output: unknown[] = []; const errors: JsonError[] = [];
-	descriptors.forEach((descriptor, index) => { const decoded = decodeDescriptor(values[index], descriptor, `${path}.values[${index}]`); if (decoded.$tag === 'Ok') output.push(decoded.$values[0]); else errors.push(...decoded.$values[0]); });
+	for (let index = 0; index < descriptors.length; index++) { const decoded = decodeDescriptor(values[index], descriptors[index]!, `${path}.values[${index}]`); if (decoded.$tag === 'Ok') output.push(decoded.$values[0]); else errors.push(...decoded.$values[0]); }
 	return errors.length > 0 ? Err(errors) : Ok(makeVariant(tag, output, typeId));
 }
 
 export function decodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): Result<unknown, readonly JsonError[]> {
 	return decodeDescriptor(value, descriptor, '$');
+}
+
+// Tagged values have a declared variant and a fixed, dense positional payload.
+function taggedDescriptors(variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>, tag: string, values: readonly unknown[]): readonly FfiTypeDescriptor[] | undefined {
+	const descriptors = Object.hasOwn(variants, tag) ? variants[tag] : undefined;
+	if (!Array.isArray(descriptors) || descriptors.length !== values.length) return undefined;
+	for (let index = 0; index < descriptors.length; index++) {
+		if (!Object.hasOwn(descriptors, index) || !Object.hasOwn(values, index)) return undefined;
+	}
+	return descriptors;
+}
+
+function getJsonMember(source: Record<string, unknown>, key: string): unknown {
+	return Object.hasOwn(source, key) ? source[key] : undefined;
 }
 
 // JSON member names are data. Assignment to __proto__ on an ordinary
@@ -212,7 +229,7 @@ function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: s
 				const mapped = 'type' in rawField;
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
-				const encoded = encodeDescriptor((value as Record<string, unknown>)[name], type, `${path}.${jsonName}`);
+				const encoded = encodeDescriptor(getJsonMember(value as Record<string, unknown>, name), type, `${path}.${jsonName}`);
 				if (encoded.$tag === 'Ok') setJsonMember(output, jsonName, encoded.$values[0]); else errors.push(...encoded.$values[0]);
 			}
 			return errors.length > 0 ? Err(errors) : Ok(output);
@@ -229,12 +246,16 @@ function encodeSequence(values: readonly unknown[], descriptor: FfiTypeDescripto
 }
 
 function encodeTagged(value: unknown, path: string, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>): Result<unknown, readonly JsonError[]> {
-	if (value === null || typeof value !== 'object' || typeof (value as { $tag?: unknown }).$tag !== 'string' || !Array.isArray((value as { $values?: unknown }).$values)) return failure(path, 'enum', value);
-	const tagged = value as { $tag: string; $values: readonly unknown[] }; const descriptors = variants[tagged.$tag];
-	if (descriptors === undefined || descriptors.length !== tagged.$values.length) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tagged.$tag, message: `Unknown or invalid enum variant ${tagged.$tag} at ${path}` }]);
+	if (value === null || typeof value !== 'object') return failure(path, 'enum', value);
+	const source = value as Record<string, unknown>; const tag = getJsonMember(source, '$tag');
+	if (typeof tag !== 'string') return failure(path, 'enum', value);
+	const payload = getJsonMember(source, '$values');
+	if (!Array.isArray(payload)) return failure(path, 'enum', value);
+	const descriptors = taggedDescriptors(variants, tag, payload);
+	if (descriptors === undefined) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` }]);
 	const values: unknown[] = []; const errors: JsonError[] = [];
-	descriptors.forEach((descriptor, index) => { const encoded = encodeDescriptor(tagged.$values[index], descriptor, `${path}.values[${index}]`); if (encoded.$tag === 'Ok') values.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); });
-	return errors.length > 0 ? Err(errors) : Ok({ tag: tagged.$tag, values });
+	for (let index = 0; index < descriptors.length; index++) { const encoded = encodeDescriptor(payload[index], descriptors[index]!, `${path}.values[${index}]`); if (encoded.$tag === 'Ok') values.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }
+	return errors.length > 0 ? Err(errors) : Ok({ tag, values });
 }
 
 export function encodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): Result<string, readonly JsonError[]> {

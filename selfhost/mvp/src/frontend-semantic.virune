@@ -1,5 +1,5 @@
 //! Canonical data-type semantic registration and type-reference resolution.
-import { builtinArity } from "./builtin-names.virune"
+import { builtinDeclaredTypeArity, builtinTypeApplicationArity } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
@@ -312,8 +312,12 @@ fn replaceDeclaration(state: SemanticState, replacement: SemanticDeclaration) ->
 	return withDeclarations(state, values)
 }
 
+fn builtinArity(name: String) -> Int {
+	return builtinDeclaredTypeArity(name)
+}
+
 pub fn isBuiltinDataTypeName(name: String) -> Bool {
-	return builtinArity(name) >= 0 || name == "Future" || name == "TaskTimeoutError" || name == "SupervisorRestartLimitError" || name == "HttpResponse" || name == "HttpBody" || name == "FileHandle" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError"
+	return builtinTypeApplicationArity(name) >= 0
 }
 
 fn expectedArity(name: String, declaration: SemanticDeclaration, state: SemanticState) -> Int {
