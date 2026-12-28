@@ -122,6 +122,191 @@ test('generated compiler exposes deterministic integrated full-language capabili
 	});
 });
 
+test('call statements preserve emitted calls and require explicit discard for must-use results', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [declaration, statement, expected] of [
+			['fn step() -> Unit => Unit', 'step()', true],
+			['fn step() -> Int => 1', 'step()', true],
+			['fn step() -> Result<Int, String>? => None', 'step()', true],
+			['fn step() -> Option<Result<Int, String>> => None', 'step()', true],
+			['fn step() -> Future<Int>? => None', 'step()', false],
+			['fn step() -> Result<Int, String> => Ok(1)', 'step()', false],
+			['async fn step() -> Int => 1', 'step()', false],
+			['fn step() -> Result<Int, String> => Ok(1)', 'discard step()', true],
+			['fn step(x: Int) -> Int => x', 'step(true)', false],
+		] as const) {
+			const text = `${declaration}\npub fn main() -> Int {\n ${statement}\n return 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, expected, text);
+			assert.equal(result.accepted, expected, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(result.emittedModules.map(item => item.code), legacy.emittedModules.map(item => item.code), text);
+		}
+	});
+});
+
+test('declaration and local annotation lookup distinguish source names from inferred Future values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [text, accepted] of [
+			['record Entry { job: List<Future<Int>> }\nfn read(x: Entry) -> Int => 1', false],
+			['type Work = Future<Int>?\nfn read(x: Work) -> Int => 1', false],
+			['fn read() -> Int {\n let x: Future<Int>? = None\n return 1\n}', false],
+			['fn read() -> Int {\n let x: List<Missing> = []\n return 1\n}', false],
+			['fn read() -> Int {\n if true {\n let x: Option<Missing> = None\n }\n return 1\n}', false],
+			['type Future = Int\nfn read(x: Future) -> Future => x', true],
+			['record Future<T> { id: T }\nfn read(x: Future<Int>) -> Int => x.id', true],
+			['fn read(v: Ticket) -> Int {\n let x: Ticket = v\n return 1\n}\nrecord Ticket { id: Int }', true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(result.accepted, accepted, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			if (!accepted) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
+test('call statements use declared attributes and preserve invocation semantics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const job = 'record Job<T> { id: T }\nfn step() -> Job<Int> => Job { id: 1 }';
+		for (const [declaration, statement, accepted] of [
+			[job, 'step()', true],
+			['@mustUse\n' + job, 'step()', false],
+			['@mustUse\n' + job, 'discard step()', true],
+			['@mustUse\nrecord Job { id: Int }\nfn step() -> Job? => None', 'step()', true],
+			['record Future { id: Int }\nfn step() -> Future => Future { id: 2 }', 'step()', true],
+			['fn step() -> Int => 42', '(step)()', true],
+			['', 'Map.empty<Int, String>()', true],
+			['', 'Set.empty<Int>()', true],
+			['', 'String.length("名")', true],
+			['@mustUse\nfn step() -> Int => 1', 'step()', false],
+			['@mustUse(1)\nrecord Job { id: Int }', 'String.length("名")', false],
+			['@mustUse\n@mustUse\nrecord Job { id: Int }', 'String.length("名")', false],
+		] as const) {
+			const text = `// 😀\n${declaration}\npub fn main() -> Int {\n ${statement}\n return 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(result.accepted, accepted, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			if (accepted) {
+				assert.equal((await executeKernelOutputWithNode(request, result)).returnValue, 42, text);
+			} else {
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('call statements keep declared types distinct from async results across signatures and wrappers', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const future = 'record Future<T> { id: T }';
+		for (const [declaration, type, statement, code] of [
+			[future, 'Future<Int>', 'step(x)', undefined],
+			[future, 'Future<Int>', 'let callback = step\n callback(x)', undefined],
+			[future, 'Future<Int>', '(step)(x)', undefined],
+			['@mustUse\n' + future, 'Future<Int>', 'let callback = step\n callback(x)', 'L2097'],
+			[future, 'Future<Int>', 'work()', 'L2097'],
+			[future, 'Future<Int>', 'let callback = work\n callback()', 'L2097'],
+			[future, 'Future<Int>', 'let v = Some(x)\n return match v {\n Some(item) => await item\n None => 2\n }', 'L2023'],
+			[future, 'Future<Int>', 'let v = Some(work())\n return match v {\n Some(item) => await item\n None => 2\n }', undefined],
+			['', 'MutableBytes', 'step(x)', 'L2097'],
+			['', 'MutableBytes', 'let callback = step\n callback(x)', 'L2097'],
+			['', 'MutableBytes', 'discard step(x)', undefined],
+			['', 'Bytes', 'step(x)', undefined],
+		] as const) {
+			const body = statement.includes('return ') ? statement : statement + '\n return 1';
+			const text = [
+				'// 😀', declaration, 'fn step(x: ' + type + ') -> ' + type + ' => x',
+				'async fn work() -> Int => 1', 'async fn runIt(x: ' + type + ') -> Int {',
+				' ' + body, '}', 'pub fn main() -> Int => 1', '',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, code === undefined, text);
+			assert.equal(legacy.diagnostics[0]?.code, code, text);
+			assert.equal(result.accepted, legacy.accepted, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			if (code !== undefined) assert.deepEqual(result.emittedModules, []);
+		}
+	});
+});
+
+test('changing only the imported must-use attribute rechecks the caller under its visible type name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [annotated, discard, expectedChecks] of [
+			[false, false, 2], [false, false, 0], [true, false, 2],
+			[true, false, 0], [true, true, 1], [false, false, 2],
+		] as const) {
+			const prefix = annotated ? '@mustUse\n' : '';
+			const provider = prefix + 'pub record Job { id: Int }\npub fn make() -> Job => Job { id: 42 }\n';
+			const statement = discard ? 'discard make()' : 'make()';
+			const text = `import { Job as Work, make } from "./helper.virune"\npub fn main() -> Int {\n ${statement}\n return 1\n}\n`;
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: provider }, { path: entryPath, text },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const cached = session.compile(request);
+			assert.equal(legacy.accepted, !annotated || discard);
+			assert.equal(cached.accepted, legacy.accepted);
+			assert.deepEqual(projectCompilerResultToKernelOutput(cached).diagnostics, legacy.diagnostics);
+			assert.deepEqual({ ...cached, stats: fresh.stats }, fresh);
+			assert.equal(cached.stats.checkedModules, expectedChecks);
+			assert.equal(cached.stats.reusedCheckedModules, 2 - expectedChecks);
+		}
+	});
+});
+
+test('unresolved callees report name spans and check independent arguments in the current scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const body of [
+			'missing (arg, other)\n return 42',
+			'discard missing(unknown())\n return 42',
+			'let y = missing(\n arg,\n 2\n)\n return 42',
+			'return step(missing())',
+			'arg(other)\n return 42',
+			'(arg)(other, missing(unknown))\n return 42',
+			'discard (absent)(other)\n return 42',
+			'return ((absent))((arg)(), other)',
+			'if true {\n missing(arg)\n }\n return 42',
+		]) {
+			const text = `fn step(x: Int) -> Int => x\npub fn main() -> Int {\n let arg = 1\n ${body}\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, false, text);
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+		}
+	});
+});
+
 test('multi-line function bodies retain exact output across line batches', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

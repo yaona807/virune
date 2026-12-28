@@ -704,12 +704,14 @@ const parsedStatements: StatementLayouts = new Map([
 	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
 	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
 	['DiscardValue', [2, 0]],
+	['CallStatement', [2, 0]],
 ]);
 const checkedStatements: StatementLayouts = new Map([
 	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
 	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
 	['HirBreak', [1, null]], ['HirContinue', [1, null]],
 	['HirDiscard', [2, 0]],
+	['HirCallStatement', [2, 0]],
 ]);
 
 function validateStatement(value: unknown, layouts: StatementLayouts, index: number, expressions: number, path: string): void {
