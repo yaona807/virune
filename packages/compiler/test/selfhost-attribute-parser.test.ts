@@ -10,6 +10,8 @@ import {
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
+import { projectCompilerResultToKernelOutput } from '../src/selfhost/project-differential-adapter.js';
 import { compileWithProjectCompilerBoundary } from '../src/selfhost/project-compiler-adapter.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -43,7 +45,7 @@ async function withGeneratedCompiler<T>(
 	}
 }
 
-const attributedSource = `@mustUse
+const functionAttributeSource = `@mustUse
 pub fn value() -> Int {
 	return 1
 }
@@ -55,12 +57,30 @@ pub fn main() -> Int {
 `;
 
 test('project lowering preserves full-frontend attributes while erasing Pure Core annotations', async () => {
-	await withGeneratedCompiler((module, input) => {
+	await withGeneratedCompiler(async (module, input) => {
+		// A function attribute is syntactically valid but not a legal @mustUse
+		// target. Preserve the original input as a semantic regression case.
+		const rejected: ProjectInput = {
+			...input,
+			entryPath: 'src/main.virune',
+			sources: [{ path: 'src/main.virune', text: functionAttributeSource }],
+		};
+		const legacy = await compileWithLegacyKernel(rejected);
+		const invalid = compileWithProjectCompilerBoundary(module, rejected);
+		assert.equal(legacy.accepted, false);
+		assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L2090']);
+		assert.equal(invalid.accepted, false);
+		assert.deepEqual(invalid.emittedModules, []);
+		assert.deepEqual(projectCompilerResultToKernelOutput(invalid).diagnostics, legacy.diagnostics);
+
+		const attributedSource = functionAttributeSource.replace('@mustUse\n', '@mustUse\nrecord Ticket { id: Int }\n\n');
 		const projectInput: ProjectInput = {
 			...input,
 			entryPath: 'src/main.virune',
 			sources: [{ path: 'src/main.virune', text: attributedSource }],
 		};
+		const stable = await compileWithLegacyKernel(projectInput);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
 		const result = compileWithProjectCompilerBoundary(module, projectInput);
 		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics, null, 2));
 		assert.deepEqual(result.diagnostics, []);

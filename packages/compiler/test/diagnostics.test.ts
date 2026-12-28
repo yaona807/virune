@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DIAGNOSTIC_SCHEMA_VERSION, DIAGNOSTIC_SOURCE, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToDocument, explainDiagnosticCode, isDiagnosticCode, qualifyDiagnosticCode, renderDiagnostic } from '../src/public-api.js';
+import { presentDiagnostics } from '../src/diagnostics/guidance.js';
 import { DiagnosticBag } from '../src/diagnostics/diagnostic.js';
+import { compileSource, DIAGNOSTIC_SCHEMA_VERSION, DIAGNOSTIC_SOURCE, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToDocument, explainDiagnosticCode, isDiagnosticCode, qualifyDiagnosticCode, renderDiagnostic } from '../src/public-api.js';
 import type { Diagnostic, SourceFile } from '../src/public-api.js';
 
 const primary: SourceFile = { id: 1, path: 'src/main.virune', text: 'fn main() -> String {\n\treturn 1\n}\n' };
@@ -77,6 +78,24 @@ test('fixes without explicit IDs receive deterministic qualified IDs', () => {
 	assert.deepEqual(document.diagnostics[0]?.fixIds, ['virune/L2043/fix-1']);
 });
 
+test('a multiline call diagnostic keeps the end column on the closing parenthesis line', () => {
+	const text = 'fn id(x: Int) -> Int {\n\treturn x\n}\n\npub fn main() -> Int {\n\treturn id(\n\t)\n}\n';
+	const source = { ...primary, text };
+	const { diagnostics } = compileSource(source, { emit: false });
+	assert.deepEqual(diagnostics.map(item => item.code), ['L2013']);
+	assert.deepEqual(diagnostics[0]?.span.end, { offset: text.lastIndexOf(')'), line: 7, column: 3 });
+});
+
+test('diagnostic columns are ordered only within the same normalized line', () => {
+	for (const [line, column, expectedLine, expectedColumn] of [
+		[3, 2, 3, 2], [3, 0, 3, 1], [3, Number.NaN, 3, 1],
+		[2, 2, 2, 9], [1, 2, 2, 9], [Number.NaN, 2, 2, 9],
+	] as const) {
+		const bag = new DiagnosticBag();
+		bag.error('L2013', 'test', { ...span, end: { offset: 24, line, column } });
+		assert.deepEqual(bag.items[0]?.span.end, { offset: 24, line: expectedLine, column: expectedColumn });
+	}
+});
 
 test('high-frequency safety diagnostics provide actionable help without changing their stable identity', () => {
 	const effectSource: SourceFile = {
@@ -124,21 +143,44 @@ test('high-frequency safety diagnostics provide actionable help without changing
 });
 
 test('unsafe FFI, platform, and JavaScript interop diagnostics expose correction choices without speculative fixes', () => {
-	const codes = ['L4006', 'L4007', 'L4008', 'L4009', 'L4010', 'L4011', 'L4204', 'L4212', 'L4213'] as const;
+	const codes = ['L4006', 'L4007', 'L4008', 'L4009', 'L4204', 'L4212', 'L4213'] as const;
 	const bag = new DiagnosticBag();
 	for (const code of codes) bag.error(code, 'test diagnostic', span);
 	assert.equal(bag.items.length, codes.length);
-	for (const diagnostic of bag.items) {
+	const shown = presentDiagnostics(bag.items);
+	for (const diagnostic of shown) {
 		assert.ok(diagnostic.help?.length);
 		assert.equal(diagnostic.fixes, undefined);
 		const category = diagnosticCategory(diagnostic.code);
 		assert.ok(category);
 		assert.notEqual(explainDiagnosticCode(diagnostic.code), diagnosticCategoryDescription(category));
 	}
-	assert.match(bag.items.find(item => item.code === 'L4007')?.help ?? '', /unsafe module/u);
-	assert.match(bag.items.find(item => item.code === 'L4008')?.help ?? '', /src\/ffi\//u);
-	assert.match(bag.items.find(item => item.code === 'L4010')?.help ?? '', /node platform/u);
-	assert.match(bag.items.find(item => item.code === 'L4011')?.help ?? '', /browser platform/u);
-	assert.match(bag.items.find(item => item.code === 'L4204')?.help ?? '', /Unknown.*unsafe extern js/u);
+	assert.match(shown.find(item => item.code === 'L4007')?.help ?? '', /unsafe module/u);
+	assert.match(shown.find(item => item.code === 'L4008')?.help ?? '', /src\/ffi\//u);
+	assert.match(shown.find(item => item.code === 'L4204')?.help ?? '', /Unknown.*unsafe extern js/u);
 });
 
+test('platform advice belongs to the failing builtin, not every diagnostic with the same code', () => {
+	for (const [code, body, platform] of [
+		['L4010', 'Path.join(["a", "b"])', 'node'],
+		['L4011', 'Storage.get("key")', 'browser'],
+	] as const) {
+		const text = `fn run() -> Unit uses Storage {\n	discard ${body}\n	return Unit\n}\n`;
+		const result = compileSource({ ...primary, text }, { platform: 'neutral', emit: false });
+		const diagnostic = result.diagnostics.find(item => item.code === code);
+		assert.ok(diagnostic);
+		assert.ok(diagnostic.help?.includes(`the ${platform} platform`));
+		assert.equal(diagnostic.fixes, undefined);
+		const bag = new DiagnosticBag();
+		bag.error(code, 'Signature visibility mismatch', span);
+		assert.equal(presentDiagnostics(bag.items)[0]?.help, undefined);
+	}
+});
+
+test('explicit producer help and fixes are not replaced by catalog guidance', () => {
+	const bag = new DiagnosticBag();
+	bag.error('L2097', 'Source-specific', span, { help: 'Source-specific guidance', fixes: [] });
+	assert.equal(presentDiagnostics(bag.items)[0]?.help, 'Source-specific guidance');
+	assert.deepEqual(presentDiagnostics(bag.items)[0]?.fixes, []);
+	assert.deepEqual(bag.items[0]?.fixes, []);
+});

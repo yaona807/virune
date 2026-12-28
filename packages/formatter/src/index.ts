@@ -40,6 +40,8 @@ class Printer {
 	public result(): string { return `${this.#lines.join('\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`; }
 }
 
+const maxFullAlignmentCells = 4_000_000;
+
 export function formatSource(source: string): FormatResult {
 	const sourceFile: SourceFile = { id: 1, path: '<format>.virune', text: source };
 	const parsed = parseSource(sourceFile);
@@ -48,20 +50,82 @@ export function formatSource(source: string): FormatResult {
 	printModule(printer, parsed.ast);
 	const base = printer.result();
 	const comments = lex(source).comments as readonly CommentLike[];
-	const text = comments.length === 0 ? base : restoreComments(source, base, comments);
+	const text = comments.length === 0 ? base : restoreComments(sourceFile, parsed.ast, base, comments);
+	if (text === undefined) return { text: source, changed: false, errors: ['Could not safely restore comments after formatting'] };
 	return { text, changed: text !== (source.endsWith('\n') ? source : `${source}\n`), errors: [] };
 }
 
-function restoreComments(source: string, formatted: string, comments: readonly CommentLike[]): string {
+function restoreComments(sourceFile: SourceFile, original: ModuleNode, formatted: string, comments: readonly CommentLike[]): string | undefined {
+	const source = sourceFile.text;
 	const originalTokens = significantTokens(lex(source).tokens as readonly TokenLike[]);
 	const formattedTokens = significantTokens(lex(formatted).tokens as readonly TokenLike[]);
-	const mapping = alignTokens(originalTokens, formattedTokens);
+	const large = (originalTokens.length + 1) * (formattedTokens.length + 1) > maxFullAlignmentCells;
+	let mapping: ReadonlyMap<number, number>;
+	if (large) {
+		const printed = parseSource({ ...sourceFile, text: formatted });
+		if (printed.ast === undefined || printed.diagnostics.some(item => item.severity === 'error')) return undefined;
+		const scoped = alignModuleTokens(original, printed.ast, originalTokens, formattedTokens);
+		if (scoped === undefined) return undefined;
+		mapping = scoped;
+	} else {
+		mapping = alignTokens(originalTokens, formattedTokens);
+	}
 	const placements = comments.map(comment => locateComment(source, comment, originalTokens, mapping));
-	const edits = placements.map((placement, index) => placementToEdit(placement, formatted, formattedTokens, index));
+	const edits = placements.map((placement, index) => placementToEdit(placement, formatted, formattedTokens, index, large));
 	const grouped = groupEdits(edits);
 	let output = formatted;
 	for (const edit of grouped.sort((left, right) => right.start - left.start || right.end - left.end)) output = `${output.slice(0, edit.start)}${edit.text}${output.slice(edit.end)}`;
-	return `${output.replace(/[ \t]+\n/gu, '\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`;
+	const restored = `${output.replace(/[ \t]+\n/gu, '\n').replace(/\n{3,}/gu, '\n\n').replace(/\s+$/u, '')}\n`;
+	if (large) {
+		const result = significantTokens(lex(restored).tokens);
+		if (result.length !== formattedTokens.length || result.some((token, index) =>
+			token.image !== formattedTokens[index]!.image || token.tokenType.name !== formattedTokens[index]!.tokenType.name,
+		)) return undefined;
+		const parsed = parseSource({ ...sourceFile, text: restored });
+		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) return undefined;
+		if (documentationSignature(original) !== documentationSignature(parsed.ast)) return undefined;
+	}
+	return restored;
+}
+
+function alignModuleTokens(
+	original: ModuleNode,
+	printed: ModuleNode,
+	left: readonly TokenLike[],
+	right: readonly TokenLike[],
+): ReadonlyMap<number, number> | undefined {
+	const from = [...original.imports, ...original.declarations];
+	const to = [...printed.imports, ...printed.declarations];
+	if (from.length !== to.length || from.some((item, index) => item.kind !== to[index]!.kind)) return undefined;
+	const mapping = new Map<number, number>();
+	let leftStart = 0;
+	let rightStart = 0;
+	for (let item = 0; item <= from.length; item++) {
+		const leftEnd = item === from.length ? left.length : nextDeclarationToken(left, leftStart, from[item]!);
+		const rightEnd = item === to.length ? right.length : nextDeclarationToken(right, rightStart, to[item]!);
+		for (const [l, r] of alignTokens(left.slice(leftStart, leftEnd), right.slice(rightStart, rightEnd))) {
+			mapping.set(leftStart + l, rightStart + r);
+		}
+		leftStart = leftEnd;
+		rightStart = rightEnd;
+	}
+	return mapping;
+}
+
+function nextDeclarationToken(tokens: readonly TokenLike[], index: number, node: ImportDeclaration | Declaration): number {
+	const start = Math.min(node.span.start.offset, ...('attributes' in node ? node.attributes.map(attribute => attribute.span.start.offset) : []));
+	while (index < tokens.length && tokens[index]!.startOffset < start) index++;
+	return index;
+}
+
+function documentationSignature(module: ModuleNode): string {
+	const text = (node: { readonly documentation?: { readonly text: string } }): string | undefined => node.documentation?.text;
+	return JSON.stringify([text(module), module.declarations.map(declaration => [
+		'documentation' in declaration ? text(declaration) : undefined,
+		declaration.kind === 'RecordDeclaration' ? declaration.fields.map(text) :
+			declaration.kind === 'EnumDeclaration' ? declaration.variants.map(text) :
+			declaration.kind === 'ExternDeclaration' ? declaration.functions.map(text) : undefined,
+	])]);
 }
 
 function significantTokens(tokens: readonly TokenLike[]): readonly TokenLike[] {
@@ -121,10 +185,16 @@ function placementToEdit(
 	formatted: string,
 	tokens: readonly TokenLike[],
 	order: number,
+	preservePunctuation: boolean,
 ): TextEdit {
 	if (placement.trailing && placement.previous !== undefined) {
 		const previous = tokens[placement.previous]!;
-		const start = (previous.endOffset ?? previous.startOffset) + 1;
+		let start = (previous.endOffset ?? previous.startOffset) + 1;
+		const adjacent = tokens[placement.previous + 1];
+		if (preservePunctuation && adjacent?.tokenType.name === 'Comma' && adjacent.startOffset === start &&
+			(placement.next === undefined || placement.previous + 1 < placement.next)) {
+			start = (adjacent.endOffset ?? adjacent.startOffset) + 1;
+		}
 		const next = placement.next === undefined ? undefined : tokens[placement.next];
 		const end = next?.startOffset ?? start;
 		const indent = placement.next === undefined ? '' : indentationForToken(tokens, placement.next);
@@ -183,7 +253,7 @@ function mergeEditText(merged: string, text: string): string {
 
 function alignTokens(original: readonly TokenLike[], formatted: readonly TokenLike[]): ReadonlyMap<number, number> {
 	const cells = (original.length + 1) * (formatted.length + 1);
-	if (cells > 4_000_000) return alignTokensGreedy(original, formatted);
+	if (cells > maxFullAlignmentCells) return alignTokensGreedy(original, formatted);
 	const width = formatted.length + 1;
 	const scores = new Uint16Array(cells);
 	for (let left = original.length - 1; left >= 0; left--) {
@@ -207,12 +277,33 @@ function alignTokens(original: readonly TokenLike[], formatted: readonly TokenLi
 
 function alignTokensGreedy(original: readonly TokenLike[], formatted: readonly TokenLike[]): ReadonlyMap<number, number> {
 	const mapping = new Map<number, number>();
+	let left = 0;
 	let right = 0;
-	for (let left = 0; left < original.length; left++) {
-		for (; right < formatted.length; right++) {
-			if (!tokenMatches(original[left]!, formatted[right]!)) continue;
-			mapping.set(left, right++);
-			break;
+	while (left < original.length && right < formatted.length) {
+		if (tokenMatches(original[left]!, formatted[right]!)) {
+			mapping.set(left++, right++);
+			continue;
+		}
+		// Inserted trailing commas are common between nested closing braces.
+		// Match the adjacent token before a truncated window can shift the braces.
+		const next = formatted[right + 1];
+		if (formatted[right]!.tokenType.name === 'Comma' && next !== undefined && tokenMatches(original[left]!, next)) {
+			right++;
+			continue;
+		}
+		// Recover across nearby edits without requiring an uninterrupted
+		// anchor. The printer may insert commas between successive braces.
+		const window = 16;
+		const nearby = alignTokens(original.slice(left, left + window), formatted.slice(right, right + window));
+		const first = nearby.entries().next();
+		if (first.done) {
+			left++;
+			right++;
+		} else {
+			const [leftOffset, rightOffset] = first.value;
+			left += leftOffset;
+			right += rightOffset;
+			mapping.set(left++, right++);
 		}
 	}
 	return mapping;

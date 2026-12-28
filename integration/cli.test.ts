@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
 import { makeCliProject, repositoryRoot, runCli } from './cli-test-helpers.js';
+
+test('temporary CLI projects expire with their test without removing other projects', async context => {
+	const other = await makeCliProject();
+	const marker = join(other, 'marker');
+	await writeFile(marker, 'keep');
+	let root = '';
+	await context.test('create an initialized project', async () => {
+		root = await makeCliProject();
+		await runCli(['init', root]);
+		assert.ok((await readFile(join(root, 'package.json'), 'utf8')).length > 0);
+	});
+	assert.notEqual(root, '');
+	await assert.rejects(stat(root), { code: 'ENOENT' });
+	assert.equal(await readFile(marker, 'utf8'), 'keep');
+});
+
 
 test('CLI init, check, build and run form a complete workflow', async () => {
 	const root = await makeCliProject();
@@ -22,7 +38,7 @@ test('CLI init, check, build and run form a complete workflow', async () => {
 	const version = repositoryManifest.version;
 	assert.equal(manifest.dependencies['@virune/runtime'], version);
 	assert.equal(manifest.dependencies['@virune/stdlib'], version);
-	assert.equal(manifest.devDependencies.virune, version);
+	assert.equal(manifest.devDependencies['@virune/cli'], version);
 	const projectReadme = await readFile(join(root, 'README.md'), 'utf8');
 	assert.match(projectReadme, new RegExp(`Generated with Virune ${version.replaceAll('.', '\\.')}`, 'u'));
 	assert.match(projectReadme, /npm run check/u);
@@ -157,9 +173,38 @@ test('CLI interop check validates project adapters and fails closed on invalid A
 	);
 });
 
-
 test('explain reports canonical actionable guidance for safety diagnostics', async () => {
 	const result = await runCli(['explain', 'L2097']);
 	assert.match(result.stdout, /L2097: A must-use value was ignored/u);
 	assert.match(result.stdout, /help: .*discard <expression>/u);
+	await assert.rejects(runCli(['explain', 'L9999']), { code: 2 });
+});
+
+test('CLI check JSON presents the same must-use fix as the API, without adding platform advice to signature failures', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const source = 'fn getValue() -> Result<Int, String> => Ok(1)\npub fn main() -> Unit {\n (getValue())\n return Unit\n}\n';
+	await writeFile(join(root, 'src/main.virune'), source);
+	const api = compileSource({ id: 1, path: 'src/main.virune', text: source }, { emit: false }).diagnostics.find(item => item.code === 'L2097');
+	assert.ok(api?.help);
+	async function checkJson() {
+		try {
+			await runCli(['check', root, '--diagnostic-format=json']);
+		} catch (error) {
+			const failure = error as Error & { code: number; stdout: string };
+			assert.equal(failure.code, 1);
+			return (JSON.parse(failure.stdout) as { diagnostics: { code: string; message: string; help: string | null; fixIds: string[] }[] }).diagnostics;
+		}
+		assert.fail('Expected CLI check to reject the project');
+	}
+	const diagnostics = await checkJson();
+	assert.deepEqual(diagnostics.map(item => item.code), ['L2097']);
+	assert.equal(diagnostics[0]?.help, api.help);
+	assert.deepEqual(diagnostics[0]?.fixIds, api.fixes?.map(fix => fix.id));
+	await assert.rejects(runCli(['check', root]), error => (error as { stderr: string }).stderr.includes('help: ' + api.help));
+	await writeFile(join(root, 'src/helper.virune'), 'record Secret { value: Int }\npub fn read(p: (String, (Secret, Int))) -> Int => 0\ninternal fn hidden(p: (String, Missing)) -> Int => 0\n');
+	await writeFile(join(root, 'src/main.virune'), 'import { read, hidden } from "./helper.virune"\n');
+	const visibility = (await checkJson()).filter(item => item.code === 'L4010' || item.code === 'L4011');
+	assert.deepEqual([...new Set(visibility.map(item => item.code))].sort(), ['L4010', 'L4011']);
+	assert.ok(visibility.every(item => item.help === null && item.fixIds.length === 0));
 });

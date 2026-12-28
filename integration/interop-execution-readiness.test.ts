@@ -134,7 +134,7 @@ test('CLI test refuses to spawn tests with pending runtime resolution', async ()
 	await writeFile(join(root, 'src/runtime.test.virune'), [
 		'import js { load } from "./library.js"',
 		'',
-		'test "runtime resolution" { expect(true) }',
+		'test "runtime resolution" {\n\texpect(true)\n}',
 		'',
 	].join('\n'));
 
@@ -145,7 +145,7 @@ test('CLI test ignores pending runtime resolution outside the selected test clos
 	const root = await makeCliProject();
 	await configureProject(root, 'browser');
 	await writeFile(join(root, 'src/main.virune'), interopMain());
-	await writeFile(join(root, 'src/plain.test.virune'), 'test "plain" { expect(true) }\n');
+	await writeFile(join(root, 'src/plain.test.virune'), 'test "plain" {\n\texpect(true)\n}\n');
 
 	await runCli(['test', root]);
 });
@@ -154,7 +154,7 @@ test('CLI test ignores pending runtime resolution in matching files that are not
 	const root = await makeCliProject();
 	await configureProject(root, 'browser');
 	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Unit {\n\treturn Unit\n}\n');
-	await writeFile(join(root, 'src/plain.test.virune'), 'test "plain" { expect(true) }\n');
+	await writeFile(join(root, 'src/plain.test.virune'), 'test "plain" {\n\texpect(true)\n}\n');
 	await writeFile(join(root, 'src/unused.test.virune'), interopUnused());
 
 	await runCli(['test', root]);

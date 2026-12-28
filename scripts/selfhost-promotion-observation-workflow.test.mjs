@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 const workflowPath = new URL('../.github/workflows/selfhost-promotion-observation.yml', import.meta.url);
@@ -32,6 +35,74 @@ test('each logical observation run has an independent non-cancelling concurrency
 	assert.match(source, /group: selfhost-promotion-observation-\$\{\{ github\.run_id \}\}/u);
 	assert.doesNotMatch(source, /group: selfhost-promotion-observation-formal/u);
 	assert.match(source, /cancel-in-progress: false/u);
+});
+
+test('fixed artifact keeps its evidence members and only adds a witness from this invocation', () => {
+	const fixed = jobBlock('fixed-seed', 'baseline');
+	assert.equal(fixed.match(/node scripts\/run-selfhost-fixed-seed-bootstrap\.mjs/gu)?.length, 1);
+	assert.match(fixed, /--diagnostic-stage3-witness=/u);
+	assert.match(fixed, /- name: Execute Legacy rollback smoke\n\s+run: node scripts\/run-selfhost-rollback-smoke\.mjs/u);
+	assert.doesNotMatch(fixed, /continue-on-error:/u);
+	assert.match(fixed, /name: selfhost-promotion-fixed-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}/u);
+	const uploadPath = fixed.split('          path: |\n')[1].split('\n          if-no-files-found:')[0];
+	const entries = uploadPath.split('\n').map(entry => entry.trim());
+	assert.deepEqual(entries, [
+		'.cache/selfhost-promotion-observation/fixed/seed-verify.json',
+		'.cache/selfhost-promotion-observation/fixed/fixed-seed-bootstrap.json',
+		'.cache/selfhost-promotion-observation/fixed/fixed-seed-bootstrap.progress.json',
+		'.cache/selfhost-promotion-observation/fixed/legacy-rollback.json',
+		'${{ steps.fixed-bootstrap.outputs.witness }}',
+	]);
+});
+
+test('fixed bootstrap publishes only a complete witness into a fresh literal destination', { skip: process.platform !== 'linux' }, async t => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-fixed-witness-workflow-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const run = jobBlock('fixed-seed', 'baseline').match(/        id: fixed-bootstrap\n        run: \|\n([\s\S]+?)\n      - name: Execute Legacy rollback smoke/u)?.[1];
+	assert.ok(run, 'fixed bootstrap Bash step must be present');
+	const stub = [
+		'node() {',
+		'  local report="$2" witness="$3"',
+		'  report="${report#--output=}"',
+		'  witness="${witness#--diagnostic-stage3-witness=}"',
+		'  printf "ordinary report\\n" > "$report"',
+		'  printf "ordinary progress\\n" > "${report%.json}.progress.json"',
+		'  printf "separate witness\\n" > "$witness"',
+		'  if [[ "$WITNESS_CASE" != "unready" ]]; then mkdir -- "$witness.ready"; fi',
+		'  if [[ "$WITNESS_CASE" == "bootstrap-failure" ]]; then return 7; fi',
+		'}',
+	].join('\n');
+	for (const name of ['complete', 'unready', 'old-file', 'old-directory', 'old-symlink', 'bootstrap-failure']) {
+		const cwd = join(root, name);
+		const fixed = join(cwd, '.cache/selfhost-promotion-observation/fixed');
+		const witness = join(fixed, 'stage3-witness.json');
+		const output = join(cwd, 'github-output');
+		await mkdir(fixed, { recursive: true });
+		await writeFile(output, '');
+		if (name === 'old-file') await writeFile(witness, 'previous attempt');
+		if (name === 'old-directory') await mkdir(witness);
+		if (name === 'old-symlink') {
+			await mkdir(join(cwd, 'other'));
+			await symlink(join(cwd, 'other'), witness, 'dir');
+		}
+		const result = spawnSync('bash', ['-e', '-c', stub + '\n' + run], {
+			cwd, env: { ...process.env, GITHUB_OUTPUT: output, WITNESS_CASE: name }, encoding: 'utf8',
+		});
+		assert.equal(result.status, name === 'bootstrap-failure' ? 7 : 0, name + ': ' + result.stderr);
+		assert.equal(await readFile(join(fixed, 'fixed-seed-bootstrap.json'), 'utf8'), 'ordinary report\n', name);
+		assert.equal(await readFile(join(fixed, 'fixed-seed-bootstrap.progress.json'), 'utf8'), 'ordinary progress\n', name);
+		const outputBytes = await readFile(output, 'utf8');
+		if (name === 'complete') {
+			assert.equal(outputBytes, 'witness=.cache/selfhost-promotion-observation/fixed/stage3-witness.json\n');
+			assert.equal(await readFile(witness, 'utf8'), 'separate witness\n');
+		} else {
+			assert.equal(outputBytes, '', name + ' must not package a witness');
+		}
+		if (name === 'old-file') assert.equal(await readFile(witness, 'utf8'), 'previous attempt');
+		if (name === 'old-directory' || name === 'old-symlink') {
+			await assert.rejects(() => readFile(join(witness, 'stage3-witness.json')), { code: 'ENOENT' });
+		}
+	}
 });
 
 test('baseline and perturbed clean bootstrap execute in independent jobs', () => {

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { buildProject, compileSource, diagnosticHelp, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
+import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider } from '@virune/js-interop';
 import { generateBindings } from './bind.js';
@@ -14,7 +14,7 @@ class InteropAdapterBuildError extends Error {
 	public constructor(readonly diagnostics: readonly string[]) { super('TypeScript interop adapter validation failed'); }
 }
 
-const VERSION = '1.1.0-rc.0';
+const VERSION = '1.1.0';
 const args = process.argv.slice(2);
 const command = args[0] ?? 'help';
 
@@ -343,11 +343,10 @@ function printDiagnostics(diagnostics: readonly Diagnostic[], files: readonly So
 }
 
 function explain(code: string | undefined): void {
+	const category = code === undefined ? undefined : diagnosticCategory(code);
 	const explanation = code === undefined ? undefined : explainDiagnosticCode(code);
-	if (code === undefined || explanation === undefined) { console.error('Unknown diagnostic code. Example: virune explain L2043'); process.exitCode = 2; return; }
+	if (category === undefined || explanation === undefined || explanation === diagnosticCategoryDescription(category)) { console.error('Unknown diagnostic code. Example: virune explain L2043'); process.exitCode = 2; return; }
 	console.log(`${code}: ${explanation}`);
-	const help = diagnosticHelp(code);
-	if (help !== undefined) console.log(`help: ${help}`);
 }
 
 function printHelp(): void {

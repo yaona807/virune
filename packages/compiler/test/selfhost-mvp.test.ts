@@ -68,6 +68,73 @@ test('Stage 0 builds the Virune MVP and Legacy/Self-host accepted semantics and 
 	}
 });
 
+test('MVP lexer retains token order, spans and EOF across chunk boundaries', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
+			readonly lexMvpJson: (source: string) => { readonly $tag: string; readonly $values: readonly [string] };
+		};
+		for (const count of [0, 127, 128, 129, 255, 256, 257, 640]) {
+			const names = Array.from({ length: count }, (_, index) => `x${index}`);
+			const source = names.join(' ');
+			const encoded = lexMvpJson(source);
+			assert.equal(encoded.$tag, 'Ok');
+			const { tokens, diagnostics } = JSON.parse(encoded.$values[0]) as {
+				tokens: { kind: string; text: string; span: { start: { offset: number }; end: { offset: number } } }[];
+				diagnostics: unknown[];
+			};
+			assert.deepEqual(diagnostics, []);
+			let start = 0;
+			const expected = names.map(name => {
+				const offset = start;
+				start += name.length + 1;
+				return [name, offset, offset + name.length];
+			});
+			assert.deepEqual(tokens.slice(0, -1).map(token => [token.text, token.span.start.offset, token.span.end.offset]), expected);
+			const eof = tokens.at(-1);
+			assert.ok(eof);
+			assert.equal(eof.text, '');
+			assert.equal(eof.span.start.offset, source.length);
+			assert.equal(eof.span.end.offset, source.length);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('typed MVP lexing and parsing matches the JSON entry points', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		type LexReply = { readonly $tag: string; readonly $values: readonly [string] };
+		type Alias = { readonly name: string; readonly target: string };
+		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
+			readonly lexMvpJson: (source: string) => LexReply;
+		};
+		const { parseMvpSourceWithAliasesJson, parseMvpWithAliasesJson } = await import(pathToFileURL(join(loaded.root, 'parser.js')).href) as {
+			readonly parseMvpSourceWithAliasesJson: (source: string, aliases: readonly Alias[]) => LexReply;
+			readonly parseMvpWithAliasesJson: (encoded: string, aliases: readonly Alias[]) => LexReply;
+		};
+		const fixtures: readonly [string, readonly Alias[], boolean][] = [
+			[arithmeticSource, [], true],
+			['// 🙂\r\ntype Value = Int\r\npub fn main() -> Value => 42\r\n', [{ name: 'Value', target: 'Int' }], true],
+			['pub fn main() -> String => "not closed\n', [], false],
+			['pub fn main() -> Int => #\n', [], false],
+			['pub fn main() -> Int =>', [], false],
+		];
+		for (const [source, aliases, valid] of fixtures) {
+			const lexed = lexMvpJson(source);
+			assert.equal(lexed.$tag, 'Ok');
+			const viaJson = parseMvpWithAliasesJson(lexed.$values[0], aliases);
+			const direct = parseMvpSourceWithAliasesJson(source, aliases);
+			assert.equal(direct.$tag, 'Ok');
+			assert.deepEqual(direct, viaJson, source);
+			assert.equal((JSON.parse(direct.$values[0]) as { diagnostics: unknown[] }).diagnostics.length === 0, valid, source);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('Legacy/Self-host rejected output has identical diagnostic code, message, and span', async () => {
 	const loaded = await loadMvpModule();
 	try {
@@ -81,6 +148,15 @@ test('Legacy/Self-host rejected output has identical diagnostic code, message, a
 		assert.equal(report.passed, true);
 		assert.deepEqual(report.differences, []);
 		assert.equal(report.right.compiler.output?.diagnostics[0]?.code, 'L1010');
+
+		const wrongArity = await runDifferentialCase({
+			fixtureId: 'mvp-wrong-function-arity',
+			input: input('fn id(x: Int) -> Int {\n\treturn x\n}\n\npub fn main() -> Int {\n\treturn id()\n}\n'),
+			left: legacyMvpKernel,
+			right: createSelfhostMvpKernel(loaded.module),
+		});
+		assert.equal(wrongArity.status, 'match', JSON.stringify(wrongArity.differences, null, 2));
+		assert.equal(wrongArity.right.compiler.output?.diagnostics[0]?.code, 'L2013');
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -217,8 +293,11 @@ function semanticCompilerEnvelope(output: KernelOutputV1) {
 	};
 }
 
+let mvpBuild: ReturnType<typeof buildProject> | undefined;
+
 async function loadMvpModule(): Promise<{ readonly root: string; readonly module: SelfhostMvpModule }> {
-	const result = await buildProject(mvpRoot, { write: false });
+	// The fixture inputs are fixed; each test still writes, checks, and imports its own copy.
+	const result = await (mvpBuild ??= buildProject(mvpRoot, { write: false }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
 	assert.deepEqual(errors.map(item => `${item.code}:${item.message}`), []);
 
@@ -244,3 +323,38 @@ async function loadMvpModule(): Promise<{ readonly root: string; readonly module
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as SelfhostMvpModule };
 }
+
+test('standalone Unicode calls preserve normalization forms and extended grapheme boundaries', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const compiler = createSelfhostMvpKernel(loaded.module);
+		for (const [expression, expected] of [
+			['String.length(String.normalizeNfc("é"))', 1],
+			['String.length(String.normalizeNfd("é"))', 2],
+			['String.length(String.normalizeNfkc("ﬁ"))', 2],
+			['String.length(String.normalizeNfkd("éﬁ"))', 4],
+			['String.graphemeLength("🇯🇵é")', 2],
+			['List.length(String.graphemes("👩‍💻"))', 1],
+		] as const) {
+			const request = input(`pub fn main() -> Int {\n\treturn ${expression}\n}\n`);
+			const output = await compiler.compile(request);
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			const runtime = await executeKernelOutputWithNode(request, output);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, expected);
+		}
+		const collision = await compiler.compile(input('fn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(collision.accepted, false);
+		assert.deepEqual(collision.diagnostics.map(d => d.code), ['L1005']);
+		const mixed = await compiler.compile(input('fn Int() -> Int => 7\nfn Url() -> Int => 1\nfn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(mixed.accepted, false);
+		assert.deepEqual(mixed.diagnostics.map(d => [d.code, d.message]).sort(), [
+			['L1005', 'Name Int is already defined'],
+			['L1005', 'Name String is already defined'],
+			['L1005', 'Name Url is already defined'],
+		]);
+		assert.deepEqual(mixed.emittedModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});

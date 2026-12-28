@@ -2,9 +2,7 @@
 
 日本語: [CONTRIBUTING_ja.md](CONTRIBUTING_ja.md)
 
-Contributions to Virune are welcome.
-
-This document covers the basic workflow from development setup through implementation, testing, and opening a Pull Request.
+Contributions to Virune are welcome. This guide explains how to set up the project, implement and test a change, and open a Pull Request.
 
 ## Before you start
 
@@ -23,7 +21,7 @@ For changes with a larger impact, discuss the purpose and scope in an Issue befo
 - changes that affect compatibility for existing users
 - changes that affect CI or release safety
 
-When a large feature is split across several Pull Requests, it may be useful to separate an Issue that tracks the overall work from Issues for individual implementation changes.
+If a large feature spans several Pull Requests, you can use one Issue to track the whole feature and separate Issues for the individual changes.
 
 If a change addresses an existing Issue, reference that Issue from the Pull Request.
 
@@ -42,7 +40,7 @@ npm run build
 
 `npm run bootstrap` installs the development dependencies according to the lockfile.
 
-After setup, verify that the CLI starts:
+After setup, run this command to check that the CLI starts:
 
 ```bash
 npm run virune -- --version

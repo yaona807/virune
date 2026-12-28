@@ -13,10 +13,9 @@ import {
 } from './compiler-facade.js';
 import {
 	validateKernelOutput,
-	type KernelDiagnosticV1,
 	type KernelOutputV1,
 } from './contract.js';
-import type { ProjectCompilerResultV1 } from './project-compiler-adapter.js';
+import { projectKernelDiagnostics, type ProjectCompilerResultV1 } from './project-compiler-adapter.js';
 
 export interface StageCompilerFacadeDependencies {
 	readonly legacyCompiler?: InternalKernelCompiler;
@@ -84,7 +83,7 @@ export function projectCompilerResultToKernelOutput(
 		platform: result.platform,
 		entryPath: result.entryPath,
 		accepted: result.accepted,
-		diagnostics: result.diagnostics.map(toKernelDiagnostic),
+		diagnostics: projectKernelDiagnostics(result.diagnostics, { includeNotes: true }),
 		emittedModules: result.emittedModules.map(module => ({
 			sourcePath: module.sourcePath,
 			outputPath: module.outputPath,
@@ -114,22 +113,6 @@ export function projectCompilerResultToKernelOutput(
 			invalidatedModules: result.stats.invalidatedModules,
 		},
 	});
-}
-
-function toKernelDiagnostic(
-	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
-): KernelDiagnosticV1 {
-	return {
-		code: diagnostic.code,
-		severity: diagnostic.severity,
-		message: diagnostic.message,
-		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: {
-			start: { ...diagnostic.span.start },
-			end: { ...diagnostic.span.end },
-		},
-		...(diagnostic.notes.length === 0 ? {} : { help: diagnostic.notes.join('\n') }),
-	};
 }
 
 function assertActive(disposed: boolean): void {

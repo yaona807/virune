@@ -4,6 +4,7 @@ import type { Diagnostic, DiagnosticFix, RelatedDiagnostic } from '../diagnostic
 import { buildProject, type BuiltModule, type ProjectBuildStats, type ProjectHost } from '../project/project.js';
 import type { SourceSpan } from '../source.js';
 import {
+	compareKernelDiagnostics,
 	KERNEL_CONTRACT_VERSION,
 	KERNEL_LANGUAGE_VERSION,
 	KernelContractError,
@@ -43,7 +44,7 @@ export async function compileWithLegacyKernel(value: unknown): Promise<KernelOut
 		includeConfigEntry: true,
 	});
 	const sourcePaths = new Map(result.modules.map(module => [module.source.id, toKernelPath(module.source.path)]));
-	const diagnostics = result.diagnostics.map(diagnostic => toKernelDiagnostic(diagnostic, sourcePaths)).sort(compareDiagnostics);
+	const diagnostics = result.diagnostics.map(diagnostic => toKernelDiagnostic(diagnostic, sourcePaths)).sort(compareKernelDiagnostics);
 	const output: KernelOutputV1 = {
 		contractVersion: KERNEL_CONTRACT_VERSION,
 		languageVersion: KERNEL_LANGUAGE_VERSION,
@@ -59,7 +60,7 @@ export async function compileWithLegacyKernel(value: unknown): Promise<KernelOut
 				code: module.output.code,
 				sourceMap: input.emit.sourceMap ? module.output.map : '',
 			}))
-			.sort((left, right) => left.sourcePath.localeCompare(right.sourcePath)),
+			.sort((left, right) => compareText(left.sourcePath, right.sourcePath)),
 		dependencies: collectDependencies(result.modules),
 		exportedSymbols: collectExportedSymbols(result.modules),
 		stats: copyStats(result.stats),
@@ -94,24 +95,26 @@ function createKernelProjectHost(input: KernelInputV1): ProjectHost {
 }
 
 function collectDependencies(modules: readonly BuiltModule[]): readonly KernelDependencyV1[] {
-	const dependencies: KernelDependencyV1[] = [];
+	// This is a set of edges; Stable still checks every original clause.
+	const dependencies = new Map<string, KernelDependencyV1>();
 	for (const module of modules) {
 		const modulePath = toKernelPath(module.source.path);
 		for (const declaration of module.ast?.imports ?? []) {
 			const resolvedPath = declaration.sourceKind === 'virune'
 				? resolveRelativeKernelImport(modulePath, declaration.source)
 				: undefined;
-			dependencies.push({
+			const edge = {
 				modulePath,
 				sourceKind: declaration.sourceKind,
 				specifier: declaration.source,
 				...(resolvedPath === undefined ? {} : { resolvedPath }),
 				typeOnly: declaration.typeOnly,
 				public: declaration.public,
-			});
+			};
+			dependencies.set(JSON.stringify(edge), edge);
 		}
 	}
-	return dependencies.sort((left, right) => compareTuple(
+	return [...dependencies.values()].sort((left, right) => compareTuple(
 		[left.modulePath, left.sourceKind, left.specifier, left.typeOnly ? '1' : '0', left.public ? '1' : '0'],
 		[right.modulePath, right.sourceKind, right.specifier, right.typeOnly ? '1' : '0', right.public ? '1' : '0'],
 	));
@@ -206,16 +209,14 @@ function resolveRelativeKernelImport(modulePath: string, specifier: string): str
 	catch { return undefined; }
 }
 
-function compareDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	return compareTuple(
-		[left.sourcePath ?? '', String(left.span.start.offset).padStart(12, '0'), left.code, left.message],
-		[right.sourcePath ?? '', String(right.span.start.offset).padStart(12, '0'), right.code, right.message],
-	);
+// Match the project boundary independently of locale and ICU version.
+function compareText(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
 }
 
 function compareTuple(left: readonly string[], right: readonly string[]): number {
 	for (let index = 0; index < Math.max(left.length, right.length); index++) {
-		const comparison = (left[index] ?? '').localeCompare(right[index] ?? '');
+		const comparison = compareText(left[index] ?? '', right[index] ?? '');
 		if (comparison !== 0) return comparison;
 	}
 	return 0;

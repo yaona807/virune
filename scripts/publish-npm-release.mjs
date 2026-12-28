@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnNpmSync } from './npm-cli.mjs';
 import { readRegularReleaseAsset, verifyNpmPublicationIdentity } from './verify-npm-publication-identity.mjs';
-import { verifyRegistryPackage } from './verify-public-npm-registry.mjs';
+import { RegistryTarballNotFound, verifyRegistryPackage } from './verify-public-npm-registry.mjs';
 
 const PUBLIC_REGISTRY = 'https://registry.npmjs.org/';
 const EXPECTED_REPOSITORY = 'yaona807/virune';
@@ -16,7 +16,12 @@ const MINIMUM_NPM = [11, 12, 0];
 const SLSA_V1 = 'https://slsa.dev/provenance/v1';
 const INTOTO_V1 = 'https://in-toto.io/Statement/v1';
 const GITHUB_BUILD_TYPE = 'https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1';
+const PROVENANCE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 45_000];
+const PROVENANCE_RETRYABLE_CODES = new Set(['E404', 'E429', 'E500', 'E502', 'E503', 'E504', 'ECONNRESET', 'ETIMEDOUT']);
 const GITHUB_BUILDER = 'https://github.com/actions/runner/github-hosted';
+
+export const POST_PUBLISH_CONVERGENCE_OBSERVATIONS = 21;
+export const POST_PUBLISH_CONVERGENCE_DELAY_MS = 30_000;
 
 export const NPM_PUBLICATION_ORDER = [
 	'@virune/runtime',
@@ -24,7 +29,7 @@ export const NPM_PUBLICATION_ORDER = [
 	'@virune/formatter',
 	'@virune/js-interop',
 	'@virune/stdlib',
-	'virune',
+	'@virune/cli',
 ];
 
 export const NPM_INTERNAL_DEPENDENCIES = {
@@ -33,7 +38,7 @@ export const NPM_INTERNAL_DEPENDENCIES = {
 	'@virune/formatter': ['@virune/compiler'],
 	'@virune/js-interop': ['@virune/compiler'],
 	'@virune/stdlib': ['@virune/runtime'],
-	virune: ['@virune/runtime', '@virune/compiler', '@virune/formatter', '@virune/js-interop', '@virune/stdlib'],
+	'@virune/cli': ['@virune/runtime', '@virune/compiler', '@virune/formatter', '@virune/js-interop', '@virune/stdlib'],
 };
 
 export async function publishNpmRelease({
@@ -77,7 +82,7 @@ export async function publishNpmRelease({
 	}
 }
 
-export async function executePublication(identity, candidates, { observe, verifyProvenance, publish }) {
+export async function executePublication(identity, candidates, { observe, verifyProvenance, publish, sleep = delay }) {
 	const initial = new Map();
 	for (const candidate of candidates) initial.set(candidate.registryName, await observe(candidate));
 	validateObservedDependencyClosure(initial);
@@ -91,6 +96,13 @@ export async function executePublication(identity, candidates, { observe, verify
 	for (const candidate of candidates) {
 		const state = initial.get(candidate.registryName);
 		if (state.state === 'exact') {
+			skipped.push(candidate.registryName);
+			continue;
+		}
+		if (state.state === 'pending') {
+			const afterPending = await observeAcceptedCandidate(candidate, observe, sleep, state);
+			assertAcceptedCandidateIsExact(candidate, afterPending);
+			await verifyProvenance(candidate);
 			skipped.push(candidate.registryName);
 			continue;
 		}
@@ -113,23 +125,67 @@ export async function executePublication(identity, candidates, { observe, verify
 			skipped.push(candidate.registryName);
 			continue;
 		}
-		assert(beforeWrite.state === 'missing', `$.registry.${candidate.registryName}`, 'pre-write Registry state is neither exact nor missing');
+		if (beforeWrite.state === 'pending') {
+			const afterPending = await observeAcceptedCandidate(candidate, observe, sleep, beforeWrite);
+			assertAcceptedCandidateIsExact(candidate, afterPending);
+			await verifyProvenance(candidate);
+			skipped.push(candidate.registryName);
+			continue;
+		}
+		assert(beforeWrite.state === 'missing', `$.registry.${candidate.registryName}`, 'pre-write Registry state is neither exact, pending, nor missing');
 
 		await publish(candidate);
-		const after = await observe(candidate);
-		assert(after.state === 'exact', `$.registry.${candidate.registryName}`, 'publish did not converge to the exact reviewed Registry identity');
+		const after = await observeAcceptedCandidate(candidate, observe, sleep);
+		assertAcceptedCandidateIsExact(candidate, after);
 		await verifyProvenance(candidate);
 		published.push(candidate.registryName);
 	}
 
 	const final = new Map();
-	for (const candidate of candidates) final.set(candidate.registryName, await observe(candidate));
-	validateObservedDependencyClosure(final);
 	for (const candidate of candidates) {
-		assert(final.get(candidate.registryName).state === 'exact', `$.registry.${candidate.registryName}`, 'final complete-set Registry observation is not exact');
-		await verifyProvenance(candidate);
+		const observed = await observe(candidate);
+		const settled = observed.state === 'exact' ? observed : await observeAcceptedCandidate(candidate, observe, sleep, observed);
+		assertAcceptedCandidateIsExact(candidate, settled);
+		final.set(candidate.registryName, settled);
 	}
+	validateObservedDependencyClosure(final);
+	for (const candidate of candidates) await verifyProvenance(candidate);
 	return { version: identity.version, eligible: true, published, skipped };
+}
+
+async function observeAcceptedCandidate(candidate, observe, sleep, initialState) {
+	let state = initialState ?? await observeAcceptedCandidateOnce(candidate, observe);
+	for (
+		let observation = 1;
+		observation < POST_PUBLISH_CONVERGENCE_OBSERVATIONS && (state.state === 'missing' || state.state === 'pending');
+		observation += 1
+	) {
+		await sleep(POST_PUBLISH_CONVERGENCE_DELAY_MS);
+		state = await observeAcceptedCandidateOnce(candidate, observe);
+	}
+	return state;
+}
+
+async function observeAcceptedCandidateOnce(candidate, observe) {
+	try {
+		return await observe(candidate);
+	} catch (error) {
+		// npm can expose exact metadata before its tarball is available.
+		if (error instanceof RegistryTarballNotFound) return { state: 'pending' };
+		throw error;
+	}
+}
+
+function assertAcceptedCandidateIsExact(candidate, state) {
+	assert(
+		state.state === 'exact',
+		`$.registry.${candidate.registryName}`,
+		'npm accepted the publish, but the exact reviewed Registry identity is still not publicly observable; npm validation or Registry visibility may still be pending. Do not republish this version; retry the recovery workflow later after reobserving Registry state',
+	);
+}
+
+function delay(milliseconds) {
+	return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
 export function orderedPublicationCandidates(packages) {
@@ -155,7 +211,7 @@ export async function observeRegistryCandidate(candidate, version, distTag, {
 		if (packument === null) return { state: 'missing' };
 		assert(packument.name === candidate.registryName, `$.registry.${candidate.registryName}.packument.name`, `expected ${candidate.registryName}`);
 		const versions = record(packument.versions, `$.registry.${candidate.registryName}.packument.versions`);
-		assert(!Object.hasOwn(versions, version), `$.registry.${candidate.registryName}`, 'version endpoint is missing while packument contains the target version');
+		const targetVisible = Object.hasOwn(versions, version);
 		const tags = record(packument['dist-tags'], `$.registry.${candidate.registryName}.dist-tags`);
 		const canonicalTarget = tags[distTag];
 		if (canonicalTarget !== undefined) {
@@ -163,16 +219,34 @@ export async function observeRegistryCandidate(candidate, version, distTag, {
 			assert(Object.hasOwn(versions, current.text), `$.registry.${candidate.registryName}.dist-tags.${distTag}`, `canonical tag target ${current.text} is absent from packument versions`);
 			const target = parseRegistryReleaseVersion(version, '$.version');
 			assert(
-				compareRegistryReleaseVersions(current, target) < 0,
+				compareRegistryReleaseVersions(current, target) < (targetVisible ? 1 : 0),
 				`$.registry.${candidate.registryName}.dist-tags.${distTag}`,
-				`canonical tag target ${current.text} is not older than publication target ${target.text}; refusing a stale or contradictory tag update`,
+				`canonical tag target ${current.text} is ${targetVisible ? 'newer than' : 'not older than'} publication target ${target.text}; refusing a stale or contradictory tag update`,
 			);
 		}
-		return { state: 'missing' };
+		return { state: targetVisible ? 'pending' : 'missing' };
 	}
-	assert(packument !== null, `$.registry.${candidate.registryName}`, 'version metadata exists while package document is missing');
 	assert(metadata.name === candidate.registryName, `$.registry.${candidate.registryName}.name`, `expected ${candidate.registryName}`);
 	assert(metadata.version === version, `$.registry.${candidate.registryName}.version`, `expected ${version}`);
+	if (packument === null) return { state: 'pending' };
+	assert(packument.name === candidate.registryName, `$.registry.${candidate.registryName}.packument.name`, `expected ${candidate.registryName}`);
+	const versions = record(packument.versions, `$.registry.${candidate.registryName}.packument.versions`);
+	const targetVisible = Object.hasOwn(versions, version);
+	const tags = record(packument['dist-tags'], `$.registry.${candidate.registryName}.dist-tags`);
+	const canonicalTarget = tags[distTag];
+	if (canonicalTarget !== undefined) {
+		const current = parseRegistryReleaseVersion(canonicalTarget, `$.registry.${candidate.registryName}.dist-tags.${distTag}`);
+		assert(Object.hasOwn(versions, current.text), `$.registry.${candidate.registryName}.dist-tags.${distTag}`, `canonical tag target ${current.text} is absent from packument versions`);
+		const target = parseRegistryReleaseVersion(version, '$.version');
+		const order = compareRegistryReleaseVersions(current, target);
+		assert(
+			order <= 0,
+			`$.registry.${candidate.registryName}.dist-tags.${distTag}`,
+			`canonical tag target ${current.text} is newer than publication target ${target.text}; refusing a stale or contradictory tag update`,
+		);
+		if (order < 0) return { state: 'pending' };
+	}
+	if (!targetVisible || canonicalTarget === undefined) return { state: 'pending' };
 	const verified = await verifyExisting(candidate, version, distTag, { fetchImpl });
 	return { state: 'exact', verified };
 }
@@ -286,17 +360,62 @@ async function verifyExistingNpmProvenance(registryName, version, expectedCommit
 		writeFileSync(resolve(root, 'package.json'), `${JSON.stringify({ name: 'virune-provenance-check', version: '0.0.0', private: true, dependencies: { [registryName]: version } }, null, 2)}\n`);
 		const install = runNpm(['install', '--ignore-scripts', '--no-audit', '--no-fund', `--registry=${PUBLIC_REGISTRY}`], { cwd: root, env, encoding: 'utf8' });
 		assertCommandSuccess(install, `npm install ${registryName}@${version}`);
-		const audit = runNpm(['audit', 'signatures', '--json', '--include-attestations', `--registry=${PUBLIC_REGISTRY}`], { cwd: root, env, encoding: 'utf8' });
-		let report;
-		try {
-			report = JSON.parse(audit.stdout ?? '');
-		} catch (error) {
-			throw new Error(`npm audit signatures returned malformed JSON for ${registryName}@${version}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		validateTrustedPublishingProvenance(report, { registryName, version, expectedCommit });
+		await waitForVerifiedNpmProvenance({ registryName, version, expectedCommit }, {
+			audit: () => runNpm([
+				'audit', 'signatures', '--json', '--include-attestations', '--prefer-online',
+				'--fetch-retries=0', '--fetch-timeout=15000', `--registry=${PUBLIC_REGISTRY}`,
+			], { cwd: root, env, encoding: 'utf8', timeout: 45_000 }),
+		});
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+}
+
+// Only repeat the read-only audit, never the publication or dependency install.
+export async function waitForVerifiedNpmProvenance(identity, { audit, sleep = delay }) {
+	const { registryName, version } = identity;
+	const packageVersion = `${registryName}@${version}`;
+	for (let attempt = 0; ; attempt += 1) {
+		const pendingReason = readNpmProvenanceAudit(audit(), identity);
+		if (pendingReason === null) return;
+		assert(attempt < PROVENANCE_RETRY_DELAYS_MS.length, '$.audit',
+			`npm provenance for ${packageVersion} did not become verifiable after ${attempt + 1} audits (${pendingReason}); stop before publishing any further packages`);
+		await sleep(PROVENANCE_RETRY_DELAYS_MS[attempt]);
+	}
+}
+
+function readNpmProvenanceAudit(result, identity) {
+	const { registryName, version } = identity;
+	const packageVersion = `${registryName}@${version}`;
+	if (result.error?.code === 'ETIMEDOUT') return 'npm audit timed out';
+	assert(result.error === undefined, '$.audit', `could not run npm audit signatures for ${packageVersion}`);
+
+	let report;
+	try {
+		report = JSON.parse(result.stdout ?? '');
+	} catch {
+		throw new Error(`npm audit signatures returned malformed JSON for ${packageVersion} (exit ${result.status ?? 'unknown'})`);
+	}
+	record(report, '$.audit');
+	const isTarget = item => item?.name === registryName && item?.version === version;
+	for (const field of ['invalid', 'missing']) {
+		const failures = report[field] === undefined ? [] : array(report[field], `$.audit.${field}`);
+		assert(!failures.some(isTarget), '$.audit', `${packageVersion} failed npm signature/provenance verification (${field})`);
+	}
+	if (Object.hasOwn(report, 'error')) {
+		const { code } = record(report.error, '$.audit.error');
+		// Prefer an explicit verification failure over a retryable service error.
+		assert(report.verified === undefined && !report.invalid?.length && !report.missing?.length,
+			'$.audit', `unexpected mixed audit results for ${packageVersion}`);
+		if (PROVENANCE_RETRYABLE_CODES.has(code)) return `npm audit returned ${code}`;
+		const errorCode = typeof code === 'string' && /^E[A-Z0-9_]+$/u.test(code) ? ` (${code})` : '';
+		throw new Error(`npm audit signatures failed for ${packageVersion}${errorCode}`);
+	}
+	assert(result.status === 0, '$.audit', `npm audit signatures exited with ${result.status ?? 'unknown'} for ${packageVersion}`);
+	const verified = array(report.verified, '$.audit.verified');
+	if (!verified.some(isTarget)) return 'npm audit did not yet list the exact package version';
+	validateTrustedPublishingProvenance(report, identity);
+	return null;
 }
 
 function publishCandidate(candidate, _version, distTag, releaseDirectory, { runNpm, env, cwd }) {

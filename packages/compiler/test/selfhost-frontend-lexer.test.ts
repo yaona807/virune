@@ -87,6 +87,30 @@ test('frontend lexer preserves comment metadata and normalizes CRLF positions', 
 	}
 });
 
+test('frontend lexer preserves code-point spans after long same-line runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const indent = ' \t'.repeat(80);
+		const identifier = 'name_2'.repeat(60);
+		const literal = String.raw`"🍑\\\"文字"`;
+		const comment = '😀語'.repeat(120);
+		const line = indent + identifier + ' ' + literal + ' // ' + comment;
+		const source = line + '\r\n' + indent + '"unclosed🍑';
+		const result = lex(loaded.module, source);
+		assert.deepEqual(result.tokens.map(item => item.text), [identifier, literal, '\n', '"unclosed🍑', '']);
+		assert.equal(result.comments[0]?.text, comment);
+		assert.equal(result.comments[0]?.span.end.offset, [...line].length);
+		assert.equal(result.tokens[0]?.span.start.column, indent.length + 1);
+		assert.equal(result.tokens[1]?.span.end.offset, indent.length + identifier.length + 1 + [...literal].length);
+		assert.deepEqual(result.diagnostics.map(item => item.span), [{
+			start: { offset: [...line].length + 2 + indent.length, line: 2, column: indent.length + 1 },
+			end: { offset: [...source].length, line: 2, column: indent.length + 1 + [...'"unclosed🍑'].length },
+		}]);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend lexer applies the normative soft-line rules without suppressing brace line ends', async () => {
 	const loaded = await loadFrontendLexer();
 	try {
@@ -112,6 +136,48 @@ test('frontend lexer reports malformed literals and agrees with Legacy on lexica
 		assert.equal(legacy.diagnostics[0]?.code, result.diagnostics[0]?.code);
 		assert.equal(legacy.diagnostics[0]?.span.start.line, result.diagnostics[0]?.span.start.line);
 		assert.equal(legacy.diagnostics[0]?.span.start.column, result.diagnostics[0]?.span.start.column);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend lexer retains token order and newline context at chunk boundaries', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		for (const count of [127, 128, 129, 383, 384, 385]) {
+			const identifiers = Array.from({ length: count }, (_, i) => `name${i}`);
+			const prefix = identifiers.join(' ');
+			const softSource = prefix + ' +\r\n\r\n 42 // 😀';
+			const soft = lex(loaded.module, softSource);
+			assert.deepEqual(soft.tokens.map(item => item.text), [...identifiers, '+', '42', '']);
+			assert.deepEqual(soft.tokens.at(-2)?.span.start, { offset: prefix.length + 7, line: 3, column: 2 });
+			assert.deepEqual(soft.tokens.at(-1)?.span.start, { offset: [...softSource].length, line: 3, column: 9 });
+			assert.deepEqual(soft.comments.map(item => item.text), ['😀']);
+			assert.deepEqual(soft.diagnostics, []);
+
+			const hard = lex(loaded.module, prefix + '\r\n\r\n $last');
+			assert.deepEqual(hard.tokens.map(item => item.text), [...identifiers, '\n', '\n', 'last', '']);
+			assert.deepEqual(hard.tokens.slice(-4, -2).map(item => item.span.start.offset), [prefix.length, prefix.length + 2]);
+			assert.deepEqual(hard.diagnostics.map(item => item.span.start), [{ offset: prefix.length + 5, line: 3, column: 2 }]);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('frontend lexer reuses lookahead across long soft and hard newline runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const gap = '\r\n'.repeat(512);
+		const source = 'left +' + gap + 'right' + gap + 'tail' + gap + '+ end';
+		const result = lex(loaded.module, source);
+		assert.deepEqual(result.tokens.filter(item => enumTag(item.kind) !== 'NewLine').map(item => item.text),
+			['left', '+', 'right', 'tail', '+', 'end', '']);
+		const breaks = result.tokens.filter(item => enumTag(item.kind) === 'NewLine');
+		assert.equal(breaks.length, 512);
+		assert.deepEqual(breaks[0]?.span.start, { offset: 1035, line: 513, column: 6 });
+		assert.deepEqual(breaks.at(-1)?.span.end, { offset: 2059, line: 1025, column: 1 });
+		assert.deepEqual(result.diagnostics, []);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

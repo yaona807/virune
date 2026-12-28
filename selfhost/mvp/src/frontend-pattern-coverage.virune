@@ -1,18 +1,5 @@
 //! Deterministic closed pattern-space coverage for the Virune-authored checker.
-
-import {
-	FrontendSemanticResult,
-	SemanticDeclaration,
-	SemanticDiagnostic,
-	SemanticInstantiation,
-	SemanticMember,
-	SemanticPosition,
-	SemanticSpan,
-	SemanticType,
-	semanticDiagnostic,
-	semanticPosition,
-	semanticSpan,
-} from "./frontend-semantic-model.virune"
+import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticMember, SemanticPosition, SemanticSpan, SemanticType, semanticDiagnostic, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson } from "./frontend-semantic.virune"
 
 record FrontendPatternArm derives Eq, Debug, Json {
@@ -250,7 +237,10 @@ fn patternViewTypeId(typeId: Int, semantics: FrontendSemanticResult, depth: Int)
 }
 
 fn caseValue(id: Int, name: String) -> SemanticPatternCase {
-	return SemanticPatternCase { id: id, name: name }
+	return SemanticPatternCase {
+		id: id,
+		name: name,
+	}
 }
 
 fn builtinCases(kind: String) -> List<SemanticPatternCase> {
@@ -282,43 +272,75 @@ fn patternError(code: String, message: String, span: SemanticSpan, help: String?
 }
 
 fn invalidSpace() -> PatternSpace {
-	return PatternSpace { typeId: -1, kind: "invalid", cases: [] }
+	return PatternSpace {
+		typeId: -1,
+		kind: "invalid",
+		cases: [],
+	}
 }
 
-fn buildPatternSpace(
-	target: String,
-	span: SemanticSpan,
-	semantics: FrontendSemanticResult,
-	diagnosticsValue: List<SemanticDiagnostic>,
-) -> PatternSpaceResult {
+fn buildPatternSpace(target: String, span: SemanticSpan, semantics: FrontendSemanticResult, diagnosticsValue: List<SemanticDiagnostic>) -> PatternSpaceResult {
 	let mut diagnostics = diagnosticsValue
 	let requestedTypeId = resolveTargetType(target, semantics)
 	if requestedTypeId < 0 {
-		diagnostics = List.append(diagnostics, patternError(
-			"L2040",
-			"Unknown match target type " + target,
-			span,
-			Some("Declare the target type in this module before checking pattern coverage."),
-		))
-		return PatternSpaceResult { space: invalidSpace(), diagnostics: diagnostics }
+		diagnostics = List.append(diagnostics, patternError("L2040", "Unknown match target type " + target, span, Some("Declare the target type in this module before checking pattern coverage.")))
+		return PatternSpaceResult {
+			space: invalidSpace(),
+			diagnostics: diagnostics,
+		}
 	}
 	let typeId = patternViewTypeId(requestedTypeId, semantics, 0)
 	let value = typeAt(semantics.types, typeId)
 	if value.kind == "builtin" {
 		if value.name == "Bool" {
-			return PatternSpaceResult { space: PatternSpace { typeId: typeId, kind: "bool", cases: builtinCases("bool") }, diagnostics: diagnostics }
+			return PatternSpaceResult {
+				space: PatternSpace {
+					typeId: typeId,
+					kind: "bool",
+					cases: builtinCases("bool"),
+				},
+				diagnostics: diagnostics,
+			}
 		}
 		if value.name == "Option" {
-			return PatternSpaceResult { space: PatternSpace { typeId: typeId, kind: "option", cases: builtinCases("option") }, diagnostics: diagnostics }
+			return PatternSpaceResult {
+				space: PatternSpace {
+					typeId: typeId,
+					kind: "option",
+					cases: builtinCases("option"),
+				},
+				diagnostics: diagnostics,
+			}
 		}
 		if value.name == "Result" {
-			return PatternSpaceResult { space: PatternSpace { typeId: typeId, kind: "result", cases: builtinCases("result") }, diagnostics: diagnostics }
+			return PatternSpaceResult {
+				space: PatternSpace {
+					typeId: typeId,
+					kind: "result",
+					cases: builtinCases("result"),
+				},
+				diagnostics: diagnostics,
+			}
 		}
 		if value.name == "Int" {
-			return PatternSpaceResult { space: PatternSpace { typeId: typeId, kind: "int", cases: [] }, diagnostics: diagnostics }
+			return PatternSpaceResult {
+				space: PatternSpace {
+					typeId: typeId,
+					kind: "int",
+					cases: [],
+				},
+				diagnostics: diagnostics,
+			}
 		}
 		if value.name == "String" {
-			return PatternSpaceResult { space: PatternSpace { typeId: typeId, kind: "string", cases: [] }, diagnostics: diagnostics }
+			return PatternSpaceResult {
+				space: PatternSpace {
+					typeId: typeId,
+					kind: "string",
+					cases: [],
+				},
+				diagnostics: diagnostics,
+			}
 		}
 	}
 	let declarationId = optionalInt(value.declarationId)
@@ -335,13 +357,11 @@ fn buildPatternSpace(
 			}
 		}
 	}
-	diagnostics = List.append(diagnostics, patternError(
-		"L2040",
-		"Unsupported match target type " + target,
-		span,
-		Some("This self-host slice supports Bool, Int, String, Option, Result, and local enum targets."),
-	))
-	return PatternSpaceResult { space: invalidSpace(), diagnostics: diagnostics }
+	diagnostics = List.append(diagnostics, patternError("L2040", "Unsupported match target type " + target, span, Some("This self-host slice supports Bool, Int, String, Option, Result, and local enum targets.")))
+	return PatternSpaceResult {
+		space: invalidSpace(),
+		diagnostics: diagnostics,
+	}
 }
 
 fn containsString(values: List<String>, expected: String) -> Bool {
@@ -388,11 +408,7 @@ fn closedSpace(kind: String) -> Bool {
 	return kind == "bool" || kind == "option" || kind == "result" || kind == "enum"
 }
 
-fn appendMissing(
-	cases: List<SemanticPatternCase>,
-	covered: List<Int>,
-	wildcard: Bool,
-) -> List<Int> {
+fn appendMissing(cases: List<SemanticPatternCase>, covered: List<Int>, wildcard: Bool) -> List<Int> {
 	let mut missing: List<Int> = []
 	if wildcard {
 		return missing
@@ -417,11 +433,7 @@ fn missingNames(cases: List<SemanticPatternCase>, ids: List<Int>) -> List<String
 	return names
 }
 
-fn buildCoverage(
-	check: FrontendPatternCheck,
-	semantics: FrontendSemanticResult,
-	diagnosticsValue: List<SemanticDiagnostic>,
-) -> CoverageBuildResult {
+fn buildCoverage(check: FrontendPatternCheck, semantics: FrontendSemanticResult, diagnosticsValue: List<SemanticDiagnostic>) -> CoverageBuildResult {
 	let spaceResult = buildPatternSpace(check.target, check.span, semantics, diagnosticsValue)
 	let space = spaceResult.space
 	let mut diagnostics = spaceResult.diagnostics
@@ -439,53 +451,37 @@ fn buildCoverage(
 		let mut reachable = true
 		let mut coveredCaseId = -1
 		if wildcard {
-			diagnostics = List.append(diagnostics, patternError(
-				"L3002",
-				"Unreachable pattern after wildcard",
-				arm.span,
-				Some("Remove this arm or move it before the unguarded wildcard arm."),
-			))
-			reachable = false
-		} else if String.length(keyValue) == 0 {
-			diagnostics = List.append(diagnostics, patternError(
-				"L9001",
-				"Malformed pattern coverage arm",
-				arm.span,
-				Some("Use wildcard, constructor, boolean, or literal with the required name."),
-			))
+			diagnostics = List.append(diagnostics, patternError("L3002", "Unreachable pattern after wildcard", arm.span, Some("Remove this arm or move it before the unguarded wildcard arm.")))
 			reachable = false
 		} else {
-			let mut knownCaseId = -1
-			if keyValue != "*" && closedSpace(space.kind) {
-				knownCaseId = caseId(space.cases, keyValue)
-				if knownCaseId < 0 {
-					diagnostics = List.append(diagnostics, patternError(
-						"L2040",
-						"Unknown pattern case " + keyValue + " for " + check.target,
-						arm.span,
-						Some("Use a constructor or literal that belongs to the target pattern space."),
-					))
-					reachable = false
+			if String.length(keyValue) == 0 {
+				diagnostics = List.append(diagnostics, patternError("L9001", "Malformed pattern coverage arm", arm.span, Some("Use wildcard, constructor, boolean, or literal with the required name.")))
+				reachable = false
+			} else {
+				let mut knownCaseId = -1
+				if keyValue != "*" && closedSpace(space.kind) {
+					knownCaseId = caseId(space.cases, keyValue)
+					if knownCaseId < 0 {
+						diagnostics = List.append(diagnostics, patternError("L2040", "Unknown pattern case " + keyValue + " for " + check.target, arm.span, Some("Use a constructor or literal that belongs to the target pattern space.")))
+						reachable = false
+					}
 				}
-			}
-			if !arm.guarded {
-				if containsString(seen, keyValue) {
-					diagnostics = List.append(diagnostics, patternError(
-						"L3002",
-						"Unreachable duplicate pattern " + keyValue,
-						arm.span,
-						Some("Remove the duplicate arm or add a guard that can distinguish it."),
-					))
-					reachable = false
-				} else {
-					seen = List.append(seen, keyValue)
-				}
-				if keyValue == "*" {
-					wildcard = true
-				} else if knownCaseId >= 0 {
-					coveredCaseId = knownCaseId
-					if !containsInt(covered, coveredCaseId) {
-						covered = List.append(covered, coveredCaseId)
+				if !arm.guarded {
+					if containsString(seen, keyValue) {
+						diagnostics = List.append(diagnostics, patternError("L3002", "Unreachable duplicate pattern " + keyValue, arm.span, Some("Remove the duplicate arm or add a guard that can distinguish it.")))
+						reachable = false
+					} else {
+						seen = List.append(seen, keyValue)
+					}
+					if keyValue == "*" {
+						wildcard = true
+					} else {
+						if knownCaseId >= 0 {
+							coveredCaseId = knownCaseId
+							if !containsInt(covered, coveredCaseId) {
+								covered = List.append(covered, coveredCaseId)
+							}
+						}
 					}
 				}
 			}
@@ -504,35 +500,26 @@ fn buildCoverage(
 	let mut exhaustive = false
 	if wildcard {
 		exhaustive = space.kind != "invalid"
-	} else if space.kind == "bool" {
-		exhaustive = List.length(missing) == 0
-		if !exhaustive {
-			diagnostics = List.append(diagnostics, patternError(
-				"L3003",
-				"Bool match must cover true and false",
-				check.span,
-				Some("Add the missing Bool literal arm or an unguarded wildcard arm."),
-			))
-		}
-	} else if space.kind == "enum" || space.kind == "option" || space.kind == "result" {
-		exhaustive = List.length(missing) == 0
-		for name in names {
-			diagnostics = List.append(diagnostics, patternError(
-				"L3004",
-				"Non-exhaustive match: missing " + name,
-				check.span,
-				Some("Add an arm for " + name + " or an unguarded wildcard arm."),
-			))
-		}
-	} else if space.kind == "int" || space.kind == "string" {
-		diagnostics = List.append(diagnostics, patternError(
-			"L3005",
-			"Int and String matches require a wildcard arm",
-			check.span,
-			Some("Add an unguarded wildcard arm because this pattern space is open."),
-		))
 	} else {
-		exhaustive = false
+		if space.kind == "bool" {
+			exhaustive = List.length(missing) == 0
+			if !exhaustive {
+				diagnostics = List.append(diagnostics, patternError("L3003", "Bool match must cover true and false", check.span, Some("Add the missing Bool literal arm or an unguarded wildcard arm.")))
+			}
+		} else {
+			if space.kind == "enum" || space.kind == "option" || space.kind == "result" {
+				exhaustive = List.length(missing) == 0
+				for name in names {
+					diagnostics = List.append(diagnostics, patternError("L3004", "Non-exhaustive match: missing " + name, check.span, Some("Add an arm for " + name + " or an unguarded wildcard arm.")))
+				}
+			} else {
+				if space.kind == "int" || space.kind == "string" {
+					diagnostics = List.append(diagnostics, patternError("L3005", "Int and String matches require a wildcard arm", check.span, Some("Add an unguarded wildcard arm because this pattern space is open.")))
+				} else {
+					exhaustive = false
+				}
+			}
+		}
 	}
 	return CoverageBuildResult {
 		coverage: SemanticPatternCoverage {
@@ -569,9 +556,7 @@ fn decodeSemantics(source: String) -> Result<FrontendSemanticResult, List<JsonEr
 	return Json.decode<FrontendSemanticResult>(raw)
 }
 
-fn checkFrontendPatternCoverage(
-	request: FrontendPatternCoverageRequest,
-) -> Result<FrontendPatternCoverageResult, List<JsonError>> {
+fn checkFrontendPatternCoverage(request: FrontendPatternCoverageRequest) -> Result<FrontendPatternCoverageResult, List<JsonError>> {
 	let semantics = decodeSemantics(request.source)?
 	let mut diagnostics = semantics.diagnostics
 	let mut checks: List<SemanticPatternCoverage> = []

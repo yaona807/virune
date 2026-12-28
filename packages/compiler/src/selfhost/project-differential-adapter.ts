@@ -3,7 +3,6 @@ import {
 	KERNEL_LANGUAGE_VERSION,
 	validateKernelInput,
 	validateKernelOutput,
-	type KernelDiagnosticV1,
 	type KernelInputV1,
 	type KernelOutputV1,
 } from './contract.js';
@@ -11,6 +10,7 @@ import type { DifferentialKernelV1 } from './differential-harness.js';
 import type { SelfhostMvpModule } from './mvp-adapter.js';
 import {
 	compileWithProjectCompilerBoundary,
+	projectKernelDiagnostics,
 	type ProjectCompilerResultV1,
 } from './project-compiler-adapter.js';
 
@@ -43,7 +43,7 @@ export function projectCompilerResultToKernelOutput(result: ProjectCompilerResul
 		platform: result.platform,
 		entryPath: result.entryPath,
 		accepted: result.accepted,
-		diagnostics: result.diagnostics.map(toKernelDiagnostic),
+		diagnostics: projectKernelDiagnostics(result.diagnostics, { includeNotes: false }),
 		emittedModules: result.emittedModules.map(module => ({ ...module })),
 		dependencies: result.dependencies.map(dependency => ({
 			modulePath: dependency.modulePath,
@@ -71,16 +71,4 @@ function validateProjectDifferentialInput(value: unknown): KernelInputV1 {
 		throw new Error('Project differential v1 requires sourcesContent');
 	}
 	return input;
-}
-
-function toKernelDiagnostic(
-	diagnostic: ProjectCompilerResultV1['diagnostics'][number],
-): KernelDiagnosticV1 {
-	return {
-		code: diagnostic.code,
-		severity: diagnostic.severity,
-		message: diagnostic.message,
-		...(diagnostic.sourcePath === null ? {} : { sourcePath: diagnostic.sourcePath }),
-		span: diagnostic.span,
-	};
 }

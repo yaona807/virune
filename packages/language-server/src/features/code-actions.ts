@@ -49,7 +49,8 @@ function toCodeAction(
 		title: fix.title,
 		kind: CodeActionKind.QuickFix,
 		diagnostics: requestedDiagnostics.filter(item => String(item.code ?? '') === diagnostic.code),
-		isPreferred: true,
+		// Discard is a valid explicit choice, not an inferred intention for auto-fix.
+		isPreferred: fix.id !== 'discard-must-use-value',
 		edit: {
 			changes: {
 				[filePathToUri(source.path)]: [edit],

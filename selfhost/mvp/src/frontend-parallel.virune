@@ -1,5 +1,4 @@
 //! Deterministic parallel and parallel-try entry validation.
-
 record FrontendParallelEntry derives Eq, Debug, Json {
 	name: String
 	operandKind: String
@@ -55,12 +54,7 @@ record ParallelBuildResult {
 	diagnostics: List<SemanticParallelDiagnostic>
 }
 
-fn parallelDiagnostic(
-	code: String,
-	message: String,
-	entryId: Int?,
-	help: String?,
-) -> SemanticParallelDiagnostic {
+fn parallelDiagnostic(code: String, message: String, entryId: Int?, help: String?) -> SemanticParallelDiagnostic {
 	return SemanticParallelDiagnostic {
 		code: code,
 		severity: "error",
@@ -107,21 +101,17 @@ fn validOperandKind(kind: String) -> Bool {
 fn sameOptionalString(left: String?, right: String?) -> Bool {
 	return match left {
 		Some(leftValue) => match right {
-			Some(rightValue) => leftValue == rightValue
-			None => false
-		}
+		Some(rightValue) => leftValue == rightValue
+		None => false
+	}
 		None => match right {
-			Some(_) => false
-			None => true
-		}
+		Some(_) => false
+		None => true
+	}
 	}
 }
 
-fn upsertField(
-	values: List<SemanticParallelField>,
-	name: String,
-	typeName: String,
-) -> List<SemanticParallelField> {
+fn upsertField(values: List<SemanticParallelField>, name: String, typeName: String) -> List<SemanticParallelField> {
 	let mut result: List<SemanticParallelField> = []
 	let mut replaced = false
 	for value in values {
@@ -151,12 +141,7 @@ fn buildParallel(request: FrontendParallelRequest) -> ParallelBuildResult {
 	let mut commonErrorType: String? = None
 	let mut id = 0
 	if List.length(request.entries) == 0 {
-		diagnostics = List.append(diagnostics, parallelDiagnostic(
-			"L9001",
-			"Parallel expression must contain at least one entry",
-			None,
-			Some("Provide one or more canonical parallel entries."),
-		))
+		diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Parallel expression must contain at least one entry", None, Some("Provide one or more canonical parallel entries.")))
 	}
 	for value in request.entries {
 		let nameValid = String.length(value.name) > 0
@@ -169,86 +154,43 @@ fn buildParallel(request: FrontendParallelRequest) -> ParallelBuildResult {
 		let mut errorCompatible = true
 		let mut fieldType = "Error"
 		if duplicate {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L2036",
-				"Duplicate parallel entry " + value.name,
-				Some(id),
-				Some("Use a unique entry name inside this parallel expression."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L2036", "Duplicate parallel entry " + value.name, Some(id), Some("Use a unique entry name inside this parallel expression.")))
 		}
 		if !nameValid {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L9001",
-				"Parallel entry name cannot be empty",
-				Some(id),
-				Some("Use the canonical record field name for this entry."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Parallel entry name cannot be empty", Some(id), Some("Use the canonical record field name for this entry.")))
 		}
 		if !operandKindValid {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L9001",
-				"Unknown parallel operand kind " + value.operandKind,
-				Some(id),
-				Some("Use future or other."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Unknown parallel operand kind " + value.operandKind, Some(id), Some("Use future or other.")))
 		}
 		if !valueHandleValid {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L9001",
-				"Parallel value type cannot be empty",
-				Some(id),
-				Some("Pass a non-empty Host-resolved Future value type or null."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Parallel value type cannot be empty", Some(id), Some("Pass a non-empty Host-resolved Future value type or null.")))
 		}
 		if operandKindValid && value.operandKind == "future" && !optionalStringPresent(value.valueType) {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L9001",
-				"Future parallel entry requires a resolved value type",
-				Some(id),
-				Some("Pass the canonical Future value type as valueType."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Future parallel entry requires a resolved value type", Some(id), Some("Pass the canonical Future value type as valueType.")))
 		}
 		if !errorHandleValid {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L9001",
-				"Parallel error type cannot be empty",
-				Some(id),
-				Some("Pass a non-empty Host-resolved Result error type or null."),
-			))
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L9001", "Parallel error type cannot be empty", Some(id), Some("Pass a non-empty Host-resolved Result error type or null.")))
 		}
 		if operandKindValid && value.operandKind == "other" {
-			diagnostics = List.append(diagnostics, parallelDiagnostic(
-				"L2037",
-				"parallel entries must be async expressions",
-				Some(id),
-				Some("Use an async expression whose type is Future<T>."),
-			))
-		} else if operandKindValid && value.operandKind == "future" && valueHandleValid && optionalStringPresent(value.valueType) {
-			futureValid = true
-			fieldType = optionalStringOr(value.valueType, "Error")
-			if request.tryMode {
-				resultValid = optionalStringPresent(value.errorType)
-				if !resultValid {
-					diagnostics = List.append(diagnostics, parallelDiagnostic(
-						"L2038",
-						"parallel try entries must return Result",
-						Some(id),
-						Some("Use an async expression whose type is Future<Result<T, E>>."),
-					))
-					fieldType = "Error"
-				} else {
-					if optionalStringPresent(commonErrorType) {
-						errorCompatible = sameOptionalString(commonErrorType, value.errorType)
-						if !errorCompatible {
-							diagnostics = List.append(diagnostics, parallelDiagnostic(
-								"L2039",
-								"parallel try entries must share the same error type",
-								Some(id),
-								Some("Use one canonical Result error type across all parallel try entries."),
-							))
-						}
+			diagnostics = List.append(diagnostics, parallelDiagnostic("L2037", "parallel entries must be async expressions", Some(id), Some("Use an async expression whose type is Future<T>.")))
+		} else {
+			if operandKindValid && value.operandKind == "future" && valueHandleValid && optionalStringPresent(value.valueType) {
+				futureValid = true
+				fieldType = optionalStringOr(value.valueType, "Error")
+				if request.tryMode {
+					resultValid = optionalStringPresent(value.errorType)
+					if !resultValid {
+						diagnostics = List.append(diagnostics, parallelDiagnostic("L2038", "parallel try entries must return Result", Some(id), Some("Use an async expression whose type is Future<Result<T, E>>.")))
+						fieldType = "Error"
 					} else {
-						commonErrorType = value.errorType
+						if optionalStringPresent(commonErrorType) {
+							errorCompatible = sameOptionalString(commonErrorType, value.errorType)
+							if !errorCompatible {
+								diagnostics = List.append(diagnostics, parallelDiagnostic("L2039", "parallel try entries must share the same error type", Some(id), Some("Use one canonical Result error type across all parallel try entries.")))
+							}
+						} else {
+							commonErrorType = value.errorType
+						}
 					}
 				}
 			}
@@ -264,14 +206,7 @@ fn buildParallel(request: FrontendParallelRequest) -> ParallelBuildResult {
 			futureValid: futureValid,
 			resultValid: resultValid,
 			errorCompatible: errorCompatible,
-			valid: nameValid
-				&& !duplicate
-				&& operandKindValid
-				&& valueHandleValid
-				&& errorHandleValid
-				&& futureValid
-				&& resultValid
-				&& errorCompatible,
+			valid: nameValid && !duplicate && operandKindValid && valueHandleValid && errorHandleValid && futureValid && resultValid && errorCompatible,
 		})
 		id = id + 1
 	}
@@ -296,11 +231,7 @@ fn recordType(fields: List<SemanticParallelField>) -> String {
 	return result + "}"
 }
 
-fn resultType(
-	tryMode: Bool,
-	fields: List<SemanticParallelField>,
-	commonErrorType: String?,
-) -> String {
+fn resultType(tryMode: Bool, fields: List<SemanticParallelField>, commonErrorType: String?) -> String {
 	let recordShape = recordType(fields)
 	if tryMode {
 		return "Future<Result<" + recordShape + ", " + optionalStringOr(commonErrorType, "Error") + ">>"
