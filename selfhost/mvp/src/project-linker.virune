@@ -277,34 +277,70 @@ fn dependencyLessThan(left: ProjectLinkDependency, right: ProjectLinkDependency)
 	return !left.public && right.public
 }
 
-fn insertDependency(values: List<ProjectLinkDependency>, value: ProjectLinkDependency) -> List<ProjectLinkDependency> {
-	let appendAtEnd = match List.last(values) {
-		Some(last) => !dependencyLessThan(value, last)
-		None => true
+fn dependencyAt(values: List<ProjectLinkDependency>, index: Int) -> ProjectLinkDependency {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Invalid linker sort range")
 	}
-	if appendAtEnd {
-		return List.append(values, value)
+}
+
+// Recursively merge adjacent sorted ranges. Pick the left item on equal
+// keys, preserving the original stable order before deduplication.
+fn sortDependencyRange(values: List<ProjectLinkDependency>, start: Int, end: Int) -> List<ProjectLinkDependency> {
+	if end <= start {
+		return []
 	}
+	if end - start == 1 {
+		return [dependencyAt(values, start)]
+	}
+	let middle = start + (end - start) / 2
+	let left = sortDependencyRange(values, start, middle)
+	let right = sortDependencyRange(values, middle, end)
+	let leftCount = List.length(left)
+	let rightCount = List.length(right)
+	let mut leftIndex = 0
+	let mut rightIndex = 0
 	let mut result: List<ProjectLinkDependency> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && dependencyLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
+	while leftIndex < leftCount && rightIndex < rightCount {
+		let a = dependencyAt(left, leftIndex)
+		let b = dependencyAt(right, rightIndex)
+		if dependencyLessThan(b, a) {
+			result = List.append(result, b)
+			rightIndex = rightIndex + 1
+		} else {
+			result = List.append(result, a)
+			leftIndex = leftIndex + 1
 		}
-		result = List.append(result, current)
 	}
-	if !inserted {
-		result = List.append(result, value)
+	while leftIndex < leftCount {
+		result = List.append(result, dependencyAt(left, leftIndex))
+		leftIndex = leftIndex + 1
+	}
+	while rightIndex < rightCount {
+		result = List.append(result, dependencyAt(right, rightIndex))
+		rightIndex = rightIndex + 1
 	}
 	return result
 }
 
-fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
-	let mut ordered: List<ProjectLinkDependency> = []
+fn sortDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
+	// Already ordered input needs neither an insertion nor a copied sort.
+	let mut previous: ProjectLinkDependency? = None
 	for value in values {
-		ordered = insertDependency(ordered, value)
+		let unordered = match previous {
+			Some(last) => dependencyLessThan(value, last)
+			None => false
+		}
+		if unordered {
+			return sortDependencyRange(values, 0, List.length(values))
+		}
+		previous = Some(value)
 	}
+	return values
+}
+
+fn canonicalDependencies(values: List<ProjectLinkDependency>) -> List<ProjectLinkDependency> {
+	let ordered = sortDependencies(values)
 	// The graph records edges. Import declarations and bindings are checked
 	// separately in the original source AST.
 	let mut result: List<ProjectLinkDependency> = []
@@ -332,35 +368,66 @@ fn exportedSymbolLessThan(left: ProjectLinkExport, right: ProjectLinkExport) -> 
 	return left.declarationKind < right.declarationKind
 }
 
-fn insertExportedSymbol(values: List<ProjectLinkExport>, value: ProjectLinkExport) -> List<ProjectLinkExport> {
-	let appendAtEnd = match List.last(values) {
-		Some(last) => !exportedSymbolLessThan(value, last)
-		None => true
+fn exportedSymbolAt(values: List<ProjectLinkExport>, index: Int) -> ProjectLinkExport {
+	return match List.get(values, index) {
+		Some(value) => value
+		None => panic("Invalid linker sort range")
 	}
-	if appendAtEnd {
-		return List.append(values, value)
+}
+
+// Recursively merge adjacent sorted ranges. Pick the left item on equal
+// keys, preserving the original stable order before deduplication.
+fn sortExportedSymbolRange(values: List<ProjectLinkExport>, start: Int, end: Int) -> List<ProjectLinkExport> {
+	if end <= start {
+		return []
 	}
+	if end - start == 1 {
+		return [exportedSymbolAt(values, start)]
+	}
+	let middle = start + (end - start) / 2
+	let left = sortExportedSymbolRange(values, start, middle)
+	let right = sortExportedSymbolRange(values, middle, end)
+	let leftCount = List.length(left)
+	let rightCount = List.length(right)
+	let mut leftIndex = 0
+	let mut rightIndex = 0
 	let mut result: List<ProjectLinkExport> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && exportedSymbolLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
+	while leftIndex < leftCount && rightIndex < rightCount {
+		let a = exportedSymbolAt(left, leftIndex)
+		let b = exportedSymbolAt(right, rightIndex)
+		if exportedSymbolLessThan(b, a) {
+			result = List.append(result, b)
+			rightIndex = rightIndex + 1
+		} else {
+			result = List.append(result, a)
+			leftIndex = leftIndex + 1
 		}
-		result = List.append(result, current)
 	}
-	if !inserted {
-		result = List.append(result, value)
+	while leftIndex < leftCount {
+		result = List.append(result, exportedSymbolAt(left, leftIndex))
+		leftIndex = leftIndex + 1
+	}
+	while rightIndex < rightCount {
+		result = List.append(result, exportedSymbolAt(right, rightIndex))
+		rightIndex = rightIndex + 1
 	}
 	return result
 }
 
 fn sortExports(values: List<ProjectLinkExport>) -> List<ProjectLinkExport> {
-	let mut result: List<ProjectLinkExport> = []
+	// Already ordered input needs neither an insertion nor a copied sort.
+	let mut previous: ProjectLinkExport? = None
 	for value in values {
-		result = insertExportedSymbol(result, value)
+		let unordered = match previous {
+			Some(last) => exportedSymbolLessThan(value, last)
+			None => false
+		}
+		if unordered {
+			return sortExportedSymbolRange(values, 0, List.length(values))
+		}
+		previous = Some(value)
 	}
-	return result
+	return values
 }
 
 fn collectDependencies(projectModule: LinkModule, modules: List<LinkModule>) -> List<ProjectLinkDependency> {
