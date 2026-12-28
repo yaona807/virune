@@ -3,10 +3,11 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { buildProject, type ProjectHost } from '../src/project/project.js';
 
-async function withProject(run: (root: string) => Promise<void>): Promise<void> {
-	const root = await mkdtemp(join(tmpdir(), 'virune-project-host-'));
+async function withProject(run: (root: string) => Promise<void>, parent = tmpdir()): Promise<void> {
+	const root = await mkdtemp(join(parent, 'virune-project-host-'));
 	try {
 		await mkdir(join(root, 'src'), { recursive: true });
 		await writeFile(join(root, 'virune.json'), JSON.stringify({
@@ -589,6 +590,54 @@ test('public signature reuse ignores expression-body diagnostic ranges', async (
 			} else {
 				assert.deepEqual(warm.diagnostics.map(item => item.code), label === 'change signature' ? ['L2043'] : [], label);
 			}
+		}
+	});
+});
+
+test('an identical repeated type binding emits one JavaScript import specifier', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Tag { A, B }\npub record Box { value: Tag }\n');
+		for (const binding of ['Tag', 'Tag as Chosen']) {
+			await writeFile(entry, `import { Box, ${binding}, ${binding} } from "./model.virune"\npub fn main() -> Int => 42\n`);
+			const result = await buildProject(root, { write: false });
+			assert.deepEqual(result.diagnostics.filter(value => value.severity === 'error'), []);
+			const output = result.modules.find(value => value.source.path === entry)?.output;
+			assert.ok(output);
+			assert.deepEqual(output.code.split('\n').filter(line => line.includes('from "./model.js"')),
+				[`import { Box, ${binding} } from "./model.js";`]);
+		}
+	});
+});
+
+test('accepted repeated imports execute through a public forwarding module', async () => {
+	// Generated ESM must resolve the real workspace runtime.
+	const parent = resolve('.cache');
+	await mkdir(parent, { recursive: true });
+	for (const binding of ['Tag', 'Tag as Chosen']) {
+		await withProject(async root => {
+			await writeFile(join(root, 'src/model.virune'), 'pub enum Tag { A, B }\npub record Box { value: Int }\n');
+			await writeFile(join(root, 'src/bridge.virune'), 'pub import { Tag, Box } from "./model.virune"\n');
+			await writeFile(join(root, 'src/main.virune'), `import { ${binding}, Box, ${binding} } from "./bridge.virune"\n@jsExport\npub fn run() -> Int => Box { value: 42 }.value\n`);
+			const result = await buildProject(root, { write: true });
+			assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+			const actual = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+			assert.equal(actual.run(), 42);
+		}, parent);
+	}
+});
+
+test('repeated private type imports do not relax alias and public export conflicts', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Tag { A, B }\n');
+		for (const [declaration, code] of [
+			['import { Tag, Tag as Other }', 'L4012'],
+			['pub import { Tag, Tag }', 'L4016'],
+		] as const) {
+			const entry = join(root, 'src/main.virune');
+			await writeFile(entry, `${declaration} from "./model.virune"\npub fn main() -> Int => 42\n`);
+			const result = await buildProject(root, { write: false });
+			assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error').map(item => item.code), [code]);
 		}
 	});
 });
