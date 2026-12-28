@@ -122,7 +122,45 @@ pub record ProjectCheckedReplyV3 derives Json {
 	bodies: List<ProjectBodyPacketV1>
 }
 
+// V5 offers signatures and generic application syntax for reuse proofs.
+// The Host retains the complete parse. A fresh check always receives
+// a complete module, never this projection.
+record ProjectLoweringFunctionV1 derives Json {
+	isPublic: Bool
+	isAsync: Bool
+	name: String
+	parameters: List<MvpParameter>
+	returnType: MvpType
+	applications: List<MvpExpression>
+	span: MvpSpan
+}
+
+record ProjectLoweringHeaderV1 derives Json {
+	path: String
+	text: String
+	aliasesJson: String
+	imports: List<MvpImport>
+	functions: List<ProjectLoweringFunctionV1>
+}
+
+record ProjectFrontendBuildV2 derives Json {
+	schema: String
+	request: ProjectCompilerRequestV1
+	packets: List<ProjectLinkModulePayload>
+	parsedModules: Int
+}
+
+record ProjectCheckedFrontendBuildV5 derives Json {
+	schema: String
+	frontend: ProjectFrontendBuildV2
+	checks: List<ProjectCheckPacketV1>
+	loweringParses: List<ProjectLoweringParsePacketV1>
+	headers: List<ProjectLoweringHeaderV1>
+	bodies: List<ProjectBodyPacketV1>
+}
+
 record ProjectSessionCache {
+	headers: List<ProjectLoweringHeaderV1>
 	deltaReply: Bool
 	checkEnabled: Bool
 	parseEnabled: Bool
@@ -222,6 +260,7 @@ record ParsedMvpProjectSource {
 	path: String
 	text: String
 	parsedEncoded: String
+	aliases: List<MvpLocalTypeAlias>
 	moduleValue: MvpModule
 }
 
@@ -528,12 +567,13 @@ fn parseProjectSources(sources: List<ProjectCompilerSourceV1>) -> Result<Project
 	})
 }
 
-fn appendParsedMvpProjectSource(values: List<ParsedMvpProjectSource>, source: ProjectCompilerSourceV1, parsedEncoded: String, parsedModule: MvpModule?) -> List<ParsedMvpProjectSource> {
+fn appendParsedMvpProjectSource(values: List<ParsedMvpProjectSource>, source: ProjectCompilerSourceV1, parsedEncoded: String, parsedModule: MvpModule?, aliases: List<MvpLocalTypeAlias>) -> List<ParsedMvpProjectSource> {
 	return match parsedModule {
 		Some(moduleValue) => List.append(values, ParsedMvpProjectSource {
 		path: source.path,
 		text: source.text,
 		parsedEncoded: parsedEncoded,
+		aliases: aliases,
 		moduleValue: moduleValue,
 	})
 		None => values
@@ -1232,6 +1272,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 				path: "",
 				text: "",
 				parsedEncoded: "",
+				aliases: [],
 				moduleValue: MvpModule {
 					imports: [],
 					functions: [],
@@ -1416,6 +1457,7 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 		path: "",
 		text: "",
 		parsedEncoded: "",
+		aliases: [],
 		moduleValue: MvpModule {
 			imports: [],
 			functions: [],
@@ -2687,6 +2729,75 @@ fn lowerParsePacket(packets: List<ProjectLoweringParsePacketV1>, source: Project
 	return None
 }
 
+fn offeredParse(cache: ProjectSessionCache, path: String) -> Bool {
+	for packet in cache.loweringParses {
+		if packet.path == path {
+			return true
+		}
+	}
+	for header in cache.headers {
+		if header.path == path {
+			return true
+		}
+	}
+	return false
+}
+
+fn loweringHeader(headers: List<ProjectLoweringHeaderV1>, source: ProjectCompilerSourceV1, aliasesJson: String) -> MvpModule? {
+	for header in headers {
+		if header.path != source.path || header.text != source.text || header.aliasesJson != aliasesJson {
+			continue
+		}
+		let mut functions: List<MvpFunction> = []
+		for item in header.functions {
+			functions = List.append(functions, MvpFunction {
+				isPublic: item.isPublic,
+				isAsync: item.isAsync,
+				name: item.name,
+				parameters: item.parameters,
+				returnType: item.returnType,
+				span: item.span,
+				expressions: item.applications,
+				statements: [],
+				statementIds: [],
+			})
+		}
+		return Some(MvpModule {
+			imports: header.imports,
+			functions: functions,
+		})
+	}
+	return None
+}
+
+// Successful parsing and rechecking both follow canonical source order.
+// Only rebuild the receipt list when a compact header actually missed.
+fn completedParses(receipts: List<ProjectLoweringParsePacketV1>, reparsed: List<ParsedMvpProjectSource>) -> List<ProjectLoweringParsePacketV1> {
+	if List.isEmpty(reparsed) {
+		return receipts
+	}
+	let mut completed: List<ProjectLoweringParsePacketV1> = []
+	let mut index = 0
+	for receipt in receipts {
+		let syntax = match List.get(reparsed, index) {
+			Some(source) => if source.path == receipt.path then source.parsedEncoded else ""
+			None => ""
+		}
+		if syntax == "" {
+			completed = List.append(completed, receipt)
+			continue
+		}
+		index = index + 1
+		completed = List.append(completed, ProjectLoweringParsePacketV1 {
+			path: receipt.path,
+			text: receipt.text,
+			aliasesJson: receipt.aliasesJson,
+			parsedJson: syntax,
+		})
+	}
+	return completed
+}
+
 fn parseLoweringSource(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
 	return parseMvpSourceWithAliasesJson(source, aliases)
 }
@@ -3611,11 +3722,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
-	let mut loweringHits: List<String> = []
-	let mut priorLoweringPaths: List<String> = []
-	for packet in cache.loweringParses {
-		priorLoweringPaths = List.append(priorLoweringPaths, packet.path)
-	}
+	let mut unproven: List<String> = []
 	let publicAliases = hasPublicAliases(exports)
 	for source in sources {
 		let aliasResult = localTypeAliasesForPath(recordScope, frontendModules, source.path, exports)
@@ -3662,13 +3769,31 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			})
 		}
 		let aliasesJson = if cache.parseEnabled then loweringAliasKey(parserAliases, importedAliases)? else ""
+		if List.isNotEmpty(cache.headers) {
+			let header = loweringHeader(cache.headers, source, aliasesJson)
+			if match header {
+				Some(_) => true
+				None => false
+			} {
+				loweringParses = List.append(loweringParses, ProjectLoweringParsePacketV1 {
+					path: source.path,
+					text: source.text,
+					aliasesJson: aliasesJson,
+					parsedJson: "",
+				})
+				parsedSources = appendParsedMvpProjectSource(parsedSources, source, "", header, checkedAliases)
+				continue
+			}
+		}
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
 		let parseHit = match priorParse {
 			Some(_) => true
 			None => false
 		}
-		if parseHit {
-			loweringHits = List.append(loweringHits, source.path)
+		// A removed public alias also invalidates a previously supplied
+		// lowering proof. Hits (including header hits) need no extra list.
+		if !parseHit && (publicAliases || offeredParse(cache, source.path)) {
+			unproven = List.append(unproven, source.path)
 		}
 		let parsedEncoded = match priorParse {
 			Some(value) => value
@@ -3702,7 +3827,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					parsedJson: if cache.deltaReply && parseHit then "" else parsedEncoded,
 				})
 			}
-			parsedSources = appendParsedMvpProjectSource(parsedSources, source, parsedEncoded, parsed.parsedModule)
+			parsedSources = appendParsedMvpProjectSource(parsedSources, source, parsedEncoded, parsed.parsedModule, checkedAliases)
 		}
 	}
 	if !List.isEmpty(diagnostics) {
@@ -3713,7 +3838,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
-	for source in parsedSources {
+	let mut reparsed: List<ParsedMvpProjectSource> = []
+	for parsedSource in parsedSources {
+		let mut source = parsedSource
 		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
@@ -3832,8 +3959,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
-		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
-		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
+		let loweringProven = !hasFieldName(unproven, source.path)
 		let noCached: String? = None
 		let jsExports = projectJsExports(frontendModules, source)
 		let nativeExports = requestedNativeJsExports(source.path, jsExports.names, parsedSources, dependencies, packageLinks)
@@ -3858,6 +3984,21 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			reusedCheckedModules = reusedCheckedModules + 1
 		} else {
 			checkedModules = checkedModules + 1
+		}
+		// A signature or reverse import edit may invalidate a previously
+		// offered check/body. Reconstruct the full syntax before a fresh
+		// check, using this revision's exact aliases. Send it back in full
+		// so the Host can require byte equality with its retained packet.
+		let rebuild = !reused && source.parsedEncoded == ""
+		if rebuild {
+			source = ParsedMvpProjectSource {
+				path: source.path,
+				text: source.text,
+				parsedEncoded: parseLoweringSource(source.text, source.aliases)?,
+				aliases: source.aliases,
+				moduleValue: source.moduleValue,
+			}
+			reparsed = List.append(reparsed, source)
 		}
 		let checkedJson = match cached {
 			Some(value) => value
@@ -3965,7 +4106,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		checkedModules: checkedModules,
 		reusedCheckedModules: reusedCheckedModules,
 		checks: checks,
-		loweringParses: loweringParses,
+		loweringParses: completedParses(loweringParses, reparsed),
 		bodies: bodies,
 	})
 }
@@ -4305,6 +4446,7 @@ pub fn compileProjectCheckedFrontend(encoded: String) -> Result<ProjectCheckedRe
 
 fn sessionCacheV1(enabled: Bool, checks: List<ProjectCheckPacketV1>) -> ProjectSessionCache {
 	return ProjectSessionCache {
+		headers: [],
 		deltaReply: false,
 		checkEnabled: enabled,
 		parseEnabled: false,
@@ -4326,6 +4468,7 @@ pub fn compileProjectCheckedFrontendV2(encoded: String) -> Result<ProjectChecked
 		})
 	}
 	let reply = compilePreparedFrontend(build.frontend, ProjectSessionCache {
+		headers: [],
 		deltaReply: false,
 		checkEnabled: true,
 		parseEnabled: true,
@@ -4366,15 +4509,66 @@ fn compileCheckedFrontendVersion(encoded: String, deltaReply: Bool) -> Result<Pr
 		}
 		previousPath = body.path
 	}
-	return compilePreparedFrontend(build.frontend, ProjectSessionCache {
+	return compilePreparedFrontend(build.frontend, checkedCache(build.checks, build.loweringParses, build.bodies, [], deltaReply))
+}
+
+// The Host offers one header and one body for each omitted HIR. Full
+// lowering parses belong only to non-compact checks. Walk the canonical
+// check paths once so duplicate, missing and cross-path receipts fail closed.
+fn validLoweringHeaders(build: ProjectCheckedFrontendBuildV5) -> Bool {
+	if List.length(build.headers) != List.length(build.bodies) {
+		return false
+	}
+	let mut compact = 0
+	let mut full = 0
+	for packet in build.checks {
+		if packet.checkedJson == "" {
+			let headerMatches = match List.get(build.headers, compact) {
+				Some(header) => header.path == packet.path && header.text == packet.text
+				None => false
+			}
+			let bodyMatches = match List.get(build.bodies, compact) {
+				Some(body) => body.path == packet.path && body.codeBody != ""
+				None => false
+			}
+			if !headerMatches || !bodyMatches {
+				return false
+			}
+			compact = compact + 1
+		} else {
+			// A rejection can retain checks without any lowering receipts.
+			if match List.get(build.loweringParses, full) {
+				Some(parsed) => parsed.path == packet.path && parsed.text == packet.text && parsed.parsedJson != ""
+				None => false
+			} {
+				full = full + 1
+			}
+		}
+	}
+	return compact == List.length(build.headers) && full == List.length(build.loweringParses)
+}
+
+pub fn compileProjectCheckedFrontendV5(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	let build = Json.decode<ProjectCheckedFrontendBuildV5>(Json.parse(encoded)?)?
+	if build.schema != "virune.selfhost.project-checked.v5" || !validCheckPacketOrder(build.checks) || !validLoweringHeaders(build) {
+		return checkedReply(rejectedFrontendBuild(build.frontend.request)?, [])
+	}
+	let frontend = build.frontend
+	let cache = checkedCache(build.checks, build.loweringParses, build.bodies, build.headers, true)
+	return compilePreparedPackets(frontend.request, frontend.schema == "virune.selfhost.project-frontend.v2", frontend.parsedModules, [], frontend.packets, cache)
+}
+
+fn checkedCache(checks: List<ProjectCheckPacketV1>, parses: List<ProjectLoweringParsePacketV1>, bodies: List<ProjectBodyPacketV1>, headers: List<ProjectLoweringHeaderV1>, deltaReply: Bool) -> ProjectSessionCache {
+	return ProjectSessionCache {
+		headers: headers,
 		deltaReply: deltaReply,
 		checkEnabled: true,
 		parseEnabled: true,
 		bodyEnabled: true,
-		checks: build.checks,
-		loweringParses: build.loweringParses,
-		bodies: build.bodies,
-	})
+		checks: checks,
+		loweringParses: parses,
+		bodies: bodies,
+	}
 }
 
 fn validLoweringParseOrder(packets: List<ProjectLoweringParsePacketV1>) -> Bool {
@@ -4400,7 +4594,12 @@ fn validCheckPacketOrder(checks: List<ProjectCheckPacketV1>) -> Bool {
 }
 
 fn compilePreparedFrontend(build: ProjectFrontendBuildV1, cache: ProjectSessionCache) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
-	let request = build.request
+	return compilePreparedPackets(build.request, build.schema == "virune.selfhost.project-frontend.v1", build.parsedModules, build.packets, [], cache)
+}
+
+// V1 carries an encoded parse per source. V2 carries the same parse tree as
+// a typed linker module and the Host keeps the serialized envelope on a hit.
+fn compilePreparedPackets(request: ProjectCompilerRequestV1, schemaValid: Bool, parsedModules: Int, encoded: List<ProjectFrontendPacketV1>, prepared: List<ProjectLinkModulePayload>, cache: ProjectSessionCache) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
 	let requestDiagnostics = validateRequest(request)
 	let sourceCount = List.length(request.sources)
 	if !List.isEmpty(requestDiagnostics) {
@@ -4409,43 +4608,50 @@ fn compilePreparedFrontend(build: ProjectFrontendBuildV1, cache: ProjectSessionC
 			reused: 0,
 		}, 0, 0)?, [])
 	}
-	if build.schema != "virune.selfhost.project-frontend.v1" || List.length(build.packets) != sourceCount || build.parsedModules < 0 || build.parsedModules > sourceCount {
+	if !schemaValid || List.length(encoded) + List.length(prepared) != sourceCount || parsedModules < 0 || parsedModules > sourceCount {
 		return checkedReply(rejectedFrontendBuild(request)?, [])
 	}
-	let mut modules: List<ProjectLinkModulePayload> = []
+	let mut modules = prepared
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut index = 0
 	for source in request.sources {
-		let packet = match List.get(build.packets, index) {
-			Some(value) => value
-			None => ProjectFrontendPacketV1 {
-			path: "",
-			text: "",
-			parseJson: "",
+		let current = List.get(prepared, index)
+		let found = match current {
+			Some(packet) => packet.path == source.path && packet.source == source.text
+			None => match List.get(encoded, index) {
+			Some(packet) => packet.path == source.path && packet.text == source.text
+			None => false
 		}
 		}
-		if packet.path != source.path || packet.text != source.text {
+		if !found {
 			return checkedReply(rejectedFrontendBuild(request)?, [])
 		}
-		let parseRaw = Json.parse(packet.parseJson)?
-		let parsed = Json.decode<FrontendParseResult>(parseRaw)?
+		let parsed = match current {
+			Some(packet) => packet.parse
+			None => Json.decode<FrontendParseResult>(Json.parse(match List.get(encoded, index) {
+			Some(packet) => packet.parseJson
+			None => ""
+		})?)?
+		}
 		if parsed.accepted != List.isEmpty(parsed.diagnostics) {
 			return checkedReply(rejectedFrontendBuild(request)?, [])
 		}
 		diagnostics = List.concat(diagnostics, projectParseDiagnostics(source, parsed.diagnostics))
-		modules = List.append(modules, ProjectLinkModulePayload {
-			path: source.path,
-			source: source.text,
-			parse: parsed,
-		})
+		if List.isEmpty(prepared) {
+			modules = List.append(modules, ProjectLinkModulePayload {
+				path: source.path,
+				source: source.text,
+				parse: parsed,
+			})
+		}
 		index = index + 1
 	}
 	return compileProjectWithFrontend(request, ProjectParseSummary {
 		diagnostics: diagnostics,
 		modules: modules,
 		counts: ProjectParseCounts {
-			parsed: build.parsedModules,
-			reused: sourceCount - build.parsedModules,
+			parsed: parsedModules,
+			reused: sourceCount - parsedModules,
 		},
 	}, cache)
 }

@@ -107,11 +107,12 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		let disposed = false;
-		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1, compileProjectCheckedV2, compileProjectCheckedV3, compileProjectCheckedV4 } = loaded as {
+		const { parseFrontendContract, compileProjectFrontendV1, compileProjectCheckedV1, compileProjectCheckedV2, compileProjectCheckedV3, compileProjectCheckedV4, compileProjectCheckedV5 } = loaded as {
 			readonly parseFrontendContract?: (source: string) => ViruneResultValue<string>;
 			readonly compileProjectCheckedV1?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectCheckedV2?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectCheckedV4?: (request: string) => ViruneResultValue<string>;
+			readonly compileProjectCheckedV5?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectCheckedV3?: (request: string) => ViruneResultValue<string>;
 			readonly compileProjectFrontendV1?: (request: string) => ViruneResultValue<string>;
 		};
@@ -133,6 +134,14 @@ export async function materializeBootstrapStageCompiler(
 			openFrontendParseSession,
 			openCheckedProjectSession: () => {
 				assertActive();
+				if (typeof compileProjectCheckedV5 === 'function') {
+					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV5, {
+						reuseUnchangedResult: true,
+						reuseModuleBodies: true,
+						deltaReply: true,
+						loweringHeaders: true,
+					});
+				}
 				if (typeof compileProjectCheckedV4 === 'function') {
 					return createCheckedProjectSession(openFrontendParseSession(), compileProjectCheckedV4, {
 						reuseUnchangedResult: true,

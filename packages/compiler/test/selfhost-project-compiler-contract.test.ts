@@ -5863,6 +5863,109 @@ test('checker recovers through nested blocks without leaking their bindings', as
 	});
 });
 
+test('lowering headers require matching checks and bodies and recover full syntax on misses', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV5: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		type Application = { kind: string; text: string; children: number[] };
+		type Header = { path: string; text: string; functions: { name: string; applications: Application[] }[] };
+		type Check = { path: string; text: string; checkedJson: string };
+		type Lowering = { path: string; text: string; aliasesJson: string; parsedJson: string };
+		type Wire = { schema: string; checks: Check[]; headers: Header[]; bodies: { path: string; codeBody: string }[]; loweringParses: Lowering[] };
+		type Reply = { checks: Check[]; loweringParses: Lowering[]; bodies: { path: string; reused: boolean }[]; resultJson: string };
+		const helper = 'src/helper.virune';
+		const request = (name: string): ProjectInput => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: helper, text: [
+					'// "😀"\\\r', 'pub fn base() -> Int => 42', '@jsExport', 'pub fn exposed() -> Int => 7',
+					'fn table() -> Map<String, Int> {', ' let unused = 1', ' return Map.empty<String, Int>()', '}', '',
+				].join('\n') },
+				{ path: 'src/main.virune', text: 'import { ' + name + ' } from "./helper.virune"\npub fn main() -> Int => ' + name + '()\n' },
+			],
+		});
+		const requests: Wire[] = [];
+		const replies: Reply[] = [];
+		let modify: ((reply: Reply) => void) | undefined;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('verified-stage', api.parseFrontendContract, () => {}),
+			wire => {
+				const sent = JSON.parse(wire) as Wire;
+				assert.equal(sent.schema, 'virune.selfhost.project-checked.v5');
+				assert.equal(wire, JSON.stringify(sent));
+				requests.push(sent);
+				const raw = api.compileProjectCheckedV5(wire);
+				assert.equal(raw.$tag, 'Ok');
+				const reply = JSON.parse(raw.$values[0] as string) as Reply;
+				replies.push(reply);
+				modify?.(reply);
+				return { ...raw, $values: [JSON.stringify(reply)] };
+			},
+			{ reuseModuleBodies: true, deltaReply: true, loweringHeaders: true, reuseUnchangedResult: false },
+		);
+		for (const [name, hits] of [['base', 0], ['base', 2], ['exposed', 0], ['exposed', 2]] as const) {
+			const revision = request(name);
+			const out = session.compile(revision);
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(out.accepted, true, JSON.stringify(out.diagnostics));
+			assert.deepEqual({ ...out, stats: fresh.stats }, fresh);
+			assert.equal(out.stats.reusedCheckedModules, hits);
+			assert.equal(replies.at(-1)!.bodies.filter(body => body.reused).length, hits);
+		}
+		assert.equal(requests[0]!.headers.length, 0);
+		const replay = requests[1]!;
+		assert.deepEqual(replay.headers.map(h => h.path), [helper, 'src/main.virune']);
+		assert.deepEqual(replay.loweringParses, []);
+		assert.ok(replay.checks.every(check => check.checkedJson === ''));
+		const functions = replay.headers[0]!.functions;
+		assert.deepEqual(functions.find(fn => fn.name === 'base')!.applications, []);
+		const syntax = functions.find(fn => fn.name === 'table')!.applications;
+		assert.deepEqual(syntax.map(node => node.kind), ['identifier', 'typeApply']);
+		assert.deepEqual(syntax.map(node => node.children), [[], [0]]);
+		assert.equal(syntax[0]!.text, 'Map.empty');
+		assert.ok(replies[1]!.loweringParses.every(item => item.parsedJson === ''));
+		assert.deepEqual(requests[2]!.headers.map(h => h.path), [helper]);
+		assert.equal(replies[2]!.loweringParses[0]!.parsedJson, replies[0]!.loweringParses[0]!.parsedJson);
+		for (const alter of [
+			(w: Wire) => w.headers.pop(),
+			(w: Wire) => w.headers.reverse(),
+			(w: Wire) => { w.headers[1] = w.headers[0]!; },
+			(w: Wire) => { w.headers[0]!.text += ' '; },
+			(w: Wire) => { w.checks[0]!.checkedJson = replies[0]!.checks[0]!.checkedJson; },
+			(w: Wire) => w.loweringParses.push(replies[0]!.loweringParses[0]!),
+			(w: Wire) => w.bodies.pop(),
+			(w: Wire) => w.bodies.reverse(),
+			(w: Wire) => { w.bodies[0]!.codeBody = ''; },
+			(w: Wire) => { w.bodies[0]!.path = 'src/another.virune'; },
+		]) {
+			const bad = structuredClone(replay);
+			alter(bad);
+			const raw = api.compileProjectCheckedV5(JSON.stringify(bad));
+			assert.equal(raw.$tag, 'Ok');
+			const reply = JSON.parse(raw.$values[0] as string) as Reply;
+			assert.equal(JSON.parse(reply.resultJson).diagnostics[0].code, 'SHP1013');
+			assert.deepEqual(reply.checks, []);
+			assert.deepEqual(reply.loweringParses, []);
+			assert.deepEqual(reply.bodies, []);
+		}
+		// An unchanged module can need new native exports. A miss must
+		// supply the full parse again and must never replace it silently.
+		modify = reply => { reply.loweringParses[0]!.parsedJson = ''; };
+		assert.throws(() => session.compile(request('base')), /complete lowering parse/);
+		// A failed validation consumes the previous body receipts. Rebuild
+		// them before the next independent malformed reply.
+		modify = undefined;
+		assert.equal(session.compile(request('exposed')).stats.reusedCheckedModules, 2);
+		assert.deepEqual(requests.at(-1)!.headers, []);
+		modify = reply => { reply.loweringParses[0]!.parsedJson += ' '; };
+		assert.throws(() => session.compile(request('base')), /changed for identical parser inputs/);
+		modify = undefined;
+		assert.equal(session.compile(request('exposed')).stats.reusedCheckedModules, 2);
+	});
+});
+
 test('delta replies require exact prior packets in the same checked session', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {

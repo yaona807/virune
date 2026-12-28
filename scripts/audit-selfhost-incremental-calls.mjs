@@ -27,11 +27,11 @@ const compiler = await import(prefix + 'main.js');
 hook.deregister();
 assert.deepEqual(found, new Set(names), 'Generated function layout changed');
 
-function open() {
+function open(loweringHeaders = false) {
 	return createCheckedProjectSession(
 		createFrontendParseSession('audit', compiler.parseFrontendContract, () => {}),
-		compiler.compileProjectCheckedV4,
-		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true },
+		loweringHeaders ? compiler.compileProjectCheckedV5 : compiler.compileProjectCheckedV4,
+		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true, loweringHeaders },
 	);
 }
 
@@ -99,12 +99,33 @@ function assertFieldRename(warm, fresh) {
 
 function audit(workload, revisions) {
 	let session;
+	let compact;
 	let entry;
 	for (const { name, input, accepted } of revisions) {
-		if (!session || entry !== input.entryPath) session = open();
+		if (!session || entry !== input.entryPath) {
+			session = open();
+			compact = open(true);
+		}
 		entry = input.entryPath;
 		const warm = measure(session, input);
 		const fresh = measure(open(), input);
+		const projected = measure(compact, input);
+		// A compact header can miss after a dependency edit. Reconstruct
+		// that module's syntax, but never claim more reuse or return a
+		// different product than the full V4 transport.
+		assert.deepEqual(projected.product, fresh.product);
+		assert.deepEqual(projected.stats, warm.stats);
+		for (const key of names) {
+			if (key !== 'parseMvpSourceWithAliasesJson') assert.equal(projected.calls[key], warm.calls[key], key);
+		}
+		const parses = projected.calls.parseMvpSourceWithAliasesJson;
+		assert.ok(parses >= warm.calls.parseMvpSourceWithAliasesJson && parses <= fresh.calls.parseMvpSourceWithAliasesJson);
+		if (name === 'field-type-break' || name === 'signature-break') {
+			assert.equal(parses, warm.calls.parseMvpSourceWithAliasesJson + 1);
+		}
+		if (name.startsWith('unchanged') || name === 'implementation-edit' || name === 'repair-constructor') {
+			assert.equal(parses, warm.calls.parseMvpSourceWithAliasesJson);
+		}
 		assert.equal(warm.product.accepted, accepted);
 		assert.deepEqual(warm.product, fresh.product);
 		if (name === 'rename-field') assertFieldRename(warm, fresh);
@@ -139,7 +160,7 @@ function audit(workload, revisions) {
 				}
 			}
 		}
-		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, fresh: fresh.calls }));
+		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, projected: projected.calls, fresh: fresh.calls }));
 	}
 }
 

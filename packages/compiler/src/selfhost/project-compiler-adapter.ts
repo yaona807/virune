@@ -268,6 +268,7 @@ export function createProjectFrontendSession(
 
 // Local metadata only. Symbol keys never enter the JSON request or artifact.
 const declarations = Symbol('validated function declarations');
+const loweringHeader = Symbol('validated lowering header');
 
 interface CheckedPacket {
 	readonly [declarations]: string | undefined;
@@ -278,6 +279,7 @@ interface CheckedPacket {
 }
 
 interface LoweringParsePacket {
+	readonly [loweringHeader]: string | undefined;
 	readonly [declarations]: string;
 	readonly path: string;
 	readonly text: string;
@@ -300,28 +302,48 @@ function createDeltaEncoder() {
 	type Packet = Frontend['packets'][number];
 	let previous = new Map<string, { packet: Packet; encoded: string }>();
 	const lowering = new WeakMap<LoweringParsePacket, string>();
-	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[]) => {
+	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[],
+		headerPaths: Set<string> | undefined, compact: ReadonlySet<string>) => {
 		const current = new Map<string, { packet: Packet; encoded: string }>();
+		const schema = headerPaths ? 'virune.selfhost.project-frontend.v2' : frontend.schema;
 		const packets = frontend.packets.map(packet => {
 			const prior = previous.get(packet.path);
 			const entry = prior && prior.packet.text === packet.text && prior.packet.parseJson === packet.parseJson
-				? prior : { packet, encoded: JSON.stringify(packet) };
+				? prior : {
+					packet,
+					// Never splice an untrusted string into the request. The
+					// encoded record is retained only for an exact packet hit.
+					encoded: JSON.stringify(headerPaths
+						? { path: packet.path, source: packet.text, parse: JSON.parse(packet.parseJson) as unknown }
+						: packet),
+				};
 			current.set(packet.path, entry);
 			return entry.encoded;
 		});
 		// readLoweringParsePacket preserves object identity on exact hits.
-		const lowered = parses.map(packet => {
-			const cached = lowering.get(packet);
-			if (cached !== undefined) return cached;
-			const encoded = JSON.stringify(packet);
-			lowering.set(packet, encoded);
-			return encoded;
-		});
+		const lowered: string[] = [];
+		const headers: string[] = [];
+		for (const packet of parses) {
+			if (headerPaths && packet[loweringHeader] !== undefined && compact.has(packet.path)) {
+				headerPaths.add(packet.path);
+				headers.push(packet[loweringHeader]);
+				continue;
+			}
+			let encoded = lowering.get(packet);
+			if (encoded === undefined) {
+				encoded = JSON.stringify(packet);
+				lowering.set(packet, encoded);
+			}
+			lowered.push(encoded);
+		}
 		previous = current;
-		return '{"schema":"virune.selfhost.project-checked.v4","frontend":{"schema":' + JSON.stringify(frontend.schema)
+		const version = headerPaths ? 'v5' : 'v4';
+		return '{"schema":"virune.selfhost.project-checked.' + version + '","frontend":{"schema":' + JSON.stringify(schema)
 			+ ',"request":' + JSON.stringify(frontend.request) + ',"packets":[' + packets.join(',')
 			+ '],"parsedModules":' + JSON.stringify(frontend.parsedModules) + '},"checks":' + JSON.stringify(checks)
-			+ ',"loweringParses":[' + lowered.join(',') + '],"bodies":' + JSON.stringify(bodies) + '}';
+			+ ',"loweringParses":[' + lowered.join(',') + ']'
+			+ (headerPaths ? ',"headers":[' + headers.join(',') + ']' : '')
+			+ ',"bodies":' + JSON.stringify(bodies) + '}';
 	};
 }
 
@@ -333,10 +355,13 @@ export function createCheckedProjectSession(
 		readonly reuseUnchangedResult?: boolean;
 		readonly reuseLoweringParses?: boolean;
 		readonly reuseModuleBodies?: boolean;
-		/** V4 alone may refer to previously validated JSON by path, source and key. */
+		/** V4+ may refer to previously validated JSON by path, source and key. */
 		readonly deltaReply?: boolean;
+		/** V5 can offer a scope projection in place of a full, session-owned syntax packet. */
+		readonly loweringHeaders?: boolean;
 	} = {},
 ) {
+	if (options.loweringHeaders && !options.deltaReply) throw new SelfhostMvpError('Lowering headers require a delta session');
 	const encodeDelta = options.deltaReply ? createDeltaEncoder() : undefined;
 	const bodiesEnabled = options.reuseModuleBodies === true;
 	if (options.deltaReply && !bodiesEnabled) throw new SelfhostMvpError('Delta replies require a checked body session');
@@ -397,8 +422,9 @@ export function createCheckedProjectSession(
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
+			const headerPaths = options.loweringHeaders ? new Set<string>() : undefined;
 			const wire = encodeDelta && request.loweringParses && request.bodies
-				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies)
+				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies, headerPaths, compact)
 				: JSON.stringify(request);
 			const encoded = unwrapResult(compileChecked(wire), 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
@@ -414,7 +440,8 @@ export function createCheckedProjectSession(
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
-				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true))
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) =>
+					readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true, headerPaths, references))
 				: [];
 			if (loweringParses) {
 				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
@@ -627,6 +654,8 @@ function readLoweringParsePacket(
 	prior: ReadonlyMap<string, LoweringParsePacket>,
 	index: number,
 	deltaReply: boolean,
+	headerPaths: ReadonlySet<string> | undefined,
+	references: ReadonlySet<string> | undefined,
 ): LoweringParsePacket {
 	const at = `$.loweringParses[${index}]`;
 	const raw = object(value, at);
@@ -638,6 +667,9 @@ function readLoweringParsePacket(
 	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
 	const cached = prior.get(path);
 	if (deltaReply && parsedJson === '') {
+		if (headerPaths?.has(path) && !references?.has(path)) {
+			throw new SelfhostMvpError(at + ' requires a complete lowering parse after a header miss');
+		}
 		if (cached?.text !== source || cached.aliasesJson !== aliasesJson) throw new SelfhostMvpError(`${at} has no matching prior packet`);
 		return cached;
 	}
@@ -655,8 +687,13 @@ function readLoweringParsePacket(
 	const modulePath = `${at}.parsedJson.parsedModule`;
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
-	array(module.imports, `${modulePath}.imports`);
-	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
+	const imports = array(module.imports, `${modulePath}.imports`);
+	const header: unknown[] | undefined = headerPaths ? [] : undefined;
+	const signature = functionDeclarations(module, modulePath, parsedStatements, undefined, header);
+	const encodedHeader = header
+		? JSON.stringify({ path, text: source, aliasesJson, imports, functions: header })
+		: undefined;
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: signature, [loweringHeader]: encodedHeader };
 }
 
 function validateArenaReferences(value: unknown, limit: number, path: string): void {
@@ -702,24 +739,55 @@ function validateStatement(value: unknown, layouts: StatementLayouts, index: num
 	}
 }
 
+type ArenaNode = { readonly kind?: unknown; readonly children: readonly number[] };
+
+function validateExpressionArena(values: readonly unknown[], path: string): asserts values is readonly ArenaNode[] {
+	// Both builders append parents after their children. Backward edges
+	// alone are sufficient to exclude cycles without a recursive walk.
+	for (let i = 0; i < values.length; i++) {
+		const location = path + '[' + i + ']';
+		const expression = object(values[i], location);
+		validateArenaReferences(expression.children, i, location + '.children');
+	}
+}
+
+// The Kernel uses type applications to select dependencies on visible
+// declarations. Keep their entire syntax subgraphs, without resolving names
+// in the Host. A reverse scan includes every child before ids are remapped.
+function applicationSyntax(arena: readonly ArenaNode[]): ArenaNode[] {
+	let selected: Set<number> | undefined;
+	for (let i = arena.length - 1; i >= 0; i--) {
+		const node = arena[i]!;
+		if (node.kind !== 'typeApply' && !selected?.has(i)) continue;
+		selected ??= new Set();
+		selected.add(i);
+		for (const child of node.children) selected.add(child);
+	}
+	if (!selected) return [];
+	const ids = new Map<number, number>();
+	const nodes: ArenaNode[] = [];
+	for (let i = 0; i < arena.length; i++) {
+		if (!selected.has(i)) continue;
+		const node = arena[i]!;
+		ids.set(i, nodes.length);
+		nodes.push({ ...node, children: node.children.map(child => ids.get(child)!) });
+	}
+	return nodes;
+}
+
 // checkFunction preserves these fields in order. The expression and statement
 // arenas can differ after checking and are not declaration identity.
 function functionDeclarations(
 	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
 	publicNames?: string[],
+	header?: unknown[],
 ): string {
 	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
 		const path = `${at}.functions[${index}]`;
 		const fn = object(value, path);
 		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
-		// Both builders append parents after their children. Backward edges
-		// alone are sufficient to exclude cycles without a recursive walk.
-		const expressions = array(fn.expressions, `${path}.expressions`);
-		for (let i = 0; i < expressions.length; i++) {
-			const location = `${path}.expressions[${i}]`;
-			const expression = object(expressions[i], location);
-			validateArenaReferences(expression.children, i, `${location}.children`);
-		}
+		const expressions = array(fn.expressions, path + '.expressions');
+		validateExpressionArena(expressions, path + '.expressions');
 		const statements = array(fn.statements, `${path}.statements`);
 		for (let i = 0; i < statements.length; i++) {
 			validateStatement(statements[i], layouts, i, expressions.length, `${path}.statements[${i}]`);
@@ -734,6 +802,10 @@ function functionDeclarations(
 		const name = text(fn.name, path);
 		const isPublic = boolean(fn.isPublic, path);
 		if (isPublic) publicNames?.push(name);
+		header?.push({
+			isPublic, isAsync: fn.isAsync, name, parameters: fn.parameters, returnType: fn.returnType,
+			applications: applicationSyntax(expressions), span: fn.span,
+		});
 		return [name, isPublic, boolean(fn.isAsync, path),
 			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
 	}));
