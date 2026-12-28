@@ -31,6 +31,7 @@ export function collectBuiltinNamespaces(module: A.ModuleNode): ReadonlySet<stri
 export function escapeTemplate(value: string): string {
 	return value
 		.replaceAll('\\', '\\\\')
+		.replaceAll('\r', '\\r')
 		.replaceAll('`', '\\`')
 		.replaceAll('${', '\\${')
 		.replace(/[<>/\u2028\u2029]/gu, character => javascriptStringEscapes[character] ?? character);

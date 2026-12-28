@@ -19,8 +19,9 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
-import { recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
+import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
+import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { TypeOperations } from './type-operations.js';
@@ -92,8 +93,8 @@ export interface TypeCheckerOptions {
 	readonly typeOnlyNodeIds?: ReadonlySet<number>;
 	// Type shape needed by a signature, but not an import of its value names.
 	readonly signatureDependencyNodeIds?: ReadonlySet<number>;
-	// Cloned type-reference ID to its already selected local declaration binding.
-	readonly signatureTypeBindings?: ReadonlyMap<number, string>;
+	// Cloned type-reference ID to its selected local binding, or null for a failed signature lookup.
+	readonly signatureTypeBindings?: ReadonlyMap<number, string | null>;
 	readonly platform?: 'node' | 'browser' | 'neutral';
 	readonly moduleId?: string;
 	readonly containingFile?: string;
@@ -125,8 +126,9 @@ export class TypeChecker {
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
+	readonly #signatureDisplayNames = new Map<string, SignatureDisplayBinding>();
 	readonly #signatureDependencyNodeIds: ReadonlySet<number> | undefined;
-	readonly #signatureTypeBindings: ReadonlyMap<number, string> | undefined;
+	readonly #signatureTypeBindings: ReadonlyMap<number, string | null> | undefined;
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
 	readonly #types: TypeOperations;
@@ -275,6 +277,11 @@ export class TypeChecker {
 			}
 			const typeId = this.arena.add({ kind: 'named', name: typeDeclaration.name, definitionId: typeDeclaration.definitionId ?? `${this.#moduleId}#${typeDeclaration.name}`, declarationKind, arguments: [] });
 			this.#namedTypes.set(typeDeclaration.name, typeId);
+			// Hidden signature dependencies retain the declared spelling for diagnostics only.
+			if (this.#signatureDependencyNodeIds?.has(typeDeclaration.id) && typeDeclaration.definitionId !== undefined) {
+				const definitionId = typeDeclaration.definitionId;
+				this.#signatureDisplayNames.set(typeDeclaration.name, { definitionId, displayName: definitionId.slice(definitionId.lastIndexOf('#') + 1) });
+			}
 			const symbol = this.#factory.create(typeDeclaration.name, 'type', typeId, typeDeclaration.span, { declaration: typeDeclaration, public: typeDeclaration.public, typeOnly: this.#typeOnlyNodeIds.has(typeDeclaration.id) });
 			typeDeclaration.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol);
 			if (!this.globalScope.define(symbol)) this.diagnostics.error('L1002', `Name ${typeDeclaration.name} is already defined`, typeDeclaration.span);
@@ -439,7 +446,7 @@ export class TypeChecker {
 		else this.checkBlock(declaration.body as A.BlockStatement, scope);
 		this.#currentFunction = previous; this.#loopDepth = previousLoopDepth;
 		const inferred = context.returnType ?? this.commonType(context.returnTypes, declaration.span);
-		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.span);
+		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.expressionBody ? expressionBodySpanOf(declaration) : declaration.span);
 		if (!declaration.expressionBody) {
 			const controlFlow = analyzeControlFlow(declaration.body as A.BlockStatement, this.arena);
 			if (inferred !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', `Function ${declaration.name} does not return on every path`, declaration.span);
@@ -1861,7 +1868,10 @@ export class TypeChecker {
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
-			if (!this.isAssignable(argumentType, substituted)) this.typeMismatch(argumentType, substituted, argument.span);
+			if (!this.isAssignable(argumentType, substituted)) {
+				const span = argument.kind === 'RecordExpression' ? recordConstructorSpanOf(argument) : argument.span;
+				this.typeMismatch(argumentType, substituted, span);
+			}
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
@@ -1927,7 +1937,7 @@ export class TypeChecker {
 		}
 		if (targetType.kind === 'named' && targetType.fields?.has(expression.field)) return targetType.fields.get(expression.field)!;
 		if (targetType.kind === 'list' && expression.field === 'length') return this.arena.int;
-		this.diagnostics.error('L2014', `Type ${this.arena.display(targetTypeId)} has no field ${expression.field}`, expression.span);
+		this.diagnostics.error('L2014', `Type ${this.diagnosticTypeName(targetTypeId)} has no field ${expression.field}`, expression.span);
 		return this.arena.error;
 	}
 
@@ -2148,7 +2158,7 @@ export class TypeChecker {
 						}
 					}
 				}
-				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.arena.display(target)}`, pattern.span); return pattern.name; }
+				if (values === undefined) { this.diagnostics.error('L2031', `Variant ${pattern.name} does not belong to ${this.diagnosticTypeName(target)}`, pattern.span); return pattern.name; }
 				if (values.length !== pattern.values.length) this.diagnostics.error('L2032', `Variant ${pattern.name} expects ${values.length} patterns`, pattern.span);
 				const childKeys = pattern.values.map((item, index) => this.checkPattern(item, values[index] ?? this.arena.error, scope) ?? '?'); return `${pattern.name}(${childKeys.join(',')})`;
 			}
@@ -2262,6 +2272,12 @@ export class TypeChecker {
 			return resolved;
 		}
 		const binding = this.#signatureTypeBindings?.get(reference.id);
+		// The import already reports L4011. Diagnose the original annotation
+		// in its declaring module, never again on the synthetic copy.
+		if (binding === null) {
+			reference.resolvedTypeId = this.arena.error;
+			return this.arena.error;
+		}
 		let typeId = binding === undefined ? typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
 		if (binding === undefined && typeId === undefined) {
 			const imported = this.globalScope.lookup(reference.name);
@@ -2389,7 +2405,11 @@ export class TypeChecker {
 	}
 
 	private requireBool(typeId: TypeId, span: SourceSpan): void { if (!this.arena.equals(typeId, this.arena.bool)) this.typeMismatch(typeId, this.arena.bool, span); }
-	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void { this.diagnostics.error('L2043', `${this.arena.display(actual)} cannot be used as ${this.arena.display(expected)}`, span); }
+	private diagnosticTypeName(type: TypeId): string { return displaySignatureType(this.arena, type, this.#signatureDisplayNames); }
+	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void {
+		const [actualName, expectedName] = displaySignatureMismatch(this.arena, actual, expected, this.#signatureDisplayNames);
+		this.diagnostics.error('L2043', `${actualName} cannot be used as ${expectedName}`, span);
+	}
 
 	private unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void { this.#types.unify(pattern, actual, substitutions); }
 	private substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId { return this.#types.substitute(typeId, substitutions); }

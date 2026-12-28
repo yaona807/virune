@@ -320,11 +320,19 @@ fn scanNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
 	return scanDecimalNumber(chars, initial)
 }
 
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// This lexical model is independently compiled in the frontend kernel.
+fn isStringEscapeCharacter(value: String) -> Bool {
+	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
+}
+
 fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 	let start = position(initial)
 	let mut state = lexAdvance(initial, 1)
 	let mut text = "\""
 	let mut escaped = false
+	let mut escapeStart = start
+	let mut diagnostics: List<FrontendDiagnostic> = []
 	let mut closed = false
 	let mut done = false
 	while state.index < List.length(chars) && !done {
@@ -332,13 +340,20 @@ fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 		if value == "\n" || value == "\r" {
 			done = true
 		} else {
+			let startsEscape = value == "\\" && !escaped
+			if startsEscape {
+				escapeStart = position(state)
+			}
 			text = text + value
 			state = lexAdvance(state, 1)
 			if value == "\"" && !escaped {
 				closed = true
 				done = true
 			} else {
-				if value == "\\" && !escaped {
+				if escaped && !isStringEscapeCharacter(value) {
+					diagnostics = List.append(diagnostics, frontendError("Invalid string escape", frontendSpan(escapeStart, position(state))))
+				}
+				if startsEscape {
 					escaped = true
 				} else {
 					escaped = false
@@ -346,7 +361,6 @@ fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 			}
 		}
 	}
-	let mut diagnostics: List<FrontendDiagnostic> = []
 	if !closed {
 		diagnostics = List.append(diagnostics, frontendError("Unterminated string literal", frontendSpan(start, position(state))))
 	}

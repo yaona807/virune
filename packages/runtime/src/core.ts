@@ -177,8 +177,11 @@ export function viruneHash(value: unknown, seen = new WeakMap<object, number>())
 
 export function viruneEquals(left: unknown, right: unknown): boolean {
 	if (Object.is(left, right)) return true;
-	if (typeof left !== typeof right) return false;
-	if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+	if (typeof left !== 'object' || left === null || typeof right !== 'object' || right === null) return false;
+	return equalObjects(left, right);
+}
+
+function equalObjects(left: object, right: object): boolean {
 	const leftTypeId = nominalTypeId(left); const rightTypeId = nominalTypeId(right);
 	if (leftTypeId !== rightTypeId && (leftTypeId !== undefined || rightTypeId !== undefined)) return false;
 	if (left instanceof Uint8Array && right instanceof Uint8Array) return left.length === right.length && left.every((item, index) => item === right[index]);

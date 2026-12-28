@@ -10,6 +10,7 @@ import {
 	materializeBootstrapCompilerCandidate,
 } from '../src/selfhost/bootstrap-execution-probe.js';
 import { kernelInputFromProjectBuild } from '../src/selfhost/bootstrap-stage-runner.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { compileWithProjectCompilerBoundary } from '../src/selfhost/project-compiler-adapter.js';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -53,8 +54,8 @@ pub fn main() -> Int {
 }
 `;
 
-test('project lowering preserves record AST metadata while erasing its runtime declaration', async () => {
-	await withGeneratedCompiler((module, input) => {
+test('project lowering preserves record metadata and emits the nominal descriptor for module exports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
 		const projectInput: ProjectInput = {
 			...input,
 			entryPath: 'src/main.virune',
@@ -76,7 +77,25 @@ test('project lowering preserves record AST metadata while erasing its runtime d
 		const code = result.emittedModules[0]?.code ?? '';
 		assert.match(code, /^\/\/ record User$/mu);
 		assert.match(code, /export function main/u);
-		assert.doesNotMatch(code, /^(?:export )?(?:class|const|function|let|var) User\b/mu);
+		const stable = await compileWithLegacyKernel(projectInput);
+		assert.equal(stable.accepted, true);
+		assert.deepEqual(result.emittedModules, stable.emittedModules);
+		assert.match(code, /^export const User = Object\.freeze\(\{ name: "User", typeId: "project:src\/main\.virune#User" \}\);$/mu);
+		for (const visibility of ['internal ', '']) {
+			const text = recordSource.replace('pub record', visibility + 'record');
+			const request = { ...projectInput, sources: [{ path: projectInput.entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const preview = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(legacy.accepted, true);
+			assert.equal(preview.accepted, true);
+			assert.deepEqual(preview.emittedModules, legacy.emittedModules);
+			const output = preview.emittedModules[0]?.code ?? '';
+			if (visibility === '') {
+				assert.doesNotMatch(output, /^(?:export )?(?:class|const|function|let|var) User\b/mu);
+			} else {
+				assert.match(output, /^export const User = Object\.freeze/mu);
+			}
+		}
 	});
 });
 
