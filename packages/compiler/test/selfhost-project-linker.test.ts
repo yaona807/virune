@@ -178,6 +178,44 @@ test('project linker canonicalizes metadata and reachability independently of mo
 	}
 });
 
+test('project linker keeps stable canonical order for ordered, reversed and interleaved inputs', async () => {
+	const loaded = await loadLinker();
+	try {
+		const names = Array.from({ length: 33 }, (_, i) => 'f' + String(i).padStart(2, '0'));
+		const modulePath = (name: string) => 'src/' + (name.endsWith('0') ? '深🦊/' : 'a/') + name + '.virune';
+		const specifier = (name: string) => './' + modulePath(name).slice(4);
+		const modules = names.map(name => {
+			const source = `// 🍑\npub fn ${name}() -> Int => 1\n`;
+			return { path: modulePath(name), source, parse: parse(loaded.parser, source) };
+		});
+		const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+		const path = 'src/main.virune';
+		const orderedNames = [...names].sort((a, b) => compare(specifier(a), specifier(b)));
+		const expectedExports = [
+			...names.map(name => ({ modulePath: modulePath(name), name, declarationKind: 'FunctionDeclaration' })),
+			...names.map(name => ({ modulePath: path, name: 'use' + name, declarationKind: 'FunctionDeclaration' })),
+		].sort((a, b) => compare(a.modulePath, b.modulePath) || compare(a.name, b.name));
+		for (const order of [orderedNames, [...orderedNames].reverse(), names.map((_, i) => names[(i * 7) % names.length]!)]) {
+			const imports = order.map(name => `import { ${name} } from "${specifier(name)}"\n`);
+			imports.splice(imports.findIndex(line => line.includes('f10')), 0, `import { f10 as again } from "${specifier('f10')}"\n`);
+			const source = imports.join('') + order.map(name => `pub fn use${name}() -> Int => ${name}()\n`).join('');
+			const entry = { path, source, parse: parse(loaded.parser, source) };
+			const input = [entry, ...modules];
+			if (order === orderedNames) input.sort((a, b) => compare(a.path, b.path));
+			else input.reverse();
+			const before = JSON.stringify(input);
+			const result = link(loaded, path, input);
+			assert.equal(JSON.stringify(input), before);
+			assert.equal(result.accepted, true);
+			assert.deepEqual(result.diagnostics, []);
+			assert.deepEqual(result.dependencies.map(edge => edge.specifier), orderedNames.map(specifier));
+			assert.deepEqual(result.exportedSymbols, expectedExports);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('project linker reports cycles and missing targets once per dependency edge', async () => {
 	const loaded = await loadLinker();
 	try {
