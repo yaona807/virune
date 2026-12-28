@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
 import { makeCliProject, repositoryRoot, runCli } from './cli-test-helpers.js';
+
+test('temporary CLI projects expire with their test without removing other projects', async context => {
+	const other = await makeCliProject();
+	const marker = join(other, 'marker');
+	await writeFile(marker, 'keep');
+	let root = '';
+	await context.test('create an initialized project', async () => {
+		root = await makeCliProject();
+		await runCli(['init', root]);
+		assert.ok((await readFile(join(root, 'package.json'), 'utf8')).length > 0);
+	});
+	assert.notEqual(root, '');
+	await assert.rejects(stat(root), { code: 'ENOENT' });
+	assert.equal(await readFile(marker, 'utf8'), 'keep');
+});
+
 
 test('CLI init, check, build and run form a complete workflow', async () => {
 	const root = await makeCliProject();

@@ -70,6 +70,7 @@ const unitConcurrency = unitConcurrencyArguments[0]?.slice('--unit-concurrency='
 const integrationGroups = [
 	{ name: 'CLI workflow', files: ['integration/dist/cli.test.js'] },
 	{ name: 'CLI API', files: ['integration/dist/cli-api.test.js'] },
+	{ name: 'CLI interop execution readiness', files: ['integration/dist/interop-execution-readiness.test.js'] },
 	{ name: 'conformance expectation validation', files: ['integration/dist/conformance.test.js'] },
 	{ name: 'entry-point diagnostics', files: ['integration/dist/entry-point-invalid.test.js'] },
 	{ name: 'entry-point runtime', files: ['integration/dist/entry-point-runtime.test.js'] },
