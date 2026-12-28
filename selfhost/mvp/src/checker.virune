@@ -69,7 +69,7 @@ pub record MvpConstantSpan {
 	endColumn: Int
 }
 
-pub record MvpJsonField {
+pub record MvpDeclaredField {
 	typeReference: String
 	fieldName: String
 	jsonName: String?
@@ -79,12 +79,12 @@ pub record MvpJsonField {
 
 pub record MvpNominalDeclaration {
 	visibleName: String
-	jsonFields: List<MvpJsonField>
+	declaredFields: List<MvpDeclaredField>
 	name: String
 	identityLiteral: String
 	declaresDebug: Bool
 	declaresJson: Bool
-	arity: Int
+	typeParameters: List<String>
 	strict: Bool
 	fieldCount: Int
 	owner: String
@@ -3877,15 +3877,6 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 			}
 		}
 	}
-	if String.contains(typeNameValue, "Result<") {
-		let requested = if variantName == "Ok" then 0 else if variantName == "Err" then 1 else -1
-		if requested >= 0 && index == 0 {
-			return match genericArgument(typeNameValue, requested) {
-				Some(name) => typeFromName(name)
-				None => MvpType.ErrorType
-			}
-		}
-	}
 	if typeNameValue == "MvpType" && index == 0 {
 		if variantName == "ListType" {
 			return MvpType.NamedType("MvpListElementType")
@@ -3900,16 +3891,75 @@ fn namedVariantPayloadType(typeNameValue: String, variantName: String, index: In
 	return MvpType.ErrorType
 }
 
-fn variantPayloadType(targetType: MvpType, variantName: String, index: Int) -> MvpType {
+// Apply the actual arguments of the receiver, not any names in the
+// caller's scope. An imported provider key is already an atomic binding.
+fn memberReference(reference: String, parameters: List<String>, receiver: String) -> String {
+	if List.isEmpty(parameters) {
+		return reference
+	}
+	let part = decomposeMvpTypeSpelling(reference)
+	if part.kind == "named" {
+		let mut index = 0
+		for parameter in parameters {
+			if parameter == part.name {
+				return typeArgumentName(receiver, index)
+			}
+			index = index + 1
+		}
+		return reference
+	}
+	let mut components: List<String> = []
+	let mut last = ""
+	for item in part.components {
+		if last != "" {
+			components = List.append(components, last)
+		}
+		last = memberReference(item, parameters, receiver)
+	}
+	if last == "" {
+		return reference
+	}
+	if part.kind == "function" {
+		return "fn(" + String.join(components, ",") + ")->" + last
+	}
+	if part.kind == "optional" {
+		return last + "?"
+	}
+	let name = if part.kind == "tuple" then "$Tuple" else part.name
+	return name + "<" + String.join(List.append(components, last), ",") + ">"
+}
+
+fn declaredVariantPayloadType(declaration: MvpNominalDeclaration, receiver: String, variantName: String, index: Int) -> MvpType {
+	for variant in declaration.variants {
+		if variant.name == variantName {
+			return match List.get(variant.payload, index) {
+				Some(spelling) => typeFromName(memberReference(spelling, declaration.typeParameters, receiver))
+				None => MvpType.ErrorType
+			}
+		}
+	}
+	return MvpType.ErrorType
+}
+
+fn variantPayloadType(targetType: MvpType, variantName: String, index: Int, context: CheckContext) -> MvpType {
 	if variantName == "Some" && index == 0 {
 		return match checkerOptionalElementType(targetType) {
 			Some(value) => value
 			None => MvpType.ErrorType
 		}
 	}
-	return match targetType {
-		NamedType(name) => namedVariantPayloadType(name, variantName, index)
+	if index == 0 && (variantName == "Ok" || variantName == "Err") {
+		return match resultPayloadType(targetType, variantName) {
+			Some(value) => value
+			None => MvpType.ErrorType
+		}
+	}
+	return match declarationFor(targetType, context.declarations) {
+		Some(declaration) => declaredVariantPayloadType(declaration, typeName(targetType), variantName, index)
+		None => match targetType {
+		NamedType(name) => if context.projectDiagnostics then MvpType.ErrorType else namedVariantPayloadType(name, variantName, index)
 		_ => MvpType.ErrorType
+	}
 	}
 }
 
@@ -4000,7 +4050,8 @@ fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpTy
 	return value
 }
 
-fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpLocalRecordField>) -> MvpType {
+fn scopedRecordFieldType(name: String, fieldName: String, context: CheckContext) -> MvpType {
+	let localFields = context.localRecordFields
 	let mut hasLocalRecord = false
 	for field in localFields {
 		if field.recordName == name {
@@ -4010,7 +4061,23 @@ fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpL
 			}
 		}
 	}
-	return if hasLocalRecord then MvpType.ErrorType else bindVisibleRecord(namedFieldType(name, fieldName), localFields)
+	if hasLocalRecord {
+		return MvpType.ErrorType
+	}
+	return match declarationFor(MvpType.NamedType(name), context.declarations) {
+		Some(declaration) => declaredFieldType(declaration, name, fieldName, localFields)
+		None => if context.projectDiagnostics then MvpType.ErrorType else bindVisibleRecord(namedFieldType(name, fieldName), localFields)
+	}
+}
+
+fn declaredFieldType(declaration: MvpNominalDeclaration, receiver: String, fieldName: String, fields: List<MvpLocalRecordField>) -> MvpType {
+	for field in declaration.declaredFields {
+		if field.fieldName == fieldName {
+			let reference = memberReference(field.typeReference, declaration.typeParameters, receiver)
+			return bindVisibleRecord(typeFromName(reference), fields)
+		}
+	}
+	return MvpType.ErrorType
 }
 
 fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpression, context: CheckContext) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4018,7 +4085,7 @@ fn resolvedField(node: MvpExpression, fieldName: String, target: CheckedExpressi
 		Some(_) => true
 		None => false
 	}) then MvpType.IntType else match target.valueType {
-		NamedType(name) => scopedRecordFieldType(name, fieldName, context.localRecordFields)
+		NamedType(name) => scopedRecordFieldType(name, fieldName, context)
 		_ => MvpType.ErrorType
 	}
 	if fieldType == MvpType.ErrorType {
@@ -4534,7 +4601,7 @@ fn jsonApplicationShape(value: MvpType, context: CheckContext, expressions: List
 		// constructors. Keep the provider identity even for empty records.
 		let mut arena = expressions
 		let mut fields: List<Int> = []
-		for field in declaration.jsonFields {
+		for field in declaration.declaredFields {
 			let fieldType = match resolveApplicationTypeArgument(field.typeReference, context, location, false) {
 				Ok(resolved) => resolved
 				Err(_) => MvpType.ErrorType
@@ -5130,7 +5197,7 @@ fn checkQualifiedVariantCall(node: MvpExpression, segments: List<String>, valueT
 	let mut index = 0
 	while index < List.length(node.children) {
 		let sourceId = childAt(node, index)?
-		let expectedType = bindVisibleRecord(variantPayloadType(valueType, variantName, index), context.localRecordFields)
+		let expectedType = bindVisibleRecord(variantPayloadType(valueType, variantName, index, context), context.localRecordFields)
 		let checked = if expectedType == MvpType.ErrorType then checkExpression(sourceId, context, arena)? else checkExpectedExpression(sourceId, expectedType, context, arena)?
 		childIds = List.append(childIds, checked.expressionId)
 		arena = checked.expressions
@@ -5813,7 +5880,7 @@ fn visibleApplicationTypeArity(name: String, context: CheckContext) -> Int {
 	if String.startsWith(name, "$ProjectRecord$") {
 		for declaration in context.declarations {
 			if declaration.name == name {
-				return declaration.arity
+				return List.length(declaration.typeParameters)
 			}
 		}
 	}
@@ -6373,7 +6440,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 		let mut arena = expressions
 		let mut index = 0
 		for sourceChildId in node.children {
-			let payloadType = bindVisibleRecord(variantPayloadType(targetType, node.text, index), context.localRecordFields)
+			let payloadType = bindVisibleRecord(variantPayloadType(targetType, node.text, index, context), context.localRecordFields)
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				isAsync: context.isAsync,
@@ -6657,7 +6724,7 @@ fn checkRecordField(node: MvpExpression, context: CheckContext, expressions: Lis
 
 fn checkExpectedRecordField(node: MvpExpression, recordName: String, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let sourceId = childAt(node, 0)?
-	let expectedType = scopedRecordFieldType(recordName, node.text, context.localRecordFields)
+	let expectedType = scopedRecordFieldType(recordName, node.text, context)
 	let checkedResult = if expectedType != MvpType.ErrorType then checkExpectedExpression(sourceId, expectedType, context, expressions) else checkExpression(sourceId, context, expressions)
 	let checked = checkedResult?
 	return Ok(addHir(checked.expressions, MvpHirExpression {

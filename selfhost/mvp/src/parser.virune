@@ -394,6 +394,18 @@ fn parseBaseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	if alias != MvpType.ErrorType {
 		let next = advance(cursor)
 		if tokenAt(next).text == "<" {
+			// A type import can bind both the constructor and an exact
+			// application. An ordinary alias cannot be applied again.
+			if String.startsWith(typeName(alias), "$ProjectRecord$") {
+				let applied = parseNamedType(cursor)?
+				let resolved = localAliasType(cursor.aliases, applied.text)
+				if resolved != MvpType.ErrorType {
+					return Ok(ParsedType {
+						cursor: applied.cursor,
+						value: resolved,
+					})
+				}
+			}
 			return Err(errorDiagnostic("L2041", "Type alias " + token.text + " takes no type arguments", token.span))
 		}
 		return Ok(ParsedType {

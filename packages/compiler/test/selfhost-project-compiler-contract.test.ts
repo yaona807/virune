@@ -10526,3 +10526,113 @@ test('type aliases preserve the applied provider and the complete wrapper struct
 		}
 	});
 });
+
+test('checked members resolve through provider identities and invalidate only affected consumers', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const entryPath = 'src/main.virune';
+		const other = 'pub record Branch { n: Int }\npub enum Either { Other(Branch) }\n';
+		for (const [provider, use] of [
+			['pub record Branch { n: TYPE }\npub enum Choice { BranchItem(Branch) }', [
+				'import type { Choice as A } from "./provider.virune"',
+				'import type { Either as B } from "./other.virune"',
+				'fn read(item: A, alt: B) -> Int => match item {',
+				' BranchItem(x) => match alt {',
+				'  Other(y) => x.n + y.n',
+				' }',
+				'}',
+			]],
+			['pub enum Choice { BranchItem(TYPE), Missing }', [
+				'import { Choice as Input } from "./provider.virune"',
+				'import type { Either } from "./other.virune"',
+				'type Packet = Input',
+				'fn read(item: Packet) -> Int => match item {',
+				' BranchItem(b) => b + 1',
+				' Missing => 0',
+				'}',
+			]],
+			['pub record Event { action: fn(Int) -> TYPE }', [
+				'import type { Event } from "./provider.virune"',
+				'import type { Either } from "./other.virune"',
+				'fn read(event: Event) -> Int {',
+				' let cb = event.action',
+				' return cb(42)',
+				'}',
+			]],
+		] as const) {
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('member-revisions', api.parseFrontendContract, () => {}),
+				api.compileProjectCheckedV4,
+				{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+			);
+			const text = [...use, 'pub fn main() -> Int => 12', ''].join('\n');
+			for (const [type, checks, parsed] of [['Int', 3, 3], ['Int', 0, 0], ['String', 2, 1], ['Int', 2, 1]] as const) {
+				const request = { ...input, entryPath, sources: [
+					{ path: 'src/provider.virune', text: provider.replace('TYPE', type) + '\n' },
+					{ path: 'src/other.virune', text: other },
+					{ path: entryPath, text },
+				] };
+				const legacy = await compileWithLegacyKernel(request);
+				const cold = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				assert.equal(legacy.accepted, type === 'Int', JSON.stringify(legacy.diagnostics));
+				assert.equal(warm.accepted, legacy.accepted, JSON.stringify(warm.diagnostics));
+				assert.deepEqual(projectCompilerResultToKernelOutput(warm).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual({ ...warm, stats: cold.stats }, cold, text);
+				assert.equal(warm.stats.parsedModules, parsed);
+				assert.equal(warm.stats.reusedParsedModules, 3 - parsed);
+				assert.equal(warm.stats.checkedModules, checks);
+				assert.equal(warm.stats.reusedCheckedModules, 3 - checks);
+				if (!warm.accepted) {
+					assert.deepEqual(warm.emittedModules, []);
+					assert.equal(warm.stats.invalidatedModules, 2);
+					assert.ok(legacy.diagnostics.some(item => item.code === 'L2043'));
+				}
+			}
+		}
+	});
+});
+
+test('member lookup respects declared payload types, generic arguments and callable fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const main = '@jsExport\npub fn main() -> Int => 12';
+		for (const [text, accepted, provider] of [
+			['enum MvpStatement { Return(String) }\nfn read(s: MvpStatement) -> Int => match s {\n Return(n) => n + 1\n}\n' + main, false],
+			['enum Event<T> { Payload(T) }\nfn read(e: Event<Int>) -> Int => match e {\n Payload(n) => n + 1\n}\n' + main, true],
+			['enum Event<T> { Payload(T) }\nfn read(e: Event<String>) -> Int => match e {\n Payload(n) => n + 1\n}\n' + main, false],
+			['import type { Event } from "./provider.virune"\nfn read(e: Event<Int>) -> Int => match e {\n Payload(n) => n + 1\n}\n' + main, true, 'pub enum Event<T> { Payload(T) }'],
+			['import type { Choice } from "./provider.virune"\nrecord Branch { n: Int }\nfn read(item: Choice) -> Branch => match item {\n BranchItem(b) => b\n}\n' + main,
+				false, 'pub record Branch { n: Int }\npub enum Choice { BranchItem(Branch) }'],
+			[[
+				'record State { call: fn(Int) -> Int }',
+				'fn add(n: Int) -> Int => n + 1',
+				'@jsExport',
+				'pub fn main() -> Int {',
+				' let state = State { call: add }',
+				' let action = state.call',
+				' return action(11)',
+				'}',
+			].join('\n'), true],
+		] as const) {
+			const sources = [...(provider ? [{ path: 'src/provider.virune', text: provider + '\n' }] : []), { path: entryPath, text: text + '\n' }];
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(legacy.accepted, accepted, JSON.stringify(legacy.diagnostics));
+			assert.equal(preview.accepted, accepted, JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.diagnostics, legacy.diagnostics, text);
+			if (accepted) {
+				const execution = await executeKernelOutputWithNode(request, legacy);
+				assert.equal(execution.returnValue, 12);
+				assert.deepEqual(await executeKernelOutputWithNode(request, preview), execution);
+			} else {
+				assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
