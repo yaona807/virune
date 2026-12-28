@@ -1,5 +1,5 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
-import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
+import { mvpStatementSpan, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 // Closed signature checks use the same type spelling as the checker.
 import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
 import { isValidationApplication } from "./builtin-names.virune"
@@ -156,21 +156,6 @@ fn statementAt(statements: List<MvpStatement>, statementId: Int, valueSpan: MvpS
 	return match List.get(statements, statementId) {
 		Some(value) => Ok(value)
 		None => Err(errorDiagnostic("L9001", "Missing MVP statement arena entry", valueSpan))
-	}
-}
-
-fn statementSpan(value: MvpStatement) -> MvpSpan {
-	return match value {
-		LetValue(_, _, _, _, valueSpan) => valueSpan
-		AssignValue(_, _, valueSpan) => valueSpan
-		ForValue(_, _, _, valueSpan) => valueSpan
-		WhileValue(_, _, valueSpan) => valueSpan
-		IfValue(_, _, _, valueSpan) => valueSpan
-		BreakValue(valueSpan) => valueSpan
-		ContinueValue(valueSpan) => valueSpan
-		DiscardValue(_, valueSpan) => valueSpan
-		CallStatement(_, valueSpan) => valueSpan
-		ReturnValue(_, valueSpan) => valueSpan
 	}
 }
 
@@ -687,7 +672,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 				expressionArena = parsedAlternate.expressions
 				current = parsedAlternate.cursor
 				let nested = statementAt(statementArena, parsedAlternate.statementId, start.span)?
-				endPosition = statementSpan(nested).end
+				endPosition = mvpStatementSpan(nested).end
 				lineEndConsumed = true
 			} else {
 				current = skipNewLines(expectText(afterElse, "{")?)

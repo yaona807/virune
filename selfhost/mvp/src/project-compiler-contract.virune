@@ -2446,6 +2446,27 @@ fn declarationDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, decla
 	}
 }
 
+// A bare return has no expression, and lowering erases grouping. Restore
+// just those outer locations, never the span of a nested call argument.
+fn loweredReturnSpan(source: String, nodes: List<FrontendAstNode>, location: ParserSpan) -> ParserSpan? {
+	for statement in nodes {
+		if statement.kind != "ReturnStatement" || location.start.offset < statement.span.start.offset || location.end.offset > statement.span.end.offset {
+			continue
+		}
+		if List.isEmpty(statement.children) && statement.span.start.offset == location.start.offset {
+			return Some(statementEndSpan(source, statement.span.start))
+		}
+		for id in statement.children {
+			let value = projectAstNodeAt(nodes, id)
+			let inner = flowExpression(nodes, value)
+			if inner.span.start.offset == location.start.offset && inner.span.end.offset == location.end.offset {
+				return Some(recordDiagnosticSpan(source, nodes, value))
+			}
+		}
+	}
+	return None
+}
+
 // An explicit return is checked at both the value and the annotated function.
 // Only the complete returned expression qualifies, never a nested argument.
 fn isReturnedValue(nodes: List<FrontendAstNode>, location: ParserSpan) -> Bool {
@@ -2497,7 +2518,13 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 					}
 					if bodyId >= 0 {
 						let body = projectAstNodeAt(nodes, bodyId)
-						if body.kind != "Block" && body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
+						if body.kind == "Block" {
+							return match loweredReturnSpan(source.source, nodes, item.span) {
+								Some(span) => [annotated, sourceDiagnostic(path, parserDiagnostic(item.code, item.message, span))]
+								None => [item]
+							}
+						}
+						if body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
 							let bodyStart = legacyDiagnosticPosition(source.source, body.span.start, false)
 							let bodyEnd = legacyDiagnosticPosition(source.source, body.span.end, true)
 							return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(bodyStart, bodyEnd)))]
@@ -3933,6 +3960,16 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "L3001" || value.code == "L3006" {
+				let location = flowLocation(frontendModules, source.path, mvpDiagnostic(source.path, value))
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
+				continue
+			}
+			if value.code == "L2095" || value.code == "L2096" {
+				let location = statementEndSpan(source.text, mvpDiagnostic(source.path, value).span.start)
+				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
+				continue
+			}
 			if value.code == "L1005" {
 				// Checker rejects the reserved declaration and continues body
 				// checking. Project source coordinates retain the Legacy anchor.
@@ -4534,6 +4571,93 @@ fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 		documentation: [],
 	}
 	}
+}
+
+fn flowChild(nodes: List<FrontendAstNode>, parent: FrontendAstNode, index: Int) -> FrontendAstNode {
+	let id = match List.get(parent.children, index) {
+		Some(value) => value
+		None => -1
+	}
+	return projectAstNodeAt(nodes, id)
+}
+
+fn flowExpression(nodes: List<FrontendAstNode>, root: FrontendAstNode) -> FrontendAstNode {
+	let mut value = root
+	while value.kind == "ParenthesizedExpression" && List.length(value.children) == 1 {
+		value = flowChild(nodes, value, 0)
+	}
+	return value
+}
+
+// A bare return, break or continue has no expression child. Its CST
+// location is the first line terminator, including both bytes of CRLF.
+fn statementEndSpan(source: String, start: ParserPosition) -> ParserSpan {
+	let location = legacyDiagnosticPosition(source, start, false)
+	let mut width = 0
+	let mut offset = location.offset
+	let mut column = location.column
+	for character in String.codePoints(String.slice(source, start.offset, None)) {
+		if width != 0 {
+			if character == "\n" {
+				width = width + 1
+			}
+			break
+		}
+		if character == "\r" {
+			width = 1
+			continue
+		}
+		if character == "\n" {
+			width = 1
+			break
+		}
+		let size = utf16CharacterWidth(character)
+		offset = offset + size
+		column = column + size
+	}
+	let first = parserPosition(offset, location.line, column)
+	let last = if width == 0 then first else parserPosition(offset + width - 1, location.line, column + width)
+	return parserSpan(first, last)
+}
+
+// Match the first CST subrule of each statement. A typed binding starts
+// at its annotation, whereas an untyped one starts at the initializer.
+fn flowStatementSpan(source: String, nodes: List<FrontendAstNode>, statement: FrontendAstNode) -> ParserSpan {
+	if List.isEmpty(statement.children) {
+		return statementEndSpan(source, statement.span.start)
+	}
+	let first = flowChild(nodes, statement, 0)
+	if statement.kind == "LetStatement" && List.isNotEmpty(first.children) {
+		return recordDiagnosticSpan(source, nodes, flowChild(nodes, first, 0))
+	}
+	if statement.kind == "AssignmentStatement" {
+		return recordDiagnosticSpan(source, nodes, flowExpression(nodes, flowChild(nodes, statement, 1)))
+	}
+	if statement.kind == "LetStatement" || statement.kind == "ForStatement" {
+		return recordDiagnosticSpan(source, nodes, flowChild(nodes, statement, 1))
+	}
+	return recordDiagnosticSpan(source, nodes, first)
+}
+
+fn flowLocation(modules: List<ProjectLinkModulePayload>, path: String, item: ProjectCompilerDiagnosticV1) -> ParserSpan {
+	for provider in modules {
+		if provider.path != path {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		for node in nodes {
+			if item.code == "L3001" {
+				if node.kind == "FunctionDeclaration" && node.span.start.offset <= item.span.start.offset && item.span.end.offset <= node.span.end.offset {
+					return declarationDiagnosticSpan(provider.source, nodes, node)
+				}
+			} else {
+				if String.contains(node.kind, "Statement") && node.span.start.offset == item.span.start.offset {
+					return flowStatementSpan(provider.source, nodes, node)
+				}
+			}
+		}
+	}
+	return item.span
 }
 
 fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {

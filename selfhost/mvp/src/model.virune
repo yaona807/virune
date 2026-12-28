@@ -98,6 +98,21 @@ pub enum MvpStatement derives Json {
 	ReturnValue(Int, MvpSpan)
 }
 
+pub fn mvpStatementSpan(value: MvpStatement) -> MvpSpan {
+	return match value {
+		LetValue(_, _, _, _, valueSpan) => valueSpan
+		AssignValue(_, _, valueSpan) => valueSpan
+		ForValue(_, _, _, valueSpan) => valueSpan
+		WhileValue(_, _, valueSpan) => valueSpan
+		IfValue(_, _, _, valueSpan) => valueSpan
+		BreakValue(valueSpan) => valueSpan
+		ContinueValue(valueSpan) => valueSpan
+		DiscardValue(_, valueSpan) => valueSpan
+		CallStatement(_, valueSpan) => valueSpan
+		ReturnValue(_, valueSpan) => valueSpan
+	}
+}
+
 pub record MvpParameter derives Json {
 	name: String
 	valueType: MvpType

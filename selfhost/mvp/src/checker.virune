@@ -1,6 +1,7 @@
 //! Symbol registration, type checking, and explicit HIR lowering for the MVP.
 import { builtinSourceTypeArity, builtinGenericTypeArity, isGlobalBuiltinValueName, isUrlMember, isFixedIntegerNamespace, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
-import { decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
+import { FlowAnalysis, statementFlow, appendStatementFlow, branchFlow, loopFlow } from "./frontend-control-flow.virune"
+import { mvpStatementSpan, decomposeMvpTypeSpelling, splitTypeNames, functionParameterNames, functionReturnName, MvpDiagnostic, MvpExpression, MvpExport, MvpFunction, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpImport, MvpListElementType, MvpModule, MvpOptionalElementType, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpType, compactTypeName, genericArgument, typeFromName, errorDiagnostic, listElementType, listType, optionalElementType, optionalType, span, typeName, makeTupleType, validationResultType } from "./model.virune"
 
 record MvpParseTransport derives Json {
 	parsedModule: MvpModule?
@@ -176,18 +177,53 @@ fn typeMismatch(actual: MvpType, expected: MvpType, valueSpan: MvpSpan) -> MvpDi
 }
 
 fn typesCompatible(actual: MvpType, expected: MvpType) -> Bool {
+	if sameValueType(actual, expected) || actual == MvpType.NamedType("Never") {
+		return true
+	}
+	return match functionTypeText(actual) {
+		Some(left) => match functionTypeText(expected) {
+		Some(right) => callableAssignable(left, right)
+		None => false
+	}
+		None => false
+	}
+}
+
+// A consumer supplies the arguments and receives the result. Keep this
+// directionality outside invariant list, tuple and nominal arguments.
+fn callableAssignable(actual: String, expected: String) -> Bool {
+	let left = functionParameterNames(actual)
+	let right = functionParameterNames(expected)
+	if List.length(left) != List.length(right) {
+		return false
+	}
+	let mut index = 0
+	for target in right {
+		let parameter = match List.get(left, index) {
+			Some(value) => value
+			None => ""
+		}
+		if !assignableValue(typeFromName(target), typeFromName(parameter), true) {
+			return false
+		}
+		index = index + 1
+	}
+	return assignableValue(typeFromName(functionReturnName(actual)), typeFromName(functionReturnName(expected)), true)
+}
+
+fn sameValueType(actual: MvpType, expected: MvpType) -> Bool {
 	if actual == expected || actual == MvpType.ErrorType || expected == MvpType.ErrorType {
 		return true
 	}
 	// Compare wrappers structurally without erasing nominal leaf identities.
 	return match listElementType(actual) {
 		Some(left) => match listElementType(expected) {
-		Some(right) => typesCompatible(left, right)
+		Some(right) => sameValueType(left, right)
 		None => false
 	}
 		None => match checkerOptionalElementType(actual) {
 		Some(left) => match checkerOptionalElementType(expected) {
-		Some(right) => typesCompatible(left, right)
+		Some(right) => sameValueType(left, right)
 		None => false
 	}
 		None => namedTypesCompatible(actual, expected)
@@ -237,7 +273,7 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 		}
 		let x = typeFromName(leftName)
 		let y = typeFromName(rightName)
-		if x == MvpType.ErrorType || y == MvpType.ErrorType || !typesCompatible(x, y) {
+		if x == MvpType.ErrorType || y == MvpType.ErrorType || !sameValueType(x, y) {
 			return false
 		}
 		index = index + 1
@@ -404,8 +440,21 @@ fn builtinQualifiedSignature(name: String) -> Signature? {
 	return None
 }
 
+fn panicSignature() -> Signature {
+	return Signature {
+		name: "panic",
+		parameters: [MvpType.StringType],
+		returnType: MvpType.NamedType("Never"),
+		isPublic: false,
+		span: zeroSpan(),
+	}
+}
+
 // Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
+	if name == "panic" {
+		return Some(panicSignature())
+	}
 	if !String.contains(name, ".") {
 		return findDeclaredSignature(signatures, name)
 	}
@@ -4612,6 +4661,10 @@ fn checkDebugFormatCall(node: MvpExpression, context: CheckContext, expressions:
 }
 
 fn checkPanicCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	if context.projectDiagnostics {
+		return checkKnownCall(node, panicSignature(), context, expressions)
+	}
+	// Preserve the compact standalone checker contract.
 	if List.length(node.children) != 1 {
 		return Err(errorDiagnostic("L2012", "panic expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
 	}
@@ -6361,6 +6414,22 @@ fn recoverStatementErrors(statementId: Int, errors: List<MvpDiagnostic>, context
 	return recovered
 }
 
+fn withBlockBindings(context: CheckContext, blockBindings: List<Binding>) -> CheckContext {
+	return CheckContext {
+		projectDiagnostics: context.projectDiagnostics,
+		isAsync: context.isAsync,
+		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
+		localRecordFields: context.localRecordFields,
+		signatures: context.signatures,
+		bindings: blockBindings,
+		returnType: context.returnType,
+		loopDepth: context.loopDepth,
+		sourceExpressions: context.sourceExpressions,
+		sourceStatements: context.sourceStatements,
+	}
+}
+
 fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedBlock, List<MvpDiagnostic>> {
 	let mut blockBindings = context.bindings
 	let mut checkedStatementIds: List<Int> = []
@@ -6368,19 +6437,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	let mut expressionArena = expressions
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for sourceStatementId in sourceStatementIds {
-		let checked = checkStatement(sourceStatementId, CheckContext {
-			projectDiagnostics: context.projectDiagnostics,
-			isAsync: context.isAsync,
-			declarations: context.declarations,
-			validationTypeArities: context.validationTypeArities,
-			localRecordFields: context.localRecordFields,
-			signatures: context.signatures,
-			bindings: blockBindings,
-			returnType: context.returnType,
-			loopDepth: context.loopDepth,
-			sourceExpressions: context.sourceExpressions,
-			sourceStatements: context.sourceStatements,
-		}, statementArena, expressionArena)
+		let checked = checkStatement(sourceStatementId, withBlockBindings(context, blockBindings), statementArena, expressionArena)
 		checkedStatementIds = match checked {
 			Ok(value) => List.append(checkedStatementIds, value.statementId)
 			Err(_) => checkedStatementIds
@@ -6633,14 +6690,12 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 	}
 }
 
-// The parser lowers expression bodies to one synthetic ReturnValue whose
-// span is exactly the source expression span. An explicit return includes
-// the return keyword. Preserve the existing contextual check and use an
-// independently inferred conditional type only to recover a final mismatch.
-fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+// Keep contextual checking. For either an explicit or a synthetic return,
+// infer the conditional as a whole only to recover a final type mismatch.
+fn checkReturnedExpression(sourceExpressionId: Int, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let result = checkExpectedValue(sourceExpressionId, context.returnType, context, expressions, true)
 	let node = sourceExpressionAt(context, sourceExpressionId)?
-	if node.kind != "if" || statementSpan.start.offset != node.span.start.offset || statementSpan.end.offset != node.span.end.offset {
+	if node.kind != "if" {
 		return result
 	}
 	return match result {
@@ -6653,7 +6708,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 }
 
 fn checkReturn(sourceExpressionId: Int, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	return match checkReturnedExpression(sourceExpressionId, statementSpan, context, expressions) {
+	return match checkReturnedExpression(sourceExpressionId, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirReturn(checked.expressionId, statementSpan)))
 		Err(error) => Err(failedReturnDiagnostics(sourceExpressionId, context, error))
 	}
@@ -6700,7 +6755,7 @@ fn namedCallMustUse(name: String, fields: List<MvpLocalRecordField>) -> Bool? {
 		}
 	}
 	// A missing nominal declaration is not proof of an ordinary result.
-	return if isGlobalBuiltinValueName(base) then Some(false) else None
+	return if builtinSourceTypeArity(base) >= 0 then Some(false) else None
 }
 
 fn checkUnusedCall(checked: CheckedExpression, valueSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
@@ -6780,6 +6835,174 @@ fn parameterBindingErrors(parameters: List<MvpParameter>) -> Result<List<Binding
 	}
 }
 
+// The source and HIR arenas use independent IDs. Link only the roots of
+// expression statements by their offsets within this function. A nested
+// Never expression does not necessarily make the whole statement diverge.
+fn checkedNeverStatements(block: CheckedBlock) -> List<Int> {
+	let mut positions: List<Int> = []
+	for statement in block.statements {
+		let expressionId = match statement {
+			HirDiscard(id, _) => id
+			HirCallStatement(id, _) => id
+			_ => -1
+		}
+		if expressionId < 0 {
+			continue
+		}
+		let location = match List.get(block.expressions, expressionId) {
+			Some(value) => if value.valueType == MvpType.NamedType("Never") then value.span.start.offset else -1
+			None => -1
+		}
+		if location >= 0 {
+			positions = List.append(positions, location)
+		}
+	}
+	return positions
+}
+
+fn expressionTerminates(id: Int, context: CheckContext, checked: List<Int>?) -> Bool {
+	return match sourceExpressionAt(context, id) {
+		Err(_) => false
+		Ok(node) => match checked {
+		Some(positions) => hasNeverPosition(positions, node.span.start.offset)
+		None => failedExpressionTerminates(id, node, context)
+	}
+	}
+}
+
+fn hasNeverPosition(positions: List<Int>, offset: Int) -> Bool {
+	for position in positions {
+		if position == offset {
+			return true
+		}
+	}
+	return false
+}
+
+// A rejected function has no HIR. Recover expression types using the
+// block's bindings. Temporary expressions never reach emission.
+fn failedExpressionTerminates(id: Int, node: MvpExpression, context: CheckContext) -> Bool {
+	return match checkExpression(id, context, []) {
+		Ok(value) => value.valueType == MvpType.NamedType("Never")
+		Err(_) => node.kind == "call" && failedCallTerminates(node.text, context)
+	}
+}
+
+fn failedCallTerminates(name: String, context: CheckContext) -> Bool {
+	return match findBinding(context.bindings, name) {
+		Some(binding) => match functionTypeText(binding.valueType) {
+		Some(text) => functionReturnName(text) == "Never"
+		None => false
+	}
+		None => match findSignature(context.signatures, name) {
+		Some(signature) => signature.returnType == MvpType.NamedType("Never")
+		None => false
+	}
+	}
+}
+
+fn recoveryFlowScope(statement: MvpStatement, context: CheckContext) -> CheckContext {
+	return match statement {
+		LetValue(name, mutable, annotation, id, location) => match checkLet(name, mutable, annotation, id, location, context, [], []) {
+		Ok(value) => withBlockBindings(context, value.bindings)
+		Err(error) => withBlockBindings(context, recoveredStatementBindings(statement, context.bindings, context, [error]))
+	}
+		_ => context
+	}
+}
+
+// A failed statement anywhere in the function discards even successful
+// loop HIR. Recover the iteration binding only in that loop's body.
+fn flowIterationScope(name: String, id: Int, context: CheckContext) -> CheckContext {
+	if !canBindLocal(name, context.bindings) {
+		return context
+	}
+	let item = match checkExpression(id, context, []) {
+		Ok(value) => if value.valueType == MvpType.StringType then MvpType.StringType else match listElementType(value.valueType) {
+		Some(element) => element
+		None => MvpType.ErrorType
+	}
+		Err(_) => MvpType.ErrorType
+	}
+	return withBlockBindings(context, List.append(context.bindings, Binding {
+		name: name,
+		valueType: item,
+		mutable: false,
+	}))
+}
+
+fn constantTrue(id: Int, context: CheckContext) -> Bool {
+	return match sourceExpressionAt(context, id) {
+		Ok(value) => value.kind == "bool" && value.text == "true"
+		Err(_) => false
+	}
+}
+
+fn sourceFlow(statement: MvpStatement, context: CheckContext, checked: List<Int>?) -> FlowAnalysis {
+	return match statement {
+		ReturnValue(_, _) => statementFlow(true)
+		BreakValue(_) => statementFlow(true)
+		ContinueValue(_) => statementFlow(true)
+		IfValue(_, yes, no, _) => branchFlow(blockFlow(yes, context, checked), blockFlow(no, context, checked))
+		WhileValue(id, body, _) => loopFlow(constantTrue(id, context), blockFlow(body, context, checked))
+		ForValue(name, id, body, _) => loopFlow(false, blockFlow(body, match checked {
+		Some(_) => context
+		None => flowIterationScope(name, id, context)
+	}, checked))
+		DiscardValue(id, _) => statementFlow(expressionTerminates(id, context, checked))
+		CallStatement(id, _) => statementFlow(expressionTerminates(id, context, checked))
+		_ => statementFlow(false)
+	}
+}
+
+fn blockFlow(ids: List<Int>, context: CheckContext, checked: List<Int>?) -> FlowAnalysis {
+	let mut flow = statementFlow(false)
+	let mut scope = context
+	for id in ids {
+		if flow.terminates {
+			flow = appendStatementFlow(flow, id, flow)
+			continue
+		}
+		let current = List.get(context.sourceStatements, id)
+		let child = match current {
+			Some(statement) => sourceFlow(statement, scope, checked)
+			None => statementFlow(false)
+		}
+		flow = appendStatementFlow(flow, id, child)
+		scope = match checked {
+			Some(_) => scope
+			None => match current {
+			Some(statement) => recoveryFlowScope(statement, scope)
+			None => scope
+		}
+		}
+	}
+	return flow
+}
+
+fn checkedFlow(function: MvpFunction, context: CheckContext, result: Result<CheckedBlock, List<MvpDiagnostic>>) -> Result<CheckedBlock, List<MvpDiagnostic>> {
+	if !context.projectDiagnostics {
+		return result
+	}
+	let known: List<Int>? = match result {
+		Ok(block) => Some(checkedNeverStatements(block))
+		Err(_) => None
+	}
+	let flow = blockFlow(function.statementIds, context, known)
+	let mut diagnostics: List<MvpDiagnostic> = []
+	if !flow.terminates && function.returnType != MvpType.UnitType {
+		diagnostics = List.append(diagnostics, errorDiagnostic("L3001", "Function " + function.name + " does not return on every path", function.span))
+	}
+	for id in flow.unreachable {
+		let value = sourceStatementErrors(context, id)?
+		diagnostics = List.append(diagnostics, errorDiagnostic("L3006", "Unreachable statement", mvpStatementSpan(value)))
+	}
+	if List.isEmpty(diagnostics) {
+		return result
+	}
+	return Err(List.concat(blockDiagnostics(result), diagnostics))
+}
+
 fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let bindings = parameterBindingErrors(function.parameters)?
 	for node in function.expressions {
@@ -6805,7 +7028,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 			return Err([errorDiagnostic("L2024", "Unknown record type " + node.text, node.span)])
 		}
 	}
-	let body = checkBlock(function.statementIds, CheckContext {
+	let context = CheckContext {
 		projectDiagnostics: projectDiagnostics,
 		isAsync: function.isAsync,
 		declarations: declarations,
@@ -6817,7 +7040,8 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		loopDepth: 0,
 		sourceExpressions: function.expressions,
 		sourceStatements: function.statements,
-	}, [], [])?
+	}
+	let body = checkedFlow(function, context, checkBlock(function.statementIds, context, [], []))?
 	return Ok(MvpHirFunction {
 		isPublic: function.isPublic,
 		isAsync: function.isAsync,
