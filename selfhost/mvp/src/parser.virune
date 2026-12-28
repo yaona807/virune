@@ -440,7 +440,7 @@ fn parseType(cursor: Cursor) -> Result<ParsedType, MvpDiagnostic> {
 	}
 }
 
-fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool, unavailable: List<String>) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
 	if typeOnly {
@@ -448,6 +448,7 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 	}
 	current = skipNewLines(expectText(current, "{")?)
 	let mut bindings: List<MvpImportBinding> = []
+	let mut unresolved: MvpDiagnostic? = None
 	while tokenAt(current).text != "}" {
 		let imported = tokenAt(current)
 		if imported.kind != MvpTokenKind.Identifier {
@@ -467,7 +468,16 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 		}
 		// Only lower names already resolved by the project declaration scope.
 		if typeOnly && !String.startsWith(typeName(localAliasType(cursor.aliases, localName)), "$ProjectRecord$") {
-			return Err(parseError("Unresolved type-only import " + localName, imported))
+			let problem = parseError("Unresolved type-only import " + localName, imported)
+			if List.isEmpty(unavailable) {
+				return Err(problem)
+			}
+			// A diagnostics-only parse may know of a failed provider. Defer
+			// this error until we can match the specifier, without binding a type.
+			unresolved = match unresolved {
+				Some(_) => unresolved
+				None => Some(problem)
+			}
 		}
 		bindings = List.append(bindings, MvpImportBinding {
 			importedName: imported.text,
@@ -486,14 +496,18 @@ fn parseImport(cursor: Cursor, typeOnly: Bool) -> Result<ParsedImport, MvpDiagno
 	let source = tokenAt(current)
 	let specifier = decodedString(source)?
 	current = consumeLineEnd(advance(current))?
-	return Ok(ParsedImport {
+	let parsed = ParsedImport {
 		cursor: current,
 		value: MvpImport {
 			specifier: specifier,
 			bindings: bindings,
 			span: span(start.span.start, source.span.end),
 		},
-	})
+	}
+	return match unresolved {
+		Some(problem) => if containsImportName(unavailable, specifier) then Ok(parsed) else Err(problem)
+		None => Ok(parsed)
+	}
 }
 
 fn parseParameter(cursor: Cursor) -> Result<ParsedParameter, MvpDiagnostic> {
@@ -1584,7 +1598,7 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 	return Err(parseError("Expected expression", token))
 }
 
-fn hasImportLocalName(names: List<String>, name: String) -> Bool {
+fn containsImportName(names: List<String>, name: String) -> Bool {
 	for value in names {
 		if value == name {
 			return true
@@ -1597,7 +1611,7 @@ fn validateImports(imports: List<MvpImport>) -> Result<Unit, MvpDiagnostic> {
 	let mut localNames: List<String> = []
 	for importValue in imports {
 		for binding in importValue.bindings {
-			if hasImportLocalName(localNames, binding.localName) {
+			if containsImportName(localNames, binding.localName) {
 				return Err(errorDiagnostic("L1001", "Duplicate imported name " + binding.localName, binding.span))
 			}
 			localNames = List.append(localNames, binding.localName)
@@ -1640,7 +1654,7 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	return consumeLineEnd(resolved.cursor)
 }
 
-fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Result<MvpModule, MvpDiagnostic> {
+fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, unavailable: List<String>) -> Result<MvpModule, MvpDiagnostic> {
 	let mut cursor = skipNewLines(Cursor {
 		tokens: tokens,
 		index: 0,
@@ -1656,7 +1670,7 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
-			let parsedImport = parseImport(cursor, typeOnly)?
+			let parsedImport = parseImport(cursor, typeOnly, unavailable)?
 			if !typeOnly {
 				imports = List.append(imports, parsedImport.value)
 			}
@@ -1682,8 +1696,8 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> Resu
 	})
 }
 
-fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpParseResult {
-	return match parseModule(tokens, aliases) {
+fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, unavailable: List<String>) -> MvpParseResult {
+	return match parseModule(tokens, aliases, unavailable) {
 		Ok(value) => MvpParseResult {
 		parsedModule: Some(value),
 		diagnostics: [],
@@ -1697,23 +1711,27 @@ fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>) -> MvpPars
 
 // Keep the source-to-parser path typed without changing the legacy JSON entry points.
 pub fn parseMvpSourceWithAliasesJson(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
-	return parseMvpLexedJson(lexMvp(source), aliases)
+	return parseMvpLexedJson(lexMvp(source), aliases, [])
+}
+
+pub fn parseMvpSourceForDiagnosticsJson(source: String, aliases: List<MvpLocalTypeAlias>, unavailable: List<String>) -> Result<String, List<JsonError>> {
+	return parseMvpLexedJson(lexMvp(source), aliases, unavailable)
 }
 
 pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let lexed = Json.decode<MvpLexTransport>(raw)?
-	return parseMvpLexedJson(lexed, aliases)
+	return parseMvpLexedJson(lexed, aliases, [])
 }
 
-fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
+fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>, unavailable: List<String>) -> Result<String, List<JsonError>> {
 	if List.isNotEmpty(lexed.diagnostics) {
 		return Json.encode<MvpParseResult>(MvpParseResult {
 			parsedModule: None,
 			diagnostics: lexed.diagnostics,
 		})
 	}
-	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases))
+	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases, unavailable))
 }
 
 pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {
