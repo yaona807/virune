@@ -113,6 +113,21 @@ export interface KernelDiagnosticV1 {
 	readonly cause?: KernelDiagnosticCauseV1;
 }
 
+// Converting half-open project offsets can collapse distinct ranges to the
+// same token. Compare only after conversion so the code breaks those ties.
+export function compareKernelDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
+	const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
+		|| left.span.start.offset - right.span.start.offset
+		|| left.span.end.offset - right.span.end.offset
+		|| left.span.start.line - right.span.start.line
+		|| left.span.start.column - right.span.start.column
+		|| left.span.end.line - right.span.end.line
+		|| left.span.end.column - right.span.end.column
+		|| compareText(left.code, right.code)
+		|| compareText(left.message, right.message);
+}
+
 export interface KernelEmittedModuleV1 {
 	readonly sourcePath: string;
 	readonly outputPath: string;

@@ -9715,6 +9715,61 @@ test('compound project indexes preserve all child and parent errors across fresh
 	});
 });
 
+test('failed indexed expressions keep common types, statement scopes and independent argument diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply, reuseUnchangedResult: false },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const entryPath = 'src/main.virune';
+		const header = '// 🌱\nfn pair(a: Int, b: Int) -> Bool => false\nfn read(x: List<Int>, n: Int) -> Int ';
+		for (const [body, codes] of [
+			['=> match n { 0 => !x[0], _ => 1 }', ['L2042', 'L2043', 'L2121']],
+			['=> match n { 0 => 1, _ => !x[0] }', ['L2042', 'L2043', 'L2121']],
+			['=> match n { 0 => !x[0], 1 => 1 }', ['L2042', 'L3005', 'L2043', 'L2121']],
+			['=> match n { 0 => false, 1 => 2, _ => x[0] }', ['L2042', 'L2121']],
+			['=> match n { 0 => [x[0]], _ => [false] }', ['L2042', 'L2121']],
+			['=> match x[0] { 0 => missing, _ => 1 }', ['L2121', 'L2043', 'L1010']],
+			['{\n if x[0] {\n discard missing\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n if x[0] {\n let k = 1\n discard k\n } else {\n discard k\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n while x[0] {\n discard missing\n break\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n for item in x[0] {\n discard item\n discard missing\n }\n return 0\n}', ['L2004', 'L2121', 'L1010']],
+			['{\n let n = x[missing]\n return n\n}', ['L1007', 'L2121', 'L1010']],
+			['=> pair(false, x[0])', ['L2043', 'L2043', 'L2121']],
+			['=> pair(x[0], false)', ['L2043', 'L2121', 'L2043']],
+			['=> pair(false, x[missing])', ['L2043', 'L2043', 'L2121', 'L1010']],
+			['=> pair(x[0])', ['L2013', 'L2043', 'L2121']],
+			['=> pair(missing, another)', ['L2043', 'L1010', 'L1010']],
+			['{\n return pair(false, x[0])\n}', ['L2043', 'L2043', 'L2043', 'L2121']],
+			['=> n', []],
+		] as const) {
+			const text = (header + body + '\npub fn main() -> Int => 42\n').replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, body);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, body);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, body);
+			assert.equal(fresh.accepted, legacy.accepted, body);
+			if (!legacy.accepted) assert.deepEqual(fresh.emittedModules, [], body);
+			for (const session of [full, delta]) {
+				const current = session.compile(request);
+				assert.deepEqual({ ...current, stats: fresh.stats }, fresh, body);
+				const repeated = session.compile(request);
+				assert.deepEqual({ ...repeated, stats: fresh.stats }, fresh, body);
+			}
+		}
+	});
+});
+
 test('index recovery preserves earlier statement errors and checks later typed call arguments', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
