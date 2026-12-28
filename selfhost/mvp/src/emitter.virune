@@ -315,6 +315,29 @@ fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> 
 	return None
 }
 
+// Lower the checked operation for both targets. Standalone output has
+// no runtime imports and must evaluate both operands exactly once.
+fn emitPayloadCall(expression: MvpHirExpression, context: EmitContext) -> String {
+	let name = expression.text
+	let args = String.join(emitArguments(expression.children, context), ", ")
+	if context.projectRuntimeVariants {
+		return name + "(" + args + ")"
+	}
+	let option = String.startsWith(name, "option")
+	let tag = if option then "Some" else "Ok"
+	let success = "v.$tag === " + Debug.format(tag)
+	let payload = "v.$values[0]"
+	let mut body = success + " ? " + payload + " : f"
+	if name == "optionFilter" {
+		body = success + " && f(" + payload + ") ? v : ({$tag: \"None\", $values: []})"
+	}
+	if name == "optionMap" || name == "resultMap" {
+		let failure = if option then "({$tag: \"None\", $values: []})" else "v"
+		body = success + " ? ({$tag: v.$tag, $values: [f(" + payload + ")]}) : " + failure
+	}
+	return "((v, f) => " + body + ")(" + args + ")"
+}
+
 fn emitCollectionCall(name: String, values: List<String>) -> String? {
 	if name == "Map.empty" {
 		return Some("mapEmpty()")
@@ -659,6 +682,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "invoke" {
 		return emitInvoke(expression, context)
+	}
+	if expression.kind == "payloadCall" {
+		return emitPayloadCall(expression, context)
 	}
 	if expression.kind == "call" {
 		return emitCall(expression, context)
