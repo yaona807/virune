@@ -253,6 +253,9 @@ test('unresolved callees report name spans and check independent arguments in th
 			'let y = missing(\n arg,\n 2\n)\n return 42',
 			'return step(missing())',
 			'arg(other)\n return 42',
+			'(arg)(other, missing(unknown))\n return 42',
+			'discard (absent)(other)\n return 42',
+			'return ((absent))((arg)(), other)',
 			'if true {\n missing(arg)\n }\n return 42',
 		]) {
 			const text = `fn step(x: Int) -> Int => x\npub fn main() -> Int {\n let arg = 1\n ${body}\n}\n`;

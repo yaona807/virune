@@ -5854,6 +5854,20 @@ fn recoverCalleeErrors(id: Int, error: MvpDiagnostic, context: CheckContext) -> 
 }
 
 fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
+	// For an invocation the parser keeps the callee as the first child.
+	// Its range already names the identifier, even inside parentheses.
+	if call.kind == "invoke" {
+		let callee = match List.get(call.children, 0) {
+			Some(id) => match List.get(context.sourceExpressions, id) {
+			Some(node) => node.kind == "identifier" && node.span == error.span
+			None => false
+		}
+			None => false
+		}
+		if callee {
+			return recoverCallInputs(call, error, context)
+		}
+	}
 	if call.span != error.span {
 		for child in call.children {
 			let contains = match List.get(context.sourceExpressions, child) {
@@ -5876,11 +5890,20 @@ fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckCont
 		line: start.line,
 		column: start.column + width,
 	})
-	let mut errors = [errorDiagnostic(error.code, error.message, nameSpan)]
+	return recoverCallInputs(call, errorDiagnostic(error.code, error.message, nameSpan), context)
+}
+
+fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
+	let mut errors = [error]
 	if error.code == "L1010" {
-		errors = List.append(errors, errorDiagnostic("L2012", "Value of type <invalid> is not callable", nameSpan))
+		errors = List.append(errors, errorDiagnostic("L2012", "Value of type <invalid> is not callable", error.span))
 	}
+	let mut skipCallee = call.kind == "invoke"
 	for child in call.children {
+		if skipCallee {
+			skipCallee = false
+			continue
+		}
 		errors = match checkExpression(child, context, []) {
 			Ok(_) => errors
 			Err(nested) => List.concat(errors, recoverCalleeErrors(child, nested, context))
