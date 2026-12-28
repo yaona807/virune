@@ -10234,6 +10234,53 @@ test('imported empty record constructors follow the provider identity through JS
 	});
 });
 
+test('deriving Json preserves plain construction until a conversion or shared binding needs an identity', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('json-constructor-identity', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+		);
+		const entryPath = 'src/main.virune';
+		const provider = [
+			'pub enum State derives Json { Ready, Done }',
+			'pub record Item derives Eq, Json { n: Int }',
+			'pub fn make(n: Int) -> Item => Item { n: n }',
+			'',
+		].join('\n');
+		const plain = '// Json.decode<Item>(raw)\npub fn main() -> Bool => make(1) == Item { n: 1 }\n';
+		const decode = [
+			'@jsExport',
+			'pub fn main() -> Result<Bool, List<JsonError>> {',
+			' let raw = Json.parse(' + JSON.stringify('{"n":1}') + ')?',
+			' let value = Json.decode<Item>(raw)?',
+			' return Ok(value == make(1))',
+			'}',
+			'',
+		].join('\n');
+		for (const mode of ['plain', 'decode', 'import', 'import', 'plain'] as const) {
+			const sources = mode === 'import'
+				? [{ path: 'src/helper.virune', text: provider }, { path: entryPath, text: 'import { Item, make } from "./helper.virune"\n' + decode }]
+				: [{ path: entryPath, text: provider + (mode === 'plain' ? plain : decode) }];
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(warm.accepted, true, JSON.stringify(warm.diagnostics));
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			if (mode === 'plain') assert.match(warm.emittedModules[0]!.code, /return \(\{n: n\}\);/u);
+			const actual = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(warm));
+			assert.deepEqual(actual, await executeKernelOutputWithNode(request, legacy));
+			assert.deepEqual(actual.returnValue, mode === 'plain' ? true : { $tag: 'Ok', $values: [true] });
+		}
+	});
+});
+
 test('JSON descriptor selection preserves local record equality with an unrelated import', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

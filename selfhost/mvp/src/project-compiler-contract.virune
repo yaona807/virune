@@ -2856,12 +2856,12 @@ fn scopedProviderFields(modules: List<ProjectLinkModulePayload>, owner: String, 
 			}
 			for provider in modules {
 				if provider.path == owner {
-					return localRecordFieldsForModule(provider, false, false, [], [], applicationNodes, recordConstructorName(name), spelling)
+					return localRecordFieldsForModule(provider, false, false, [], [], applicationNodes, recordConstructorName(name), spelling, None)
 				}
 			}
 		}
 	}
-	return localRecordFieldsForPath(modules, owner, false, false, [], [])
+	return localRecordFieldsForPath(modules, owner, false, false, [], [], None)
 }
 
 fn scopedRecordFieldsInModule(fields: List<MvpLocalRecordField>, owner: String, name: String, key: String, importer: String, scope: List<ProjectRecordImport>) -> List<MvpLocalRecordField> {
@@ -3056,7 +3056,7 @@ fn appendNominalReferences(names: List<String>, spelling: String) -> List<String
 }
 
 fn ownedRecordClosure(modules: List<ProjectLinkModulePayload>, exports: List<ProjectLinkExport>, owner: String, name: String) -> Result<List<String>, List<JsonError>> {
-	let facts = localRecordFieldsForPath(modules, owner, false, false, [], [])?
+	let facts = localRecordFieldsForPath(modules, owner, false, false, [], [], None)?
 	let mut names: List<String> = [name]
 	let mut index = 0
 	while index < List.length(names) {
@@ -3431,7 +3431,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 						// An unused same-name import does not depend on the provider layout.
 						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, local)) {
 							if provider != owner {
-								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [])?
+								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [], None)?
 								provider = owner
 							}
 							let fields = scopedRecordFieldsInModule(providerFields, owner, declared, key, "", noScope)
@@ -3542,7 +3542,7 @@ fn recordScopeFields(scope: List<ProjectRecordImport>, modules: List<ProjectLink
 				raw = scopedProviderFields(modules, binding.owner, binding.name, binding.key, path, scope)?
 			} else {
 				if provider != binding.owner {
-					providerFields = localRecordFieldsForPath(modules, binding.owner, false, false, [], [])?
+					providerFields = localRecordFieldsForPath(modules, binding.owner, false, false, [], [], None)?
 					provider = binding.owner
 					raw = providerFields
 				}
@@ -3819,6 +3819,10 @@ fn applicationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String
 }
 
 fn usesJsonApplication(moduleValue: MvpModule) -> Bool {
+	return usesJsonConversion(moduleValue, false)
+}
+
+fn usesJsonConversion(moduleValue: MvpModule, decodeOnly: Bool) -> Bool {
 	for function in moduleValue.functions {
 		for node in function.expressions {
 			if node.kind == "typeApply" {
@@ -3827,7 +3831,7 @@ fn usesJsonApplication(moduleValue: MvpModule) -> Bool {
 						Some(value) => value
 						None => ""
 					}
-					if name == "Json.decode" || name == "Json.encode" {
+					if name == "Json.decode" || !decodeOnly && name == "Json.encode" {
 						return true
 					}
 				}
@@ -4201,7 +4205,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				return Ok(rejectedLowering(List.append(diagnostics, missing), checkedModules, reusedCheckedModules, checks))
 			}
 		}
-		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases)?
+		let decodes = String.contains(source.text, "Json") && usesJsonConversion(source.moduleValue, true)
+		let tagged: List<String>? = if decodes then None else Some(sharedRecordNames(recordScope, source.path))
+		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases, tagged)?
 		let fields = List.concat(importedFields, localFields)
 		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
 		let descriptors = usesJsonApplication(source.moduleValue)
@@ -5243,7 +5249,20 @@ fn fieldlessDeclaration(name: String, declaresEq: Bool) -> MvpLocalRecordField {
 	}
 }
 
-fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool, uniqueNames: Bool, importedTypes: List<String>, aliases: List<MvpLocalTypeAlias>, applicationNodes: List<FrontendAstNode>, imported: String, spelling: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+// JSON descriptors carry their own identities. Only executable constructors
+// that can meet a decoded value or cross a binding need the extra tag.
+// A checked provider selected by an importer has no local usage restriction.
+fn sharedRecordNames(records: List<ProjectRecordImport>, owner: String) -> List<String> {
+	let mut names: List<String> = []
+	for binding in records {
+		if binding.owner == owner {
+			names = List.append(names, recordConstructorName(binding.name))
+		}
+	}
+	return names
+}
+
+fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExplicitOption: Bool, uniqueNames: Bool, importedTypes: List<String>, aliases: List<MvpLocalTypeAlias>, applicationNodes: List<FrontendAstNode>, imported: String, spelling: String, tagged: List<String>?) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	// Declaration fields drive checking independently of the existing JS representation.
 	let mut emitIdentity = true
 	let nodes = projectModule.parse.nodes
@@ -5293,7 +5312,11 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 			Some(_) => true
 			None => false
 		})
-		let identity = if emitIdentity || hasAlias || hasFieldName(traits, "Json") then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
+		let jsonIdentity = hasFieldName(traits, "Json") && (match tagged {
+			Some(names) => hasFieldName(names, declaration.text)
+			None => true
+		})
+		let identity = if emitIdentity || hasAlias || jsonIdentity then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 		if generic {
 			let closed: List<MvpLocalRecordField> = match body {
 				Some(bodyId) => instantiatedRecordFields(nodes, declaration, bodyId, identity, declaresEq, if declaration.text == imported then applicationNodes else nodes, if declaration.text == imported then spelling else declaration.text)
@@ -5328,10 +5351,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	return Ok(fields)
 }
 
-fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String, allowExplicitOption: Bool, uniqueNames: Bool, importedTypes: List<String>, aliases: List<MvpLocalTypeAlias>) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
+fn localRecordFieldsForPath(modules: List<ProjectLinkModulePayload>, path: String, allowExplicitOption: Bool, uniqueNames: Bool, importedTypes: List<String>, aliases: List<MvpLocalTypeAlias>, tagged: List<String>?) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	for projectModule in modules {
 		if projectModule.path == path {
-			return localRecordFieldsForModule(projectModule, allowExplicitOption, uniqueNames, importedTypes, aliases, [], "", "")
+			return localRecordFieldsForModule(projectModule, allowExplicitOption, uniqueNames, importedTypes, aliases, [], "", "", tagged)
 		}
 	}
 	let noFields: List<MvpLocalRecordField> = []
@@ -6062,7 +6085,7 @@ fn moduleRecordDiagnostics(projectModule: ProjectLinkModulePayload, recordImport
 					if List.isNotEmpty(option.defaultValue) {
 						if !checkedFields {
 							typeAliases = List.concat(recordFieldAliases(projectModule, declarations, true), imported)
-							fields = localRecordFieldsForModule(projectModule, true, true, [], typeAliases, [], "", "")?
+							fields = localRecordFieldsForModule(projectModule, true, true, [], typeAliases, [], "", "", None)?
 							checkedFields = true
 						}
 						diagnostics = List.concat(diagnostics, fieldDefaultIssues(projectModule, body, List.concat(scopedRecords, recordImportValueNames(projectModule.path, recordImports)), options.fields, typeAliases, fields))
@@ -6487,7 +6510,7 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 		// Reuse the normal checked declaration and specialization facts;
 		// the standalone entry has no imported declarations to infer.
 		let modules = [projectModule]
-		let fields = localRecordFieldsForPath(modules, projectModule.path, true, true, [], [])?
+		let fields = localRecordFieldsForPath(modules, projectModule.path, true, true, [], [], None)?
 		let declarations = localNominalDeclarations(modules, projectModule.path)?
 		let emptyApplications = emptyRecordApplications(modules, projectModule.path, [])
 		let packet = checkStandaloneApplications(input, fields, declarations, emptyApplications, checkerTypeArities(scope, localAliases))?
