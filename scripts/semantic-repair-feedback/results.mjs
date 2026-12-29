@@ -41,8 +41,21 @@ export function results(dir, name, methods) {
 
 export function expand(item, count) {
 	if (!item || item.unavailable || !item.emittedSha256) return null;
+	assert.match(item.emittedSha256, /^[a-f0-9]{64}$/u);
 	assert.equal(item.errors.length, 0);
+	assert(Array.isArray(item.index) && Array.isArray(item.outcomes));
 	assert.equal(item.index.length, count);
+	assert.equal(new Set(item.index).size, item.outcomes.length);
+	for (const entry of item.outcomes) {
+		assert.equal(typeof entry.threw, 'boolean');
+		assert(entry.threw ? entry.value === null : Number.isSafeInteger(entry.value));
+		assert(Array.isArray(entry.calls));
+		for (const call of entry.calls) {
+			assert(Array.isArray(call));
+			assert(['request', 'stock'].includes(call[0]) ? call.length === 1
+				: ['book', 'preview', 'notify'].includes(call[0]) && call.length === 2 && Number.isSafeInteger(call[1]));
+		}
+	}
 	return item.index.map(i => {
 		assert(Number.isSafeInteger(i) && i >= 0 && i < item.outcomes.length);
 		return item.outcomes[i];
