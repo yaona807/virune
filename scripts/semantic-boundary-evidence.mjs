@@ -89,9 +89,12 @@ export function observeExperimentalBoundaryRoutes(project, root) {
 				if (pendingCall.reason !== 'extern' || symbol?.kind !== 'extern') return;
 				const binding = external.get(symbol.id);
 				const type = semantic.arena.get(symbol.typeId);
-				if (!binding || type.kind !== 'function' || type.effects.includes('*')) return;
+				if (!binding || symbol.span !== binding.fn.span || type.kind !== 'function' || type.effects.includes('*')) {
+					pending.set(key, { ...pendingCall, reason: 'unresolved-extern-contract' });
+					return;
+				}
 				facts.push({
-					kind: 'extern', ...site, localName: symbol.name,
+					kind: 'extern', ...site, localName: symbol.name, implementation: 'opaque',
 					declarationAnchor: range(binding.fn),
 					contract: {
 						module: path, specifier: binding.declaration.module, jsName: binding.fn.jsName,
@@ -105,8 +108,10 @@ export function observeExperimentalBoundaryRoutes(project, root) {
 	if (!publicRoot) throw new Error('Expected a checked public source function');
 	const order = (a, b) => byName(a.caller, b.caller) || a.start - b.start || a.end - b.end || byName(a.kind, b.kind);
 	const unknownCalls = [...pending.values()].sort(order);
+	const { platform, target, languageVersion } = project.config;
 	return {
-		root, scope: 'Partial. Static named function paths and checked extern calls only. Branches can be untaken. '
+		root, status: 'partial', profile: { platform, target, languageVersion },
+		scope: 'Static named function paths and checked extern calls only. Branches can be untaken. '
 			+ 'Lambda bodies, implicit failures, other roots and dynamic targets are outside the model. JavaScript bodies are opaque.',
 		checkedSources: sources.sort(([a], [b]) => byName(a, b)),
 		callCoverage: unknownCalls.length ? 'partial' : 'modeled',
@@ -145,7 +150,7 @@ export function compareExperimentalBoundaryRoutes(base, head, root) {
 		experimental: true, root, base: before, head: after,
 		scope: 'Sites are static observations. Zero is limited to the named-call model. Null means unknown. '
 			+ 'Hops count source calls before the extern. Contract identity includes the declaring module. '
-			+ 'A specifier is a literal, not a resolved JavaScript dependency.',
+			+ 'Specifiers are source literals. JavaScript resolution and execution are outside this comparison.',
 		observed,
 	};
 }
