@@ -172,6 +172,29 @@
         "declaredPublicEffectsChanged": [],
         "publicFunctionMembershipChanged": []
       }
+    },
+    {
+      "id": "pr-355-showcase-detached-ffi",
+      "baseCommit": "c8164a11b2abd3f6ea5fe14bcd2d8b673c2a987d",
+      "headCommit": "7471c2627819640e4a45f1559ac353c964c9bd82",
+      "projectPath": "examples/feature-showcase/node",
+      "sourceSha256": {
+        "base": "3262a93e9eda8a4621d0719c7b231ca0210ec4e793c23a3c380637f7727b5ff8",
+        "head": "3262a93e9eda8a4621d0719c7b231ca0210ec4e793c23a3c380637f7727b5ff8"
+      },
+      "manifestSha256": {
+        "base": "74a79b27a0f95be390f3aa0aa602013d00eb1eb5b68f3722c93cea5cbcc51dc8",
+        "head": "74a79b27a0f95be390f3aa0aa602013d00eb1eb5b68f3722c93cea5cbcc51dc8"
+      },
+      "groundTruth": "Historical retired official Node showcase. The checked entry and its four-module import closure are independently byte-identical. The PR adds src/ffi/node-os.virune with public hostname, plus other example artifacts outside that closure. Empty observed deltas are expected for the checked closure, not evidence that the new public declaration, interop boundary, or other project files did not change. The case is a coverage boundary control, not a true negative at whole-project scope.",
+      "expected": {
+        "observedDirectTargetChanges": [],
+        "experimentalObservedDirectCallSiteCountChanges": [],
+        "experimentalUnresolvedCallSiteCountChanges": [],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
     }
   ]
 }
