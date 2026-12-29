@@ -2691,6 +2691,148 @@ test('private List aliases with primitive elements lower like direct List types'
 	});
 });
 
+test('List calls infer their element and result types and use the collection runtime', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, expression, expected] of [
+			['Int?', 'List.first([1, 2])', { $tag: 'Some', $values: [1] }],
+			['Int?', 'List.last(List.drop([1, 2], 2))', { $tag: 'None', $values: [] }],
+			['List<Int>', 'List.prepend(List.reverse([1, 2]), 0)', [0, 2, 1]],
+			['List<Int>', 'List.take(List.append([1, 2], 3), 2)', [1, 2]],
+			['List<Int>', 'List.drop([1, 2, 3], 1)', [2, 3]],
+			['List<Int>', 'List.reverse(List.concat([1, 2], [3]))', [3, 2, 1]],
+			['List<(Int, String)>', 'List.zip([1, 2, 3], ["a", "b"])', [[1, 'a'], [2, 'b']]],
+			['List<(Int, String)>', 'List.enumerate(["a", "b"])', [[0, 'a'], [1, 'b']]],
+			['List<Int>?', 'List.first([[4], [5, 6]])', { $tag: 'Some', $values: [[4]] }],
+			['Bool', 'List.length([]) == 0 && List.isEmpty([]) && List.isNotEmpty([2])', true],
+			['String', 'String.join(List.filter(List.map([" a ", "  ", "🌱"], String.trim), String.isNotEmpty), ",")', 'a,🌱'],
+			['List<String>', 'List.flatMap(["ab", "🌱"], String.codePoints)', ['a', 'b', '🌱']],
+			['List<String>', 'List.uniqueBy(["x", "X", "Y"], String.toLowerCase)', ['x', 'Y']],
+		] as const) {
+			const text = `pub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const project = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(project.emittedModules, stable.emittedModules, text);
+			for (const actual of [project, await compileWithSelfhostMvp(module, request)]) {
+				assert.deepEqual(actual.diagnostics, [], text);
+				assert.equal(actual.accepted, true, text);
+				const runtime = await executeKernelOutputWithNode(request, actual);
+				assert.equal(runtime.panic, null, text);
+				assert.deepEqual(runtime.returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('List callbacks preserve the input, accumulator and mapped result types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const functions = [
+			'fn positive(value: Int) -> Bool => value > 0',
+			'fn double(value: Int) -> Int => value * 2',
+			'fn show(value: Int) -> String => Debug.format(value)',
+			'fn expand(value: Int) -> List<Int> => [value, value]',
+			'fn add(total: Int, value: Int) -> Int => total + value',
+			'fn wide(value: Int?) -> Bool => true',
+			'fn step(total: String, value: Int) -> String => total + "!"',
+		].join('\n');
+		for (const [type, expression, expected] of [
+			['List<String>', 'List.map([2, 3], show)', ['2', '3']],
+			['List<Int>', 'List.flatMap([1, 2], expand)', [1, 1, 2, 2]],
+			['List<Int>', 'List.filter([0, 1, 2], positive)', [1, 2]],
+			['Int?', 'List.find([0, 1, 2], positive)', { $tag: 'Some', $values: [1] }],
+			['Bool', 'List.any([0, 1], positive) && !List.all([0, 1], positive)', true],
+			['Int', 'List.fold([1, 2, 3], 1, add)', 7],
+			['String', 'List.fold([1, 2, 3], "go", step)', 'go!!!'],
+			['Bool', 'List.all([1, 2], wide)', true],
+			['List<Int>', 'List.unique([2, 1, 2, 1])', [2, 1]],
+			['List<Int>', 'List.uniqueBy([2, 1, 2, 1], double)', [2, 1]],
+		] as const) {
+			const text = `${functions}\npub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			const runtime = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(runtime, await executeKernelOutputWithNode(request, stable), text);
+			assert.deepEqual(runtime.returnValue, expected, text);
+		}
+	});
+});
+
+test('List calls check the receiver and each dependent argument before publishing HIR', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const functions = [
+			'// 🌱',
+			'fn twice(value: Int) -> Int => value * 2',
+			'fn width(value: String) -> Int => String.length(value)',
+			'fn floating(value: Int) -> Float => 1.0',
+		].join('\r\n');
+		for (const [type, expression, code] of [
+			['List<Int>', 'List.concat([1], [])', 'L2043'],
+			['Int?', 'List.get(true, 0)', 'L2043'],
+			['Int?', 'List.last([1], [2])', 'L2013'],
+			['List<Int>', 'List.prepend([1], false)', 'L2043'],
+			['List<Int>', 'List.drop([1], "1")', 'L2043'],
+			['List<Int>', 'List.take([1])', 'L2013'],
+			['List<Int>', 'List.map([1], width)', 'L2043'],
+			['List<Int>', 'List.filter([1], twice)', 'L2043'],
+			['Bool', 'List.any([1], width)', 'L2043'],
+			['Int', 'List.fold([1], 0, twice)', 'L2043'],
+			['List<Float>', 'List.unique([1.0])', 'L2111'],
+			['List<Int>', 'List.uniqueBy([1], floating)', 'L2111'],
+			['List<List<Float>>', 'List.unique([[1.5]])', 'L2111'],
+			['List<Int>', 'List.filter([1], String.isNotEmpty)', 'L2043'],
+			['List<Bool>', 'List.map(["a"], String.endsWith)', 'L2043'],
+			['List<(Int, Int)>', 'List.zip([1], false)', 'L2043'],
+			['List<Int>', 'List.flatMap([1], twice)', 'L2043'],
+			['List<Int>', 'List.map([1], missing)', 'L1010'],
+		] as const) {
+			const text = `${functions}\r\npub fn main() -> ${type} => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), [code], text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
+test('List mapping checks an imported callback under its local binding', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const text = 'import { inc as grow } from "./helper.virune"\npub fn main() -> List<Int> => List.map([1, 2], grow)\n';
+		for (const [helper, valid] of [
+			['pub fn inc(x: Int) -> Int => x + 1\n', true],
+			['pub fn inc(x: String) -> Int => 1\n', false],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: 'src/helper.virune', text: helper }, { path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, valid);
+			assert.equal(actual.accepted, valid);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics);
+			if (valid) {
+				assert.deepEqual(actual.emittedModules, stable.emittedModules);
+				assert.deepEqual((await executeKernelOutputWithNode(request, actual)).returnValue, [2, 3]);
+			} else {
+				assert.deepEqual(actual.diagnostics.map(d => d.code), ['L2043']);
+				assert.deepEqual(actual.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('collection calls infer operands and preserve the original maps and sets', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

@@ -4407,146 +4407,237 @@ fn checkCollectionCall(node: MvpExpression, context: CheckContext, expressions: 
 	return Ok(checkedBuiltinCall(node, result, ids, arena))
 }
 
-fn checkListGetCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "List.get expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
+// Every List member takes List<T> first. The remaining parameter shapes
+// drive inference in source order. Only zip, the mappers and fold bind U.
+record ListCallSignature {
+	binding: String
+	parameters: List<String>
+	result: String
+}
+
+fn listMember(binding: String, parameters: List<String>, result: String) -> ListCallSignature? {
+	return Some(ListCallSignature {
+		binding: binding,
+		parameters: parameters,
+		result: result,
+	})
+}
+
+fn listCallSignature(name: String) -> ListCallSignature? {
+	return match name {
+		"List.length" => listMember("listLength", [], "Int")
+		"List.isEmpty" => listMember("listIsEmpty", [], "Bool")
+		"List.isNotEmpty" => listMember("listIsNotEmpty", [], "Bool")
+		"List.first" => listMember("listFirst", [], "T?")
+		"List.last" => listMember("listLast", [], "T?")
+		"List.get" => listMember("listGet", ["Int"], "T?")
+		"List.append" => listMember("listAppend", ["T"], "List<T>")
+		"List.prepend" => listMember("listPrepend", ["T"], "List<T>")
+		"List.concat" => listMember("listConcat", ["List<T>"], "List<T>")
+		"List.take" => listMember("listTake", ["Int"], "List<T>")
+		"List.drop" => listMember("listDrop", ["Int"], "List<T>")
+		"List.reverse" => listMember("listReverse", [], "List<T>")
+		"List.map" => listMember("listMap", ["fn(T)->U"], "List<U>")
+		"List.flatMap" => listMember("listFlatMap", ["fn(T)->List<U>"], "List<U>")
+		"List.filter" => listMember("listFilter", ["fn(T)->Bool"], "List<T>")
+		"List.find" => listMember("listFind", ["fn(T)->Bool"], "T?")
+		"List.any" => listMember("listAny", ["fn(T)->Bool"], "Bool")
+		"List.all" => listMember("listAll", ["fn(T)->Bool"], "Bool")
+		"List.fold" => listMember("listFold", ["U", "fn(U,T)->U"], "U")
+		"List.zip" => listMember("listZip", ["List<U>"], "List<(T,U)>")
+		"List.enumerate" => listMember("listEnumerate", [], "List<(Int,T)>")
+		"List.unique" => listMember("listUnique", [], "List<T>")
+		"List.uniqueBy" => listMember("listUniqueBy", ["fn(T)->U"], "List<T>")
+		_ => None
 	}
-	let listSourceId = childAt(node, 0)?
-	let indexSourceId = childAt(node, 1)?
-	let checkedList = checkExpression(listSourceId, context, expressions)?
-	let elementValue = listElementType(checkedList.valueType)
-	if match elementValue {
-		Some(_) => false
-		None => true
+}
+
+fn listResultType(shape: String, receiver: MvpType, element: MvpType, other: MvpType?) -> MvpType? {
+	return match shape {
+		"Int" => Some(MvpType.IntType)
+		"Bool" => Some(MvpType.BoolType)
+		"T?" => optionalType(element)
+		"List<T>" => Some(receiver)
+		"List<(Int,T)>" => listType(makeTupleType([MvpType.IntType, element]))
+		"List<(T,U)>" => listType(makeTupleType([element, other?]))
+		"List<U>" => listType(other?)
+		"U" => other
+		_ => None
+	}
+}
+
+fn listCallbackAccepts(parameters: List<String>, index: Int, argument: MvpType) -> Bool {
+	let parameter = match List.get(parameters, index) {
+		Some(text) => typeFromName(text)
+		None => MvpType.ErrorType
+	}
+	return parameter != MvpType.ErrorType && (parameter == MvpType.NamedType("Unknown") || assignableValue(argument, parameter, true))
+}
+
+// A callback consumes the element, so its input must accept T. The
+// accumulator is fixed by fold's initial value before its callback is seen.
+fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, actual: MvpType, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+	let signature = match functionTypeText(actual) {
+		Some(value) => value
+		None => ""
+	}
+	let parameters = functionParameterNames(signature)
+	let reduction = shape == "fn(U,T)->U"
+	let arity = if reduction then 2 else 1
+	let result = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
+	let input = typeName(element)
+	let mut expectedParameters = input
+	let mut expectedResult = "U"
+	let mut compatible = List.length(parameters) == arity && listCallbackAccepts(parameters, arity - 1, element)
+	let mut inferred = result
+	if reduction {
+		let initial = match accumulator {
+			Some(value) => value
+			None => MvpType.ErrorType
+		}
+		expectedParameters = typeName(initial) + "," + input
+		expectedResult = typeName(initial)
+		compatible = compatible && initial != MvpType.ErrorType && listCallbackAccepts(parameters, 0, initial) && assignableValue(result, initial, true)
+		inferred = initial
+	}
+	if shape == "fn(T)->Bool" {
+		expectedResult = "Bool"
+		compatible = compatible && result == MvpType.BoolType
+	}
+	if shape == "fn(T)->List<U>" {
+		inferred = match listElementType(result) {
+			Some(value) => value
+			None => MvpType.ErrorType
+		}
+		expectedResult = if inferred == MvpType.ErrorType || List.length(parameters) != 1 then "List<U>" else typeName(result)
+	}
+	if shape == "fn(T)->U" && List.length(parameters) == 1 {
+		expectedResult = typeName(result)
+	}
+	// Compact function types encode async calls as Future results. They
+	// cannot prove the synchronous callback contract of these members.
+	if match result {
+		FutureType(_) => true
+		_ => false
 	} {
-		return Err(errorDiagnostic("L2021", "List.get requires a List, received " + typeName(checkedList.valueType), node.span))
+		return Err(errorDiagnostic("SHP3310", "List callback must be known to be synchronous", location))
 	}
-	let elementType = match elementValue {
+	if !compatible || result == MvpType.ErrorType || inferred == MvpType.ErrorType {
+		return Err(typeMismatch(actual, MvpType.NamedType("fn(" + expectedParameters + ")->" + expectedResult), location))
+	}
+	return Ok(inferred)
+}
+
+// T is fixed by the receiver. U is bound at most once, either by a
+// second list, a callback result, or the initial value of a reduction.
+fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, element: MvpType, other: MvpType?, location: MvpSpan) -> Result<MvpType?, MvpDiagnostic> {
+	if actual == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3310", "Unresolved List argument type", location))
+	}
+	if parameter == "U" {
+		return Ok(Some(actual))
+	}
+	if parameter == "List<U>" {
+		return match listElementType(actual) {
+			Some(value) => Ok(Some(value))
+			None => Err(typeMismatch(actual, MvpType.NamedListType("U"), location))
+		}
+	}
+	if parameter == "fn(T)->U" || parameter == "fn(T)->List<U>" || parameter == "fn(T)->Bool" || parameter == "fn(U,T)->U" {
+		let result = listCallbackResult(parameter, element, other, actual, location)?
+		return if parameter == "fn(T)->Bool" then Ok(other) else Ok(Some(result))
+	}
+	let expected = match parameter {
+		"Int" => MvpType.IntType
+		"T" => element
+		"List<T>" => receiver
+		_ => MvpType.ErrorType
+	}
+	if expected == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3310", "Unsupported List parameter", location))
+	}
+	if !assignableValue(actual, expected, true) && expected != MvpType.NamedType("Unknown") {
+		return Err(typeMismatch(actual, expected, location))
+	}
+	return Ok(other)
+}
+
+fn checkListKey(name: String, key: MvpType, location: MvpSpan) -> Result<Unit, MvpDiagnostic> {
+	let text = typeName(key)
+	if match collectionComponent(text, true) {
+		Some(_) => true
+		None => false
+	} {
+		return Ok(Unit)
+	}
+	if match collectionComponent(text, false) {
+		Some(_) => true
+		None => false
+	} {
+		let role = if name == "List.unique" then " element type " else " key type "
+		return Err(errorDiagnostic("L2111", name + role + diagnosticTypeName(key) + " must support structural Eq and Hash", location))
+	}
+	return Err(errorDiagnostic("SHP3310", "List key requires verified Eq and Hash support", location))
+}
+
+fn checkListCall(node: MvpExpression, signature: ListCallSignature, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let arity = 1 + List.length(signature.parameters)
+	if List.length(node.children) != arity {
+		return Err(errorDiagnostic("L2013", "Expected " + Debug.format(arity) + " arguments, received " + Debug.format(List.length(node.children)), node.span))
+	}
+	let firstId = childAt(node, 0)?
+	let source = sourceExpressionAt(context, firstId)?
+	// Cardinality tests erase the element type and do not inspect an item.
+	// An empty literal admits List<Never> without introducing a free variable.
+	let erased = arity == 1 && (signature.result == "Int" || signature.result == "Bool")
+	let empty = source.kind == "list" && List.isEmpty(source.children)
+	let receiver = if erased && empty then checkExpectedExpression(firstId, MvpType.NamedListType("Never"), context, expressions)? else checkExpression(firstId, context, expressions)?
+	let element = match listElementType(receiver.valueType) {
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	let checkedIndex = checkExpectedExpression(indexSourceId, MvpType.IntType, context, checkedList.expressions)?
-	let resultValue = optionalType(elementType)
-	let resultType = match resultValue {
+	if element == MvpType.ErrorType {
+		return Err(typeMismatch(receiver.valueType, MvpType.NamedListType("T"), source.span))
+	}
+	let mut ids = [receiver.expressionId]
+	let mut arena = receiver.expressions
+	let mut other: MvpType? = None
+	let mut index = 1
+	for parameter in signature.parameters {
+		let id = childAt(node, index)?
+		let argument = sourceExpressionAt(context, id)?
+		// Stable checks a generic List<T> argument before substituting T.
+		// An empty second list has no evidence for the receiver's element type.
+		if parameter == "List<T>" && argument.kind == "list" && List.isEmpty(argument.children) {
+			return Err(typeMismatch(MvpType.NamedListType("T"), receiver.valueType, argument.span))
+		}
+		let checked = checkExpression(id, context, arena)?
+		other = listArgumentBinding(parameter, checked.valueType, receiver.valueType, element, other, argument.span)?
+		ids = List.append(ids, checked.expressionId)
+		arena = checked.expressions
+		index = index + 1
+	}
+	if node.text == "List.unique" || node.text == "List.uniqueBy" {
+		let key = if node.text == "List.unique" then element else match other {
+			Some(value) => value
+			None => MvpType.ErrorType
+		}
+		let keyCheck = checkListKey(node.text, key, node.span)?
+	}
+	let valueType = match listResultType(signature.result, receiver.valueType, element, other) {
 		Some(value) => value
 		None => MvpType.ErrorType
 	}
-	if resultType == MvpType.ErrorType {
-		return Err(errorDiagnostic("L2021", "List.get cannot represent an Optional result for " + typeName(elementType), node.span))
+	if valueType == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3310", "Unsupported List result type", node.span))
 	}
-	return Ok(checkedBuiltinCall(node, resultType, [checkedList.expressionId, checkedIndex.expressionId], checkedIndex.expressions))
-}
-
-fn checkListAppendCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "List.append expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let listSourceId = childAt(node, 0)?
-	let valueSourceId = childAt(node, 1)?
-	let checkedList = checkExpression(listSourceId, context, expressions)?
-	let elementValue = listElementType(checkedList.valueType)
-	if match elementValue {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.append requires a List, received " + typeName(checkedList.valueType), node.span))
-	}
-	let elementType = match elementValue {
-		Some(value) => value
-		None => MvpType.ErrorType
-	}
-	let checkedValue = checkExpectedExpression(valueSourceId, elementType, context, checkedList.expressions)?
-	return Ok(checkedBuiltinCall(node, checkedList.valueType, [checkedList.expressionId, checkedValue.expressionId], checkedValue.expressions))
-}
-
-fn checkListLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.length requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
-}
-
-fn checkListConcatCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "List.concat expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let leftSourceId = childAt(node, 0)?
-	let rightSourceId = childAt(node, 1)?
-	let checkedLeft = checkExpression(leftSourceId, context, expressions)?
-	if match listElementType(checkedLeft.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.concat requires a List, received " + typeName(checkedLeft.valueType), node.span))
-	}
-	let checkedRight = checkExpectedExpression(rightSourceId, checkedLeft.valueType, context, checkedLeft.expressions)?
-	return Ok(checkedBuiltinCall(node, checkedLeft.valueType, [checkedLeft.expressionId, checkedRight.expressionId], checkedRight.expressions))
-}
-
-fn checkListIsNotEmptyCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.isNotEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.isNotEmpty requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checked.expressionId], checked.expressions))
-}
-
-fn checkListIsEmptyCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.isEmpty expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	if match listElementType(checked.valueType) {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.isEmpty requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checked.expressionId], checked.expressions))
-}
-
-fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "List.last expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpression(sourceId, context, expressions)?
-	let elementValue = listElementType(checked.valueType)
-	if match elementValue {
-		Some(_) => false
-		None => true
-	} {
-		return Err(errorDiagnostic("L2021", "List.last requires a List, received " + typeName(checked.valueType), node.span))
-	}
-	let elementType = match elementValue {
-		Some(value) => value
-		None => MvpType.ErrorType
-	}
-	let resultValue = optionalType(elementType)
-	let resultType = match resultValue {
-		Some(value) => value
-		None => MvpType.ErrorType
-	}
-	if resultType == MvpType.ErrorType {
-		return Err(errorDiagnostic("L2021", "List.last cannot represent an Optional result for " + typeName(elementType), node.span))
-	}
-	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
+	return Ok(addHir(arena, MvpHirExpression {
+		kind: "runtimeCall",
+		text: signature.binding,
+		valueType: valueType,
+		children: ids,
+		span: node.span,
+	}, valueType))
 }
 
 fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> MvpNominalDeclaration? {
@@ -4810,26 +4901,11 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	if node.text == "Validation.collect" {
 		return checkValidationCollect(node, context, expressions)
 	}
-	if node.text == "List.get" {
-		return checkListGetCall(node, context, expressions)
-	}
-	if node.text == "List.append" {
-		return checkListAppendCall(node, context, expressions)
-	}
-	if node.text == "List.length" {
-		return checkListLengthCall(node, context, expressions)
-	}
-	if node.text == "List.concat" {
-		return checkListConcatCall(node, context, expressions)
-	}
-	if node.text == "List.isEmpty" {
-		return checkListIsEmptyCall(node, context, expressions)
-	}
-	if node.text == "List.isNotEmpty" {
-		return checkListIsNotEmptyCall(node, context, expressions)
-	}
-	if node.text == "List.last" {
-		return checkListLastCall(node, context, expressions)
+	if String.startsWith(node.text, "List.") {
+		return match listCallSignature(node.text) {
+			Some(signature) => checkListCall(node, signature, context, expressions)
+			None => Err(errorDiagnostic("L1010", "Unknown name " + node.text, node.span))
+		}
 	}
 	if node.text == "Debug.format" {
 		return checkDebugFormatCall(node, context, expressions)

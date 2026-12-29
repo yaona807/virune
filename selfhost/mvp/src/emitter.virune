@@ -222,27 +222,6 @@ fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
 }
 
 fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> String? {
-	if name == "List.get" {
-		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
-	}
-	if name == "List.append" {
-		return Some("[..." + textAt(values, 0) + ", " + textAt(values, 1) + "]")
-	}
-	if name == "List.length" {
-		return Some("(" + textAt(values, 0) + ").length")
-	}
-	if name == "List.concat" {
-		return Some("[..." + textAt(values, 0) + ", ..." + textAt(values, 1) + "]")
-	}
-	if name == "List.isEmpty" {
-		return Some("((" + textAt(values, 0) + ").length === 0)")
-	}
-	if name == "List.isNotEmpty" {
-		return Some("((" + textAt(values, 0) + ").length !== 0)")
-	}
-	if name == "List.last" {
-		return Some("((items) => items.length === 0 ? ({$tag: \"None\", $values: []}) : ({$tag: \"Some\", $values: [items[items.length - 1]]}))(" + textAt(values, 0) + ")")
-	}
 	if isUrlMember(name) {
 		return Some("$" + name + "(" + textAt(values, 0) + ")")
 	}
