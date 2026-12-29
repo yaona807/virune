@@ -2883,6 +2883,73 @@ fn completeExpressionSpan(nodes: List<FrontendAstNode>, expression: FrontendAstN
 	return parserSpan(current.span.start, expression.span.end)
 }
 
+fn constructorSuffixSpan(nodes: List<FrontendAstNode>, block: FrontendAstNode) -> ParserSpan {
+	if block.kind == "GenericTypeReference" {
+		return match List.get(block.children, 0) {
+			Some(id) => parserSpan(projectAstNodeAt(nodes, id).span.end, block.span.end)
+			None => block.span
+		}
+	}
+	return block.span
+}
+
+// A direct argument mismatch points to the entire constructor. Other
+// uses of the same record literal point to its first suffix. Grouping
+// does not change ownership, and nested fields are separate expressions.
+fn recordValueSpan(nodes: List<FrontendAstNode>, expression: FrontendAstNode) -> ParserSpan {
+	let mut id = expression.id
+	for parent in nodes {
+		if parent.id <= id || parent.kind != "CallArguments" && parent.kind != "ParenthesizedExpression" {
+			continue
+		}
+		for child in parent.children {
+			if child == id {
+				if parent.kind == "CallArguments" {
+					return expression.span
+				}
+				id = parent.id
+				break
+			}
+		}
+	}
+	return match List.get(expression.children, 0) {
+		Some(first) => constructorSuffixSpan(nodes, projectAstNodeAt(nodes, first))
+		None => expression.span
+	}
+}
+
+// Legacy builds a conditional expression's range from its condition.
+// A call extends its callee's range through the closing parenthesis.
+fn expressionDiagnosticSpan(nodes: List<FrontendAstNode>, location: ParserSpan) -> ParserSpan {
+	for node in nodes {
+		if node.span.end.offset != location.end.offset {
+			continue
+		}
+		if node.kind == "RecordExpression" && node.span.start.offset == location.start.offset {
+			return recordValueSpan(nodes, node)
+		}
+		if node.kind == "CallExpression" {
+			let callee = directCallee(nodes, node)
+			if callee.kind == "ConditionalExpression" && callee.span.start.offset == location.start.offset {
+				return match List.get(callee.children, 0) {
+					Some(id) => parserSpan(completeExpressionSpan(nodes, projectAstNodeAt(nodes, id)).start, location.end)
+					None => location
+				}
+			}
+		}
+	}
+	return location
+}
+
+fn projectCallSpan(modules: List<ProjectLinkModulePayload>, path: String, location: ParserSpan) -> ParserSpan {
+	for source in modules {
+		if source.path == path {
+			return expressionDiagnosticSpan(source.parse.nodes, location)
+		}
+	}
+	return location
+}
+
 fn returnedValueSpan(nodes: List<FrontendAstNode>, location: ParserSpan) -> ParserSpan? {
 	for statement in nodes {
 		if statement.kind == "ReturnStatement" {
@@ -2907,8 +2974,8 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 		// nested argument diagnostic must retain its own narrower range.
 		let explicitReturn = returnedValueSpan(nodes, item.span)
 		let location = match explicitReturn {
-			Some(span) => if mismatchedReturn then span else item.span
-			None => item.span
+			Some(span) => if mismatchedReturn then span else expressionDiagnosticSpan(nodes, item.span)
+			None => expressionDiagnosticSpan(nodes, item.span)
 		}
 		let start = legacyDiagnosticPosition(source.source, location.start, false)
 		let end = legacyDiagnosticPosition(source.source, location.end, location.end.offset > location.start.offset)
@@ -4127,8 +4194,21 @@ fn emptyRecordApplications(modules: List<ProjectLinkModulePayload>, path: String
 	return applications
 }
 
-// Local declarations are already covered by the exact source receipt.
-fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpNominalDeclaration>, List<JsonError>> {
+// Resolve free names in the declaration scope before substituting type
+// arguments. A record's own parameter shadows an import of the same name.
+fn templateBindings(aliases: List<MvpLocalTypeAlias>, parameters: List<String>) -> List<MvpTypeBinding> {
+	let mut bindings: List<MvpTypeBinding> = []
+	for alias in aliases {
+		if !hasFieldName(parameters, alias.name) {
+			bindings = List.append(bindings, MvpTypeBinding { name: alias.name, target: alias.target })
+		}
+	}
+	return bindings
+}
+
+// The source receipt covers local declarations. The check key also
+// includes the aliases used to resolve free names in their templates.
+fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: String, aliases: List<MvpLocalTypeAlias>) -> Result<List<MvpNominalDeclaration>, List<JsonError>> {
 	let mut facts: List<MvpNominalDeclaration> = []
 	for provider in modules {
 		if provider.path != path {
@@ -4147,6 +4227,7 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 			for child in declaration.children {
 				let body = projectAstNodeAt(nodes, child)
 				if body.kind == "RecordBody" && List.isNotEmpty(parameters) {
+					let bindings = templateBindings(aliases, parameters)
 					let identity = recordIdentityLiteral(path, declaration.text)?
 					for fieldId in body.children {
 						let field = projectAstNodeAt(nodes, fieldId)
@@ -4155,12 +4236,13 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 							None => ""
 						}
 						if reference != "" {
+							let resolved = bindTypeSpelling(reference, bindings)
 							templateFields = List.append(templateFields, MvpLocalRecordField {
 								recordName: declaration.text,
 								visibleName: "",
 								fieldName: field.text,
-								typeReference: reference,
-								declaredAlias: "",
+								typeReference: resolved,
+								declaredAlias: if resolved == reference then "" else reference,
 								identityLiteral: identity,
 								declaresEq: hasFieldName(traits, "Eq"),
 							})
@@ -4191,7 +4273,7 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 }
 
 fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) && List.isEmpty(emptyApplications) {
+	if List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(aliases) {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
@@ -4456,7 +4538,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectBindings(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path)?, emptyApplications, true, rejected)?
+			None => checkProjectBindings(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path, recordAliases)?, emptyApplications, true, rejected)?
 		}
 		if cache.checkEnabled && List.isEmpty(rejectedBinders) {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -4494,7 +4576,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
 			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
-				let location = mvpDiagnostic(source.path, value).span
+				let raw = mvpDiagnostic(source.path, value).span
+				let location = if value.code == "L2076" || value.code == "L2013" then projectCallSpan(frontendModules, source.path, raw) else raw
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, value.code != "L2013")
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
@@ -5688,10 +5771,7 @@ fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNo
 	for blockId in expression.children {
 		let block = projectAstNodeAt(nodes, blockId)
 		if block.kind == "GenericTypeReference" {
-			argumentsSpan = match List.get(block.children, 0) {
-				Some(id) => Some(parserSpan(projectAstNodeAt(nodes, id).span.end, block.span.end))
-				None => None
-			}
+			argumentsSpan = Some(constructorSuffixSpan(nodes, block))
 		}
 		// Constructor type arguments use L2046, distinct from annotations.
 		if block.kind == "GenericTypeReference" && List.length(block.children) != arity + 1 {

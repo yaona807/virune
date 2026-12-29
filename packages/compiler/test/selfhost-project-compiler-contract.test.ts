@@ -127,6 +127,37 @@ test('callback calls retain explicit return ranges and independent argument diag
 	});
 });
 
+test('missing callback effects preserve arity, argument and result diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const callee of ['cb', '(if true then cb else cb)']) {
+			const call = callee + '(false, missing)';
+			const codes = ['L2013', 'L2076', 'L2043', 'L1010'];
+			for (const [body, expected] of [
+				['=> ' + callee + '(false)', ['L2076', 'L2043']],
+				['=> ' + callee + '(cb(false))', ['L2076', 'L2076', 'L2043']],
+				['=> ' + call, codes],
+				['{\n let n: Int = ' + call + '\n return n\n}', codes],
+				['{\n let mut n = 1\n n = ' + call + '\n return n\n}', codes],
+				['{\n discard ' + call + '\n return 1\n}', codes],
+			] as const) {
+				for (const newline of ['\n', '\r\n']) {
+					const text = ('// 🌱\nfn take(cb: fn(Int) -> Int uses Console) -> Int ' + body
+						+ '\npub fn main() -> Int => 42\n').replaceAll('\n', newline);
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const result = await kernel.compile(request);
+					assert.deepEqual(stable.diagnostics.map(item => item.code), expected, text);
+					assert.equal(result.accepted, false, text);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+					assert.deepEqual(result.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('failed callees keep identifier ranges and independent argument errors', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -6442,6 +6473,60 @@ test('a rejected record edit reports checks completed before import validation s
 		assert.equal(rejected.stats.checkedModules + 1, fresh.stats.checkedModules);
 		assert.equal(fresh.stats.reusedCheckedModules, 0);
 		assert.deepEqual({ ...session.compile(valid), stats: original.stats }, original);
+	});
+});
+
+test('inferred layouts bind imported fields in the declaration scope before substitution', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('generic-template-scope', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [binding, name, local] of [
+			['Remote', 'Remote', ''],
+			['Remote as R', 'R', 'record Remote { value: Int }\n'],
+		] as const) {
+			const value = name + ' { value: 1 }';
+			for (const [field, literal, read, valid] of [
+				[name, value, 'x.fixed.value + x.item', true],
+				[name, local ? 'Remote { value: 1 }' : 'false', 'x.item', false],
+				['List<' + name + '>', '[' + value + ']', 'x.item + 1', true],
+				[name + '?', 'false', 'x.item', false],
+				[name, value, 'x.fixed', false],
+				[name, value, 'x.fixed.value + x.item', true],
+			] as const) {
+				for (const reverse of [false, true]) {
+					const fields = ['item: 41', 'fixed: ' + literal];
+					const text = ('// 🌱\nimport { ' + binding + ' } from "./helper.virune"\n'
+						+ local + 'record G<T> { item: T, fixed: ' + field + ' }\npub fn main() -> Int {\n let x = G { '
+						+ (reverse ? fields.reverse() : fields).join(', ') + ' }\n return ' + read + '\n}\n')
+						.replaceAll('\n', reverse ? '\r\n' : '\n');
+					const request = { ...input, entryPath, sources: [
+						{ path: entryPath, text },
+						{ path: 'src/helper.virune', text: 'pub record Remote { value: Int }\n' },
+					] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const output = projectCompilerResultToKernelOutput(fresh);
+					assert.equal(stable.accepted, valid, text);
+					assert.equal(output.accepted, valid, text);
+					assert.deepEqual(output.diagnostics, stable.diagnostics, text);
+					assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh, text);
+					if (valid) {
+						for (const product of [stable, output]) {
+							assert.equal((await executeKernelOutputWithNode(request, product)).returnValue, 42, text);
+						}
+					} else {
+						assert.deepEqual(output.emittedModules, []);
+					}
+				}
+			}
+		}
 	});
 });
 
