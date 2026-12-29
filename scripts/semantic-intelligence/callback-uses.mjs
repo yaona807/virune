@@ -17,7 +17,7 @@ function visit(node, parent, nested, observe) {
 	}
 }
 
-const anchor = node => node.span.start.offset + ':' + node.span.end.offset;
+const anchor = node => node.span.start.offset + ':' + (node.span.end.offset + 1);
 const functionId = (project, source, fn) => relative(project.root, source.path).split(sep).join('/') + '#' + fn.name;
 
 function binding(semantic, id) {
@@ -26,11 +26,40 @@ function binding(semantic, id) {
 	return symbol.kind === 'variable' || symbol.kind === 'parameter' ? symbol : undefined;
 }
 
-export function indexCallbacks(project) {
+// h(named) can transfer named to a slot of each possible h. Keep the
+// original gap too. Extending this to h(g) by crossing two independent
+// sets would combine values from different invocations of the caller.
+function followFixed(origins, formals, steps, pending) {
+	const names = new Map([...origins].map(([id, span]) => [span, id]));
+	const queue = [];
+	const seen = new Map();
+	function reach(target, key) {
+		if (!key) return;
+		if (!seen.has(key)) seen.set(key, new Set());
+		if (seen.get(key).has(target)) return;
+		seen.get(key).add(target);
+		queue.push([target, key]);
+	}
+	for (const [name, span] of origins) reach(name, span);
+	for (const [target, key] of queue) {
+		for (const { to } of steps.get(key) ?? []) reach(target, to);
+		for (const { value, site } of pending.get(key) ?? []) {
+			const to = formals.get(target)[site.slot];
+			if (!to) continue;
+			steps.get(value).push({ site: { ...site, target }, to });
+			// This edge always starts at a named origin. Only that
+			// origin needs to propagate over the new edge.
+			reach(names.get(value), to);
+		}
+	}
+}
+
+export function indexCallbacks(project, { followFixedArguments = true } = {}) {
 	const calls = indexCalls(project);
 	const origins = new Map();
 	const formals = new Map();
 	const steps = new Map();
+	const pending = new Map();
 	for (const { source, ast, semantic } of project.modules) {
 		for (const fn of ast.declarations) {
 			if (fn.kind !== 'FunctionDeclaration') continue;
@@ -50,7 +79,7 @@ export function indexCallbacks(project) {
 			const caller = functionId(project, source, fn);
 			const linked = new Map();
 			for (const [target, sites] of calls.get(caller).outgoing) {
-				for (const site of sites) linked.set(site.start + ':' + (site.end - 1), target);
+				for (const site of sites) linked.set(site.start + ':' + site.end, target);
 			}
 			visit(fn.body, null, false, (node, parent, nested) => {
 				const symbol = semantic.symbols.get(hir.symbolReferences.get(node.id));
@@ -74,7 +103,20 @@ export function indexCallbacks(project) {
 					}
 					const slot = parent.arguments.indexOf(node);
 					const target = linked.get(anchor(parent.callee));
-					if (!target) return gap('unlinked-call');
+					if (!target) {
+						gap('unlinked-call');
+						const callee = parent.callee;
+						if (!followFixedArguments || !named || parent.foreignCall || parent.foreignConstruct
+							|| callee.kind !== 'IdentifierExpression') return;
+						const local = binding(semantic, hir.symbolReferences.get(callee.id));
+						if (!local) return;
+						if (!pending.has(local)) pending.set(local, []);
+						pending.get(local).push({ value: key, site: {
+							...site, kind: 'argument', slot,
+							indirectStart: callee.span.start.offset, indirectEnd: callee.span.end.offset + 1,
+						} });
+						return;
+					}
 					const parameter = formals.get(target)[slot];
 					if (!parameter) return gap('unsupported-formal');
 					return add({ kind: 'argument', target, slot }, parameter);
@@ -89,8 +131,10 @@ export function indexCallbacks(project) {
 			});
 		}
 	}
+	if (pending.size) followFixed(origins, formals, steps, pending);
+	const compare = (a, b) => a === b ? 0 : a < b ? -1 : 1;
 	for (const next of steps.values()) next.sort(({ site: a }, { site: b }) =>
-		a.caller === b.caller ? a.start - b.start : a.caller < b.caller ? -1 : 1);
+		compare(a.caller, b.caller) || a.start - b.start || compare(a.kind, b.kind) || compare(a.target, b.target));
 	return { calls, origins, steps };
 }
 
@@ -109,6 +153,6 @@ export function traceCallbacks({ origins, steps }, root) {
 	}
 	return {
 		root, events,
-		scope: 'Static uses of a named value through immutable identifiers and direct argument slots. Multiple origins may reach one call. No runtime or completeness guarantee.',
+		scope: 'Static uses through immutable identifiers and checked argument slots. Multiple origins may reach one call, including indirect transfers of fixed named arguments. No runtime or completeness guarantee.',
 	};
 }

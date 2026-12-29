@@ -11,8 +11,8 @@ import { indexCallbacks, traceCallbacks } from './callback-uses.mjs';
 import { checkLocalProject } from './call-query.mjs';
 import { checkFixture } from './measure-calls.mjs';
 
-function observations(project) {
-	const index = indexCallbacks(project);
+function observations(project, options) {
+	const index = indexCallbacks(project, options);
 	const events = [...index.origins.keys()].flatMap(root =>
 		traceCallbacks(index, root).events.map(event => ({ ...event, root })));
 	const counts = values => Object.fromEntries(Object.entries(values).map(([key, group]) => [key, group.length]));
@@ -31,8 +31,7 @@ function observations(project) {
 // This is neither assignability nor a whole-program type analysis.
 function sameType(project, sites, index) {
 	const names = new Map([...index.origins].map(([id, span]) => [span, id]));
-	const observed = [];
-	const expected = sites.map(([caller, callee]) => caller + '/' + callee);
+	const positions = new Map(sites.map(([caller, callee]) => [caller + '/' + callee, []]));
 	const typed = [];
 	for (const { source, semantic, ast } of project.modules) {
 		const path = relative(project.root, source.path).split(sep).join('/');
@@ -44,14 +43,14 @@ function sameType(project, sites, index) {
 				if (node.kind === 'CallExpression') {
 					const { span, inferredTypeId } = node.callee;
 					const key = path + '#' + fn.name + '/' + source.text.slice(span.start.offset, span.end.offset + 1);
-					if (expected.includes(key)) {
-						observed.push(key);
+					if (positions.has(key)) {
+						positions.get(key).push(span.start.offset);
 						const ids = new Set();
 						for (const symbol of semantic.symbols.values()) {
 							if (symbol.kind === 'function' && names.has(symbol.span)
 								&& semantic.arena.equals(symbol.typeId, inferredTypeId)) ids.add(names.get(symbol.span));
 						}
-						for (const id of ids) typed.push(key + ' <- ' + id);
+						for (const id of ids) typed.push(key + '@' + span.start.offset + ' <- ' + id);
 					}
 				}
 				for (const [key, child] of Object.entries(node)) if (key !== 'span') walk(child);
@@ -59,8 +58,17 @@ function sameType(project, sites, index) {
 			walk(fn.body);
 		}
 	}
-	assert.deepEqual(observed.sort(), expected.sort());
-	return typed;
+	// Match repeated spellings in source order, so two predictions at
+	// one occurrence can never cover a missed occurrence elsewhere.
+	for (const offsets of positions.values()) offsets.sort((a, b) => a - b);
+	const expected = sites.flatMap(([caller, callee, origins]) => {
+		const key = caller + '/' + callee;
+		const offset = positions.get(key).shift();
+		assert.notEqual(offset, undefined);
+		return origins.map(id => key + '@' + offset + ' <- ' + id);
+	});
+	for (const offsets of positions.values()) assert.equal(offsets.length, 0);
+	return { expected, typed };
 }
 
 function score(expected, actual) {
@@ -77,20 +85,23 @@ function score(expected, actual) {
 export function measureCallbacks(project, sites, library = []) {
 	const { index, events, summary } = observations(project);
 	const texts = new Map(project.modules.map(m => [relative(project.root, m.source.path).split(sep).join('/'), m.source.text]));
-	const expected = sites.flatMap(([caller, callee, origins]) => origins.map(id => caller + '/' + callee + ' <- ' + id));
-	const location = (caller, { start, end }) => caller + '/' + texts.get(caller.slice(0, caller.lastIndexOf('#'))).slice(start, end);
+	const { expected, typed } = sameType(project, sites, index);
+	const location = (caller, { start, end }) =>
+		caller + '/' + texts.get(caller.slice(0, caller.lastIndexOf('#'))).slice(start, end) + '@' + start;
+	const selected = new Set(expected.map(row => row.split(' <- ')[0]));
 	const direct = [];
 	for (const [caller, row] of index.calls) for (const [target, calls] of row.outgoing) {
 		for (const site of calls) {
 			const key = location(caller, site);
-			if (sites.some(([fn, callee]) => key === fn + '/' + callee)) direct.push(key + ' <- ' + target);
+			if (selected.has(key)) direct.push(key + ' <- ' + target);
 		}
 	}
-	const invoked = events.filter(e => e.kind === 'invoke').map(e => location(e.caller, e) + ' <- ' + e.root);
+	const invoked = rows => rows.filter(e => e.kind === 'invoke').map(e => location(e.caller, e) + ' <- ' + e.root);
+	const plain = observations(project, { followFixedArguments: false });
 	const escaped = events.filter(e => e.reason === 'unlinked-call').map(e => e.root);
 	return {
 		...summary, sites: sites.length, direct: score(expected, direct),
-		sameType: score(expected, sameType(project, sites, index)), flow: score(expected, invoked),
+		sameType: score(expected, typed), plain: score(expected, invoked(plain.events)), flow: score(expected, invoked(events)),
 		...(library.length ? { libraryHandoffs: score(library.map(name => 'main.virune#' + name), escaped) } : {}),
 	};
 }
