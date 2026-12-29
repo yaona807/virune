@@ -5,8 +5,9 @@ import { readdir } from 'node:fs/promises';
 import { relative, resolve, sep } from 'node:path';
 import { walkAst } from '../../packages/language-server/dist/src/analysis/ast.js';
 import { createLocalProjectReader } from '../semantic-local-project-reader.mjs';
+import { indexCalls } from './call-query.mjs';
 import { checkFixture } from './measure-calls.mjs';
-import { detached, locals, mvp, sourceHash } from './record-return-cases.mjs';
+import { detached, locals, mvp, parser, sourceHash } from './record-return-cases.mjs';
 import { projectRecordReturns, projectReturns, traceReturn } from './return-slice.mjs';
 
 async function inputs(root) {
@@ -46,6 +47,15 @@ function returned(fn) {
 
 const entry = (expr, key) => expr?.kind === 'RecordExpression' && expr.entries.find(e => e.name === key)?.value;
 
+function forwarded(callee, args, key, literals) {
+	if (!callee) return;
+	const value = entry(returned(callee), key);
+	if (literals && value?.kind === 'LiteralExpression') return value;
+	if (value?.kind !== 'IdentifierExpression') return;
+	const position = callee.parameters.findIndex(p => p.symbolId === value.symbolId);
+	if (position >= 0) return args[position];
+}
+
 // A strong shallow control. Select identifiers in the returned entry.
 // Optionally look through one resolved call when the entry directly
 // names a formal. Fall back to the whole result on local definitions.
@@ -57,13 +67,7 @@ function shallow(functions, fn, key, whole, mode) {
 	if ((mode === 'oneCall' || mode === 'oneCallLiteral') && expr?.kind === 'CallExpression') {
 		const calls = whole.sites.find(s => s.kind === 'return').calls;
 		const link = calls.find(c => c.start === expr.callee.span.start.offset);
-		const callee = functions.get(link?.target);
-		const value = callee && entry(returned(callee), key);
-		if (mode === 'oneCallLiteral' && value?.kind === 'LiteralExpression') return [];
-		if (value?.kind === 'IdentifierExpression') {
-			const i = callee.parameters.findIndex(p => p.symbolId === value.symbolId);
-			if (i >= 0) part = expr.arguments[i];
-		}
+		part = forwarded(functions.get(link?.target), expr.arguments, key, mode === 'oneCallLiteral');
 	}
 	const fallback = localOnly ? undefined : whole.parameters;
 	if (!part) return fallback;
@@ -77,6 +81,32 @@ function shallow(functions, fn, key, whole, mode) {
 		}
 	});
 	return local ? fallback : names;
+}
+
+// Post-hoc control using #1104 and checked identifiers alone. Follow
+// immutable local initializers in a straight-line body. For a forwarded
+// value, take a single formal or literal if evident, else keep all actuals.
+function straight(functions, graph, id, key) {
+	const fn = functions.get(id);
+	const expr = returned(fn);
+	if (!expr || fn.body.statements?.some(s => s.mutable)) return;
+	let part = entry(expr, key);
+	if (expr.kind === 'CallExpression') {
+		const link = [...graph.get(id).outgoing].find(([, sites]) => sites.some(s => s.start === expr.callee.span.start.offset));
+		if (!link) return;
+		part = forwarded(functions.get(link[0]), expr.arguments, key, true) ?? expr;
+	}
+	if (!part) return;
+	const params = new Map(fn.parameters.map(p => [p.symbolId, p.name]));
+	const lets = new Map(fn.body.statements?.filter(s => s.kind === 'LetStatement').map(s => [s.symbolId, s.value]));
+	const names = new Set();
+	const pending = new Set([part]);
+	for (const value of pending) walkAst(value, node => {
+		if (node.kind !== 'IdentifierExpression') return;
+		if (params.has(node.symbolId)) names.add(params.get(node.symbolId));
+		if (lets.has(node.symbolId)) pending.add(lets.get(node.symbolId));
+	});
+	return names;
 }
 
 function measure(project, expected, main) {
@@ -95,6 +125,7 @@ function measure(project, expected, main) {
 		}
 	}
 	const supported = rows => [...rows.values()].filter(r => r.status === 'normal-returns').length;
+	const graph = indexCalls(project);
 	const original = supported(projectReturns(project));
 	const rows = projectRecordReturns(project);
 	const inputs = {}, sites = {}, failures = [], oneCallDifferences = [], unknown = {};
@@ -120,6 +151,7 @@ function measure(project, expected, main) {
 					oneCallDifferences.push({ id, field, wanted, observed: [...observed] });
 				}
 			}
+			collect(inputs, 'straight', wanted, straight(functions, graph, id, field));
 			if (collect(inputs, 'field', wanted, trace.parameters) || trace.status === 'unknown') {
 				failures.push({ id, field, wanted, observed: trace.parameters, reason: trace.reason });
 			}
@@ -147,12 +179,17 @@ function measure(project, expected, main) {
 if (process.argv.length !== 3) throw new Error('Expected one trusted MVP directory');
 const root = resolve(process.argv[2]);
 const files = await inputs(root);
+async function withEntry(path, labels) {
+	const config = { ...JSON.parse(files['virune.json']), entry: path };
+	const project = await checkFixture({ ...files, 'virune.json': JSON.stringify(config) }, root);
+	return measure(project, labels, false);
+}
+
 const main = measure(await checkFixture(files, root), mvp, true);
 const other = {};
 for (const path of new Set(Object.keys(detached).map(id => id.split('#')[0]))) {
-	const config = { ...JSON.parse(files['virune.json']), entry: path };
-	const project = await checkFixture({ ...files, 'virune.json': JSON.stringify(config) }, root);
 	const labels = Object.fromEntries(Object.entries(detached).filter(([id]) => id.startsWith(path + '#')));
-	other[path] = measure(project, labels, false);
+	other[path] = await withEntry(path, labels);
 }
-process.stdout.write(JSON.stringify({ main, other }, null, 2) + '\n');
+const extra = await withEntry('src/frontend-parser.virune', parser);
+process.stdout.write(JSON.stringify({ main, other, parser: extra }, null, 2) + '\n');
