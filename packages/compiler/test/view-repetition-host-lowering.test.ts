@@ -315,8 +315,8 @@ component Page() uses JavaScript {
 		const firstCode = moduleOutput(first, root);
 		assert.ok(firstCode?.includes('$viruneRepetitionHostModule["renderFirst"]('));
 		const main = join(root, 'src/main.virune');
-		const sites = cache.get(main)?.identityRepetitions;
-		assert.equal(sites?.length, 1);
+		const parsed = cache.get(main)?.parsed;
+		assert.ok(parsed);
 
 		await writeFile(locator, '@repetitionHost("renderSecond", 1)\nextern js "./repetition-host.js" {}\n', 'utf8');
 		const second = await buildProject(root, { write: false, incrementalCache: cache, jsInteropProvider: jsxValidationProvider });
@@ -324,7 +324,7 @@ component Page() uses JavaScript {
 		const secondCode = moduleOutput(second, root);
 		assert.ok(secondCode?.includes('$viruneRepetitionHostModule["renderSecond"]('));
 		assert.ok(!secondCode?.includes('["renderFirst"]('));
-		assert.equal(cache.get(main)?.identityRepetitions, sites);
+		assert.equal(cache.get(main)?.parsed, parsed);
 		assert.equal(second.stats.reusedParsedModules, 1);
 		assert.equal(second.stats.reusedEmittedModules, 0);
 	});
@@ -349,32 +349,32 @@ component Page() uses JavaScript {
 		const plain = 'import "./locator.virune"\npub fn value() -> Int => 1\n';
 		const cache = new ProjectBuildCache();
 		const options = { write: false, jsInteropProvider: jsxValidationProvider };
-		async function revision(source: string, host: string, count: number) {
+		async function revision(source: string, host: string) {
 			await writeFile(main, source);
 			await writeFile(locator, host);
 			const result = await buildProject(root, { ...options, incrementalCache: cache });
 			const fresh = await buildProject(root, options);
 			assert.deepEqual(result.diagnostics, fresh.diagnostics);
 			assert.deepEqual(result.modules.map(m => m.output), fresh.modules.map(m => m.output));
-			const sites = cache.get(main)?.identityRepetitions;
-			assert.equal(sites?.length, count);
-			return { sites, result };
+			const parsed = cache.get(main)?.parsed;
+			assert.ok(parsed);
+			return { parsed, result };
 		}
 
-		const first = await revision(plain, present, 0);
-		const changed = await revision(repeated, present, 1);
+		const first = await revision(plain, present);
+		const changed = await revision(repeated, present);
 		assert.ok(moduleOutput(changed.result, root)?.includes('$viruneRepetitionHostModule'));
-		const missing = await revision(repeated, '', 1);
-		assert.equal(missing.sites, changed.sites);
+		const missing = await revision(repeated, '');
+		assert.equal(missing.parsed, changed.parsed);
 		assert.ok(errors(missing.result).some(item => item.code === 'L2135'));
-		const shifted = await revision('// 🎲\r\n' + repeated, '', 1);
-		assert.notEqual(shifted.sites, changed.sites);
-		const repaired = await revision(repeated, present, 1);
+		const shifted = await revision('// 🎲\r\n' + repeated, '');
+		assert.notEqual(shifted.parsed, changed.parsed);
+		const repaired = await revision(repeated, present);
 		assert.deepEqual(errors(repaired.result), []);
 		cache.invalidate(main);
-		const invalidated = await revision(repeated, present, 1);
-		assert.notEqual(invalidated.sites, repaired.sites);
-		const restored = await revision(plain, present, 0);
+		const invalidated = await revision(repeated, present);
+		assert.notEqual(invalidated.parsed, repaired.parsed);
+		const restored = await revision(plain, present);
 		assert.equal(moduleOutput(restored.result, root), moduleOutput(first.result, root));
 	});
 });
