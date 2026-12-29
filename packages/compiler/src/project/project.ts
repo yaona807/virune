@@ -484,7 +484,28 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 				unavailable: resolved.unavailable,
 			};
 		});
-	return contentHash(JSON.stringify(entries));
+	const hidden = localSignatureTypes(path, moduleInterface);
+	return contentHash(JSON.stringify([entries, hidden]));
+}
+
+// Importing a newtype also clones its private representation. Collect the
+// reached local types once per module, including through private aliases.
+// Re-exports and internal function signatures have their own resolution above.
+function localSignatureTypes(path: string, moduleInterface: ModuleInterface): readonly unknown[] {
+	const local = [...moduleInterface.exports.values()].filter(entry => entry.originPath === path);
+	const module = local[0]?.originModule;
+	if (module === undefined || !module.declarations.some(declaration =>
+		isTypeDeclaration(declaration) && moduleInterface.exports.get(declaration.name)?.declaration !== declaration)) return [];
+
+	const roots = new Set<string>();
+	for (const { declaration, visibility } of local) {
+		if (visibility === 'internal' && declaration.kind === 'FunctionDeclaration') continue;
+		if (isTypeDeclaration(declaration)) roots.add(declaration.name);
+		for (const name of referencedTypeNames(declaration)) roots.add(name);
+	}
+	return [...collectTypeClosure(module, roots)]
+		.filter(([name, declaration]) => moduleInterface.exports.get(name)?.declaration !== declaration)
+		.map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))]);
 }
 
 function publicSignatureAst(declaration: A.Declaration): unknown {
@@ -513,6 +534,9 @@ function publicSignatureAst(declaration: A.Declaration): unknown {
 }
 
 function canonicalAst(value: unknown): unknown {
+	// A referenced private declaration can still contain an invalid attribute.
+	// Hash its literal without letting JSON serialization replace diagnostics.
+	if (typeof value === 'bigint') return { bigint: value.toString() };
 	if (Array.isArray(value)) return value.map(canonicalAst);
 	if (value === null || typeof value !== 'object') return value;
 	const result: Record<string, unknown> = {};
