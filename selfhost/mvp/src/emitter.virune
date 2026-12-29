@@ -559,6 +559,13 @@ fn patternPayload(valueCode: String, index: Int) -> String {
 
 fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<MvpHirExpression>) -> String {
 	let pattern = expressionAt(expressions, patternId)
+	if pattern.kind == "patternOr" {
+		let mut conditions: List<String> = []
+		for id in pattern.children {
+			conditions = List.append(conditions, emitPatternCondition(id, valueCode, expressions))
+		}
+		return "(" + String.join(conditions, " || ") + ")"
+	}
 	if pattern.kind == "patternWildcard" || pattern.kind == "patternBinding" {
 		return "true"
 	}

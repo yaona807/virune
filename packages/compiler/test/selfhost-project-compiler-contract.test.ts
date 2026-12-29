@@ -8974,6 +8974,62 @@ test('match coverage rejects missing, repeated and invalid cases before emission
 	});
 });
 
+test('OR patterns select alternatives without bypassing their enclosing pattern', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [text, expected] of [
+			['pub fn main() -> Int => match 2 { 1 | 2 | 3 => 42, _ => 0 }\n', 42],
+			['pub fn main() -> Int => match "a|b" { "a" | "a|b" => 42, _ => 0 }\n', 42],
+			['pub fn main() -> Int => match false || true { false | true => 42, _ => 0 }\n', 42],
+			['pub fn main() -> Int => match (2, 3) { (1 | 2, 3) => 42, _ => 0 }\n', 42],
+			['pub fn main() -> Int => match (1, 0) { (1 | 2, 3) => 42, _ => 0 }\n', 0],
+			['pub fn main() -> Int => match (0, 2) { (3, 1 | 2) => 42, _ => 0 }\n', 0],
+			['pub fn main() -> Int {\n let v: Result<Int, Int> = Err(2)\n return match v { Ok(1 | 2) => 42, _ => 0 }\n}\n', 0],
+			['pub fn main() -> Int {\n let v: Int? = None\n return match v { Some(1 | _) => 42, _ => 0 }\n}\n', 0],
+			['pub fn main() -> Int {\n let v: Int? = Some(2)\n let n = match v { Some(1) | Some(2) => 42, _ => 0 }\n return n\n}\n', 42],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			assert.equal((await compileWithLegacyKernel(request)).accepted, true, text);
+			for (const result of [await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, text);
+				const runtime = await executeKernelOutputWithNode(request, result);
+				assert.equal(runtime.panic, null, text);
+				assert.equal(runtime.returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('OR pattern alternatives check independently and never publish bindings to the arm', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, arms, codes] of [
+			['Int?', 'Some(left) | Some(right) => 1, None => 0', ['L2075']],
+			['Int', 'n | n => n, _ => 0', ['L2075', 'L1010']],
+			['(Bool, Int)', '(true, n) | (false, _) => 1, _ => 0', ['L2075']],
+			['Int', '1 | true => 1, _ => 0', ['L2043']],
+			['Int?', 'Some(_) | Other => 1, _ => 0', ['L2031']],
+			['Int?', 'Some(1) | Some => 1, _ => 0', ['L2032']],
+			['Int', '1 | 2 => 1, 1 | 2 => 2, _ => 0', ['L3002']],
+			['String', '"🌱" | "abc" => 1, "🌱" | "abc" => 2, _ => 0', ['L3002']],
+			['Int', '1 | 2 => 1', ['L3005']],
+			['Bool', 'true | false => 1', ['L3003']],
+			['Int?', 'Some(1 | v) => 1, None => 0', ['L2075']],
+		] as const) {
+			const text = '// 🌱\r\npub fn classify(value: ' + type + ') -> Int => match value { ' + arms + ' }\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			const actual = await project.compile(request);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
 test('match coverage keeps valid nested constructor patterns executable', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

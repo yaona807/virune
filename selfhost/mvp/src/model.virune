@@ -1028,7 +1028,7 @@ fn twoCharacterSymbol(first: String, second: String?) -> String? {
 }
 
 fn isSingleSymbol(value: String) -> Bool {
-	return value == "(" || value == ")" || value == "{" || value == "}" || value == "[" || value == "]" || value == ":" || value == "," || value == "." || value == "?" || value == "@" || value == "+" || value == "-" || value == "*" || value == "/" || value == "%" || value == "<" || value == ">" || value == "=" || value == "!"
+	return value == "(" || value == ")" || value == "{" || value == "}" || value == "[" || value == "]" || value == ":" || value == "," || value == "." || value == "?" || value == "@" || value == "+" || value == "-" || value == "*" || value == "/" || value == "%" || value == "<" || value == ">" || value == "=" || value == "!" || value == "|"
 }
 
 fn joinMvpTokenChunks(chunks: List<MvpLexTransport>, start: Int, end: Int) -> List<MvpToken> {

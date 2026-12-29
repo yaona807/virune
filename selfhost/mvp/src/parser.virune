@@ -1340,6 +1340,27 @@ fn parseTupleElements(cursor: Cursor, first: ParsedExpression, pattern: Bool) ->
 }
 
 fn parsePattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
+	let mut current = parsePrimaryPattern(cursor, expressions)?
+	if tokenAt(current.cursor).text != "|" {
+		return Ok(current)
+	}
+	let mut alternatives = [current.expressionId]
+	while tokenAt(current.cursor).text == "|" {
+		current = parsePrimaryPattern(advance(current.cursor), current.expressions)?
+		alternatives = List.append(alternatives, current.expressionId)
+	}
+	let start = tokenAt(cursor).span
+	let last = expressionAt(current.expressions, current.expressionId, start)?
+	return Ok(addExpression(current.cursor, current.expressions, MvpExpression {
+		kind: "patternOr",
+		text: "|",
+		literalType: None,
+		children: alternatives,
+		span: span(start.start, last.span.end),
+	}))
+}
+
+fn parsePrimaryPattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
 		let first = parsePattern(skipNewLines(advance(cursor)), expressions)?
