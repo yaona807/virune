@@ -14,7 +14,7 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
-import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
+import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
@@ -662,10 +662,10 @@ function validateModulePolicy(root: string, config: ViruneConfig, path: string, 
 	for (const declaration of module.declarations) {
 		if (declaration.kind !== 'ExternDeclaration') continue;
 		if (declaration.module.startsWith('node:') && config.platform !== 'node') diagnostics.error('L4006', `Node.js module ${declaration.module} is not available for platform ${config.platform}`, declaration.span);
-		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', declaration.span);
-		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', declaration.span);
+		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', unsafeModifierSpanOf(declaration));
+		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', unsafeModifierSpanOf(declaration));
 	}
-	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', module.span);
+	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', unsafeModifierSpanOf(module));
 }
 
 function declarationHasRuntimeExport(declaration: A.Declaration): boolean {

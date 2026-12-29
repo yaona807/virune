@@ -379,6 +379,74 @@ test('Pure Core MVP modules emit canonical exports in project order', async () =
 	});
 });
 
+test('unsafe module and extern placement is checked at each unsafe keyword before lowering', async () => {
+	await withGeneratedCompiler(async (compiler, input) => {
+		const directive = 'unsafe module\n';
+		const external = 'unsafe extern js "./ffi.js" {}\n';
+		const body = 'pub fn main() -> Int => 42\n';
+		for (const [entryPath, source, expected] of [
+			['main.virune', directive, ['L4009']],
+			['src/main.virune', directive + body, ['L4009']],
+			['src/main.virune', external + body, ['L4007', 'L4008']],
+			['src/main.virune', directive + external, ['L4009', 'L4008']],
+			['src/main.virune', directive + external + external.replace('ffi.js', 'other.js'), ['L4009', 'L4008', 'L4008']],
+			['src/main.virune', 'unsafe    module\n  unsafe   extern js "example" {\n fn load() -> Int = "load"\n}\n', ['L4009', 'L4008']],
+			['ffi/main.virune', external, ['L4007']],
+			['ffi/nested/main.virune', external, ['L4007']],
+			['ffi-extra/main.virune', external, ['L4007', 'L4008']],
+			['src/ffi/main.virune', external, ['L4007', 'L4008']],
+			['ffi/main.virune', body, []],
+			['src/main.virune', body, []],
+		] as const) {
+			const text = ('// 🌱\n' + source).replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), expected, entryPath + text);
+			for (const { span } of stable.diagnostics) {
+				assert.equal(text.slice(span.start.offset, span.end.offset + 1), 'unsafe', entryPath + text);
+			}
+			const raw = compileWithProjectCompilerBoundary(compiler, request);
+			for (const { span } of raw.diagnostics) {
+				assert.equal(text.slice(span.start.offset, span.end.offset), 'unsafe', entryPath + text);
+			}
+			const actual = projectCompilerResultToKernelOutput(raw);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, entryPath + text);
+			assert.equal(actual.accepted, expected.length === 0, text);
+			if (!actual.accepted) assert.deepEqual(actual.emittedModules, [], text);
+		}
+		// Valid placement must not be rejected by this check. General extern
+		// lowering is a separate capability of the project compiler.
+		const entryPath = 'ffi/nested/main.virune';
+		for (const text of [directive + body, directive + external + body, external.slice('unsafe '.length) + body]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			assert.equal((await compileWithLegacyKernel(request)).accepted, true, text);
+			const actual = compileWithProjectCompilerBoundary(compiler, request);
+			assert.deepEqual(actual.diagnostics.filter(d => ['L4007', 'L4008', 'L4009'].includes(d.code)), [], text);
+		}
+	});
+});
+
+test('unsafe placement diagnostics follow the declaring module and retain independent errors', async () => {
+	await withGeneratedCompiler(async (compiler, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'src/service.virune';
+		const sources = [
+			{ path: helper, text: '// 🌿\nunsafe module\nunsafe extern js "ffi" {}\npub fn answer() -> Int => 42\n' },
+			{ path: entryPath, text: 'import { answer } from "./service.virune"\nunsafe extern js "another" {}\npub fn main() -> Int => answer()\n' },
+		];
+		const request = { ...input, entryPath, sources };
+		const stable = await compileWithLegacyKernel(request);
+		assert.deepEqual(stable.diagnostics.map(d => [d.sourcePath, d.code]), [
+			[entryPath, 'L4007'], [entryPath, 'L4008'], [helper, 'L4009'], [helper, 'L4008'],
+		]);
+		for (const order of [sources, [...sources].reverse()]) {
+			const actual = await createSelfhostProjectKernel(compiler).compile({ ...request, sources: order });
+			assert.deepEqual(actual.diagnostics, stable.diagnostics);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
 test('malformed project source returns path-aware frontend diagnostics before project linking', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);
