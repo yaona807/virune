@@ -112,7 +112,7 @@ export const showcaseChanges = {
 		[domain + 'createUserFromInt']: [loads, directory, [main]],
 		[domain + 'displayUser']: [loads, directory, [main]],
 		[domain + 'findUser']: [],
-		['src/collections.virune#summarizeDirectory']: [[main]],
+		'src/collections.virune#summarizeDirectory': [[main]],
 		[workflow + 'cleanupLoad']: [directory, [main]],
 		[workflow + 'loadPrimary']: [directory, [main]],
 		[workflow + 'loadSecondary']: [directory, [main]],
