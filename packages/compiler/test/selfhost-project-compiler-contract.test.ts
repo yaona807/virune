@@ -4773,6 +4773,50 @@ test('project preview rejects a repeated field in an unused record declaration',
 	});
 });
 
+test('project duplicate type parameters invalidate the declaring module before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const model = 'src/model.virune';
+		for (const declaration of [
+			'record Box<Element, Element> { value: Element }',
+			'enum Choice<Element, Element> { Value(Element) }',
+			'type Alias<Element, Element> = Int',
+			'fn id<Element, Element>(x: Element) -> Element => x',
+		]) {
+			const text = '// 🌱\r\npub ' + declaration + '\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await kernel.compile(request)]) {
+				assert.equal(result.accepted, false, declaration);
+				assert.deepEqual(result.emittedModules, []);
+				const offset = text.indexOf('Element', text.indexOf(','));
+				assert.deepEqual(result.diagnostics.map(({ sourcePath, code, message, span }) =>
+					[sourcePath, code, message, span?.start.offset, span?.end.offset]), [
+					[entryPath, 'L1003', 'Duplicate type parameter Element', offset, offset + 'Element'.length - 1],
+				], declaration);
+			}
+		}
+
+		for (const params of ['T, U, T, U', 'T, U']) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: model, text: 'pub record Pair<' + params + '> { left: T, right: U }\n' },
+					{ path: entryPath, text: 'import { Pair } from "./model.virune"\nrecord Local<T> { value: T }\npub fn main() -> Int => 42\n' },
+				],
+			};
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, params === 'T, U');
+			assert.equal(preview.accepted, stable.accepted);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			if (!preview.accepted) {
+				assert.deepEqual(preview.diagnostics.map(issue => issue.sourcePath), [model, model]);
+				assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('project preview validates record field names in a module-local type scope', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';

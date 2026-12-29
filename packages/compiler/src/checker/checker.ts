@@ -384,6 +384,13 @@ export class TypeChecker {
 
 	private checkDeclaration(declaration: A.Declaration): void {
 		if (this.#signatureOnlyNodeIds.has(declaration.id)) return;
+		if ('typeParameters' in declaration) {
+			const names = new Set<string>();
+			for (const parameter of declaration.typeParameters) {
+				if (names.has(parameter.name)) this.diagnostics.error('L1003', `Duplicate type parameter ${parameter.name}`, parameter.span);
+				names.add(parameter.name);
+			}
+		}
 		this.checkAttributes(declaration);
 		switch (declaration.kind) {
 			case 'FunctionDeclaration': this.checkFunction(declaration); break;

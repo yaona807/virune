@@ -68,6 +68,38 @@ pub fn frontendAstNode(id: Int, kind: String, text: String, span: ParserSpan, ch
 	}
 }
 
+pub record TypeParameterBindings {
+	names: List<String>
+	diagnostics: List<ParserDiagnostic>
+}
+
+// Both semantic entry points bind the names of a declaration in source order.
+// Retain the span of each repeated parameter before creating a substitution.
+pub fn typeParameterBindings(declaration: FrontendAstNode, nodes: List<FrontendAstNode>) -> TypeParameterBindings {
+	let mut names: List<String> = []
+	let mut diagnostics: List<ParserDiagnostic> = []
+	for childId in declaration.children {
+		let child = astNodeAt(nodes, childId)
+		if child.kind != "TypeParameters" {
+			continue
+		}
+		let mut seen = Set.empty<String>()
+		for parameterId in child.children {
+			let parameter = astNodeAt(nodes, parameterId)
+			if Set.has(seen, parameter.text) {
+				diagnostics = List.append(diagnostics, parserDiagnostic("L1003", "Duplicate type parameter " + parameter.text, parameter.span))
+			} else {
+				seen = Set.add(seen, parameter.text)
+				names = List.append(names, parameter.text)
+			}
+		}
+	}
+	return TypeParameterBindings {
+		names: names,
+		diagnostics: diagnostics,
+	}
+}
+
 pub fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
 	let mut count = 0
 	for childId in attribute.children {
@@ -239,10 +271,10 @@ pub fn declarationDocumentation(state: DocumentationState, supported: Bool, keyw
 	}
 }
 
-fn documentedNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
+fn astNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 	return match List.get(nodes, id) {
 		Some(node) => node
-		None => panic("Missing documentation target")
+		None => panic("Missing frontend AST node")
 	}
 }
 
@@ -263,7 +295,7 @@ fn documentMemberNodes(nodes: List<FrontendAstNode>, attached: Map<Int, Int>, gr
 	let mut result: List<FrontendAstNode> = []
 	let mut index = start
 	while index < end {
-		let node = documentedNodeAt(nodes, index)
+		let node = astNodeAt(nodes, index)
 		let updated = match Map.get(attached, index) {
 			Some(i) => frontendAstNode(node.id, node.kind, node.text, node.span, node.children, documentationGroupAt(groups, i).lines)
 			None => node
@@ -293,7 +325,7 @@ fn unsupportedMemberLabel(nodes: List<FrontendAstNode>, node: FrontendAstNode) -
 			continue
 		}
 		for childId in declaration.children {
-			let child = documentedNodeAt(nodes, childId)
+			let child = astNodeAt(nodes, childId)
 			if child.kind != "Parameters" {
 				continue
 			}
@@ -312,7 +344,7 @@ fn unsupportedMemberLabel(nodes: List<FrontendAstNode>, node: FrontendAstNode) -
 // established; do not let a recovery node claim a documentation group.
 fn recordBodyHasSyntaxError(body: FrontendAstNode, diagnostics: List<ParserDiagnostic>) -> Bool {
 	for diagnostic in diagnostics {
-		if diagnostic.severity != "error" || (diagnostic.code != "L0001" && diagnostic.code != "L0002") {
+		if diagnostic.severity != "error" || diagnostic.code != "L0001" && diagnostic.code != "L0002" {
 			continue
 		}
 		let start = diagnostic.span.start.offset
@@ -343,7 +375,7 @@ fn nestedDocumentationTargets(parsed: FrontendParseResult, groups: List<Document
 		}
 		if node.kind == "RecordBody" && !recordBodyHasSyntaxError(node, parsed.diagnostics) {
 			for id in node.children {
-				let field = documentedNodeAt(nodes, id)
+				let field = astNodeAt(nodes, id)
 				let anchor = field.span.start.offset
 				if field.kind == "RecordField" && Map.has(targets, anchor) {
 					targets = Map.set(targets, anchor, id)
@@ -352,7 +384,7 @@ fn nestedDocumentationTargets(parsed: FrontendParseResult, groups: List<Document
 		}
 		if node.kind == "Block" {
 			for id in node.children {
-				let statement = documentedNodeAt(nodes, id)
+				let statement = astNodeAt(nodes, id)
 				let anchor = statement.span.start.offset
 				if Map.has(targets, anchor) {
 					targets = Map.set(targets, anchor, id)
@@ -387,7 +419,7 @@ pub fn documentFrontendMembers(parsed: FrontendParseResult, state: Documentation
 				diagnostics = List.append(diagnostics, unattachedDocumentation(group))
 				continue
 			}
-			let node = documentedNodeAt(nodes, id)
+			let node = astNodeAt(nodes, id)
 			let supported = memberSupportsDocumentation(node.kind)
 			if duplicate {
 				diagnostics = List.append(diagnostics, if supported then duplicateDocumentation(group) else unattachedDocumentation(group))
