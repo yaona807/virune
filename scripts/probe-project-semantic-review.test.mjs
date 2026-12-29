@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -413,6 +414,26 @@ test('unmatched project identity is rejected rather than scored', async t => {
 	await mkdir(join(root, 'src'));
 	await writeFile(join(root, 'src', 'main.virune'), 'pub fn main() -> Int => 0\n');
 	await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /Checked source closure differs/);
+	// The initial manifest checks must not attest a different manifest read
+	// later by the analyzer. Change only the bytes in the local test project
+	// immediately before the third read (the first compiler read).
+	const manifestPath = await realpath(join(root, 'virune.json'));
+	const originalOpen = fsPromises.open;
+	let manifestReads = 0;
+	const mockedOpen = t.mock.method(fsPromises, 'open', async (path, ...args) => {
+		if (path === manifestPath && ++manifestReads === 3) {
+			await writeFile(manifestPath, manifest.replace('"platform": "node"', '"platform": "browser"'));
+		}
+		return originalOpen(path, ...args);
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /Compiler-read project manifests differ/);
+		assert.ok(manifestReads >= 3);
+	} finally {
+		mockedOpen.mock.restore();
+		syncBuiltinESMExports();
+	}
 });
 
 

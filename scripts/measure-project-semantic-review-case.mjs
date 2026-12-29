@@ -55,8 +55,13 @@ export async function measureProjectReviewCase(caseId, baseDir, headDir, { inclu
 	assert.deepEqual(manifests, entry.manifestSha256, 'Project manifests differ from the recorded case');
 	const buildIdentity = includeLocalBuildIdentity === true ? localBuildIdentity() : undefined;
 	const report = await compareExperimentalProjectReview(baseDir, headDir, {
-		includeObservedCallSiteCounts: true, includeUnresolvedCallSiteCounts: true,
+		includeObservedCallSiteCounts: true, includeUnresolvedCallSiteCounts: true, includeProjectConfiguration: true,
 	});
+	// The initial checks reject unrelated projects before building; the
+	// compiler-read hashes bind the actual inputs to the recorded case.
+	const { base, head } = report.experimentalProjectConfiguration;
+	assert.deepEqual({ base: base.manifestSha256, head: head.manifestSha256 }, manifests,
+		'Compiler-read project manifests differ from the recorded case');
 	if (buildIdentity !== undefined) assert.deepEqual(localBuildIdentity(), buildIdentity, 'Local build inventory changed during measurement');
 	assert.deepEqual(report.sourceSha256, entry.sourceSha256, 'Checked source closure differs from the recorded case');
 	const checks = scoreProjectReviewObservations(entry.expected, report);
