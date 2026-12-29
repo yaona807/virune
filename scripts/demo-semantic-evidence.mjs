@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
+import { syntaxStartOf } from '../packages/compiler/dist/src/syntax/syntax-metadata.js';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -47,12 +48,12 @@ function limited(coverage, sourceEvidence, reasons, assumptions = []) {
 	return { coverage, sourceEvidence, assumptions, reasons };
 }
 
-function inspectBody(body, semantic, externModules, sourcePath) {
+function inspectBody(body, semantic, externModules, sourcePath, source) {
 	const requiredEffects = new Set();
 	const boundaries = new Set();
 	const gaps = new Set();
 	const locations = new Map();
-	let discarded = false;
+	const discards = [];
 	function recordLocation(node) {
 		const span = evidenceSpan(node, sourcePath);
 		locations.set(`${span.startOffset}:${span.endOffset}`, span);
@@ -90,10 +91,19 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				visit(node.left);
 				visit(node.right);
 				return;
-			case 'DiscardStatement':
-				discarded = true;
+			case 'DiscardStatement': {
+				// The AST anchor ends at the operand, but skips the keyword.
+				const startOffset = syntaxStartOf(node);
+				const endOffset = node.span.end.offset;
+				if (!Number.isSafeInteger(startOffset) || startOffset < 0 || !source.startsWith('discard', startOffset)
+					|| node.span.start.offset < startOffset + 'discard'.length || endOffset < node.span.start.offset
+					|| endOffset >= source.length) {
+					throw new Error('Missing checked discard range.');
+				}
+				discards.push({ sourcePath, startOffset, endOffset });
 				visit(node.expression);
 				return;
+			}
 			case 'LiteralExpression':
 			case 'IdentifierExpression':
 				return;
@@ -119,7 +129,7 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 		}
 	}
 	visit(body);
-	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], locations: [...locations.values()], discarded };
+	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], locations: [...locations.values()], discards };
 }
 
 export function snapshotDemoSource(source, identity, profile = demoProfile) {
@@ -145,7 +155,7 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 	const externModules = new Map(ast.declarations
 		.filter(item => item.kind === 'ExternDeclaration')
 		.flatMap(item => item.functions.map(binding => [binding.symbolId, item.module])));
-	const body = inspectBody(declaration.body, semantic, externModules, sourcePath);
+	const body = inspectBody(declaration.body, semantic, externModules, sourcePath, source);
 	const bodySource = [evidenceSpan(declaration.body, sourcePath)];
 	const effectSource = body.locations.length === 0 ? bodySource : body.locations;
 	const gapAssumptions = body.gaps.length > 0
@@ -171,7 +181,8 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps, gapAssumptions) : modeled(effectSource),
 				reachableFailures: unknown,
 				panic: unknown,
-				discard: body.gaps.length > 0 ? limited('unknown', bodySource, body.gaps) : modeled(bodySource),
+				discard: body.gaps.length > 0 ? limited('unknown', bodySource, body.gaps)
+					: modeled(body.discards.length ? body.discards : bodySource),
 			},
 			publicAbi: [{ symbol: declaration.name, declarationKind: declaration.kind, signature: semantic.arena.display(symbol.typeId) }],
 			directEffects: body.effects,
@@ -179,7 +190,7 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 			interop: body.boundaries.map(name => ({ specifier: name, tier: 'unknown', assumptions: [] })),
 			reachableFailures: [],
 			panic: 'unknown',
-			discard: body.gaps.length > 0 ? 'unknown' : body.discarded ? 'yes' : 'no',
+			discard: body.gaps.length > 0 ? 'unknown' : body.discards.length > 0 ? 'yes' : 'no',
 		}],
 	});
 }
