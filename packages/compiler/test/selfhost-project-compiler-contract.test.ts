@@ -9017,6 +9017,8 @@ test('OR pattern alternatives check independently and never publish bindings to 
 			['Int', '1 | 2 => 1', ['L3005']],
 			['Bool', 'true | false => 1', ['L3003']],
 			['Int?', 'Some(1 | v) => 1, None => 0', ['L2075']],
+			['Int', '(1, (x, 3)) | 2 => 1, _ => 0', ['L2075', 'L2111']],
+			['Int', '1 | (2, x) => x, _ => 0', ['L2075', 'L2111', 'L1010']],
 		] as const) {
 			const text = '// 🌱\r\npub fn classify(value: ' + type + ') -> Int => match value { ' + arms + ' }\r\n';
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };

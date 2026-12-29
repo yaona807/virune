@@ -5194,21 +5194,13 @@ fn isTuplePattern(pattern: MvpHirExpression) -> Bool {
 	return pattern.kind == "patternTuple" || pattern.kind == "patternTupleArity"
 }
 
-fn hasPatternBinding(pattern: MvpHirExpression, expressions: List<MvpHirExpression>) -> Bool {
-	if pattern.kind == "patternBinding" || pattern.kind == "patternShadow" {
-		return true
-	}
-	for id in pattern.children {
-		if hasPatternBinding(checkedMatchExpression(expressions, id), expressions) {
-			return true
-		}
-	}
-	return false
+fn isOrPattern(pattern: MvpHirExpression) -> Bool {
+	return pattern.kind == "patternOr" || pattern.kind == "patternOrWithBindings"
 }
 
 // The Stable syntax tree locates composite patterns at their first child.
 fn patternDiagnosticSpan(pattern: MvpHirExpression, expressions: List<MvpHirExpression>) -> MvpSpan {
-	if isTuplePattern(pattern) || pattern.kind == "patternOr" {
+	if isTuplePattern(pattern) || isOrPattern(pattern) {
 		return checkedChild(expressions, pattern, 0).span
 	}
 	return pattern.span
@@ -5242,7 +5234,7 @@ fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression
 			diagnostics: [],
 		}
 	}
-	if pattern.kind != "patternVariant" && !isTuplePattern(pattern) && pattern.kind != "patternOr" {
+	if pattern.kind != "patternVariant" && !isTuplePattern(pattern) && !isOrPattern(pattern) {
 		return CoveragePattern {
 			key: "*",
 			diagnostics: [],
@@ -5254,7 +5246,7 @@ fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression
 		arity = List.length(tupleElementTypes(pattern.valueType))
 		diagnostics = List.append(diagnostics, tuplePatternArity(arity, List.length(pattern.children), checkedChild(expressions, pattern, 0).span))
 	}
-	if pattern.kind == "patternOr" && hasPatternBinding(pattern, expressions) {
+	if pattern.kind == "patternOrWithBindings" {
 		diagnostics = List.append(diagnostics, errorDiagnostic("L2075", "OR patterns cannot bind names in Virune 1.0", patternDiagnosticSpan(pattern, expressions)))
 	}
 	let builtin = pattern.valueType != MvpType.ErrorType && standardConstructorName(pattern.text) != ""
@@ -5289,7 +5281,7 @@ fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression
 		diagnostics = List.concat(diagnostics, checked.diagnostics)
 		index = index + 1
 	}
-	if pattern.kind == "patternOr" {
+	if isOrPattern(pattern) {
 		return CoveragePattern {
 			key: String.join(keys, "|"),
 			diagnostics: diagnostics,
@@ -5323,7 +5315,7 @@ fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, exp
 		}
 		seen = List.append(seen, checked.key)
 		// Stable counts the leading constructor of an OR key for coverage.
-		let first = if pattern.kind == "patternOr" then checkedChild(expressions, pattern, 0) else pattern
+		let first = if isOrPattern(pattern) then checkedChild(expressions, pattern, 0) else pattern
 		covered = List.append(covered, if first.kind == "patternVariant" then first.text else pattern.text)
 	}
 	if wildcard {
@@ -5988,9 +5980,24 @@ fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>) -> Bool 
 	return false
 }
 
+// Binding prohibition is syntactic. A failed tuple match can discard its
+// children without introducing names, but the source still contains a binding.
+fn hasPatternBinding(pattern: MvpExpression, context: CheckContext) -> Result<Bool, MvpDiagnostic> {
+	if pattern.kind == "patternBinding" {
+		return Ok(true)
+	}
+	for id in pattern.children {
+		if hasPatternBinding(sourceExpressionAt(context, id)?, context)? {
+			return Ok(true)
+		}
+	}
+	return Ok(false)
+}
+
 fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedPattern, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, patternId)?
 	if node.kind == "patternOr" {
+		let kind = if hasPatternBinding(node, context)? then "patternOrWithBindings" else node.kind
 		let mut alternatives: List<Int> = []
 		let mut arena = expressions
 		// Check every alternative in the outer scope. No binding is visible
@@ -6000,7 +6007,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			alternatives = List.append(alternatives, checked.expressionId)
 			arena = checked.expressions
 		}
-		return Ok(checkedPatternNode(node, targetType, alternatives, context.bindings, arena))
+		return Ok(checkedPatternKind(kind, node, targetType, alternatives, context.bindings, arena))
 	}
 	if node.kind == "patternWildcard" {
 		return Ok(checkedPatternNode(node, targetType, [], context.bindings, expressions))
