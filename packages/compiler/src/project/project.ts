@@ -18,6 +18,7 @@ import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { syntaxForRecheck } from './recheck-ast.js';
 
 export interface ViruneConfig {
 	readonly languageVersion: '1.0';
@@ -341,17 +342,18 @@ export async function buildProject(
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = buildImportModel(root, path, parsed.ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
+			const ast = cached?.parsed === parsed ? syntaxForRecheck(parsed.ast) : parsed.ast;
+			const importModel = buildImportModel(root, path, ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
-			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
+			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
-				validateFrontendComponentEmissionBoundary(parsed.ast, semantic, semantic.diagnostics);
+				validateFrontendComponentEmissionBoundary(ast, semantic, semantic.diagnostics);
 			}
 			if (!semantic.diagnostics.hasErrors && identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status !== 'ready') {
 				const message = repetitionHostLocator.status === 'none'
@@ -377,7 +379,7 @@ export async function buildProject(
 				}
 			}
 			if (!semantic.diagnostics.hasErrors) {
-				validateFrontendJsxUsage(parsed.ast, semantic, {
+				validateFrontendJsxUsage(ast, semantic, {
 					containingFile: path,
 					platform: config.platform,
 					...(jsInteropProvider === undefined ? {} : { jsInteropProvider }),
@@ -389,7 +391,7 @@ export async function buildProject(
 			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
-				const emissionModule: A.ModuleNode = { ...parsed.ast, imports: emissionImports };
+				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
 					? { moduleSpecifier: rebaseRepetitionHostModuleSpecifier(repetitionHostLocator.locator, outputPath, root, config), exportName: repetitionHostLocator.locator.exportName }
 					: undefined;
@@ -402,7 +404,7 @@ export async function buildProject(
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
-			built = { ...parsed, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
+			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
