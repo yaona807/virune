@@ -9098,6 +9098,117 @@ test('match coverage retains typed sibling branches and loop inputs exactly once
 	});
 });
 
+test('list patterns match length and elements, then bind the remaining list', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const example = await readFile(join(repositoryRoot, 'conformance/patterns/list-rest-ok.virune'), 'utf8');
+		for (const [text, expected] of [
+			[example + '\npub fn main() -> Int => match first([42]) { Some(n) => n, None => 0 }\n', 42],
+			['pub fn main() -> Int {\nlet xs: List<Int> = []\nreturn match xs { [] => 42, _ => 0 }\n}\n', 42],
+			['pub fn main() -> Int => match [2, 3] { [2] => 0, [2, ..._] => 42, _ => 1 }\n', 42],
+			['pub fn main() -> Int => match [2] { [1] => 0, [2] => 42, _ => 1 }\n', 42],
+			['pub fn main() -> List<Int> => match [1, 42, 3] { [_, ...tail] => tail, [] => [] }\n', [42, 3]],
+			['pub fn main() -> Int => match [1, 2] { [...xs] => List.length(xs) }\n', 2],
+			['pub fn main() -> Int => match [1, 2] { [1\n, ...\n Items\n] => List.length(Items), _ => 0 }\n', 1],
+			['pub fn main() -> Int => match [42] { [n, ...tail,] => n + List.length(tail), _ => 0 }\n', 42],
+			['pub fn main() -> Int => match [[1, 42], [3]] { [[1, n], ..._] => n, _ => 0 }\n', 42],
+			['pub fn main() -> Int => match ([42], 1) { ([n, ...xs], _) => n + List.length(xs), _ => 0 }\n', 42],
+			['pub fn main() -> Int => match Some([42]) { Some([n]) => n, _ => 0 }\n', 42],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			for (const result of [legacy, fresh]) {
+				assert.deepEqual(result.diagnostics, [], text);
+				const run = await executeKernelOutputWithNode(request, result);
+				assert.equal(run.panic, null, text);
+				assert.deepEqual(run.returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('list patterns preserve type, scope, duplicate and source range diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [expression, code] of [
+			['match 1 { [] => 1, _ => 0 }', 'L2074'],
+			['match true { [...tail] => 1, _ => 0 }', 'L2074'],
+			['match [[1]] { [[true]] => 1, _ => 0 }', 'L2043'],
+			['match [1] { [...rest] => rest }', 'L2043'],
+			['match [1] { [x] => x, [y] => y, _ => 0 }', 'L3002'],
+			['match [1] { [a, ..._] => a, [b, ...tail] => b, _ => 0 }', 'L3002'],
+			['match [1] { [] => 1, [] => 2, _ => 0 }', 'L3002'],
+			['match Some([1]) { Some([a]) => a, Some([b]) => b, _ => 0 }', 'L3002'],
+			['match [1, 2] { [x, ...x] => x, _ => 0 }', 'L1011'],
+			['match [1] { [...panic] => 0 }', 'L1011'],
+			['match [1] { [x] => 0, _ => x }', 'L1010'],
+		] as const) {
+			const text = `// 🌿\r\npub fn main() -> Int => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), [code], text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+		}
+	});
+});
+
+test('list patterns reserve visible module names and retain independent arm errors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const provider = { path: 'src/helper.virune', text: 'pub fn first() -> Int => 42\npub record Person { id: Int }\n' };
+		const prelude = 'import { first as renamed, Person as Human } from "./helper.virune"\n';
+		const check = (arms: string, target = 'xs'): string => `pub fn check(xs: List<Int>) -> Int => match ${target} { ${arms}, _ => 0 }\n`;
+		const bind = (name: string): string => check(`[1, ... \n ${name}] => 1`);
+		for (const [source, codes] of [
+			[bind('check'), ['L1011']],
+			[bind('later') + 'fn later() -> Int => 1\n', ['L1011']],
+			['type Id = Int\n' + bind('Id'), ['L1011']],
+			['record User { id: Int }\n' + bind('User'), ['L1011']],
+			['enum Kind { Entry }\n' + bind('Entry'), ['L1011']],
+			[prelude + bind('renamed'), ['L1011']],
+			[prelude + bind('Human'), ['L1011']],
+			[prelude + bind('first'), []],
+			[prelude + bind('Person'), []],
+			[check('[...xs] => 1, [...xs] => 2'), ['L1011', 'L3002', 'L1011']],
+			[check('[a, ...a] => a, [b, ...b] => b'), ['L1011', 'L3002', 'L1011']],
+			[check('[...xs] => missing'), ['L1011', 'L1010']],
+			[check('[true] => 1, [true] => 2'), ['L2043', 'L3002', 'L2043']],
+			[check('[...check] => 1', '1'), ['L2074']],
+			[check('[...tail] => List.length(tail)', '1'), ['L2074', 'L1010']],
+			[check('[...check] => missing'), ['L1011', 'L1010']],
+			[check('[check, ...check] => 0'), ['L1011', 'L1011']],
+		] as const) {
+			const text = ('// 🌿\n' + source).replaceAll('\n', '\r\n');
+			const sources = [{ path: entryPath, text }, ...(source.startsWith(prelude) ? [provider] : [])];
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), codes, text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			assert.equal(fresh.accepted, codes.length === 0, text);
+			if (!fresh.accepted) assert.deepEqual(fresh.emittedModules, [], text);
+		}
+	});
+});
+
+test('list patterns reject incomplete, repeated, non-final and separated spreads', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const pattern of ['[...]', '[...tail, n]', '[n, ...xs, ...ys]', '[. . .xs]', '[...1]', '[...xs,]']) {
+			const text = `pub fn main() -> Int => match [1] { ${pattern} => 1, _ => 0 }\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await createSelfhostProjectKernel(module).compile(request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.ok(result.diagnostics.some(d => d.code === 'L0002'), text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('local Debug and enum coverage follow declaration edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {

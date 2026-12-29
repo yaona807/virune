@@ -143,7 +143,7 @@ fn isLiteral(value: FrontendToken) -> Bool {
 
 fn parseRestPattern(stateValue: PatternState, tokens: List<FrontendToken>) -> ParsedPattern {
 	let start = stateValue.index
-	let mut state = consumeExpected(stateValue, tokens, "...", "to begin a rest pattern")
+	let mut state = skipNewLines(consumeExpected(stateValue, tokens, "...", "to begin a rest pattern"), tokens)
 	let value = tokenAt(tokens, state.index)
 	if value.text == "_" || value.kind == FrontendTokenKind.Identifier {
 		state = advance(state)
@@ -168,7 +168,7 @@ fn parseListPattern(stateValue: PatternState, tokens: List<FrontendToken>, depth
 	while !atEnd(state, tokens) && !done && !isText(state, tokens, "]") {
 		let before = state.index
 		let item = parseListPatternItem(state, tokens, depth)
-		state = item.state
+		state = skipNewLines(item.state, tokens)
 		if item.id >= 0 {
 			children = List.append(children, item.id)
 		}

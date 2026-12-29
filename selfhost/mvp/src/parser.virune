@@ -3,6 +3,7 @@ import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding,
 // Closed signature checks use the same type spelling as the checker.
 import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
 import { isValidationApplication } from "./builtin-names.virune"
+import { isKeyword } from "./frontend-model.virune"
 
 pub record MvpLocalTypeAlias {
 	name: String
@@ -1200,31 +1201,46 @@ fn parseQualifiedName(cursor: Cursor) -> Result<ParsedName, MvpDiagnostic> {
 	})
 }
 
-fn parseListLiteral(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
+// The final child of a rest pattern binds the entire remaining list.
+// It is a name or wildcard, even if the identifier begins with a capital.
+fn parseListRest(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
+	let name = tokenAt(cursor)
+	if name.kind != MvpTokenKind.Identifier || isKeyword(name.text) {
+		return Err(parseError("Expected _ or an identifier after ...", name))
+	}
+	return Ok(addExpression(advance(cursor), expressions, MvpExpression {
+		kind: if name.text == "_" then "patternWildcard" else "patternBinding",
+		text: name.text,
+		literalType: None,
+		children: [],
+		span: name.span,
+	}))
+}
+
+fn parseListElements(cursor: Cursor, expressions: ExpressionArena, pattern: Bool) -> Result<ParsedExpression, MvpDiagnostic> {
 	let open = tokenAt(cursor)
 	let mut current = skipNewLines(advance(cursor))
 	let mut arena = expressions
 	let mut children: List<Int> = []
-	if tokenAt(current).text != "]" {
-		while true {
-			let parsedElement = parseExpression(current, arena)?
-			children = List.append(children, parsedElement.expressionId)
-			arena = parsedElement.expressions
-			current = skipNewLines(parsedElement.cursor)
-			if tokenAt(current).text == "," {
-				current = skipNewLines(advance(current))
-				if tokenAt(current).text == "]" {
-					break
-				}
-				continue
-			}
+	let mut rest = false
+	while tokenAt(current).text != "]" {
+		rest = pattern && tokenAt(current).text == "..."
+		let item = (if rest then parseListRest(skipNewLines(advance(current)), arena) else if pattern then parsePattern(current, arena) else parseExpression(current, arena))?
+		children = List.append(children, item.expressionId)
+		arena = item.expressions
+		current = skipNewLines(item.cursor)
+		if tokenAt(current).text != "," || rest && List.length(children) == 1 {
+			break
+		}
+		current = skipNewLines(advance(current))
+		if rest {
 			break
 		}
 	}
 	let close = tokenAt(current)
 	let afterClose = expectText(current, "]")?
 	return Ok(addExpression(afterClose, arena, MvpExpression {
-		kind: "list",
+		kind: if rest then "patternListRest" else if pattern then "patternList" else "list",
 		text: "[]",
 		literalType: None,
 		children: children,
@@ -1341,6 +1357,9 @@ fn parseTupleElements(cursor: Cursor, first: ParsedExpression, pattern: Bool) ->
 
 fn parsePattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
+	if token.text == "[" {
+		return parseListElements(cursor, expressions, true)
+	}
 	if token.text == "(" {
 		let first = parsePattern(skipNewLines(advance(cursor)), expressions)?
 		return parseTupleElements(cursor, first, true)
@@ -1516,7 +1535,7 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 		}))
 	}
 	if token.text == "[" {
-		return parseListLiteral(cursor, expressions)
+		return parseListElements(cursor, expressions, false)
 	}
 	if token.text == "(" {
 		let parsed = parseExpression(skipNewLines(advance(cursor)), expressions)?

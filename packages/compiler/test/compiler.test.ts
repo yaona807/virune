@@ -459,6 +459,16 @@ test('builtin namespaces expose only declared members', () => {
 	}
 });
 
+test('list pattern diagnostics cover both brackets, including empty and rest-only patterns', () => {
+	for (const pattern of ['[]', '[first]', '[...tail]', '[a, ...rest]', '[1,\r\n2,]']) {
+		const text = `// 🌿\r\nfn check(x: Int) -> Int => match x { ${pattern} => 1, _ => 0 }\r\n`;
+		const output = compileSource(source(text), { emit: false });
+		assert.deepEqual(output.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]), [
+			['L2074', text.indexOf(pattern), text.indexOf(pattern) + pattern.length - 1],
+		], text);
+	}
+});
+
 test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
 	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
 		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
