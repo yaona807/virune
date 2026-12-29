@@ -1109,6 +1109,68 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('Result constructors and propagation require the outer Result type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const header = 'record JobResult<A, B> { value: A, error: B }\r\n'
+			+ 'record Pair<A, B> { first: A, second: B }\r\n// 🌱\r\n';
+		const cases: [string, string[]][] = [];
+		for (const target of [
+			'JobResult<Int, String>', 'Pair<Int, Result<Int, String>>',
+			'Pair<Result<Int, String>, String>', 'fn(Int) -> Result<Int, String>',
+			'List<Result<Int, String>>',
+		]) {
+			cases.push(
+				[`fn make() -> ${target} => Ok(42)`, ['L2043']],
+				[`fn make() -> ${target} => Err("bad")`, ['L2043']],
+				[`fn make() -> ${target} {\n return Ok(42)\n}`, ['L2043', 'L2043']],
+				[`fn useLocal() -> Int {\n let x: ${target} = Err("bad")\n return 42\n}`, ['L2043']],
+				[`fn take(x: ${target}) -> Int => 42\nfn call() -> Int => take(Ok(1))`, ['L2043']],
+				[`fn read(x: ${target}) -> Result<Int, String> {\n let n = x?\n return Ok(1)\n}`, ['L2021']],
+				[`fn read(x: Result<Int, String>, fallback: ${target}) -> ${target} {\n let n = x?\n return fallback\n}`, ['L2021']],
+				[`fn identity(x: ${target}) -> ${target} => x`, []],
+			);
+		}
+		cases.push(
+			['fn make() -> Result<Int, String> => Ok(42)', []],
+			['fn make() -> Result<Int, String> => Err("bad")', []],
+			['fn read(x: Result<Result<Int, String>, String>) -> Result<Int, String> => x?', []],
+			['fn read(x: Result<Int, String>) -> Result<Int, String> {\n let n = x?\n return Ok(n)\n}', []],
+			['fn read(x: Int?) -> Result<Int, String> {\n let n = x?\n return Ok(1)\n}', ['L2021']],
+		);
+		for (const [body, codes] of cases) {
+			const text = header + body.replaceAll('\n', '\r\n') + '\r\npub fn main() -> Int => 42\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			assert.equal(candidate.accepted, legacy.accepted, text);
+			assert.deepEqual(candidate.diagnostics, legacy.diagnostics, text);
+			if (!legacy.accepted) assert.deepEqual(candidate.emittedModules, [], text);
+		}
+	});
+});
+
+test('standalone Result operations reject incomplete and overapplied types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const type of ['Result<Int>', 'Result<Int, String, Bool>', 'Result<Int, String>']) {
+			for (const [body, code] of [
+				[`fn make() -> ${type} => Ok(42)`, 'L2043'],
+				[`fn read(x: ${type}) -> Result<Int, String> {\n let n = x?\n return Ok(n)\n}`, 'L2021'],
+				[`fn inc(n: Int) -> Int => n + 1\nfn transform(x: ${type}) -> Result<Int, String> => Result.map(x, inc)`, 'L2043'],
+			] as const) {
+				const text = body + '\npub fn main() -> Int => 42\n';
+				const output = await compileWithSelfhostMvp(module, { ...input, entryPath, sources: [{ path: entryPath, text }] });
+				const valid = type === 'Result<Int, String>';
+				assert.equal(output.accepted, valid, text);
+				assert.deepEqual(output.diagnostics.map(item => item.code), valid ? [] : [code], text);
+				if (!valid) assert.deepEqual(output.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('a propagated error mismatch is not a return value mismatch', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
