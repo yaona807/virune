@@ -190,6 +190,51 @@ test('List literals and index access lower through checker, emitter, and Node ex
 	}
 });
 
+test('standalone payload operations preserve variants and only call the mapper on success', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const request = input(`fn increment(n: Int) -> Int => n + 1
+fn positive(n: Int) -> Bool => n > 0
+fn compute(x: Int?, r: Result<Int, String>) -> Int {
+	let selected = Option.filter(Option.map(x, increment), positive)
+	return Option.unwrapOr(selected, 0) + Result.unwrapOr(Result.map(r, increment), 0)
+}
+pub fn main() -> Int => compute(Some(20), Ok(20)) + compute(None, Err("skip"))
+`);
+		const output = await createSelfhostMvpKernel(loaded.module).compile(request);
+		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+		const runtime = await executeKernelOutputWithNode(request, output);
+		assert.equal(runtime.panic, null);
+		assert.equal(runtime.returnValue, 42);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('standalone mapping canonicalizes Option absence and preserves the Result error', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const kernel = createSelfhostMvpKernel(loaded.module);
+		for (const [family, type, value, expected] of [
+			['Option', 'Int?', '7', { $tag: 'None', $values: [] }],
+			['Option', 'Int?', 'Some(7)', { $tag: 'Some', $values: [7] }],
+			['Option', 'Int?', 'None', { $tag: 'None', $values: [] }],
+			['Result', 'Result<Int, String>', 'Ok(7)', { $tag: 'Ok', $values: [7] }],
+			['Result', 'Result<Int, String>', 'Err("kept")', { $tag: 'Err', $values: ['kept'] }],
+		] as const) {
+			const request = input(`fn id(n: Int) -> Int => n\nfn run(x: ${type}) -> ${type} => ${family}.map(x, id)\npub fn main() -> ${type} => run(${value})\n`);
+			for (const output of [await legacyMvpKernel.compile(request), await kernel.compile(request)]) {
+				assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+				const runtime = await executeKernelOutputWithNode(request, output);
+				assert.equal(runtime.panic, null, value);
+				assert.deepEqual(runtime.returnValue, expected, value);
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('List literals reject heterogeneous element types', async () => {
 	const loaded = await loadMvpModule();
 	try {
@@ -323,3 +368,38 @@ async function loadMvpModule(): Promise<{ readonly root: string; readonly module
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as SelfhostMvpModule };
 }
+
+test('standalone Unicode calls preserve normalization forms and extended grapheme boundaries', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const compiler = createSelfhostMvpKernel(loaded.module);
+		for (const [expression, expected] of [
+			['String.length(String.normalizeNfc("é"))', 1],
+			['String.length(String.normalizeNfd("é"))', 2],
+			['String.length(String.normalizeNfkc("ﬁ"))', 2],
+			['String.length(String.normalizeNfkd("éﬁ"))', 4],
+			['String.graphemeLength("🇯🇵é")', 2],
+			['List.length(String.graphemes("👩‍💻"))', 1],
+		] as const) {
+			const request = input(`pub fn main() -> Int {\n\treturn ${expression}\n}\n`);
+			const output = await compiler.compile(request);
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			const runtime = await executeKernelOutputWithNode(request, output);
+			assert.equal(runtime.panic, null);
+			assert.equal(runtime.returnValue, expected);
+		}
+		const collision = await compiler.compile(input('fn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(collision.accepted, false);
+		assert.deepEqual(collision.diagnostics.map(d => d.code), ['L1005']);
+		const mixed = await compiler.compile(input('fn Int() -> Int => 7\nfn Url() -> Int => 1\nfn String(a: Int) -> Int => a\npub fn main() -> Int => String.graphemeLength("a")\n'));
+		assert.equal(mixed.accepted, false);
+		assert.deepEqual(mixed.diagnostics.map(d => [d.code, d.message]).sort(), [
+			['L1005', 'Name Int is already defined'],
+			['L1005', 'Name String is already defined'],
+			['L1005', 'Name Url is already defined'],
+		]);
+		assert.deepEqual(mixed.emittedModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});

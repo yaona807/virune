@@ -67,3 +67,26 @@ pub fn frontendAstNode(id: Int, kind: String, text: String, span: ParserSpan, ch
 		documentation: documentation,
 	}
 }
+
+pub fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
+	let mut count = 0
+	for childId in attribute.children {
+		count = count + (match List.get(parse.nodes, childId) {
+			Some(child) => if child.kind == "CallArguments" then List.length(child.children) else 0
+			None => 0
+		})
+	}
+	return count
+}
+
+pub fn hasDeclarationAttribute(declaration: FrontendAstNode, parse: FrontendParseResult, name: String) -> Bool {
+	for childId in declaration.children {
+		if match List.get(parse.nodes, childId) {
+			Some(child) => child.kind == "Attribute" && child.text == name
+			None => false
+		} {
+			return true
+		}
+	}
+	return false
+}

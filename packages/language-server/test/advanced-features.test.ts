@@ -3,11 +3,12 @@ import test from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TextDocument } from 'vscode-languageserver-textdocument';
-import type { Diagnostic } from 'vscode-languageserver/node';
+import { CompletionItemKind, type Diagnostic } from 'vscode-languageserver/node';
 import { ProjectManager, type AnalysisSnapshot } from '../src/analysis/project-manager.js';
 import { filePathToUri } from '../src/analysis/position.js';
 import { codeActionsForDiagnostics, documentationCodeActions } from '../src/features/code-actions.js';
 import { completionItems } from '../src/features/completion.js';
+import { diagnosticsForPath } from '../src/features/diagnostics.js';
 import { semanticTokens, semanticTokenTypes } from '../src/features/semantic-tokens.js';
 
 async function analyze(path: string, text: string) {
@@ -40,6 +41,25 @@ fn second(b: Int) -> Int {
 	assert.equal(labels.has('a'), false);
 	assert.equal(labels.has('x'), false);
 	assert.equal(labels.has('fn'), true);
+	assert.equal(items.find(item => item.label === 'by')?.kind, CompletionItemKind.Keyword);
+});
+
+test('repetition soft keyword remains an ordinary identifier in completion and semantic tokens', async () => {
+	const path = join(tmpdir(), 'virune-completion-soft-keyword.virune');
+	const text = `fn ordinary(by: Int) -> Int {
+	return by
+}
+`;
+	const { snapshot, module } = await analyze(path, text);
+	assert.deepEqual(snapshot.result.diagnostics.filter(diagnostic => diagnostic.severity === 'error'), []);
+	const offset = text.lastIndexOf('by');
+	const matches = completionItems(module, module.source, offset).filter(item => item.label === 'by');
+	assert.equal(matches.length, 1);
+	assert.equal(matches[0]?.kind, CompletionItemKind.Variable);
+	const lines = text.split('\n');
+	const byTokens = decodeTokens(semanticTokens(module).data)
+		.filter(token => lines[token.line]?.slice(token.character, token.character + token.length) === 'by');
+	assert.deepEqual(byTokens.map(token => semanticTokenTypes[token.type]), ['parameter', 'parameter']);
 });
 
 test('completionItems keeps components distinct from ordinary callable functions', async () => {
@@ -95,6 +115,36 @@ fn greet(user: User) -> String => user.name
 	assert.equal(typeLexemes.includes('User'), true);
 	assert.equal(typeLexemes.includes('String'), true);
 	assert.equal(typeLexemes.every(value => value === 'User' || value === 'String'), true);
+});
+
+test('must-use diagnostics preserve actionable guidance and the safe discard fix through LSP', async () => {
+	const path = join(tmpdir(), 'virune-must-use-code-action.virune');
+	const text = `fn loadValue() -> Result<Int, String> {
+	return Ok(1)
+}
+
+fn main() -> Unit {
+	(loadValue())
+	return Unit
+}
+`;
+	const { document, snapshot, module } = await analyze(path, text);
+	const diagnostics = diagnosticsForPath(snapshot, snapshot.requestedPath);
+	const diagnostic = diagnostics.find(item => String(item.code ?? '') === 'L2097');
+	assert.ok(diagnostic);
+	const data = diagnostic.data as { help?: unknown; fixIds?: unknown };
+	assert.match(String(data.help ?? ''), /discard <expression>/u);
+	assert.deepEqual(data.fixIds, ['discard-must-use-value']);
+	const actions = codeActionsForDiagnostics(snapshot, snapshot.requestedPath, [diagnostic]);
+	assert.equal(actions.length, 1);
+	assert.equal(actions[0]?.title, 'Discard this value explicitly');
+	assert.equal(actions[0]?.isPreferred, false);
+	const edits = actions[0]?.edit?.changes?.[filePathToUri(module.source.path)];
+	assert.ok(edits && edits.length === 1);
+	const revised = TextDocument.applyEdits(document, edits);
+	assert.equal(revised, text.replace('	(loadValue())', '	discard (loadValue())'));
+	const checked = await analyze(path, revised);
+	assert.deepEqual(checked.snapshot.result.diagnostics.filter(item => item.severity === 'error'), []);
 });
 
 test('codeActionsForDiagnostics converts compiler fixes into workspace edits', async () => {

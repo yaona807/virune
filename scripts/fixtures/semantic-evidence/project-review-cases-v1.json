@@ -1,0 +1,300 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "pr-1088-lexer-position-boundaries",
+      "baseCommit": "3c64a00afac6986165cf61cd6e40c3569ce3a1f0",
+      "headCommit": "5aed1793ce3e85d1a21ef0f4f39851fdb1fe0f9d",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "6389490b42cdcabe1c9a5cbf95f9b0808f045185ea4c3e1ed2aa480db4a60151",
+        "head": "2bf8d1c367e2300868106b249b4d7532a1b1aa8d0b7d16aeb0394a4a69a6ddfe"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "Scanner calls were counted from the PR diff before the experiment. Checker 12 deleted fallback calls and per-caller unresolved counts were independently checked after the first observation; these are retained regression observations, not pre-registered discovery results. No nominal record ABI or behavior claim.",
+      "expected": {
+        "observedDirectTargetChanges": [
+          {
+            "caller": "src/frontend-model.virune#advanceNewLine",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#frontendPosition"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#lexAdvance",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#lexTokenAt",
+            "removed": [
+              "src/frontend-model.virune#token"
+            ],
+            "added": [
+              "src/frontend-model.virune#endToken"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanBasedNumber",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanDecimalNumber",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "removed": [
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#endToken",
+              "src/frontend-model.virune#frontendPosition",
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanString",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          }
+        ],
+        "experimentalObservedDirectCallSiteCountChanges": [
+          {
+            "caller": "src/checker.virune#namedFieldType",
+            "target": "src/model.virune#typeFromName",
+            "before": 1030,
+            "after": 1018
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 7,
+            "after": 8
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#lexAdvance",
+            "before": 6,
+            "after": 4
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#token",
+            "before": 8,
+            "after": 7
+          }
+        ],
+        "experimentalUnresolvedCallSiteCountChanges": [
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "kind": "FieldExpression",
+            "before": 17,
+            "after": 18
+          }
+        ],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
+    },
+    {
+      "id": "pr-1068-lexer-horizontal-runs",
+      "baseCommit": "5e2b692d59f0517d5c28ce13aaf7665e50b3b286",
+      "headCommit": "9af2ffb4eabf8e0f5484d0c71bb7edea5f1bddb2",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "0cca12412bc92a5aa16e1c8411c51199e1822473f3cd5ac7550283922865d3fc",
+        "head": "e54cc0ada4d2aed3f3f0e121ab3e9f304e63b9c3a1fb05674fbffd316d8016d5"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "The scanner source diff changes only scanComment and scanFrontend. The three direct call-site count changes and absence of observed target-set changes were manually checked in the original experiment. Before this corpus run, unchanged per-caller unresolved counts and checked public function observations were fixed as expectations; this is a regression control, not evidence of runtime equivalence.",
+      "expected": {
+        "observedDirectTargetChanges": [],
+        "experimentalObservedDirectCallSiteCountChanges": [
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 4,
+            "after": 2
+          },
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "target": "src/frontend-model.virune#lexAdvance",
+            "before": 3,
+            "after": 1
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 8,
+            "after": 7
+          }
+        ],
+        "experimentalUnresolvedCallSiteCountChanges": [],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
+    },
+    {
+      "id": "pr-355-showcase-detached-ffi",
+      "baseCommit": "c8164a11b2abd3f6ea5fe14bcd2d8b673c2a987d",
+      "headCommit": "7471c2627819640e4a45f1559ac353c964c9bd82",
+      "projectPath": "examples/feature-showcase/node",
+      "sourceSha256": {
+        "base": "3262a93e9eda8a4621d0719c7b231ca0210ec4e793c23a3c380637f7727b5ff8",
+        "head": "3262a93e9eda8a4621d0719c7b231ca0210ec4e793c23a3c380637f7727b5ff8"
+      },
+      "manifestSha256": {
+        "base": "74a79b27a0f95be390f3aa0aa602013d00eb1eb5b68f3722c93cea5cbcc51dc8",
+        "head": "74a79b27a0f95be390f3aa0aa602013d00eb1eb5b68f3722c93cea5cbcc51dc8"
+      },
+      "groundTruth": "Historical retired official Node showcase. The checked entry and its four-module import closure are independently byte-identical. The PR adds src/ffi/node-os.virune with public hostname, plus other example artifacts outside that closure. Empty observed deltas are expected for the checked closure, not evidence that the new public declaration, interop boundary, or other project files did not change. The case is a coverage boundary control, not a true negative at whole-project scope.",
+      "expected": {
+        "observedDirectTargetChanges": [],
+        "experimentalObservedDirectCallSiteCountChanges": [],
+        "experimentalUnresolvedCallSiteCountChanges": [],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
+    },
+    {
+      "id": "pr-1078-parser-transport-delegates",
+      "baseCommit": "fb7edbce817376da3beefd82638cbf111360f013",
+      "headCommit": "5e2b692d59f0517d5c28ce13aaf7665e50b3b286",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "8dc135b98a5f90d0f3d864ce43ab4ee5171d15504ee85d133b533b350fa83a85",
+        "head": "0cca12412bc92a5aa16e1c8411c51199e1822473f3cd5ac7550283922865d3fc"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "Historical #1078 parser input transport. Six new module-public functions, unchanged existing public signatures/effects and four Json-to-Tokens direct delegate replacements were fixed from the source diff before analysis. The five added packer edges in window/retry callers were independently checked against source after the first observation, not pre-registered discovery results. The changed lexer spec is outside the checked 32-module entry closure. Module-public declarations do not attest a package API or ABI change; no runtime equivalence or performance claim.",
+      "expected": {
+        "observedDirectTargetChanges": [
+          {
+            "caller": "src/frontend-parser-core.virune#decodeDetailedDeclaration",
+            "removed": [
+              "src/frontend-declaration-parser.virune#parseDetailedDeclarationJson"
+            ],
+            "added": [
+              "src/frontend-declaration-parser.virune#parseDetailedDeclarationTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodeLambdaHeader",
+            "removed": [
+              "src/frontend-lambda-parser.virune#parseLambdaHeaderJson"
+            ],
+            "added": [
+              "src/frontend-lambda-parser.virune#parseLambdaHeaderTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodePattern",
+            "removed": [
+              "src/frontend-pattern-parser.virune#parsePatternJson"
+            ],
+            "added": [
+              "src/frontend-pattern-parser.virune#parsePatternTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodeTypeReference",
+            "removed": [
+              "src/frontend-declaration-parser.virune#parseTypeReferenceJson"
+            ],
+            "added": [
+              "src/frontend-declaration-parser.virune#parseTypeReferenceTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadDetailedDeclaration",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadLambdaHeader",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadPattern",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadTypeReference",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#parserTokenWindow",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          }
+        ],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": [
+          "src/frontend-declaration-parser.virune#parseDetailedDeclarationTokens",
+          "src/frontend-declaration-parser.virune#parseTypeReferenceTokens",
+          "src/frontend-lambda-parser.virune#parseLambdaHeaderTokens",
+          "src/frontend-model.virune#packFrontendTokens",
+          "src/frontend-model.virune#unpackFrontendTokens",
+          "src/frontend-pattern-parser.virune#parsePatternTokens"
+        ]
+      }
+    }
+  ]
+}

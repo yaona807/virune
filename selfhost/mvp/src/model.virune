@@ -94,6 +94,7 @@ pub enum MvpStatement derives Json {
 	BreakValue(MvpSpan)
 	ContinueValue(MvpSpan)
 	DiscardValue(Int, MvpSpan)
+	CallStatement(Int, MvpSpan)
 	ReturnValue(Int, MvpSpan)
 }
 
@@ -139,6 +140,7 @@ pub enum MvpHirStatement derives Json {
 	HirBreak(MvpSpan)
 	HirContinue(MvpSpan)
 	HirDiscard(Int, MvpSpan)
+	HirCallStatement(Int, MvpSpan)
 	HirReturn(Int, MvpSpan)
 }
 
@@ -217,6 +219,7 @@ pub fn listType(elementType: MvpType) -> MvpType? {
 		StringType => Some(MvpType.ListType(MvpListElementType.StringElement))
 		UnitType => Some(MvpType.ListType(MvpListElementType.UnitElement))
 		NamedType(name) => Some(MvpType.NamedListType(name))
+		FutureType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		TupleType(shape) => Some(MvpType.NamedListType(shape))
 		ListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
 		NamedListType(_) => Some(MvpType.NamedListType(typeName(elementType)))
@@ -295,6 +298,8 @@ pub fn makeTupleType(elements: List<MvpType>) -> MvpType {
 	return MvpType.TupleType("$Tuple<" + String.join(names, ",") + ">")
 }
 
+// A user can declare Future<T>. Only async call results use the private
+// identity, including inside a compact callable, tuple or collection.
 pub fn typeName(value: MvpType) -> String {
 	return match value {
 		BoolType => "Bool"
@@ -308,17 +313,34 @@ pub fn typeName(value: MvpType) -> String {
 		NamedListType(name) => "List<" + name + ">"
 		NamedOptionalType(name) => if String.startsWith(name, "fn(") then "(" + name + ")?" else name + "?"
 		NamedListOptionalType(name) => "List<" + name + ">?"
-		FutureType(name) => "Future<" + name + ">"
+		FutureType(name) => "$Future<" + name + ">"
 		TupleType(shape) => shape
 		ErrorType => "<error>"
 	}
+}
+
+// Keep the private key out of user-facing messages, including nested applications.
+fn diagnosticSpelling(name: String) -> String {
+	let marker = "$Future<"
+	if !String.contains(name, marker) {
+		return name
+	}
+	let mut display = ""
+	let mut index = 0
+	for character in String.codePoints(name) {
+		if character != "$" || String.slice(name, index, Some(index + String.length(marker))) != marker {
+			display = display + character
+		}
+		index = index + 1
+	}
+	return display
 }
 
 pub fn errorDiagnostic(code: String, message: String, valueSpan: MvpSpan) -> MvpDiagnostic {
 	return MvpDiagnostic {
 		code: code,
 		severity: "error",
-		message: message,
+		message: diagnosticSpelling(message),
 		span: valueSpan,
 	}
 }
@@ -394,6 +416,99 @@ pub fn functionReturnName(value: String) -> String {
 	return "<error>"
 }
 
+// Shared structural view of the compact parser's type spelling. The checker
+// resolves names against its declaration scope; the incremental receipt uses
+// exactly the same leaves to track dependencies. Neither guesses from text.
+pub record MvpTypeSpelling {
+	kind: String
+	name: String
+	components: List<String>
+}
+
+pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
+	let text = compactTypeName(value)
+	let end = String.length(text) - 1
+	let invalid = MvpTypeSpelling {
+		kind: "invalid",
+		name: text,
+		components: [],
+	}
+	if end < 0 {
+		return invalid
+	}
+	// A callable's optional suffix belongs to its result, not the callable.
+	if String.startsWith(text, "fn(") {
+		let parameters = functionParameterNames(text)
+		let result = functionReturnName(text)
+		if result == "" || result == "<error>" || text != "fn(" + String.join(parameters, ",") + ")->" + result {
+			return invalid
+		}
+		return MvpTypeSpelling {
+			kind: "function",
+			name: "",
+			components: List.append(parameters, result),
+		}
+	}
+	let suffix = String.slice(text, end, None)
+	if suffix == "?" {
+		return MvpTypeSpelling {
+			kind: "optional",
+			name: "",
+			components: [String.slice(text, 0, Some(end))],
+		}
+	}
+	// Provider keys are supplied by the linker, not parsed as source names.
+	if String.startsWith(text, "$ProjectRecord$") {
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
+	}
+	let tuple = String.startsWith(text, "(") && suffix == ")" || String.startsWith(text, "$Tuple<") && suffix == ">"
+	if tuple {
+		let start = if String.startsWith(text, "(") then 1 else String.length("$Tuple<")
+		let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
+		if List.length(parts) == 1 && String.startsWith(text, "(fn(") && text == "(" + String.join(parts, ",") + ")" {
+			return decomposeMvpTypeSpelling(String.slice(text, 1, Some(end)))
+		}
+		if List.length(parts) < 2 || text != String.slice(text, 0, Some(start)) + String.join(parts, ",") + suffix {
+			return invalid
+		}
+		return MvpTypeSpelling {
+			kind: "tuple",
+			name: "",
+			components: parts,
+		}
+	}
+	let mut base = ""
+	for character in String.codePoints(text) {
+		if character == "<" {
+			break
+		}
+		base = base + character
+	}
+	if base == text {
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
+	}
+	if base == "" || suffix != ">" {
+		return invalid
+	}
+	let parts = splitTypeNames(String.slice(text, String.length(base) + 1, Some(end)), 0)
+	if text != base + "<" + String.join(parts, ",") + ">" {
+		return invalid
+	}
+	return MvpTypeSpelling {
+		kind: "generic",
+		name: base,
+		components: parts,
+	}
+}
+
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 	let chars = String.codePoints(value)
 	let mut started = false
@@ -452,6 +567,23 @@ pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 	return None
 }
 
+fn validationArgumentName(value: MvpType) -> String {
+	return match optionalElementType(value) {
+		Some(element) => "Option<" + validationArgumentName(element) + ">"
+		None => match listElementType(value) {
+		Some(element) => "List<" + validationArgumentName(element) + ">"
+		None => typeName(value)
+	}
+	}
+}
+
+pub fn validationResultType(item: MvpType, failure: MvpType) -> MvpType {
+	if item == MvpType.ErrorType || failure == MvpType.ErrorType {
+		return MvpType.ErrorType
+	}
+	return MvpType.NamedType("Result<" + validationArgumentName(item) + ", List<" + validationArgumentName(failure) + ">>")
+}
+
 pub fn typeFromName(value: String) -> MvpType {
 	let compact = compactTypeName(value)
 	// Parentheses distinguish an optional callable from an optional return.
@@ -468,6 +600,29 @@ pub fn typeFromName(value: String) -> MvpType {
 			Some(valueType) => valueType
 			None => MvpType.ErrorType
 		}
+	}
+	// Validation is the standard alias for a Result accumulating errors.
+	if compact == "Validation" {
+		return MvpType.ErrorType
+	}
+	if String.startsWith(compact, "Validation<") {
+		let end = String.length(compact) - 1
+		if String.slice(compact, end, None) != ">" {
+			return MvpType.ErrorType
+		}
+		let parts = splitTypeNames(String.slice(compact, String.length("Validation<"), Some(end)), 0)
+		if List.length(parts) != 2 {
+			return MvpType.ErrorType
+		}
+		let item = match List.get(parts, 0) {
+			Some(text) => if text == "" || text == "<error>" then MvpType.ErrorType else typeFromName(text)
+			None => MvpType.ErrorType
+		}
+		let failure = match List.get(parts, 1) {
+			Some(text) => if text == "" || text == "<error>" then MvpType.ErrorType else typeFromName(text)
+			None => MvpType.ErrorType
+		}
+		return validationResultType(item, failure)
 	}
 	if compact == "Bool" {
 		return MvpType.BoolType
@@ -487,7 +642,7 @@ pub fn typeFromName(value: String) -> MvpType {
 	if String.startsWith(compact, "$Tuple<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
 		return MvpType.TupleType(compact)
 	}
-	if String.startsWith(compact, "Future<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
+	if String.startsWith(compact, "$Future<") && String.slice(compact, String.length(compact) - 1, None) == ">" {
 		let inner = genericArgument(compact, 0)
 		let hasExtra = match genericArgument(compact, 1) {
 			Some(_) => true
@@ -892,6 +1047,12 @@ fn joinMvpTokenChunks(chunks: List<MvpLexTransport>, start: Int, end: Int) -> Li
 	return List.concat(left, right)
 }
 
+// StringLiteral's escape set is defined by spec/grammar.ebnf.
+// Keep the compact lexer independently buildable from the frontend model.
+fn isStringEscapeCharacter(value: String) -> Bool {
+	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
+}
+
 pub fn lexMvp(source: String) -> MvpLexTransport {
 	let chars = String.codePoints(lowerTypeOnlyDeclarations(source))
 	let mut index = 0
@@ -991,6 +1152,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 		if value == "\"" {
 			let mut text = "\""
 			let mut escaped = false
+			let mut escapeStart = start
 			let mut closed = false
 			index = index + 1
 			column = column + 1
@@ -999,8 +1161,12 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					Some(item) => item
 					None => ""
 				}
-				if character == "\n" {
+				if character == "\n" || character == "\r" {
 					break
+				}
+				let startsEscape = character == "\\" && !escaped
+				if startsEscape {
+					escapeStart = lexerPosition(index, line, column)
 				}
 				text = text + character
 				index = index + 1
@@ -1009,7 +1175,10 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					closed = true
 					break
 				}
-				if character == "\\" && !escaped {
+				if escaped && !isStringEscapeCharacter(character) {
+					diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Invalid string escape", span(escapeStart, lexerPosition(index, line, column))))
+				}
+				if startsEscape {
 					escaped = true
 				} else {
 					escaped = false

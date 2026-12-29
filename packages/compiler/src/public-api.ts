@@ -1,3 +1,4 @@
+import { presentDiagnostics } from './diagnostics/guidance.js';
 import { compileSource as compileSourceDetailed } from './compiler.js';
 import { buildProject as buildProjectDetailed, loadConfig, type ViruneConfig } from './project/project.js';
 import { diagnosticsToDocument, diagnosticsToJson, renderDiagnostic } from './diagnostics/render.js';
@@ -42,7 +43,7 @@ export function compileSource(source: SourceFile, options: CompileOptions = {}):
 	const result = compileSourceDetailed(source, options);
 	return {
 		source: result.source,
-		diagnostics: result.diagnostics,
+		diagnostics: presentDiagnostics(result.diagnostics),
 		...(result.output === undefined ? {} : { output: result.output }),
 	};
 }
@@ -58,11 +59,11 @@ export async function buildProject(
 		config: result.config,
 		modules: result.modules.map(module => ({
 			source: module.source,
-			diagnostics: module.diagnostics,
+			diagnostics: presentDiagnostics(module.diagnostics),
 			...(module.output === undefined ? {} : { output: module.output }),
 			...(module.outputPath === undefined ? {} : { outputPath: module.outputPath }),
 		})),
-		diagnostics: result.diagnostics,
+		diagnostics: presentDiagnostics(result.diagnostics),
 	};
 }
 

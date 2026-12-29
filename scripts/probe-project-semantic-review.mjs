@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { lex } from '../packages/compiler/dist/src/syntax/tokens.js';
 import { parse } from '../packages/compiler/dist/src/syntax/parser.js';
+import { createLocalProjectReader } from './semantic-local-project-reader.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const anchor = span => [span.fileId, span.start.offset, span.end.offset].join(':');
@@ -41,8 +42,16 @@ function visitCalls(body, visit) {
 	for (const child of Object.values(body)) visitCalls(child, visit);
 }
 
-async function sample(dir) {
-	const project = await buildProject(dir, { write: false });
+async function sample(dir, includeProjectConfiguration) {
+	const read = await createLocalProjectReader(dir);
+	const manifestPath = resolve(dir, 'virune.json');
+	let manifestSha256 = null;
+	const project = await buildProject(dir, { write: false, host: { readFile: async path => {
+		const bytes = await read(path);
+		// Bind the bytes actually supplied to the compiler, not a second manifest read.
+		if (includeProjectConfiguration && resolve(path) === manifestPath) manifestSha256 = digest(bytes);
+		return bytes.toString('utf8');
+	} } });
 	const errors = project.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
 	if (errors.length > 0) throw new Error(`Invalid project (${errors.length} errors): ${errors[0].code}: ${errors[0].message}`);
 	const facts = new Map();
@@ -64,7 +73,7 @@ async function sample(dir) {
 				checked, symbols: module.semantic.symbols, public: checked.public === true, internal: checked.internal === true,
 				declaredEffects: sorted(new Set(checked.effects)).join(','),
 				signature: module.semantic.arena.display(symbol.typeId),
-				content: digest(declarationText), targets: new Set(), unknown: new Map(),
+				content: digest(declarationText), targets: new Map(), unknown: new Map(),
 			});
 		}
 	}
@@ -74,15 +83,18 @@ async function sample(dir) {
 			// Imported functions retain their origin span in the checked signature.
 			// An unrecognized span is unknown rather than matched by spelling.
 			const target = symbol?.kind === 'function' ? byAnchor.get(anchor(symbol.span)) : undefined;
-			if (target !== undefined && !foreignCall) fact.targets.add(target);
+			if (target !== undefined && !foreignCall) fact.targets.set(target, (fact.targets.get(target) ?? 0) + 1);
 			else {
 				const kind = foreignCall ? 'foreign' : (symbol?.kind ?? callee.kind);
 				fact.unknown.set(kind, (fact.unknown.get(kind) ?? 0) + 1);
 			}
 		});
 	}
-	const sourceSha256 = digest(JSON.stringify(sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)])));
-	return { facts, sourceSha256 };
+	const checkedSourceClosure = sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)]);
+	const sourceSha256 = digest(JSON.stringify(checkedSourceClosure));
+	const { languageVersion, platform, target } = project.config;
+	if (includeProjectConfiguration) assert.equal(typeof platform, 'string', 'Expected a scalar effective project platform');
+	return { facts, sourceSha256, checkedSourceClosure, configuration: { manifestSha256, languageVersion, platform, target } };
 }
 
 function shortestObservedPath(facts, root, changed) {
@@ -92,7 +104,7 @@ function shortestObservedPath(facts, root, changed) {
 		const path = queue[index];
 		const last = path.at(-1);
 		if (changed.has(last)) return path;
-		for (const next of sorted(facts.get(last).targets)) {
+		for (const next of sorted(facts.get(last).targets.keys())) {
 			if (seen.has(next)) continue;
 			seen.add(next);
 			queue.push([...path, next]);
@@ -116,11 +128,45 @@ function compareObservedTargets(base, head, common) {
 	return common.flatMap(caller => {
 		const before = base.get(caller).targets;
 		const after = head.get(caller).targets;
-		const removed = sorted([...before].filter(target => !after.has(target)));
-		const added = sorted([...after].filter(target => !before.has(target)));
+		const removed = sorted([...before.keys()].filter(target => !after.has(target)));
+		const added = sorted([...after.keys()].filter(target => !before.has(target)));
 		// These are changes to a caller's observed set, not paired call-site
 		// replacements or proof about targets outside the checked graph.
 		return removed.length || added.length ? [{ caller, removed, added }] : [];
+	});
+}
+
+// Only targets observed on both sides: added/removed targets already have
+// set evidence. These are static checked call-site occurrences, never runtime
+// execution counts or a performance estimate.
+function compareObservedCallSiteCounts(base, head) {
+	return sorted(base.keys()).flatMap(caller => {
+		const before = base.get(caller).targets;
+		const after = head.get(caller)?.targets;
+		if (after === undefined) return [];
+		return sorted(before.keys()).flatMap(target => {
+			const oldCount = before.get(target);
+			const newCount = after.get(target);
+			return newCount !== undefined && oldCount !== newCount
+				? [{ caller, target, before: oldCount, after: newCount }]
+				: [];
+		});
+	});
+}
+
+// A null count means the caller is absent from the observed side, not
+// that it has zero unresolved calls. Aggregate counts can hide transfers
+// between callers; neither counts nor categories resolve indirect targets.
+function compareUnresolvedCallSiteCounts(base, head) {
+	return sorted(new Set([...base.keys(), ...head.keys()])).flatMap(caller => {
+		const before = base.get(caller)?.unknown;
+		const after = head.get(caller)?.unknown;
+		const kinds = sorted(new Set([...(before?.keys() ?? []), ...(after?.keys() ?? [])]));
+		return kinds.flatMap(kind => {
+			const oldCount = before === undefined ? null : (before.get(kind) ?? 0);
+			const newCount = after === undefined ? null : (after.get(kind) ?? 0);
+			return oldCount !== newCount ? [{ caller, kind, before: oldCount, after: newCount }] : [];
+		});
 	});
 }
 
@@ -162,29 +208,69 @@ function compareCheckedInternalSignatureDisplays(base, head) {
 	});
 }
 
+// Membership is relative to the checked import closure, not repository file
+// addition/removal. Keep the exact digest input so consumers can verify it.
+function compareCheckedSourceClosure(base, head) {
+	const basePaths = new Set(base.map(([path]) => path));
+	const headPaths = new Set(head.map(([path]) => path));
+	return {
+		base, head,
+		entered: [...headPaths].filter(path => !basePaths.has(path)),
+		exited: [...basePaths].filter(path => !headPaths.has(path)),
+	};
+}
+
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
-export async function compareExperimentalProjectReview(baseDir, headDir, { includeInternalSignatureDisplays = false } = {}) {
-	const base = await sample(baseDir);
-	const head = await sample(headDir);
+export async function compareExperimentalProjectReview(baseDir, headDir, {
+	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
+	includeUnresolvedCallSiteCounts = false, includeCheckedSourceClosure = false, includeProjectConfiguration = false,
+} = {}) {
+	const base = await sample(baseDir, includeProjectConfiguration === true);
+	const head = await sample(headDir, includeProjectConfiguration === true);
 	return {
 		prototype: 'checked-project-review-probe-v1',
-		scope: 'Source functions and checked direct identifier calls. One possible path per public function and side. A missing path is not proof of no impact.',
+		scope: 'Partial project scope: only the configured entry and its import closure are checked; comparison covers source functions in those modules. Public functions in modules outside that closure are not compared. Paths follow checked direct identifier calls, at most one per observed public function and side. A missing path is not proof of no impact. An empty result does not rule out project-wide changes.',
 		notAnalyzed: [
 			'runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets',
 			'nominal type member contracts',
 		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
+		...(includeProjectConfiguration === true ? {
+			experimentalProjectConfiguration: {
+				scope: 'Effective language version, platform and target, plus the hash of manifest bytes read by the compiler (null if not read). Not a complete input closure, dependency identity or compatibility attestation.',
+				base: base.configuration, head: head.configuration,
+			},
+		} : {}),
+		...(includeCheckedSourceClosure === true ? {
+			experimentalCheckedSourceClosure: compareCheckedSourceClosure(base.checkedSourceClosure, head.checkedSourceClosure),
+		} : {}),
 		// Opt-in display evidence only. Equal displays do not establish nominal
 		// compatibility; these observations do not change the graph or its paths.
 		...(includeInternalSignatureDisplays === true ? {
 			experimentalCheckedInternalSignatureDisplayChanges: compareCheckedInternalSignatureDisplays(base.facts, head.facts),
 		} : {}),
+		...(includeObservedCallSiteCounts === true ? {
+			experimentalObservedDirectCallSiteCountChanges: compareObservedCallSiteCounts(base.facts, head.facts),
+		} : {}),
+		...(includeUnresolvedCallSiteCounts === true ? {
+			experimentalUnresolvedCallSiteCountChanges: compareUnresolvedCallSiteCounts(base.facts, head.facts),
+		} : {}),
 	};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	const dirs = process.argv.slice(2);
-	if (dirs.length !== 2) throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir>');
-	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(...dirs), null, 2) + '\n');
+	const [baseDir, headDir, ...flags] = process.argv.slice(2);
+	if (baseDir === undefined || headDir === undefined
+		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts' && flag !== '--checked-source-closure' && flag !== '--project-configuration')
+		|| new Set(flags).size !== flags.length) {
+		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts] [--checked-source-closure] [--project-configuration]');
+	}
+	const options = {
+		includeObservedCallSiteCounts: flags.includes('--call-site-counts'),
+		includeUnresolvedCallSiteCounts: flags.includes('--unresolved-call-site-counts'),
+		includeCheckedSourceClosure: flags.includes('--checked-source-closure'),
+		includeProjectConfiguration: flags.includes('--project-configuration'),
+	};
+	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(baseDir, headDir, options), null, 2) + '\n');
 }

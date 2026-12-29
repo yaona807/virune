@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
+import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const demoProfile = 'single-file-public-function-demo';
@@ -32,14 +33,6 @@ pub fn read() -> String uses Network {
 
 function sha256(value) {
 	return createHash('sha256').update(value).digest('hex');
-}
-
-function compiledIdentity(directory) {
-	const files = readdirSync(join(root, directory), { recursive: true, withFileTypes: true })
-		.filter(entry => entry.isFile() && entry.name.endsWith('.js'))
-		.map(entry => relative(root, join(entry.parentPath, entry.name)).split(sep).join('/')).sort();
-	if (files.length === 0) throw new Error(`No build output in ${directory}; run npm run build`);
-	return sha256(JSON.stringify(files.map(path => [path, sha256(readFileSync(join(root, path)))])));
 }
 
 function evidenceSpan(node, sourcePath) {
@@ -196,10 +189,10 @@ export function buildDemoIdentity(profile = demoProfile) {
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
 	return {
 		languageVersion: JSON.parse(lockfile).version,
-		analyzerSha256: sha256(JSON.stringify([compiledIdentity('packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
+		analyzerSha256: sha256(JSON.stringify([compiledJsTreeSha256(root, 'packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
 		projectManifestSha256: profileDigest(profile, sourcePath),
-		stdlibSha256: compiledIdentity('packages/stdlib/dist'),
-		runtimeSha256: compiledIdentity('packages/runtime/dist/src'),
+		stdlibSha256: compiledJsTreeSha256(root, 'packages/stdlib/dist'),
+		runtimeSha256: compiledJsTreeSha256(root, 'packages/runtime/dist/src'),
 		dependencyArtifactsSha256: sha256(lockfile),
 		interopManifestSha256: null,
 		configurationSha256: sha256(JSON.stringify({ emit: false, platform: 'neutral' })),
