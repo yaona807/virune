@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,6 +9,7 @@ import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
 import { measureProjectReviewCase, scoreProjectReviewObservations } from './measure-project-semantic-review-case.mjs';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
+import { createLocalProjectReader } from './semantic-local-project-reader.mjs';
 
 async function project(context, helperText, mainText, typesText) {
 	const root = await mkdtemp(join(tmpdir(), 'virune-project-review-'));
@@ -401,4 +403,93 @@ test('local compiled JS inventories are path-relative, ordered, and byte-sensiti
 	await rm(join(roots[1], 'dist', 'a.js'));
 	await rm(join(roots[1], 'dist', 'nested', 'z.js'));
 	assert.throws(() => compiledJsTreeSha256(roots[1], 'dist'), /No build output/);
+});
+
+test('local project reads reject lexical and physical root escapes before reading bytes', async t => {
+	const parent = await mkdtemp(join(tmpdir(), 'project-read-boundary-'));
+	t.after(() => rm(parent, { recursive: true, force: true }));
+	const root = join(parent, 'project');
+	const sibling = join(parent, 'project-other');
+	await mkdir(root);
+	await mkdir(sibling);
+	await writeFile(join(root, 'source.virune'), 'local');
+	await writeFile(join(sibling, 'source.virune'), 'outside');
+	const read = await createLocalProjectReader(root);
+	assert.equal((await read(join(root, 'source.virune'))).toString(), 'local');
+	await assert.rejects(read(join(sibling, 'source.virune')), /outside the local root/);
+	await symlink(sibling, join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+	await assert.rejects(read(join(root, 'linked', 'source.virune')), /resolves outside the local root/);
+	await assert.rejects(read(root), /not a regular file/);
+	await symlink(root, join(parent, 'alias'), process.platform === 'win32' ? 'junction' : 'dir');
+	const alias = await createLocalProjectReader(join(parent, 'alias'));
+	assert.equal((await alias(join(parent, 'alias', 'source.virune'))).toString(), 'local');
+	// Some filesystems allow a case-only sibling. Others resolve the spelling
+	// to the same physical directory, in which case there is no escape fixture.
+	const caseSibling = join(parent, 'Project');
+	await mkdir(caseSibling, { recursive: true });
+	const rootStat = await stat(root, { bigint: true });
+	const siblingStat = await stat(caseSibling, { bigint: true });
+	if (rootStat.dev !== siblingStat.dev || rootStat.ino !== siblingStat.ino) {
+		await writeFile(join(caseSibling, 'outside.virune'), 'case-only sibling');
+		await symlink(caseSibling, join(root, 'case-link'), process.platform === 'win32' ? 'junction' : 'dir');
+		await assert.rejects(read(join(root, 'case-link', 'outside.virune')), /resolves outside the local root/);
+	}
+});
+
+test('project reader rejects a POSIX FIFO without waiting for a writer', { skip: process.platform === 'win32' }, async t => {
+	const root = await mkdtemp(join(tmpdir(), 'project-read-fifo-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const fifo = join(root, 'source.virune');
+	execFileSync('mkfifo', [fifo]);
+	// Run in a bounded subprocess so a blocking-open regression fails instead
+	// of leaving the test worker waiting forever on the FIFO.
+	const readerUrl = new URL('./semantic-local-project-reader.mjs', import.meta.url).href;
+	execFileSync(process.execPath, ['--input-type=module', '-e', `
+		import assert from 'node:assert/strict';
+		import { createLocalProjectReader } from ${JSON.stringify(readerUrl)};
+		const [root, fifo] = process.argv.slice(1);
+		const read = await createLocalProjectReader(root);
+		await assert.rejects(read(fifo), /not a regular file/);
+	`, root, fifo], { timeout: 5000 });
+});
+
+test('a source directory link outside the checked project produces no report', async t => {
+	const outside = await mkdtemp(join(tmpdir(), 'project-outside-source-'));
+	t.after(() => rm(outside, { recursive: true, force: true }));
+	await writeFile(join(outside, 'external.virune'), 'pub fn imported() -> Int => 7\n');
+	const base = await project(t, helper(1), 'pub fn main() -> Int => 0\n');
+	const head = await project(t, helper(1), 'import { imported } from "./linked/external.virune"\npub fn main() -> Int => imported()\n');
+	await symlink(outside, join(head, 'src', 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+	await assert.rejects(compareExperimentalProjectReview(base, head, { includeCheckedSourceClosure: true }), /Invalid project.*resolves outside the local root/);
+});
+
+test('corpus runner rejects a manifest link outside the local project even when its bytes match', async t => {
+	const parent = await mkdtemp(join(tmpdir(), 'project-manifest-boundary-'));
+	t.after(() => rm(parent, { recursive: true, force: true }));
+	const outside = join(parent, 'outside');
+	const root = join(parent, 'project');
+	await mkdir(outside);
+	await mkdir(root);
+	const manifest = '{\n\t"languageVersion": "1.0",\n\t"platform": "node",\n\t"sourceDir": "src",\n\t"outDir": "dist",\n\t"entry": "src/main.virune",\n\t"target": "es2022",\n\t"sourceMap": true,\n\t"sourcesContent": true,\n\t"test": {\n\t\t"include": ["**/*.spec.virune"]\n\t}\n}\n';
+	await writeFile(join(outside, 'virune.json'), manifest);
+	await symlink(join(outside, 'virune.json'), join(root, 'virune.json'), 'file');
+	await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /resolves outside the local root/);
+});
+
+
+test('linked package metadata cannot introduce a source outside the local project', async t => {
+	const outside = await mkdtemp(join(tmpdir(), 'project-outside-package-'));
+	t.after(() => rm(outside, { recursive: true, force: true }));
+	await writeFile(join(outside, 'package.json'), JSON.stringify({ name: 'outside-pkg', virune: './module.virune' }));
+	await writeFile(join(outside, 'module.virune'), 'pub fn imported() -> Int => 7\n');
+	const entry = 'import { imported } from "outside-pkg"\npub fn main() -> Int => imported()\n';
+	const base = await project(t, helper(1), entry);
+	const head = await project(t, helper(1), entry);
+	await mkdir(join(base, 'node_modules', 'outside-pkg'), { recursive: true });
+	await writeFile(join(base, 'node_modules', 'outside-pkg', 'package.json'), JSON.stringify({ name: 'outside-pkg', virune: './module.virune' }));
+	await writeFile(join(base, 'node_modules', 'outside-pkg', 'module.virune'), 'pub fn imported() -> Int => 7\n');
+	await mkdir(join(head, 'node_modules'));
+	await symlink(outside, join(head, 'node_modules', 'outside-pkg'), process.platform === 'win32' ? 'junction' : 'dir');
+	assert.deepEqual((await compareExperimentalProjectReview(base, base)).publicFunctionMembershipChanged, []);
+	await assert.rejects(compareExperimentalProjectReview(base, head), /Invalid project.*L4003/);
 });
