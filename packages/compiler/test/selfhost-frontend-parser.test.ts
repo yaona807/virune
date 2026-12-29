@@ -497,6 +497,71 @@ test('documentation group diagnostics point at comments and preserve subsequent 
 	}
 });
 
+test('documentation does not attach an earlier group when a later group spans inline code', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const lineEnd of ['\n', '\r\n']) {
+			for (const [source, kind, name] of [
+				['/// first\n\n/// second\npub fn f() -> Int => 42 /// inline\n', 'FunctionDeclaration', 'f'],
+				['record R {\n/// first\n\n/// second\nx: Int /// inline\n}\n', 'RecordField', 'x'],
+			] as const) {
+				const text = source.replaceAll('\n', lineEnd);
+				const parsed = parse(loaded.module, text);
+				assert.equal(parsed.accepted, false);
+				assert.deepEqual(parsed.diagnostics.map(d => d.code).sort(), ['L0010', 'L0013']);
+				assert.deepEqual(parsed.nodes.find(n => n.kind === kind && n.text === name)?.documentation, []);
+				assert.equal(text.slice(parsed.diagnostics.find(d => d.code === 'L0013')!.span.start.offset,
+					parsed.diagnostics.find(d => d.code === 'L0013')!.span.end.offset), '/// first');
+			}
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('documentation ownership is not inferred from a recovered record body', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const newline of ['\n', '\r\n']) {
+			for (const members of [
+				'/// First\n@jsonName("z")\nx: Int',
+				'@jsonName("z")\n/// First\nx: Int',
+				'@jsonName("z")\n/// First\n@jsonName("v")\nx: Int',
+				'/// First\n§\nx: Int',
+				'/// First\nx: Int\n?: String\n/// Second\nz: Int',
+			]) {
+				const source = ('record R derives Json {\n' + members + '\n}\nrecord S {\n/// Valid\ny: Int\n}\n/// Next\nfn next() -> Int => 0\n').replaceAll('\n', newline);
+				const parsed = parse(loaded.module, source);
+				const recovered = parsed.diagnostics.some(d => d.code === 'L0001' || d.code === 'L0002');
+				const field = parsed.nodes.find(n => n.kind === 'RecordField' && n.text === 'x');
+				// Until attributed fields are parsed, they take the same
+				// fail-closed recovery path as invalid field syntax. Once
+				// supported, ownership must use the first attribute anchor,
+				// rather than the identifier or a recovery node.
+				if (recovered) {
+					assert.equal(parsed.accepted, false);
+					assert.ok(parsed.diagnostics.some(d => d.code === 'L0010'));
+					assert.ok(parsed.nodes.filter(n => n.kind === 'RecordField' && n.text !== 'y').every(n => n.documentation.length === 0));
+				} else {
+					assert.ok(members.includes('@jsonName'), members);
+					assert.deepEqual(field?.documentation, members.startsWith('/// First') ? ['First'] : []);
+					assert.equal(parsed.diagnostics.some(d => d.code === 'L0010'), !members.startsWith('/// First'));
+				}
+				assert.ok(parsed.nodes.filter(n => n.kind === 'RecordField' && n.text === '@').every(n => n.documentation.length === 0));
+				assert.deepEqual(parsed.nodes.find(n => n.kind === 'RecordField' && n.text === 'y')?.documentation, ['Valid']);
+				assert.deepEqual(parsed.nodes.find(n => n.kind === 'FunctionDeclaration' && n.text === 'next')?.documentation, ['Next']);
+			}
+			const unclosed = parse(loaded.module, 'record R {\n/// First\nx: Int\n'.replaceAll('\n', newline));
+			assert.equal(unclosed.accepted, false);
+			assert.ok(unclosed.diagnostics.some(d => d.code === 'L0002'));
+			assert.ok(unclosed.diagnostics.some(d => d.code === 'L0010'));
+			assert.deepEqual(unclosed.nodes.find(n => n.kind === 'RecordField' && n.text === 'x')?.documentation, []);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser terminates safely for bounded malformed-input regression cases', async () => {
 	const loaded = await loadFrontendParser();
 	try {

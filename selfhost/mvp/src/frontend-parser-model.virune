@@ -127,6 +127,10 @@ fn unattachedDocumentation(group: DocumentationGroup) -> ParserDiagnostic {
 	return parserDiagnostic("L0010", "Documentation comment is not attached to a supported declaration", group.span)
 }
 
+fn inlineDocumentation(group: DocumentationGroup) -> ParserDiagnostic {
+	return parserDiagnostic("L0010", "Documentation comments must be the first non-whitespace content on their line", group.span)
+}
+
 fn duplicateDocumentation(group: DocumentationGroup) -> ParserDiagnostic {
 	return parserDiagnostic("L0013", "A declaration cannot have multiple documentation comment groups", group.span)
 }
@@ -161,8 +165,11 @@ pub fn documentationBefore(state: DocumentationState, offset: Int, significantSe
 			lines = group.lines
 			continue
 		}
-		if group.inlineContent {
-			diagnostics = List.append(diagnostics, parserDiagnostic("L0010", "Documentation comments must be the first non-whitespace content on their line", group.span))
+		// Keep an inline-invalid group that spans its target until owner
+		// resolution: an earlier group reaching that same declaration is
+		// a duplicate even though the last group cannot attach.
+		if group.inlineContent && (group.blocked || group.target < 0 || group.target >= group.span.end.offset) {
+			diagnostics = List.append(diagnostics, inlineDocumentation(group))
 			continue
 		}
 		if group.blocked || group.target < 0 {
@@ -197,6 +204,10 @@ pub fn declarationDocumentation(state: DocumentationState, supported: Bool, keyw
 	let mut index = 0
 	for group in state.pending {
 		index = index + 1
+		if group.inlineContent {
+			diagnostics = List.append(diagnostics, inlineDocumentation(group))
+			continue
+		}
 		if index < List.length(state.pending) {
 			diagnostics = List.append(diagnostics, if supported then duplicateDocumentation(group) else unattachedDocumentation(group))
 			continue
@@ -296,17 +307,48 @@ fn unsupportedMemberLabel(nodes: List<FrontendAstNode>, node: FrontendAstNode) -
 	return "a function parameter"
 }
 
+// The detailed parser can produce recovery fields that are not actual
+// declarations. Ownership in a syntactically rejected record body is not
+// established; do not let a recovery node claim a documentation group.
+fn recordBodyHasSyntaxError(body: FrontendAstNode, diagnostics: List<ParserDiagnostic>) -> Bool {
+	for diagnostic in diagnostics {
+		if diagnostic.severity != "error" || (diagnostic.code != "L0001" && diagnostic.code != "L0002") {
+			continue
+		}
+		let start = diagnostic.span.start.offset
+		let end = diagnostic.span.end.offset
+		if start < body.span.end.offset && end > body.span.start.offset {
+			return true
+		}
+		// A missing closing token at EOF has a zero-width diagnostic.
+		if start == end && start >= body.span.start.offset && start <= body.span.end.offset {
+			return true
+		}
+	}
+	return false
+}
+
 // A nested comment's next token must be the actual member anchor. Do not
 // forward an unmatched group to the next top-level declaration.
-fn nestedDocumentationTargets(nodes: List<FrontendAstNode>, groups: List<DocumentationGroup>) -> Map<Int, Int> {
+fn nestedDocumentationTargets(parsed: FrontendParseResult, groups: List<DocumentationGroup>) -> Map<Int, Int> {
+	let nodes = parsed.nodes
 	let mut targets = Map.empty<Int, Int>()
 	for group in groups {
 		targets = Map.set(targets, group.target, -1)
 	}
 	for node in nodes {
 		let start = node.span.start.offset
-		if Map.has(targets, start) && (memberSupportsDocumentation(node.kind) || node.kind == "ImportItem" || node.kind == "Parameter" || node.kind == "ExternParameter") {
+		if Map.has(targets, start) && (node.kind == "EnumVariant" || node.kind == "ExternFunction" || node.kind == "ImportItem" || node.kind == "Parameter" || node.kind == "ExternParameter") {
 			targets = Map.set(targets, start, node.id)
+		}
+		if node.kind == "RecordBody" && !recordBodyHasSyntaxError(node, parsed.diagnostics) {
+			for id in node.children {
+				let field = documentedNodeAt(nodes, id)
+				let anchor = field.span.start.offset
+				if field.kind == "RecordField" && Map.has(targets, anchor) {
+					targets = Map.set(targets, anchor, id)
+				}
+			}
 		}
 		if node.kind == "Block" {
 			for id in node.children {
@@ -326,7 +368,7 @@ pub fn documentFrontendMembers(parsed: FrontendParseResult, state: Documentation
 	let mut nodes = parsed.nodes
 	let groups = state.nested
 	if List.isNotEmpty(groups) {
-		let targets = nestedDocumentationTargets(nodes, groups)
+		let targets = nestedDocumentationTargets(parsed, groups)
 		let mut attached = Map.empty<Int, Int>()
 		let mut index = 0
 		for group in groups {
@@ -337,6 +379,10 @@ pub fn documentFrontendMembers(parsed: FrontendParseResult, state: Documentation
 			let duplicate = index + 1 < List.length(groups) && documentationGroupAt(groups, index + 1).target == group.target
 			let current = index
 			index = index + 1
+			if group.inlineContent {
+				diagnostics = List.append(diagnostics, inlineDocumentation(group))
+				continue
+			}
 			if id < 0 {
 				diagnostics = List.append(diagnostics, unattachedDocumentation(group))
 				continue
