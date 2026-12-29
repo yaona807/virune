@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { buildProject } from '@virune/compiler/experimental';
 import { lowerToHir } from '../../packages/compiler/dist/src/hir/lower.js';
 import { createLocalProjectReader } from '../semantic-local-project-reader.mjs';
+import { checkedBinding } from './call-bindings.mjs';
 
 // Use only on a trusted, stationary local tree. The host contains reads but
 // provides no sandbox for the compiler. Generated project code is never run.
@@ -30,7 +31,7 @@ function compareSites(a, b) {
 
 // The compiler lowers both pipeline forms to calls. Retain each callee
 // anchor as a half-open UTF-16 offset range in the caller's source.
-function observations({ ast, semantic }, declarations) {
+function observations({ ast, semantic }, declarations, bindings) {
 	const hir = lowerToHir(ast, semantic);
 	const sites = [];
 	for (const fn of hir.module.declarations) {
@@ -47,7 +48,8 @@ function observations({ ast, semantic }, declarations) {
 			if (nested || foreign || !target) {
 				const reason = nested ? 'nested-lambda' : foreign ? 'foreign'
 					: symbol?.kind === 'function' ? 'missing-origin' : symbol?.kind ?? callee.kind;
-				sites.push({ caller, start, end, reason });
+				const details = bindings && !nested && !foreign ? checkedBinding(hir, call) : undefined;
+				sites.push({ caller, start, end, reason, ...details });
 			} else {
 				sites.push({ caller, start, end, target });
 			}
@@ -63,12 +65,12 @@ export function indexCalls(project) {
 // One instance per trusted IncrementalProjectBuilder stream, starting
 // with the first build. Only the exact checked caller can reuse a row.
 // In particular, a re-export can change without editing its consumer.
-export function createCallIndexer() {
+export function createCallIndexer({ bindings = false } = {}) {
 	const cache = new WeakMap();
-	return project => assemble(project, cache);
+	return project => assemble(project, cache, bindings);
 }
 
-function assemble(project, cache) {
+function assemble(project, cache, bindings) {
 	const error = project.diagnostics.find(item => item.severity === 'error');
 	if (error) throw new Error(`Cannot query invalid project (${error.code})`);
 	if (project.modules.length === 0) throw new Error('No checked modules');
@@ -98,14 +100,14 @@ function assemble(project, cache) {
 	for (const module of project.modules) {
 		const saved = cache?.get(module);
 		const reuse = saved?.root === project.root;
-		const records = reuse ? saved.records : observations(module, declarations);
-		for (const { caller, target, start, end, reason } of records) {
+		const records = reuse ? saved.records : observations(module, declarations, bindings);
+		for (const { caller, target, start, end, reason, binding, callback } of records) {
 			const row = functions.get(caller);
 			if (cache && (reason === 'missing-origin' || (target && !functions.has(target)))) {
 				throw new Error('Call origin unavailable. Start with a fresh project build.');
 			}
 			if (reason) {
-				row.unknown.push({ caller, start, end, reason });
+				row.unknown.push({ caller, start, end, reason, ...(binding ? { binding, callback } : {}) });
 				continue;
 			}
 			if (!row.outgoing.has(target)) {
