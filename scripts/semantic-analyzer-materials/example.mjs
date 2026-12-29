@@ -22,7 +22,7 @@ export const examplePaths = Object.freeze([
 	'node_modules/@jridgewell/sourcemap-codec', 'node_modules/@jridgewell/trace-mapping',
 ]);
 
-function example() {
+export function withTemporaryExample(observe) {
 	const base = fileURLToPath(new URL('../../', import.meta.url));
 	const temp = join(base, '.test-tmp');
 	mkdirSync(temp, { recursive: true });
@@ -32,7 +32,7 @@ function example() {
 		for (const path of examplePaths) {
 			cpSync(join(base, path), join(root, path), { recursive: true, errorOnExist: true, force: false });
 		}
-		return inventoryExperimentalAnalyzer(root);
+		return observe(root);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
@@ -40,5 +40,5 @@ function example() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	if (process.argv.length !== 2) throw new Error('This example takes no arguments.');
-	process.stdout.write(JSON.stringify(example()) + '\n');
+	process.stdout.write(JSON.stringify(withTemporaryExample(inventoryExperimentalAnalyzer)) + '\n');
 }
