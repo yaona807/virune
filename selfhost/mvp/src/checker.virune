@@ -6464,6 +6464,7 @@ fn recoverStatementErrors(statementId: Int, errors: List<MvpDiagnostic>, context
 		WhileValue(id, _, _) => id
 		IfValue(id, _, _, _) => id
 		CallStatement(id, _) => id
+		DeferValue(id, _) => id
 		DiscardValue(id, _) => id
 		ReturnValue(id, _) => id
 		_ => -1
@@ -6634,13 +6635,16 @@ fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: L
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 
+fn isArithmeticOperator(operator: String) -> Bool {
+	return operator == "+" || operator == "-" || operator == "*" || operator == "/" || operator == "%"
+}
+
 // A failed field lookup has no usable type. A dotted path may be a
 // single identifier or an explicit field node. Recover through arithmetic
 // only: a failed comparison still has a Boolean result.
 fn invalidFieldOperand(node: MvpExpression, error: MvpDiagnostic) -> Bool {
 	if node.kind == "binary" {
-		let arithmetic = node.text == "+" || node.text == "-" || node.text == "*" || node.text == "/" || node.text == "%"
-		return arithmetic && node.span.start.offset <= error.span.start.offset && error.span.end.offset <= node.span.end.offset
+		return isArithmeticOperator(node.text) && node.span.start.offset <= error.span.start.offset && error.span.end.offset <= node.span.end.offset
 	}
 	return (node.kind == "field" || node.kind == "identifier") && node.span.start.offset == error.span.start.offset && node.span.end.offset == error.span.end.offset
 }
@@ -6837,6 +6841,81 @@ fn checkUnusedCall(checked: CheckedExpression, valueSpan: MvpSpan, context: Chec
 	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirCallStatement(checked.expressionId, valueSpan)))
 }
 
+fn acceptsDeferredType(value: MvpType) -> Bool {
+	return value == MvpType.UnitType || value == MvpType.NamedType("Never")
+}
+
+fn deferredTypeError(value: MvpType, context: CheckContext, location: MvpSpan) -> MvpDiagnostic {
+	let name = match functionTypeText(value) {
+		Some(_) => mismatchTypeName(value)
+		None => if value == MvpType.ErrorType then "<invalid>" else traitDiagnosticName(value, context.localRecordFields)
+	}
+	return errorDiagnostic("L2071", "defer expression must produce Unit, received " + name, location)
+}
+
+// A bad argument can leave the result type known. Recover that fact for
+// diagnostics only, with the same local-before-module lookup as checkCall.
+fn deferredCallResult(call: MvpExpression, context: CheckContext) -> MvpType? {
+	if call.kind != "call" {
+		return None
+	}
+	return match findBinding(context.bindings, call.text) {
+		Some(binding) => match functionTypeText(binding.valueType) {
+		Some(text) => Some(typeFromName(functionReturnName(text)))
+		None => None
+	}
+		None => match findSignature(context.signatures, call.text) {
+		Some(signature) => Some(signature.returnType)
+		None => None
+	}
+	}
+}
+
+fn failedDeferType(source: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> MvpType? {
+	if source.kind == "binary" {
+		return Some(if isArithmeticOperator(source.text) then MvpType.ErrorType else MvpType.BoolType)
+	}
+	let unresolved = error.code == "L1010" || error.code == "L2012" && String.startsWith(error.message, "Value of type ")
+	let invalid = error.code == "L2014" || error.code == "L2023" || error.code == "MatchResultMismatch"
+	if source.span == error.span && (unresolved || invalid) {
+		return Some(MvpType.ErrorType)
+	}
+	if source.kind == "invoke" && unresolved {
+		let callee: MvpExpression? = match List.get(source.children, 0) {
+			Some(id) => List.get(context.sourceExpressions, id)
+			None => None
+		}
+		return match callee {
+			Some(node) => if node.span == error.span then Some(MvpType.ErrorType) else None
+			None => None
+		}
+	}
+	return deferredCallResult(source, context)
+}
+
+fn failedDeferDiagnostics(id: Int, source: MvpExpression, context: CheckContext, error: MvpDiagnostic) -> List<MvpDiagnostic> {
+	let errors = failedValueDiagnostics(id, context, error)
+	return match failedDeferType(source, context, error) {
+		Some(value) => if acceptsDeferredType(value) then errors else List.append(errors, deferredTypeError(value, context, source.span))
+		None => errors
+	}
+}
+
+fn checkDeferredValue(checked: CheckedExpression, source: MvpExpression, location: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	if !acceptsDeferredType(checked.valueType) {
+		return Err([deferredTypeError(checked.valueType, context, source.span)])
+	}
+	return Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDefer(checked.expressionId, location)))
+}
+
+fn checkDefer(id: Int, location: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let source = sourceExpressionErrors(context, id)?
+	return match checkExpression(id, context, expressions) {
+		Ok(checked) => checkDeferredValue(checked, source, location, context, statements)
+		Err(error) => Err(failedDeferDiagnostics(id, source, context, error))
+	}
+}
+
 fn checkStatement(statementId: Int, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	// Recover while the enclosing statement's bindings are still in scope.
 	let checked = checkStatementBody(statementId, context, statements, expressions)
@@ -6860,6 +6939,7 @@ fn checkStatementBody(statementId: Int, context: CheckContext, statements: List<
 	}
 		BreakValue(valueSpan) => statementDiagnostics(checkBreak(valueSpan, context, statements, expressions))
 		ContinueValue(valueSpan) => statementDiagnostics(checkContinue(valueSpan, context, statements, expressions))
+		DeferValue(expressionId, valueSpan) => checkDefer(expressionId, valueSpan, context, statements, expressions)
 		DiscardValue(expressionId, valueSpan) => match checkExpression(expressionId, context, expressions) {
 		Ok(checked) => Ok(addHirStatement(statements, checked.expressions, context.bindings, MvpHirStatement.HirDiscard(checked.expressionId, valueSpan)))
 		Err(diagnostic) => Err(failedValueDiagnostics(expressionId, context, diagnostic))

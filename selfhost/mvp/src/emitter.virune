@@ -13,6 +13,8 @@ record EmitContext {
 	expressions: List<MvpHirExpression>
 	matchIds: List<Int>
 	firstMatchNumber: Int
+	deferStack: String
+	deferPrimary: String
 	projectRuntimeVariants: Bool
 	jsExports: List<String>
 }
@@ -104,6 +106,7 @@ fn collectStatementMatches(ids: List<Int>, statements: List<MvpHirStatement>, ex
 			HirFor(_, _, value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
 			HirWhile(value, body, _) => collectStatementMatches(body, statements, expressions, collectExpressionMatches(value, expressions, ordered))
 			HirIf(value, consequent, alternate, _) => collectStatementMatches(alternate, statements, expressions, collectStatementMatches(consequent, statements, expressions, collectExpressionMatches(value, expressions, ordered)))
+			HirDefer(value, _) => collectExpressionMatches(value, expressions, ordered)
 			HirDiscard(value, _) => collectExpressionMatches(value, expressions, ordered)
 			HirCallStatement(value, _) => collectExpressionMatches(value, expressions, ordered)
 			HirReturn(value, _) => collectExpressionMatches(value, expressions, ordered)
@@ -752,6 +755,7 @@ fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: E
 		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(consequentStatementIds, statements, context, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, context, depth + 1) + prefix + "}\n")
 		HirBreak(_) => prefix + "break;\n"
 		HirContinue(_) => prefix + "continue;\n"
+		HirDefer(expressionId, _) => prefix + context.deferStack + ".push(" + (if context.isAsync then "async " else "") + "() => " + emitExpression(expressionId, context) + ");\n"
 		HirDiscard(expressionId, _) => prefix + "void " + emitExpression(expressionId, context) + ";\n"
 		HirCallStatement(expressionId, _) => prefix + emitExpression(expressionId, context) + ";\n"
 		HirReturn(expressionId, _) => prefix + "return " + emitExpression(expressionId, context) + ";\n"
@@ -766,6 +770,32 @@ fn emitStatements(statementIds: List<Int>, statements: List<MvpHirStatement>, co
 	return code
 }
 
+// A callable's statement arena includes its nested blocks. Registrations
+// happen inside those blocks, but only the enclosing callable unwinds them.
+fn registersDefer(statements: List<MvpHirStatement>) -> Bool {
+	for statement in statements {
+		if match statement {
+			HirDefer(_, _) => true
+			_ => false
+		} {
+			return true
+		}
+	}
+	return false
+}
+
+fn emitFunctionBody(function: MvpHirFunction, context: EmitContext) -> String {
+	if context.deferStack == "" {
+		return emitStatements(function.statementIds, function.statements, context, 2)
+	}
+	let primary = context.deferPrimary
+	let cleanup = if context.isAsync then "await runDefersAsync" else "runDefers"
+	let mut code = "\t\tconst " + context.deferStack + " = [];\n\t\tlet " + primary + ";\n\t\ttry {\n"
+	code = code + emitStatements(function.statementIds, function.statements, context, 3)
+	code = code + "\t\t} catch ($error) {\n\t\t\t" + primary + " = $error;\n\t\t\tthrow $error;\n\t\t} finally {\n"
+	return code + "\t\t\t" + cleanup + "(" + context.deferStack + ", " + primary + ");\n\t\t}\n"
+}
+
 fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let names = parameterNames(function.parameters)
 	let parameters = if List.isEmpty(names) then "$ctx = rootTaskContext()" else String.join(names, ", ") + ", $ctx = rootTaskContext()"
@@ -776,7 +806,7 @@ fn emitFunction(function: MvpHirFunction, context: EmitContext) -> String {
 	let prefix = if function.isPublic && !jsExport && !alias then "export " else ""
 	let asyncPrefix = if function.isAsync then "async " else ""
 	let wrapper = if jsExport then emitJsExportWrapper(function) else ""
-	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitStatements(function.statementIds, function.statements, context, 2) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n") + (if alias then "export { " + binding + " as " + visible + " };\n" else "")
+	return prefix + asyncPrefix + "function " + emittedFunctionName(context, function.name) + "(" + parameters + ") {\n" + "\ttry {\n" + emitFunctionBody(function, context) + "\t} catch ($error) {\n" + "\t\tif (isPropagation($error)) return $error.value;\n" + "\t\tthrow $error;\n" + "\t}\n" + "}\n" + (if jsExport then wrapper else "\n") + (if alias then "export { " + binding + " as " + visible + " };\n" else "")
 }
 
 fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExports: List<String>, nativeExports: List<String>) -> String {
@@ -790,11 +820,20 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 	let mut nextNumber = 0
 	for function in moduleValue.functions {
 		let matchIds = collectStatementMatches(function.statementIds, function.statements, function.expressions, [])
+		let mut deferStack = ""
+		let mut deferPrimary = ""
+		if registersDefer(function.statements) {
+			deferStack = "$defers" + Debug.format(nextNumber)
+			deferPrimary = "$primary" + Debug.format(nextNumber + 1)
+			nextNumber = nextNumber + 2
+		}
 		let context = EmitContext {
 			isAsync: function.isAsync,
 			expressions: function.expressions,
 			matchIds: matchIds,
 			firstMatchNumber: nextNumber,
+			deferStack: deferStack,
+			deferPrimary: deferPrimary,
 			projectRuntimeVariants: projectRuntimeVariants,
 			jsExports: jsExports,
 		}
