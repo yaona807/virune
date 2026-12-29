@@ -231,3 +231,50 @@ pub fn main() -> Int => 0
 	assert.deepEqual(existing.coverage.base, { functions: 4, knownDistinctEdges: 1, unresolvedCallSites: { parameter: 1 } });
 	assert.deepEqual(existing.coverage.head, existing.coverage.base);
 });
+
+test('observed direct call-site multiplicity is opt-in and not a runtime invocation count', async t => {
+	const helpers = helper(1);
+	const beforeEntry = `import { calculate as chosen } from "./helper.virune"
+fn calculate(value: Int) -> Int => value + 100
+pub fn entry(value: Int) -> Int => chosen(value) + chosen(value) + calculate(value)
+pub fn indirect(call: fn (Int) -> Int) -> Int => call(1) + call(2)
+pub fn piped(value: Int) -> Int => (value |> chosen) + (value |> chosen())
+`;
+	const afterEntry = beforeEntry
+		.replace('chosen(value) + chosen(value)', 'chosen(value)')
+		.replace('call(1) + call(2)', 'call(1)')
+		.replace('(value |> chosen) + (value |> chosen())', 'value |> chosen()');
+	const before = await project(t, helpers, beforeEntry);
+	const after = await project(t, helpers, afterEntry);
+	const baseline = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(baseline.observedDirectTargetChanges, []);
+	assert.equal(baseline.coverage.base.knownDistinctEdges, baseline.coverage.head.knownDistinctEdges);
+	const option = { includeObservedCallSiteCounts: true };
+	const { experimentalObservedDirectCallSiteCountChanges: counts, ...existing } =
+		await compareExperimentalProjectReview(before, after, option);
+	assert.deepEqual(existing, baseline);
+	assert.deepEqual(counts, [
+		{ caller: 'src/main.virune#entry', target: 'src/helper.virune#calculate', before: 2, after: 1 },
+		{ caller: 'src/main.virune#piped', target: 'src/helper.virune#calculate', before: 2, after: 1 },
+	]);
+	const reverse = await compareExperimentalProjectReview(after, before, option);
+	assert.deepEqual(reverse.experimentalObservedDirectCallSiteCountChanges,
+		counts.map(({ caller, target, before, after }) => ({ caller, target, before: after, after: before })));
+	assert.deepEqual((await compareExperimentalProjectReview(before, before, option)).experimentalObservedDirectCallSiteCountChanges, []);
+});
+
+test('new and removed direct targets remain in set evidence rather than repeated count evidence', async t => {
+	const helpers = helper(1) + helper(2).replace('calculate', 'alternate');
+	const callers = `import { calculate as chosen } from "./helper.virune"
+pub fn entry(value: Int) -> Int => chosen(value) + chosen(value)
+`;
+	const before = await project(t, helpers, callers);
+	const after = await project(t, helpers, callers.replace('calculate as', 'alternate as'));
+	const result = await compareExperimentalProjectReview(before, after, { includeObservedCallSiteCounts: true });
+	assert.deepEqual(result.observedDirectTargetChanges, [{
+		caller: 'src/main.virune#entry',
+		removed: ['src/helper.virune#calculate'],
+		added: ['src/helper.virune#alternate'],
+	}]);
+	assert.deepEqual(result.experimentalObservedDirectCallSiteCountChanges, []);
+});

@@ -64,7 +64,7 @@ async function sample(dir) {
 				checked, symbols: module.semantic.symbols, public: checked.public === true, internal: checked.internal === true,
 				declaredEffects: sorted(new Set(checked.effects)).join(','),
 				signature: module.semantic.arena.display(symbol.typeId),
-				content: digest(declarationText), targets: new Set(), unknown: new Map(),
+				content: digest(declarationText), targets: new Map(), unknown: new Map(),
 			});
 		}
 	}
@@ -74,7 +74,7 @@ async function sample(dir) {
 			// Imported functions retain their origin span in the checked signature.
 			// An unrecognized span is unknown rather than matched by spelling.
 			const target = symbol?.kind === 'function' ? byAnchor.get(anchor(symbol.span)) : undefined;
-			if (target !== undefined && !foreignCall) fact.targets.add(target);
+			if (target !== undefined && !foreignCall) fact.targets.set(target, (fact.targets.get(target) ?? 0) + 1);
 			else {
 				const kind = foreignCall ? 'foreign' : (symbol?.kind ?? callee.kind);
 				fact.unknown.set(kind, (fact.unknown.get(kind) ?? 0) + 1);
@@ -92,7 +92,7 @@ function shortestObservedPath(facts, root, changed) {
 		const path = queue[index];
 		const last = path.at(-1);
 		if (changed.has(last)) return path;
-		for (const next of sorted(facts.get(last).targets)) {
+		for (const next of sorted(facts.get(last).targets.keys())) {
 			if (seen.has(next)) continue;
 			seen.add(next);
 			queue.push([...path, next]);
@@ -116,11 +116,29 @@ function compareObservedTargets(base, head, common) {
 	return common.flatMap(caller => {
 		const before = base.get(caller).targets;
 		const after = head.get(caller).targets;
-		const removed = sorted([...before].filter(target => !after.has(target)));
-		const added = sorted([...after].filter(target => !before.has(target)));
+		const removed = sorted([...before.keys()].filter(target => !after.has(target)));
+		const added = sorted([...after.keys()].filter(target => !before.has(target)));
 		// These are changes to a caller's observed set, not paired call-site
 		// replacements or proof about targets outside the checked graph.
 		return removed.length || added.length ? [{ caller, removed, added }] : [];
+	});
+}
+
+// Only targets observed on both sides: added/removed targets already have
+// set evidence. These are static checked call-site occurrences, never runtime
+// execution counts or a performance estimate.
+function compareObservedCallSiteCounts(base, head) {
+	return sorted(base.keys()).flatMap(caller => {
+		const before = base.get(caller).targets;
+		const after = head.get(caller)?.targets;
+		if (after === undefined) return [];
+		return sorted(before.keys()).flatMap(target => {
+			const oldCount = before.get(target);
+			const newCount = after.get(target);
+			return newCount !== undefined && oldCount !== newCount
+				? [{ caller, target, before: oldCount, after: newCount }]
+				: [];
+		});
 	});
 }
 
@@ -163,7 +181,9 @@ function compareCheckedInternalSignatureDisplays(base, head) {
 }
 
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
-export async function compareExperimentalProjectReview(baseDir, headDir, { includeInternalSignatureDisplays = false } = {}) {
+export async function compareExperimentalProjectReview(baseDir, headDir, {
+	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
+} = {}) {
 	const base = await sample(baseDir);
 	const head = await sample(headDir);
 	return {
@@ -180,11 +200,16 @@ export async function compareExperimentalProjectReview(baseDir, headDir, { inclu
 		...(includeInternalSignatureDisplays === true ? {
 			experimentalCheckedInternalSignatureDisplayChanges: compareCheckedInternalSignatureDisplays(base.facts, head.facts),
 		} : {}),
+		...(includeObservedCallSiteCounts === true ? {
+			experimentalObservedDirectCallSiteCountChanges: compareObservedCallSiteCounts(base.facts, head.facts),
+		} : {}),
 	};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	const dirs = process.argv.slice(2);
-	if (dirs.length !== 2) throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir>');
-	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(...dirs), null, 2) + '\n');
+	const includeObservedCallSiteCounts = dirs.length === 3 && dirs[2] === '--call-site-counts';
+	if (includeObservedCallSiteCounts) dirs.pop();
+	if (dirs.length !== 2) throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts]');
+	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(...dirs, { includeObservedCallSiteCounts }), null, 2) + '\n');
 }
