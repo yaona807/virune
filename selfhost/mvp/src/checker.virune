@@ -422,6 +422,9 @@ fn builtinQualifiedSignature(name: String) -> Signature? {
 // Call checking and recovery need the same result even if an argument fails.
 fn findSignature(signatures: List<Signature>, name: String) -> Signature? {
 	if !String.contains(name, ".") {
+		if name == "expect" {
+			return runtimeSignature(name, [MvpType.BoolType], MvpType.UnitType)
+		}
 		return findDeclaredSignature(signatures, name)
 	}
 	return match builtinQualifiedSignature(name) {

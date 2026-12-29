@@ -221,6 +221,11 @@ fn isProjectCompilerResultEncoder(expression: MvpHirExpression) -> Bool {
 	}
 }
 
+// The Unit value must not read a user binding named undefined.
+fn emitUnit() -> String {
+	return "(void 0)"
+}
+
 fn emitBuiltinCall(name: String, values: List<String>, projectRuntime: Bool) -> String? {
 	if name == "List.get" {
 		return Some("((items, index) => index >= 0 && index < items.length ? ({$tag: \"Some\", $values: [items[index]]}) : ({$tag: \"None\", $values: []}))(" + textAt(values, 0) + ", " + textAt(values, 1) + ")")
@@ -650,8 +655,11 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return expression.text
 	}
 	if expression.kind == "unit" {
-		// The Unit value must not read a user binding named undefined.
-		return "(void 0)"
+		return emitUnit()
+	}
+	if (expression.kind == "function" || expression.kind == "call") && expression.text == "expect" {
+		let callable = "((condition) => condition ? " + emitUnit() + " : panic('Expectation failed'))"
+		return if expression.kind == "function" then callable else callable + "(" + emitExpression(childAt(expression, 0), context) + ")"
 	}
 	if expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" {
 		let binding = if context.projectRuntimeVariants then expression.text else "$runtime." + expression.text
