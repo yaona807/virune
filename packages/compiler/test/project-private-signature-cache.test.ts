@@ -59,5 +59,34 @@ for (const visibility of ['pub', 'internal']) {
 			}
 			if (label === 'repair') assert.equal(code, intCode);
 		}
+		// Even a rejected provider can introduce new consumer diagnostics.
+		for (const definition of ['type Base = Int', 'record Base { item: List<Int, String> }', 'type Base = Int']) {
+			files.set(provider, 'type Handle = Int\n' + definition + `\n${visibility} newtype Handle = Base\n`);
+			const warm = await builder.build(root, options);
+			const fresh = await buildProject(root, options);
+			assert.ok(fresh.diagnostics.some(d => d.code === 'L1001'));
+			assert.equal(fresh.modules.find(m => m.source.path === entry)?.diagnostics.some(d => d.code === 'L2041'), definition.startsWith('record'));
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(products(warm), products(fresh));
+		}
 	});
 }
+
+test('fingerprinting a long private alias chain does not consume a stack frame per alias', async () => {
+	const root = resolve('virtual-newtype-depth');
+	const count = 12_288;
+	const declarations = Array.from({ length: count }, (_, i) => `type T${i} = ${i === 0 ? 'Int' : 'T' + (i - 1)}`);
+	const source = declarations.join('\n') + `\npub newtype Handle = T${count - 1}\n`;
+	const host: ProjectHost = { async readFile(path) {
+		if (path === join(root, 'src/main.virune')) return source;
+		if (path === join(root, 'virune.json')) return JSON.stringify({
+			languageVersion: '1.0', platform: 'node', target: 'es2022',
+			entry: 'src/main.virune', sourceDir: 'src', outDir: 'dist',
+			sourceMap: false, sourcesContent: false,
+		});
+		throw Object.assign(new Error(path), { code: 'ENOENT' });
+	} };
+	const result = await buildProject(root, { host, write: false });
+	assert.deepEqual(result.diagnostics, []);
+	assert.ok(result.modules[0]?.output);
+});

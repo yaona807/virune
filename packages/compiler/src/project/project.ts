@@ -500,8 +500,7 @@ function localSignatureTypes(path: string, moduleInterface: ModuleInterface): re
 	const roots = new Set<string>();
 	for (const { declaration, visibility } of local) {
 		if (visibility === 'internal' && declaration.kind === 'FunctionDeclaration') continue;
-		if (isTypeDeclaration(declaration)) roots.add(declaration.name);
-		for (const name of referencedTypeNames(declaration)) roots.add(name);
+		addSignatureTypeRoots(roots, declaration);
 	}
 	return [...collectTypeClosure(module, roots)]
 		.filter(([name, declaration]) => moduleInterface.exports.get(name)?.declaration !== declaration)
@@ -823,9 +822,8 @@ function buildImportModel(
 					if (previous !== undefined && previous !== entry.item.local) diagnostics.error('L4012', `Type ${declaration.name} cannot be imported under multiple local names`, entry.item.span);
 					else explicitAliases.set(declaration.name, entry.item.local);
 					if (!importDeclaration.typeOnly && !entry.exported.typeOnly) valueTypes.add(declaration.name);
-					roots.add(declaration.name);
 				} else valueImports.push({ declaration, localName: entry.item.local });
-				for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
+				addSignatureTypeRoots(roots, declaration);
 			}
 
 			const rename = new Map<string, string | null>();
@@ -967,23 +965,35 @@ function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDecla
 	return declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || declaration.kind === 'TypeAliasDeclaration';
 }
 
+// Fingerprinting and import cloning must start from the same names. With a
+// duplicate declaration the name can select the first definition while the
+// exported signature still contributes its own references and diagnostics.
+function addSignatureTypeRoots(roots: Set<string>, declaration: A.Declaration): void {
+	if (isTypeDeclaration(declaration)) roots.add(declaration.name);
+	for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
+}
+
 function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, onUnavailable?: (name: string) => void): ReadonlyMap<string, TypeDeclaration> {
 	const declarations = new Map<string, TypeDeclaration>();
 	for (const declaration of module.declarations) {
 		if (isTypeDeclaration(declaration) && !declarations.has(declaration.name)) declarations.set(declaration.name, declaration);
 	}
 	const result = new Map<string, TypeDeclaration>();
-	const visit = (name: string): void => {
-		if (builtinTypeNames.has(name) || result.has(name)) return;
+	// A local signature can reach a long chain even without any consumers.
+	// Push in reverse order to preserve the previous depth-first declaration
+	// and unavailable-name diagnostic order without using the JS call stack.
+	const pending = [...roots].reverse();
+	while (pending.length > 0) {
+		const name = pending.pop()!;
+		if (builtinTypeNames.has(name) || result.has(name)) continue;
 		const declaration = declarations.get(name);
 		if (declaration === undefined) {
 			onUnavailable?.(name);
-			return;
+			continue;
 		}
 		result.set(name, declaration);
-		for (const dependency of referencedTypeNames(declaration)) visit(dependency);
-	};
-	for (const root of roots) visit(root);
+		for (const dependency of [...referencedTypeNames(declaration)].reverse()) pending.push(dependency);
+	}
 	return result;
 }
 
