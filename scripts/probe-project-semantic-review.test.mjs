@@ -278,3 +278,47 @@ pub fn entry(value: Int) -> Int => chosen(value) + chosen(value)
 	}]);
 	assert.deepEqual(result.experimentalObservedDirectCallSiteCountChanges, []);
 });
+
+test('unresolved call-site changes reveal transfers hidden by aggregate coverage', async t => {
+	const before = await project(t, helper(1), `
+pub fn first(callback: fn (Int) -> Int) -> Int => callback(1)
+pub fn second(callback: fn (Int) -> Int) -> Int => 0
+`);
+	const after = await project(t, helper(1), `
+pub fn first(callback: fn (Int) -> Int) -> Int => 0
+pub fn second(callback: fn (Int) -> Int) -> Int => callback(1)
+`);
+	const baseline = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(baseline.coverage.base.unresolvedCallSites, { parameter: 1 });
+	assert.deepEqual(baseline.coverage.base, baseline.coverage.head);
+	const option = { includeUnresolvedCallSiteCounts: true };
+	const { experimentalUnresolvedCallSiteCountChanges: counts, ...existing } =
+		await compareExperimentalProjectReview(before, after, option);
+	assert.deepEqual(existing, baseline);
+	assert.deepEqual(counts, [
+		{ caller: 'src/main.virune#first', kind: 'parameter', before: 1, after: 0 },
+		{ caller: 'src/main.virune#second', kind: 'parameter', before: 0, after: 1 },
+	]);
+	const reverse = await compareExperimentalProjectReview(after, before, option);
+	assert.deepEqual(reverse.experimentalUnresolvedCallSiteCountChanges,
+		counts.map(({ caller, kind, before, after }) => ({ caller, kind, before: after, after: before })));
+	assert.deepEqual((await compareExperimentalProjectReview(before, before, option)).experimentalUnresolvedCallSiteCountChanges, []);
+});
+
+test('unresolved observations distinguish absent callers from observed zero counts', async t => {
+	const before = await project(t, helper(1), `
+pub fn main() -> Int => 0
+fn removed(callback: fn (Int) -> Int) -> Int => callback(1)
+`);
+	const after = await project(t, helper(1), `
+pub fn main() -> Int => 0
+fn added(callback: fn (Int) -> Int) -> Int => callback(1)
+`);
+	const result = await compareExperimentalProjectReview(before, after, { includeUnresolvedCallSiteCounts: true });
+	assert.deepEqual(result.experimentalUnresolvedCallSiteCountChanges, [
+		{ caller: 'src/main.virune#added', kind: 'parameter', before: null, after: 1 },
+		{ caller: 'src/main.virune#removed', kind: 'parameter', before: 1, after: null },
+	]);
+	assert.deepEqual(result.added, ['src/main.virune#added']);
+	assert.deepEqual(result.removed, ['src/main.virune#removed']);
+});
