@@ -122,9 +122,13 @@ test('a newtype constructor uses the declaring module’s create member', async 
 });
 
 test('all checked sites survive past the diagnostic cap, censored answers are not negative answers', async () => {
-	const run = n => check(source(required, Array(n).fill('discard next()').join('\n\t')));
+	const run = (n, prefix = 'discard') => check(source(required, Array(n).fill(prefix + ' next()').join('\n\t')));
 	const { before, after, change } = pair(await run(101), await run(102));
 	assert.deepEqual([before.required, after.required, change], [101, 102, 'increase']);
+	for (const size of [101, 102]) {
+		const masked = await run(size, '       ');
+		assert.deepEqual(masked.diagnostics.map(d => d.code), Array(100).fill('L2097'));
+	}
 	const score = scoreDiscardCounts([{
 		id: 'D', status: 'paired', batch: [null, null], expected: { counts: [101, 102], change: true, control: null },
 	}], 'batch');
