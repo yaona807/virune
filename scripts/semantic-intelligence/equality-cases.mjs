@@ -102,9 +102,20 @@ export const kernelUses = {
 export const frontendUses = {
 	FrontendPosition: [['FrontendSpan'], [], []],
 	FrontendSpan: [['FrontendComment', 'FrontendDiagnostic', 'FrontendToken'], [], []],
-	FrontendTokenKind: [['FrontendToken'], [300, 422, 454, 462, 502, 533, 646], []],
-	FrontendCommentKind: [['FrontendComment'], [387], []],
-	FrontendToken: [['FrontendLexResult'], [], [12, 20]],
+	FrontendTokenKind: [['FrontendToken'], [
+		'kind == FrontendTokenKind.IntLiteral',
+		'value.kind != FrontendTokenKind.NewLine',
+		'value.kind == FrontendTokenKind.EndOfFile',
+		'lexTokenAt(tokens, index).kind != FrontendTokenKind.NewLine',
+		'value.kind == FrontendTokenKind.NewLine',
+		'value.kind == FrontendTokenKind.NewLine',
+		'value.kind == FrontendTokenKind.NewLine',
+	], []],
+	FrontendCommentKind: [['FrontendComment'], ['kind == FrontendCommentKind.Ordinary'], []],
+	FrontendToken: [['FrontendLexResult'], [], [
+		'unpackFrontendTokens(value.texts, value.metadata) == tokens',
+		'List.concat(first, rest) == tokens',
+	]],
 	FrontendComment: [['FrontendLexResult'], [], []],
 	FrontendDiagnostic: [['FrontendLexResult'], [], []],
 	FrontendLexResult: [[], [], []],
