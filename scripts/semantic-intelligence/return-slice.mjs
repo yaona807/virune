@@ -180,20 +180,45 @@ export function returnDependencies(module) {
 	});
 }
 
+function select(facts, roots, direction, includeControl) {
+	const edges = new Map(facts.map(site => [site.id, []]));
+	for (const site of facts) {
+		const sources = includeControl ? [...site.definitions, ...site.predicates] : site.definitions;
+		for (const source of sources) {
+			if (direction === 'forward') edges.get(source).push(site.id);
+			else edges.get(site.id).push(source);
+		}
+	}
+	const selected = new Set(roots.map(site => site.id));
+	for (const id of selected) for (const next of edges.get(id)) selected.add(next);
+	return facts.filter(site => selected.has(site.id));
+}
+
+function parametersOf(result, sites) {
+	const inputs = new Set(sites.flatMap(site => site.inputs));
+	return result.parameters.filter(name => inputs.has(name));
+}
+
 export function sliceReturns(result, { includeControl = true } = {}) {
 	if (result.status === 'unknown') return result;
-	const byId = new Map(result.facts.map(site => [site.id, site]));
-	const selected = new Set(result.facts.filter(site => site.kind === 'return').map(site => site.id));
-	const inputs = new Set();
-	for (const id of selected) {
-		const site = byId.get(id);
-		for (const name of site.inputs) inputs.add(name);
-		for (const source of site.definitions) selected.add(source);
-		if (includeControl) for (const predicate of site.predicates) selected.add(predicate);
-	}
+	const roots = result.facts.filter(site => site.kind === 'return');
+	const sites = select(result.facts, roots, 'backward', includeControl);
 	return {
 		name: result.name, status: result.status, includeControl,
-		parameters: result.parameters.filter(name => inputs.has(name)),
-		total: result.facts.length, sites: result.facts.filter(site => selected.has(site.id)),
+		parameters: parametersOf(result, sites), total: result.facts.length, sites,
+	};
+}
+
+// A criterion is the fact object from this specific check. A line or
+// compiler node number alone can silently select a different revision.
+export function sliceAt(result, criterion, direction, { includeControl = true } = {}) {
+	if (direction !== 'forward' && direction !== 'backward') throw new Error('Invalid direction');
+	if (result.status === 'unknown') return result;
+	if (!result.facts.includes(criterion)) throw new Error('Expected a site from this function and check');
+	const sites = select(result.facts, [criterion], direction, includeControl);
+	return {
+		name: result.name, status: result.status, direction, criterion: criterion.id, includeControl,
+		...(direction === 'backward' ? { parameters: parametersOf(result, sites) } : {}),
+		total: result.facts.length, sites,
 	};
 }
