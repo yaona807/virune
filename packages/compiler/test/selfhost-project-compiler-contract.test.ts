@@ -8981,6 +8981,45 @@ test('Debug.format reports argument count and trait errors on the source call', 
 	});
 });
 
+test('Debug.format preserves Never through inference without admitting unchecked values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const body of [
+			'=> Debug.format(panic("stop"))',
+			'=> Debug.format((1, panic("stop")))',
+			'=> Debug.format(if true then panic("stop") else panic("other"))',
+			'{\n let value = panic("stop")\n return Debug.format(value)\n}',
+			'=> Debug.format(Some(panic("stop")))',
+			'=> Debug.format([panic("stop")])',
+			'=> Debug.format([panic("stop"), 1])',
+			'=> Debug.format([1, panic("stop")])',
+		]) {
+			const text = 'pub fn main() -> String ' + body + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic?.message, 'stop', text);
+			}
+		}
+		for (const [operand, code] of [
+			['panic(1)', 'L2043'],
+			['panic(missing)', 'L1010'],
+			['(panic("stop"), missing)', 'L1010'],
+			['(panic("stop"), helper)', 'L2063'],
+		] as const) {
+			const text = 'fn helper() -> Int => 1\npub fn main() -> String => Debug.format(' + operand + ')\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.diagnostics.map(d => d.code), [code], text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('Debug.format uses the runtime binding even when JSON is a local name', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = createSelfhostProjectKernel(module);

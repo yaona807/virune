@@ -4665,7 +4665,7 @@ fn checkPanicCall(node: MvpExpression, context: CheckContext, expressions: List<
 	}
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.ErrorType, [checked.expressionId], checked.expressions))
+	return Ok(checkedBuiltinCall(node, MvpType.NamedType("Never"), [checked.expressionId], checked.expressions))
 }
 
 fn qualifiedVariantType(segments: List<String>) -> MvpType? {
@@ -5286,6 +5286,12 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
 	if typesCompatible(actual, expected) {
 		return true
+	} else {
+		if actual == MvpType.NamedType("Never") {
+			// A non-returning expression satisfies any destination. Keep this
+			// rule out of equality and invariant type argument comparisons.
+			return true
+		}
 	}
 	if !allowOptional {
 		return false
@@ -6024,14 +6030,23 @@ fn checkList(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	while index < List.length(node.children) {
 		let sourceId = childAt(node, index)?
 		let checked = checkExpression(sourceId, context, arena)?
+		expressionIds = List.append(expressionIds, checked.expressionId)
+		arena = checked.expressions
+		index = index + 1
+		// Retain the expression and its evaluation order. Only elements
+		// that can return a value constrain the inferred element type.
+		if checked.valueType == MvpType.NamedType("Never") {
+			continue
+		}
+		if elementType == MvpType.NamedType("Never") {
+			elementType = checked.valueType
+			continue
+		}
 		if !typesCompatible(checked.valueType, elementType) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, elementType, source.span))
 		}
 		elementType = preferredType(elementType, checked.valueType)
-		expressionIds = List.append(expressionIds, checked.expressionId)
-		arena = checked.expressions
-		index = index + 1
 	}
 	let valueType = match listType(elementType) {
 		Some(value) => value
