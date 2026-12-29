@@ -5254,7 +5254,9 @@ fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, exp
 		let checked = coveragePattern(pattern, expressions, declarations, cases)
 		diagnostics = List.concat(diagnostics, checked.diagnostics)
 		if hasPatternKey(seen, checked.key) {
-			diagnostics = List.append(diagnostics, errorDiagnostic("L3002", "Unreachable duplicate pattern " + checked.key, pattern.span))
+			// Stable tuple pattern diagnostics point to the first element.
+			let at = if pattern.kind == "patternTuple" then checkedChild(expressions, pattern, 0).span else pattern.span
+			diagnostics = List.append(diagnostics, errorDiagnostic("L3002", "Unreachable duplicate pattern " + checked.key, at))
 		}
 		seen = List.append(seen, checked.key)
 		covered = List.append(covered, pattern.text)
