@@ -6704,6 +6704,16 @@ fn sourceExpressionErrors(context: CheckContext, id: Int) -> Result<MvpExpressio
 	}
 }
 
+// A failed body discards the entire control statement. checkBlock covers
+// the body's own expressions. Its input can also contain the condition,
+// iterable and a successfully checked sibling branch of this statement.
+fn checkControlBody(ids: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, inputs: List<MvpHirExpression>, statementStart: Int) -> Result<CheckedBlock, List<MvpDiagnostic>> {
+	return match checkBlock(ids, context, statements, inputs) {
+		Ok(value) => Ok(value)
+		Err(errors) => Err(List.concat(checkMatchCoverage(inputs, statementStart, context.declarations, context.projectDiagnostics), errors))
+	}
+}
+
 fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	if isGlobalBuiltinValueName(name) || (match findBinding(context.bindings, name) {
 		Some(_) => true
@@ -6741,7 +6751,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
-	let checkedBody = checkBlock(bodyStatementIds, loopContext, statements, checkedIterable.expressions)?
+	let checkedBody = checkControlBody(bodyStatementIds, loopContext, statements, checkedIterable.expressions, List.length(expressions))?
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirFor(name, loopType, checkedIterable.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
@@ -6764,7 +6774,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
-	let checkedBody = checkBlock(bodyStatementIds, loopContext, statements, checkedCondition.expressions)?
+	let checkedBody = checkControlBody(bodyStatementIds, loopContext, statements, checkedCondition.expressions, List.length(expressions))?
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirWhile(checkedCondition.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
@@ -6774,22 +6784,25 @@ fn checkIf(sourceConditionId: Int, consequentStatementIds: List<Int>, alternateS
 		let source = sourceExpressionErrors(context, sourceConditionId)?
 		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
-	let consequent = checkBlock(consequentStatementIds, context, statements, checkedCondition.expressions)
+	let start = List.length(expressions)
+	let consequent = checkControlBody(consequentStatementIds, context, statements, checkedCondition.expressions, start)
 	return match consequent {
-		Ok(value) => finishIf(checkedCondition.expressionId, value, alternateStatementIds, statementSpan, context)
-		Err(errors) => Err(List.concat(errors, blockDiagnostics(checkBlock(alternateStatementIds, context, statements, checkedCondition.expressions))))
+		Ok(value) => finishIf(checkedCondition.expressionId, value, alternateStatementIds, statementSpan, context, start)
+		Err(errors) => Err(List.concat(errors, discardedBranchDiagnostics(alternateStatementIds, context, statements, checkedCondition.expressions)))
 	}
 }
 
-fn blockDiagnostics(result: Result<CheckedBlock, List<MvpDiagnostic>>) -> List<MvpDiagnostic> {
-	return match result {
-		Ok(_) => []
+// The consequent has already reported the condition. The alternate
+// cannot be published, even when all of its statements type-check.
+fn discardedBranchDiagnostics(ids: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, inputs: List<MvpHirExpression>) -> List<MvpDiagnostic> {
+	return match checkBlock(ids, context, statements, inputs) {
+		Ok(value) => checkMatchCoverage(value.expressions, List.length(inputs), context.declarations, context.projectDiagnostics)
 		Err(errors) => errors
 	}
 }
 
-fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	let alternate = checkBlock(alternateStatementIds, context, consequent.statements, consequent.expressions)?
+fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statementStart: Int) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	let alternate = checkControlBody(alternateStatementIds, context, consequent.statements, consequent.expressions, statementStart)?
 	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
 }
 

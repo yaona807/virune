@@ -9023,6 +9023,39 @@ test('match coverage retains independent statement and result errors', async () 
 	});
 });
 
+test('match coverage retains typed sibling branches and loop inputs exactly once after a block fails', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const missingInt = 'let x = match 1 { 1 => 1 }';
+		const missingBool = 'let z = match true { true => 2 }';
+		const failure = 'let y = missing';
+		const branch = (yes: string, no: string, condition = 'true') =>
+			`if ${condition} {\n${yes}\n} else {\n${no}\n}`;
+		const condition = '(match 1 { 1 => true })';
+		for (const [body, codes] of [
+			[branch(missingInt, failure), ['L3005', 'L1010']],
+			[branch(failure, missingInt), ['L1010', 'L3005']],
+			[branch(missingBool, failure, condition), ['L3005', 'L3003', 'L1010']],
+			[branch(failure, missingBool, condition), ['L3005', 'L1010', 'L3003']],
+			[branch(failure, 'let v = absent', condition), ['L3005', 'L1010', 'L1010']],
+			[branch(branch(failure, missingInt), missingBool), ['L1010', 'L3005', 'L3003']],
+			[branch(missingInt, branch(failure, missingBool)), ['L3005', 'L1010', 'L3003']],
+			[missingInt + '\n' + branch(missingBool, failure), ['L3005', 'L3003', 'L1010']],
+			[`while ${condition} {\n${failure}\n}`, ['L3005', 'L1010']],
+			[`for i in (match 1 { 1 => [1] }) {\n${failure}\n}`, ['L3005', 'L1010']],
+		] as const) {
+			const text = 'pub fn main() -> Int {\n' + body + '\nreturn 42\n}\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+		}
+	});
+});
+
 test('local Debug and enum coverage follow declaration edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {

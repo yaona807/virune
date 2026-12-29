@@ -2170,9 +2170,19 @@ export class TypeChecker {
 			}
 			case 'RecordPattern': {
 				const typeId = this.#namedTypes.get(pattern.name); const type = typeId === undefined ? undefined : this.arena.get(typeId);
-				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.arena.display(target)}`, pattern.span);
-				else for (const field of pattern.fields) { const fieldType = type.fields.get(field.name); if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span); else this.checkPattern(field.pattern, fieldType, scope); }
-				return '*';
+				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) {
+					this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.arena.display(target)}`, pattern.span);
+					return undefined;
+				}
+				const fields: string[] = [];
+				for (const field of pattern.fields) {
+					const fieldType = type.fields.get(field.name);
+					if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span);
+					else fields.push(`${field.name}:${this.checkPattern(field.pattern, fieldType, scope) ?? '?'}`);
+				}
+				// A record tests named fields in any order. Keep the source order
+				// for binding and diagnostics, then canonicalize only the key.
+				return `${pattern.name}{${fields.sort().join(',')}}`;
 			}
 			case 'RangePattern': {
 				if (!this.arena.equals(target, this.arena.int)) this.typeMismatch(this.arena.int, target, pattern.span);
@@ -2182,12 +2192,13 @@ export class TypeChecker {
 			case 'ListPattern': {
 				const targetType = this.arena.get(target);
 				if (targetType.kind !== 'list') { this.diagnostics.error('L2074', `List pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
-				for (const item of pattern.items) this.checkPattern(item, targetType.element, scope);
+				const keys = pattern.items.map(item => this.checkPattern(item, targetType.element, scope) ?? '?');
 				if (pattern.rest?.kind === 'BindingPattern') {
 					const symbol = this.#factory.create(pattern.rest.name, 'variable', target, pattern.rest.span, { declaration: pattern.rest });
 					if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.rest.name} shadows an existing name`, pattern.rest.span); else { pattern.rest.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 				}
-				return '*';
+				if (pattern.rest !== undefined) keys.push('...*');
+				return `[${keys.join(',')}]`;
 			}
 			case 'TuplePattern': {
 				const targetType = this.arena.get(target);
