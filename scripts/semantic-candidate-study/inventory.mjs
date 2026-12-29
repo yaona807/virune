@@ -33,7 +33,7 @@ export function sourceInventory(wire) {
 		}
 		if (parts.at(-1) === 'virune.json' || path.endsWith('.virune')) scope.set(path, [mode, id]);
 	}
-	return scope;
+	return new Map([...scope.keys()].sort().map(path => [path, scope.get(path)]));
 }
 
 // The universe is potential sources and manifests, not checked roots.

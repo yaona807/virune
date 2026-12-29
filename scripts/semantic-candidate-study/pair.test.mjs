@@ -88,8 +88,10 @@ test('new paths, manifests, drops and mode-only changes survive inventory orderi
 		['src/spec.virune', null, ['100644', base]],
 	];
 	assert.deepEqual(delta(), expected);
+	const listing = [...tree(a.join(''))];
 	a.reverse();
 	b.reverse();
+	assert.deepEqual([...tree(a.join(''))], listing);
 	assert.deepEqual(delta(), expected);
 });
 
