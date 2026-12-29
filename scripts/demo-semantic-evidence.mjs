@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
+import { lex } from '../packages/compiler/dist/src/syntax/tokens.js';
+import { parse } from '../packages/compiler/dist/src/syntax/parser.js';
 import { syntaxStartOf } from '../packages/compiler/dist/src/syntax/syntax-metadata.js';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
@@ -40,6 +42,32 @@ function evidenceSpan(node, sourcePath) {
 	return { sourcePath, startOffset: node.span.start.offset, endOffset: node.span.end.offset };
 }
 
+// Legacy AST anchors can cover just the return type or first statement.
+// Bind this checked declaration to the compiler's concrete syntax for
+// presentation only. This neither checks a second program nor changes spans.
+function functionEvidence(source, sourcePath, ast, declaration) {
+	const lexed = lex(source);
+	const parsed = parse(lexed.tokens);
+	const declarations = parsed.cst.children.declaration ?? [];
+	const fn = declarations[ast.declarations.indexOf(declaration)]?.children.functionDeclaration?.[0];
+	const parts = fn?.children;
+	const startOffset = fn?.location?.startOffset;
+	const endOffset = parts?.usesClause?.[0]?.location?.endOffset
+		?? parts?.typeReference?.[0]?.location?.endOffset ?? parts?.RParen?.[0]?.endOffset;
+	const body = (declaration.expressionBody ? parts?.expression : parts?.block)?.[0]?.location;
+	if (lexed.errors.length || parsed.errors.length || declarations.length !== ast.declarations.length
+		|| parts?.Identifier?.[0]?.image !== declaration.name || startOffset !== syntaxStartOf(declaration)
+		|| ![startOffset, endOffset, body?.startOffset, body?.endOffset].every(Number.isSafeInteger)
+		|| startOffset < 0 || startOffset > endOffset || endOffset >= body.startOffset
+		|| body.startOffset > body.endOffset || body.endOffset >= source.length) {
+		throw new Error('Cannot bind the checked function to its syntax.');
+	}
+	return {
+		header: { sourcePath, startOffset, endOffset },
+		body: { sourcePath, startOffset: body.startOffset, endOffset: body.endOffset },
+	};
+}
+
 function modeled(sourceEvidence, assumptions = []) {
 	return { coverage: 'modeled', sourceEvidence, assumptions, reasons: [] };
 }
@@ -53,10 +81,16 @@ function inspectBody(body, semantic, externModules, sourcePath, source) {
 	const boundaries = new Set();
 	const gaps = new Set();
 	const locations = new Map();
+	const unresolved = new Map();
 	const discards = [];
-	function recordLocation(node) {
+	function recordLocation(node, reason) {
 		const span = evidenceSpan(node, sourcePath);
-		locations.set(`${span.startOffset}:${span.endOffset}`, span);
+		const key = `${span.startOffset}:${span.endOffset}`;
+		locations.set(key, span);
+		if (reason !== undefined) {
+			gaps.add(reason);
+			unresolved.set(key, span);
+		}
 	}
 	function visit(node) {
 		switch (node.kind) {
@@ -114,8 +148,7 @@ function inspectBody(body, semantic, externModules, sourcePath, source) {
 				const type = symbol && semantic.arena.get(symbol.typeId);
 				const module = symbol && externModules.get(symbol.id);
 				if (typeof module !== 'string' || type?.kind !== 'function' || type.effects.includes('*')) {
-					gaps.add('Call target is outside the demo’s modeled external declarations.');
-					recordLocation(node);
+					recordLocation(node, 'Call target is outside the demo’s modeled external declarations.');
 					return;
 				}
 				for (const effect of type.effects) requiredEffects.add(effect);
@@ -124,12 +157,14 @@ function inspectBody(body, semantic, externModules, sourcePath, source) {
 				return;
 			}
 			default:
-				gaps.add(`Unsupported syntax in demo: ${node.kind}.`);
-				recordLocation(node);
+				recordLocation(node, `Unsupported syntax in demo: ${node.kind}.`);
 		}
 	}
 	visit(body);
-	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], locations: [...locations.values()], discards };
+	return {
+		effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps],
+		locations: [...locations.values()], discards, unresolved: [...unresolved.values()],
+	};
 }
 
 export function snapshotDemoSource(source, identity, profile = demoProfile) {
@@ -156,7 +191,8 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 		.filter(item => item.kind === 'ExternDeclaration')
 		.flatMap(item => item.functions.map(binding => [binding.symbolId, item.module])));
 	const body = inspectBody(declaration.body, semantic, externModules, sourcePath, source);
-	const bodySource = [evidenceSpan(declaration.body, sourcePath)];
+	const ranges = functionEvidence(source, sourcePath, ast, declaration);
+	const bodySource = [ranges.body];
 	const effectSource = body.locations.length === 0 ? bodySource : body.locations;
 	const gapAssumptions = body.gaps.length > 0
 		? ['Source ranges mark both checked calls and places where analysis did not model the code.'] : [];
@@ -171,7 +207,7 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 			root: declaration.name,
 			implementationSha256: sha256(source),
 			dimensions: {
-				publicAbi: modeled([evidenceSpan(declaration, sourcePath)], [`Only the checked signature of ${functionName}() is compared.`]),
+				publicAbi: modeled([ranges.header], [`Only the checked signature of ${functionName}() is compared.`]),
 				directEffects: body.gaps.length === 0 ? modeled(effectSource, assumptions) : limited('partial', effectSource, body.gaps, assumptions),
 				transitiveEffects: hasBoundary
 					? limited('partial', effectSource, ['External implementation and its transitive effects are opaque.', ...body.gaps], assumptions)
@@ -181,7 +217,9 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps, gapAssumptions) : modeled(effectSource),
 				reachableFailures: unknown,
 				panic: unknown,
-				discard: body.gaps.length > 0 ? limited('unknown', bodySource, body.gaps)
+				discard: body.gaps.length > 0
+					? limited('unknown', [...body.discards, ...body.unresolved], body.gaps,
+						['Locations mark visited discard statements or gaps in the walk.'])
 					: modeled(body.discards.length ? body.discards : bodySource),
 			},
 			publicAbi: [{ symbol: declaration.name, declarationKind: declaration.kind, signature: semantic.arena.display(symbol.typeId) }],
