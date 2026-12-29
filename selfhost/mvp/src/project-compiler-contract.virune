@@ -3984,7 +3984,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2031" || value.code == "L2032" || value.code == "L3002" {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2065" || value.code == "L2031" || value.code == "L2032" || value.code == "L3002" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)

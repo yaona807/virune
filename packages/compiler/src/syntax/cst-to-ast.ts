@@ -2,7 +2,7 @@ import type { CstNode, IToken } from 'chevrotain';
 import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
 import { baseCstVisitorConstructor } from './parser.js';
-import { setRecordDeclarationSpan, setSyntaxStart, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
+import { setRecordDeclarationSpan, setSyntaxStart, type LocatedFunctionDeclaration, type LocatedRangePattern, type LocatedRecordExpression } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
@@ -327,7 +327,15 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const literal = this.literal(token);
 		return { id: this.id(), kind: 'LiteralPattern', span: literal.span, literalKind: literal.literalKind === 'Bool' ? 'Bool' : literal.literalKind === 'Int' ? 'Int' : 'String', value: literal.value as string | number | boolean };
 	}
-	public rangePattern(ctx: Ctx): A.RangePattern { const values = tokens(ctx, 'IntLiteral').map(token => Number(token.image.replaceAll('_', ''))); return { id: this.id(), kind: 'RangePattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), start: values[0] ?? 0, end: values[1] ?? 0 }; }
+	public rangePattern(ctx: Ctx): LocatedRangePattern {
+		const bounds = tokens(ctx, 'IntLiteral');
+		const values = bounds.map(token => Number(token.image.replaceAll('_', '')));
+		return {
+			id: this.id(), kind: 'RangePattern', span: contextSpan(this.#fileId, ctx),
+			start: values[0] ?? 0, end: values[1] ?? 0,
+			boundSpans: [tokenSpan(this.#fileId, bounds[0]), tokenSpan(this.#fileId, bounds[1])],
+		};
+	}
 	public listPattern(ctx: Ctx): A.ListPattern {
 		const spread = firstToken(ctx, 'Spread');
 		const restToken = spread === undefined ? undefined : Object.values(ctx).flat().filter(isToken).filter(token => token.startOffset > spread.startOffset).sort((a, b) => a.startOffset - b.startOffset)[0];

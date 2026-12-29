@@ -3145,6 +3145,129 @@ test('Validation reserved bindings compose with Url and byte namespaces in eithe
 	});
 });
 
+test('numeric literals preserve their source type, precision and value through both lowering paths', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [result, expression, expected] of [
+			['Int', '0x2_A + 0b10_10 + 1_000', 1052],
+			['Int', '-0x1f_ffff_ffff_ffff', Number.MIN_SAFE_INTEGER],
+			['Int', 'match 16 { 0x10 => 1_0, _ => 0 }', 10],
+			['Float', '1_2.5e+2 + 1E-0_1', 1250.1],
+			['Float', '0.2_5 + 1e-999', 0.25],
+			['Bool', '0xab_cdn * 0b10n == 87_962n', true],
+			['Bool', '-9_007_199_254_740_993n < -0x20_0000_0000_0000n', true],
+			['Bool', '0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffn == 340282366920938463463374607431768211455n', true],
+		] as const) {
+			const text = `pub fn main() -> ${result} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics, [], text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(fresh.diagnostics, [], text);
+			assert.deepEqual(fresh.emittedModules, legacy.emittedModules, text);
+			for (const candidate of [fresh, await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(candidate.accepted, true, text);
+				const run = await executeKernelOutputWithNode(request, candidate);
+				assert.equal(run.panic, null, text);
+				assert.equal(run.returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('overflowing numeric literals cannot capture a binding named Infinity', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [comparison, expected] of [
+			['1.0e400 > Infinity', true],
+			['-1e3_09 < Infinity', true],
+			['0.0 > Infinity', false],
+			['-0.0 < Infinity', false],
+		] as const) {
+			const text = `fn compare(Infinity: Float) -> Bool => ${comparison}\npub fn main() -> Bool => compare(0.0)\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			for (const candidate of [legacy, fresh]) {
+				assert.deepEqual(candidate.diagnostics, [], text);
+				const run = await executeKernelOutputWithNode(request, candidate);
+				assert.equal(run.panic, null, text);
+				assert.equal(run.returnValue, expected, text);
+			}
+			assert.deepEqual(fresh.emittedModules, legacy.emittedModules, text);
+		}
+	});
+});
+
+test('numeric literals cannot silently cross the Int range or change numeric types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [expression, code] of [
+			['9007199254740992', 'L2065'],
+			['-9_007_199_254_740_992', 'L2065'],
+			['0x00_20_0000_0000_0000', 'L2065'],
+			['0b1' + '0'.repeat(53), 'L2065'],
+			['1e0', 'L2043'],
+			['0x2an', 'L2043'],
+			['1 + 2n', 'L2043'],
+		] as const) {
+			const text = `// 雪🌱\r\npub fn main() -> Int => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), [code], text);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			for (const candidate of [fresh, await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(candidate.accepted, false, text);
+				assert.deepEqual(candidate.emittedModules, [], text);
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), [code], text);
+			}
+		}
+	});
+});
+
+test('numeric literals in patterns share integer bounds and duplicate keys across spellings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [value, arms, code] of [
+			['1', '9007199254740992 => 1', 'L2065'],
+			['Some(1)', 'Some(0x20_0000_0000_0000) => 1', 'L2065'],
+			['16', '0x10 => 1, 1_6 => 2', 'L3002'],
+			['Some(10)', 'Some(0b1010) => 1, Some(0xA) => 2', 'L3002'],
+		] as const) {
+			const text = `pub fn main() -> Int => match ${value} { ${arms}, _ => 0 }\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), [code], text);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+		}
+	});
+});
+
+test('numeric literals reject leading zeros, malformed separators, radix digits and exponents before emission', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [result, literal] of [
+			['Int', '00'], ['Int', '08'], ['Int', '0_0'], ['Int', '1__2'], ['Int', '4_'],
+			['Int', '0XFF'], ['Int', '0x'], ['Int', '0x_FF'], ['Int', '0b102'],
+			['Float', '01.25'], ['Float', '1.2_'], ['Float', '1e+'], ['Float', '1e_1'],
+			['BigInt', '01n'], ['BigInt', '2_n'], ['BigInt', '1.2n'], ['BigInt', '2e1n'],
+		] as const) {
+			const text = `pub fn main() -> ${result} => ${literal}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			for (const candidate of [await compileWithLegacyKernel(request), fresh, await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(candidate.accepted, false, text);
+				assert.deepEqual(candidate.emittedModules, [], text);
+				assert.ok(candidate.diagnostics.some(item => item.code === 'L0001' || item.code === 'L0002'), text);
+			}
+		}
+	});
+});
+
 test('byte buffers and fixed-width conversions retain runtime bindings and nominal types', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -19,7 +19,7 @@ import type {
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
-import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
+import { expressionBodySpanOf, rangeBoundSpansOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
@@ -1825,11 +1825,15 @@ export class TypeChecker {
 		return undefined;
 	}
 
+	private checkIntLiteral(value: A.LiteralExpression['value'], span: SourceSpan): void {
+		if (!Number.isSafeInteger(value)) this.diagnostics.error('L2065', 'Int literal is outside the JavaScript safe integer range; use BigInt', span);
+	}
+
 	private literalType(expression: A.LiteralExpression): TypeId {
 		switch (expression.literalKind) {
 			case 'String': return this.arena.string;
 			case 'Int':
-				if (!Number.isSafeInteger(expression.value)) this.diagnostics.error('L2065', 'Int literal is outside the JavaScript safe integer range; use BigInt', expression.span);
+				this.checkIntLiteral(expression.value, expression.span);
 				return this.arena.int;
 			case 'Float': return this.arena.float;
 			case 'BigInt': return this.arena.bigint;
@@ -2139,6 +2143,7 @@ export class TypeChecker {
 			case 'WildcardPattern': return '*';
 			case 'BindingPattern': { const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern }); if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span); else { pattern.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } return '*'; }
 			case 'LiteralPattern': {
+				if (pattern.literalKind === 'Int') this.checkIntLiteral(pattern.value, pattern.span);
 				const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string;
 				if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span);
 				// Keep quotes and escapes in the key, including inside constructor
@@ -2185,6 +2190,9 @@ export class TypeChecker {
 				return `${pattern.name}{${fields.sort().join(',')}}`;
 			}
 			case 'RangePattern': {
+				const [startSpan, endSpan] = rangeBoundSpansOf(pattern);
+				this.checkIntLiteral(pattern.start, startSpan);
+				this.checkIntLiteral(pattern.end, endSpan);
 				if (!this.arena.equals(target, this.arena.int)) this.typeMismatch(this.arena.int, target, pattern.span);
 				if (pattern.start > pattern.end) this.diagnostics.error('L2073', 'Range pattern start must not exceed its end', pattern.span);
 				return `${pattern.start}..=${pattern.end}`;

@@ -459,6 +459,26 @@ test('builtin namespaces expose only declared members', () => {
 	}
 });
 
+test('integer patterns keep the safe range and the individual bounds after cloning the AST', () => {
+	const unsafe = '0x20_0000_0000_0000';
+	const larger = '9_007_199_254_740_993';
+	for (const [pattern, invalid] of [
+		['0..=9_007_199_254_740_991', []],
+		[unsafe, [unsafe]],
+		[`0..=${unsafe}`, [unsafe]],
+		[`${unsafe}..=${larger}`, [unsafe, larger]],
+	] as const) {
+		const text = `// 🌱\r\nfn within(n: Int) -> Bool => match n { ${pattern} => true, _ => false }\r\n`;
+		const expected = invalid.map(token => ['L2065', text.indexOf(token), text.indexOf(token) + token.length - 1]);
+		const ranges = (items: readonly Diagnostic[]) => items.map(d => [d.code, d.span.start.offset, d.span.end.offset]);
+		const parsed = parseSource(source(text));
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.ok(parsed.ast);
+		assert.deepEqual(ranges(compilePublicSource(source(text), { emit: false }).diagnostics), expected, text);
+		assert.deepEqual(ranges(checkModule(structuredClone(parsed.ast)).diagnostics.items), expected, text);
+	}
+});
+
 test('variant pattern diagnostics cover the name and delimiters even without payload bindings', () => {
 	for (const [pattern, code] of [['Some()', 'L2032'], ['Some(a, b)', 'L2032'], ['Other(_)', 'L2031']] as const) {
 		const text = 'fn read(value: Int?) -> Int => match value { ' + pattern + ' => 1, None => 0 }\n';
