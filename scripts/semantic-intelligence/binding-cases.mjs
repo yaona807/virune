@@ -60,3 +60,19 @@ export const labels = {
 		encodeCanonicalKernelModel: ['?Json.decode', 'Json.encode'],
 	},
 };
+
+// Additional files selected after freezing the classifier. Evaluate against
+// the absence of a direct function argument, even where a Stream type may
+// be unavailable to the analysis. Keep misses in the denominator.
+export const additional = [
+	['collections/map-ok', '63f5cc52e8da798bb19cc9246c2b7a66ea52981dcdd15533664e6ca8e541f0a6',
+		{ size: ['Map.empty', 'Map.set', 'Map.size'] }],
+	['collections/set-ok', '55e73b84306a2da4bde2c1f521701e91988f49c3deda944b519c2c5dc0c9762d',
+		{ contains: ['Set.from', 'Set.add', 'Set.has'] }],
+	['stdlib/url-ok', 'f1cc792e73ac03c837ac89092940dbb777be7f762ff132220b53b32eca25e79a',
+		{ encode: ['Url.encodeComponent'], decode: ['Url.decodeComponent'] }],
+	['stdlib/result-option-ok', '00c34597ce268a546d20ecbc86e1e793d4b488eab87c87c4f125cc32e641a03a',
+		{ useValues: ['?Option.map', '?Option.filter', 'Option.unwrapOr', 'Result.unwrapOr', '?Result.map'] }],
+	['streams/stream-apis-ok', 'b38fcb7c44d19ffa5e268ac4b4ad1fa340442d69c71012af4005bf8b3e09bd29',
+		{ collect: ['Stream.fromList', '?Stream.map', '?Stream.filter', 'Stream.take', 'Stream.collect'] }],
+];
