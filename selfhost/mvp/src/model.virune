@@ -454,6 +454,99 @@ pub fn functionReturnName(value: String) -> String {
 	return String.slice(result, String.length(callbackQualifier(value)) + 2, None)
 }
 
+// Shared structural view of the compact parser's type spelling. The checker
+// resolves names against its declaration scope; the incremental receipt uses
+// exactly the same leaves to track dependencies. Neither guesses from text.
+pub record MvpTypeSpelling {
+	kind: String
+	name: String
+	components: List<String>
+}
+
+pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
+	let text = compactTypeName(value)
+	let end = String.length(text) - 1
+	let invalid = MvpTypeSpelling {
+		kind: "invalid",
+		name: text,
+		components: [],
+	}
+	if end < 0 {
+		return invalid
+	}
+	// A callable's optional suffix belongs to its result, not the callable.
+	if String.startsWith(text, "fn(") {
+		let parameters = functionParameterNames(text)
+		let result = functionReturnName(text)
+		if result == "" || result == "<error>" || text != "fn(" + String.join(parameters, ",") + ")->" + result {
+			return invalid
+		}
+		return MvpTypeSpelling {
+			kind: "function",
+			name: "",
+			components: List.append(parameters, result),
+		}
+	}
+	let suffix = String.slice(text, end, None)
+	if suffix == "?" {
+		return MvpTypeSpelling {
+			kind: "optional",
+			name: "",
+			components: [String.slice(text, 0, Some(end))],
+		}
+	}
+	// Provider keys are supplied by the linker, not parsed as source names.
+	if String.startsWith(text, "$ProjectRecord$") {
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
+	}
+	let tuple = String.startsWith(text, "(") && suffix == ")" || String.startsWith(text, "$Tuple<") && suffix == ">"
+	if tuple {
+		let start = if String.startsWith(text, "(") then 1 else String.length("$Tuple<")
+		let parts = splitTypeNames(String.slice(text, start, Some(end)), 0)
+		if List.length(parts) == 1 && String.startsWith(text, "(fn(") && text == "(" + String.join(parts, ",") + ")" {
+			return decomposeMvpTypeSpelling(String.slice(text, 1, Some(end)))
+		}
+		if List.length(parts) < 2 || text != String.slice(text, 0, Some(start)) + String.join(parts, ",") + suffix {
+			return invalid
+		}
+		return MvpTypeSpelling {
+			kind: "tuple",
+			name: "",
+			components: parts,
+		}
+	}
+	let mut base = ""
+	for character in String.codePoints(text) {
+		if character == "<" {
+			break
+		}
+		base = base + character
+	}
+	if base == text {
+		return MvpTypeSpelling {
+			kind: "named",
+			name: text,
+			components: [],
+		}
+	}
+	if base == "" || suffix != ">" {
+		return invalid
+	}
+	let parts = splitTypeNames(String.slice(text, String.length(base) + 1, Some(end)), 0)
+	if text != base + "<" + String.join(parts, ",") + ">" {
+		return invalid
+	}
+	return MvpTypeSpelling {
+		kind: "generic",
+		name: base,
+		components: parts,
+	}
+}
+
 pub fn genericArgument(value: String, requestedIndex: Int) -> String? {
 	let chars = String.codePoints(value)
 	let mut started = false

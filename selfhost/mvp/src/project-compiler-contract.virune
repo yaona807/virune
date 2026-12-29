@@ -946,6 +946,17 @@ fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvp
 				continue
 			}
 			let callee = directCallee(nodes, node)
+			if callee.kind == "FieldExpression" && callee.span.start.offset == value.span.start.offset && (node.span.end.offset == value.span.end.offset || callee.span.end.offset == value.span.end.offset) {
+				let location = parserSpan(legacyDiagnosticPosition(source.text, callee.span.start, false), legacyDiagnosticPosition(source.text, callee.span.end, true))
+				let issue = sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location))
+				if value.code == "L2012" {
+					return [issue]
+				}
+				if value.code == "L2014" {
+					let invalid = parserDiagnostic("L2012", "Value of type <invalid> is not callable", location)
+					return [sourceDiagnostic(source.path, invalid), issue]
+				}
+			}
 			if callee.kind != "IdentifierExpression" || callee.span.start.offset != value.span.start.offset {
 				continue
 			}
@@ -962,6 +973,11 @@ fn nameUseDiagnostics(modules: List<ProjectLinkModulePayload>, source: ParsedMvp
 		}
 	}
 	let item = mvpDiagnostic(source.path, value)
+	if value.code == "L2014" {
+		let start = legacyDiagnosticPosition(source.text, item.span.start, false)
+		let end = legacyDiagnosticPosition(source.text, item.span.end, true)
+		return [sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end)))]
+	}
 	if value.code == "L1010" && String.startsWith(value.message, "Unknown name ") {
 		let location = parserSpan(legacyDiagnosticPosition(source.text, item.span.start, false), legacyDiagnosticPosition(source.text, item.span.end, false))
 		return [sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location))]
@@ -4601,13 +4617,13 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
-			if value.code == "L1010" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+			if value.code == "L1010" || value.code == "L2014" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 				diagnostics = List.concat(diagnostics, nameUseDiagnostics(frontendModules, source, value))
 				continue
 			}
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
-			if value.code == "L2113" || value.code == "L2076" || value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
+			if value.code == "L2113" || value.code == "L2076" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2042" || value.code == "L2030" || value.code == "L2013" || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" {
 				let raw = mvpDiagnostic(source.path, value).span
 				let location = if value.code == "L2076" || value.code == "L2013" then projectCallSpan(frontendModules, source.path, raw) else raw
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
@@ -4615,8 +4631,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "ReturnMismatch" || value.code == "L2043" {
-				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
+			if value.code == "ReturnMismatch" || value.code == "L2043" || value.code == "L2045" {
+				let item = mvpDiagnostic(source.path, errorDiagnostic(if value.code == "ReturnMismatch" then "L2043" else value.code, value.message, value.span))
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			}
@@ -5360,6 +5376,13 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 		return if name == "Int" || name == "Float" || name == "Bool" || name == "String" || knownRecord || allowCompositeFields && isMvpScalarType(name) then name else ""
 	}
 	// Composite checking facts do not participate in the representation pass.
+	if allowCompositeFields && value.kind == "FunctionTypeReference" {
+		let mut bindings: List<MvpTypeBinding> = []
+		for alias in aliases {
+			bindings = List.append(bindings, MvpTypeBinding { name: alias.name, target: alias.target })
+		}
+		return bindTypeSpelling(referenceSpelling(nodes, value), bindings)
+	}
 	if allowCompositeFields && value.kind == "TupleTypeReference" {
 		return optionText(wrappedPrimitiveAliasTarget(nodes, value))
 	}

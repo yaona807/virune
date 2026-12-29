@@ -6530,6 +6530,80 @@ test('inferred layouts bind imported fields in the declaration scope before subs
 	});
 });
 
+test('generic callback fields infer through parameters and results and recheck their provider', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('callback-records', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const signature = 'fn(T) -> T';
+		const identity = '(x: Int) -> Int => x';
+		for (const constructor of ['G', 'G<Int>']) {
+			const inferred = constructor === 'G';
+			for (const [field, implementation, use, codes] of [
+				[signature, identity, 'g.cb(42)', []],
+				[signature, '(x: Int) -> Bool => true', 'g.cb(42)', ['L2043']],
+				[signature, '(x: Bool) -> Bool => x', 'g.cb(42)', inferred ? ['L2043', 'L2043', 'L2043'] : ['L2043']],
+				[signature, identity, 'g.cb(42)', []],
+				[signature, identity, 'g.cb(true)', ['L2043']],
+				[signature, identity, 'g.cb()', ['L2013']],
+				[signature, identity, 'g.cb(unknown)', ['L1010']],
+				[signature, identity, 'g.missing(unknown)', ['L2012', 'L2014', 'L1010']],
+				['fn(Count) -> T', identity, 'g.cb(42)', []],
+				['fn(fn(T) -> T) -> Int', '(f: fn(Int) -> Int) -> Int => f(42)', 'g.cb(id)', []],
+				['fn() -> fn(T) -> T', '() -> fn(Int) -> Int => id', 'g.cb()(42)', []],
+				['fn() -> T', '() -> Int => 42', 'g.cb()', []],
+				['fn(T) -> Int', identity, 'g.cb(42)', []],
+				[signature, '(x: Int, y: Int) -> Int => x', '42', inferred ? ['L2045', 'L2043'] : ['L2043']],
+				[signature, identity, '(g.cb)(42)', []],
+				[signature, identity, 'g.cb(42)', []],
+			] as const) {
+				const text = [
+					'// 🌱',
+					'import { action } from "./helper.virune"',
+					'type Count = Int',
+					'record G<T> { cb: ' + field + ' }',
+					'fn id(x: Int) -> Int => x',
+					'pub fn main() -> Int {',
+					' let g = ' + constructor + ' { cb: action }',
+					' return ' + use,
+					'}',
+					'',
+				].join('\r\n');
+				const helper = 'fn id(x: Int) -> Int => x\npub fn action' + implementation + '\n';
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/helper.virune', text: helper },
+				] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				const output = projectCompilerResultToKernelOutput(warm);
+				const example = text + helper;
+				assert.deepEqual(legacy.diagnostics.map(issue => issue.code), codes, example);
+				assert.equal(legacy.accepted, codes.length === 0, example);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, example);
+				assert.equal(output.accepted, legacy.accepted, example);
+				assert.deepEqual(output.diagnostics, legacy.diagnostics, example);
+				if (output.accepted) {
+					const stable = await executeKernelOutputWithNode(project, legacy);
+					assert.equal(stable.returnValue, 42, example);
+					assert.deepEqual(await executeKernelOutputWithNode(project, output), stable, example);
+				} else {
+					assert.deepEqual(output.emittedModules, [], example);
+				}
+			}
+		}
+	});
+});
+
+
 test('generic field assignment follows scalar aliases without erasing invariant arguments', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
