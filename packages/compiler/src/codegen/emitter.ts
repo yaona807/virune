@@ -888,7 +888,9 @@ export class JavaScriptEmitter {
 			}
 			case 'OrPattern': {
 				const alternatives = pattern.alternatives.map(item => this.pattern(item, target));
-				return { condition: alternatives.map(item => `(${item.condition})`).join(' || '), bindings: alternatives.flatMap(item => item.bindings) };
+				// An enclosing pattern joins its tag, length and child tests with &&.
+				const condition = `(${alternatives.map(item => item.condition).join(' || ')})`;
+				return { condition, bindings: alternatives.flatMap(item => item.bindings) };
 			}
 		}
 	}
