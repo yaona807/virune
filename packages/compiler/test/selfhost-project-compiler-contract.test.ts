@@ -6530,6 +6530,103 @@ test('inferred layouts bind imported fields in the declaration scope before subs
 	});
 });
 
+test('generic field assignment follows scalar aliases without erasing invariant arguments', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('generic-field-alias', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [binding, name] of [['Count', 'Count'], ['Count as Amount', 'Amount']] as const) {
+			for (const [field, literal, target, valid] of [
+				[name, '1', 'Int', true],
+				[name, '1', 'Bool', false],
+				[name, '1', 'String', false],
+				[name, '1', 'Int', true],
+				[name + '?', '1', 'Int', true],
+				[name + '?', 'Some(1)', 'Int', false],
+				[name + '?', 'None', 'Int', true],
+				['List<' + name + '>', '[1]', 'Int', false],
+				['List<' + name + '>', '[]', 'Int', true],
+				[name, '1', 'Int', true],
+			] as const) {
+				const text = [
+					'// 🌱',
+					`import { ${binding} } from "./helper.virune"`,
+					`record G<T> { item: T, fixed: ${field} }`,
+					'pub fn main() -> Int {',
+					` let x = G { fixed: ${literal}, item: 42 }`,
+					' return x.item',
+					'}',
+					'',
+				].join('\r\n');
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/helper.virune', text: `pub type Count = ${target}\n` },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				const output = projectCompilerResultToKernelOutput(warm);
+				assert.equal(stable.accepted, valid, text);
+				assert.equal(output.accepted, valid, text);
+				assert.deepEqual(output.diagnostics, stable.diagnostics, text);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+				if (!valid) assert.deepEqual(output.emittedModules, []);
+				if (target !== 'Int') {
+					assert.equal(warm.stats.reusedParsedModules, 1);
+					assert.equal(warm.stats.reusedCheckedModules, 0);
+				}
+				if (valid && field === name) {
+					assert.equal((await executeKernelOutputWithNode(request, output)).returnValue, 42);
+				}
+			}
+		}
+	});
+});
+
+test('record inference checks each entry in order and retains its type after a failed assignment', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [field, literal, annotated, first, valid] of [
+			['Count?', '1', false, true, false],
+			['Count?', '1', false, false, true],
+			['Count?', '1', true, true, true],
+			['Count?', 'Some(true)', false, true, false],
+			['Result<Count, String>', 'Ok(1)', false, true, true],
+			['Result<Count, String>', 'Ok(true)', true, true, false],
+			['List<Count>', '[]', false, true, false],
+			['List<Count>', '[]', true, true, true],
+		] as const) {
+			const entries = ['item: 42', 'fixed: ' + literal];
+			const text = [
+				'import { Count } from "./types.virune"',
+				`record G<Count> { item: Count, fixed: ${field} }`,
+				'pub fn main() -> Int {',
+				` let x${annotated ? ': G<Int>' : ''} = G { ${(first ? entries.reverse() : entries).join(', ')} }`,
+				' return x.item',
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/types.virune', text: 'pub type Count = Bool\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(stable.accepted, valid, text);
+			assert.equal(candidate.accepted, valid, text);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, text);
+			if (!valid) assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
+
 test('inferred record applications validate the whole layout and preserve runtime keys', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
