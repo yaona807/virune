@@ -179,3 +179,23 @@ label(detached, 'project-import-binding', {
 	},
 });
 label(detached, 'project-interop-manifest', { diagnostic: diagnostic('specifier') });
+
+// Reserve the first twelve record producers in a fifth unvisited module
+// before running the follow-up straight-line comparison. The first seven
+// use the same pattern as several entry modules. The last two use match.
+export const parser = {};
+const keys = 'index nodes diagnostics commentIndex pendingDocumentation moduleDocumentation significantSeen depth';
+const prior = from('state', keys);
+label(parser, 'frontend-parser', {
+	makeState: named(keys),
+	withIndex: { ...prior, index: 'index' },
+	withNodes: { ...prior, nodes: 'nodes' },
+	withDiagnostics: { ...prior, diagnostics: 'diagnostics' },
+	withComments: { ...prior, ...named('commentIndex pendingDocumentation moduleDocumentation') },
+	withSignificant: { ...prior, significantSeen: 'significantSeen' },
+	withDepth: { ...prior, depth: 'depth' },
+	...empty,
+	fallbackToken: fixed('kind text span'),
+	tokenAt: from('tokens index', 'kind text span'),
+	commentAt: from('comments index', 'kind text span'),
+});
