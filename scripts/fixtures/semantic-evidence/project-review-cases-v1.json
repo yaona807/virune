@@ -195,6 +195,106 @@
         "declaredPublicEffectsChanged": [],
         "publicFunctionMembershipChanged": []
       }
+    },
+    {
+      "id": "pr-1078-parser-transport-delegates",
+      "baseCommit": "fb7edbce817376da3beefd82638cbf111360f013",
+      "headCommit": "5e2b692d59f0517d5c28ce13aaf7665e50b3b286",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "8dc135b98a5f90d0f3d864ce43ab4ee5171d15504ee85d133b533b350fa83a85",
+        "head": "0cca12412bc92a5aa16e1c8411c51199e1822473f3cd5ac7550283922865d3fc"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "Historical #1078 parser input transport. Six new module-public functions, unchanged existing public signatures/effects and four Json-to-Tokens direct delegate replacements were fixed from the source diff before analysis. The five added packer edges in window/retry callers were independently checked against source after the first observation, not pre-registered discovery results. The changed lexer spec is outside the checked 32-module entry closure. Module-public declarations do not attest a package API or ABI change; no runtime equivalence or performance claim.",
+      "expected": {
+        "observedDirectTargetChanges": [
+          {
+            "caller": "src/frontend-parser-core.virune#decodeDetailedDeclaration",
+            "removed": [
+              "src/frontend-declaration-parser.virune#parseDetailedDeclarationJson"
+            ],
+            "added": [
+              "src/frontend-declaration-parser.virune#parseDetailedDeclarationTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodeLambdaHeader",
+            "removed": [
+              "src/frontend-lambda-parser.virune#parseLambdaHeaderJson"
+            ],
+            "added": [
+              "src/frontend-lambda-parser.virune#parseLambdaHeaderTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodePattern",
+            "removed": [
+              "src/frontend-pattern-parser.virune#parsePatternJson"
+            ],
+            "added": [
+              "src/frontend-pattern-parser.virune#parsePatternTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#decodeTypeReference",
+            "removed": [
+              "src/frontend-declaration-parser.virune#parseTypeReferenceJson"
+            ],
+            "added": [
+              "src/frontend-declaration-parser.virune#parseTypeReferenceTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadDetailedDeclaration",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadLambdaHeader",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadPattern",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#loadTypeReference",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          },
+          {
+            "caller": "src/frontend-parser-core.virune#parserTokenWindow",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#packFrontendTokens"
+            ]
+          }
+        ],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": [
+          "src/frontend-declaration-parser.virune#parseDetailedDeclarationTokens",
+          "src/frontend-declaration-parser.virune#parseTypeReferenceTokens",
+          "src/frontend-lambda-parser.virune#parseLambdaHeaderTokens",
+          "src/frontend-model.virune#packFrontendTokens",
+          "src/frontend-model.virune#unpackFrontendTokens",
+          "src/frontend-pattern-parser.virune#parsePatternTokens"
+        ]
+      }
     }
   ]
 }
