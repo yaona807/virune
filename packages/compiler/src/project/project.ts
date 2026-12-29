@@ -6,6 +6,7 @@ import type * as A from '../ast/nodes.js';
 import { checkModule, type SemanticModel } from '../checker/checker.js';
 import { emitJavaScript, type EmitResult } from '../codegen/emitter.js';
 import { DiagnosticBag, type Diagnostic } from '../diagnostics/diagnostic.js';
+import { refreshImports, rememberImports } from './import-locations.js';
 import { lowerToHir } from '../hir/lower.js';
 import { validateFrontendComponentEmissionBoundary } from '../interop/frontend-component-emission.js';
 import { validateFrontendJsxUsage } from '../interop/jsx-view-validation.js';
@@ -241,6 +242,7 @@ export async function buildProject(
 	const interfaceHashes = new Map<string, string>();
 	// A reused parse proves exact source identity, including trivia and positions.
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
+	const importSources = cache === undefined ? undefined : new Map<FileId, SourceFile>();
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
 	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
@@ -280,6 +282,7 @@ export async function buildProject(
 			mutableStats.parsedModules++;
 		}
 		parsedByPath.set(normalized, parsed);
+		importSources?.set(parsed.source.id, parsed.source);
 		if (parsed.ast !== undefined) {
 			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
 			validateSignatureVisibility(parsed.ast, projectDiagnostics);
@@ -326,10 +329,31 @@ export async function buildProject(
 		});
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
-		const cached = cache?.get(path);
-		if (cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
+		let cached = cache?.get(path);
+		let reusable = cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
-			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
+			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources));
+		if (reusable && cached !== undefined && importSources !== undefined) {
+			const hasImportDiagnostics = cached.importDiagnostics.length > 0;
+			const current = refreshImports(cached.built, importSources, unchangedDiagnosticSources, (initialId, paths) => {
+				if (parsed.ast === undefined || hasImportDiagnostics) return undefined;
+				const diagnostics = new DiagnosticBag();
+				const ast = parsed.ast;
+				const module = paths === undefined ? ast : { ...ast, imports: ast.imports.filter(item => {
+					const dependency = resolvedImports.get(item);
+					return dependency !== undefined && paths.has(dependency);
+				}) };
+				const model = buildImportModel(root, path, module, resolvedImports, moduleInterfaces, internalSignatures, diagnostics, initialId);
+				return diagnostics.items.length === 0 ? model.importedDeclarations : undefined;
+			});
+			if (current === undefined) reusable = false;
+			else if (current !== cached.built) {
+				runtimeDependencies.set(current, runtimeDependencies.get(cached.built)!);
+				cached = { ...cached, built: current };
+				cache?.set(path, cached);
+			}
+		}
+		if (reusable && cached !== undefined) {
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
@@ -389,6 +413,7 @@ export async function buildProject(
 					...(repetitionHostValidation === undefined ? {} : { repetitionHost: repetitionHostValidation }),
 				});
 			}
+			if (importSources !== undefined) rememberImports(semantic, importedDeclarations, importSources);
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
 			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
