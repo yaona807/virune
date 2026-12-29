@@ -24,14 +24,16 @@ const hook = registerHooks({
 	},
 });
 const compiler = await import(prefix + 'main.js');
+const { compileProjectCheckedSyntaxV6 } = await import(prefix + 'project-compiler-contract.js');
+assert.equal(typeof compileProjectCheckedSyntaxV6, 'function');
 hook.deregister();
 assert.deepEqual(found, new Set(names), 'Generated function layout changed');
 
-function open(loweringHeaders = false) {
+function open(loweringHeaders = false, compileSyntax) {
 	return createCheckedProjectSession(
 		createFrontendParseSession('audit', compiler.parseFrontendContract, () => {}),
 		loweringHeaders ? compiler.compileProjectCheckedV5 : compiler.compileProjectCheckedV4,
-		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true, loweringHeaders },
+		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true, loweringHeaders, compileSyntax },
 	);
 }
 
@@ -100,16 +102,22 @@ function assertFieldRename(warm, fresh) {
 function audit(workload, revisions) {
 	let session;
 	let compact;
+	let syntax;
 	let entry;
 	for (const { name, input, accepted } of revisions) {
 		if (!session || entry !== input.entryPath) {
 			session = open();
 			compact = open(true);
+			syntax = open(true, compileProjectCheckedSyntaxV6);
 		}
 		entry = input.entryPath;
 		const warm = measure(session, input);
 		const fresh = measure(open(), input);
 		const projected = measure(compact, input);
+		const typed = measure(syntax, input);
+		// V6 must perform the very same calls as V5 and preserve the result
+		// including rejected revisions, reuse counts and invalidations.
+		assert.deepEqual(typed, projected);
 		// A compact header can miss after a dependency edit. Reconstruct
 		// that module's syntax, but never claim more reuse or return a
 		// different product than the full V4 transport.
@@ -160,7 +168,7 @@ function audit(workload, revisions) {
 				}
 			}
 		}
-		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, projected: projected.calls, fresh: fresh.calls }));
+		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, projected: projected.calls, syntax: typed.calls, fresh: fresh.calls }));
 	}
 }
 

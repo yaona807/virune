@@ -50,6 +50,25 @@ test('current required-selfhost Host contract binds the real project-build runti
 	assert.ok(result.manifest.imports.some(item => item.importer === 'selfhost/mvp-adapter.js' && item.specifier === './legacy-adapter.js' && item.binding === 'fixed:selfhost/legacy-adapter.js'));
 });
 
+test('the stage loader contract also binds the checked syntax module selection', async () => {
+	const f = await fixture();
+	try {
+		const base = join(f.root, 'dist');
+		const relative = 'selfhost/bootstrap-stage-loader.js';
+		await mkdir(join(base, 'selfhost'), { recursive: true });
+		const original = await readFile(join(compilerDist, relative), 'utf8');
+		const changed = original.replace('edge.typeOnly === false', 'edge.typeOnly === true');
+		assert.notEqual(changed, original);
+		await writeFile(join(base, relative), changed, 'utf8');
+		await assert.rejects(
+			() => hashRequiredSelfhostHostContract({ repositoryRoot: f.root, compilerDist: base, files: [relative] }),
+			/does not match reviewed generated:bootstrap-stage-compiler-candidate-v1 module provenance/u,
+		);
+	} finally {
+		await f.cleanup();
+	}
+});
+
 test('bundled runtime closure is deterministic and changes with local or package runtime bytes', async () => {
 	const f = await fixture();
 	try {

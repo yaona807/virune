@@ -6,7 +6,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, validatedSyntax, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -295,31 +295,46 @@ interface BodyPacket {
 	readonly reused: boolean;
 }
 
-// Only immutable, session-local packets are retained. All user-controlled
-// values go through JSON.stringify, including strings containing JSON.
-function createDeltaEncoder() {
+type SyntaxPacket = { readonly path: string; readonly source: string; readonly parse: ReturnType<typeof validatedSyntax> };
+type CompileSyntax = (request: string, packets: readonly SyntaxPacket[]) => ViruneResultValue<string>;
+
+// No parser object can be mutated between calls, even if the receiving
+// compiler retains a packet. These are validated flat JSON trees.
+function freezeSyntax<T>(value: T): T {
+	if (value !== null && typeof value === 'object') {
+		for (const child of Object.values(value)) freezeSyntax(child);
+		Object.freeze(value);
+	}
+	return value;
+}
+
+function createDeltaEncoder(compileText: (request: string) => ViruneResultValue<string>, compileSyntax?: CompileSyntax) {
 	type Frontend = ReturnType<typeof prepareFrontend>;
 	type Packet = Frontend['packets'][number];
-	let previous = new Map<string, { packet: Packet; encoded: string }>();
+	type Entry = { packet: Packet; value: SyntaxPacket | string };
+	let previous = new Map<string, Entry>();
 	const lowering = new WeakMap<LoweringParsePacket, string>();
 	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[],
 		headerPaths: Set<string> | undefined, compact: ReadonlySet<string>) => {
-		const current = new Map<string, { packet: Packet; encoded: string }>();
-		const schema = headerPaths ? 'virune.selfhost.project-frontend.v2' : frontend.schema;
-		const packets = frontend.packets.map(packet => {
-			const prior = previous.get(packet.path);
-			const entry = prior && prior.packet.text === packet.text && prior.packet.parseJson === packet.parseJson
-				? prior : {
-					packet,
-					// Never splice an untrusted string into the request. The
-					// encoded record is retained only for an exact packet hit.
-					encoded: JSON.stringify(headerPaths
+		const current = new Map<string, Entry>();
+		const schema = compileSyntax ? 'virune.selfhost.project-frontend.v3'
+			: headerPaths ? 'virune.selfhost.project-frontend.v2' : frontend.schema;
+		const syntax: SyntaxPacket[] = [];
+		const packets: string[] = [];
+		for (const packet of frontend.packets) {
+			let entry = previous.get(packet.path);
+			if (!entry || entry.packet.text !== packet.text || entry.packet.parseJson !== packet.parseJson) {
+				const value = compileSyntax
+					? freezeSyntax({ path: packet.path, source: packet.text, parse: validatedSyntax(packet.parseJson, packet.text) })
+					: JSON.stringify(headerPaths
 						? { path: packet.path, source: packet.text, parse: JSON.parse(packet.parseJson) as unknown }
-						: packet),
-				};
+						: packet);
+				entry = { packet, value };
+			}
 			current.set(packet.path, entry);
-			return entry.encoded;
-		});
+			if (typeof entry.value === 'string') packets.push(entry.value);
+			else syntax.push(entry.value);
+		}
 		// readLoweringParsePacket preserves object identity on exact hits.
 		const lowered: string[] = [];
 		const headers: string[] = [];
@@ -337,13 +352,14 @@ function createDeltaEncoder() {
 			lowered.push(encoded);
 		}
 		previous = current;
-		const version = headerPaths ? 'v5' : 'v4';
-		return '{"schema":"virune.selfhost.project-checked.' + version + '","frontend":{"schema":' + JSON.stringify(schema)
+		const version = compileSyntax ? 'v6' : headerPaths ? 'v5' : 'v4';
+		const wire = '{"schema":"virune.selfhost.project-checked.' + version + '","frontend":{"schema":' + JSON.stringify(schema)
 			+ ',"request":' + JSON.stringify(frontend.request) + ',"packets":[' + packets.join(',')
 			+ '],"parsedModules":' + JSON.stringify(frontend.parsedModules) + '},"checks":' + JSON.stringify(checks)
 			+ ',"loweringParses":[' + lowered.join(',') + ']'
 			+ (headerPaths ? ',"headers":[' + headers.join(',') + ']' : '')
 			+ ',"bodies":' + JSON.stringify(bodies) + '}';
+		return compileSyntax ? compileSyntax(wire, syntax) : compileText(wire);
 	};
 }
 
@@ -359,10 +375,13 @@ export function createCheckedProjectSession(
 		readonly deltaReply?: boolean;
 		/** V5 can offer a scope projection in place of a full, session-owned syntax packet. */
 		readonly loweringHeaders?: boolean;
+		/** V6 consumes validated syntax separately from the encoded envelope. */
+		readonly compileSyntax?: CompileSyntax;
 	} = {},
 ) {
 	if (options.loweringHeaders && !options.deltaReply) throw new SelfhostMvpError('Lowering headers require a delta session');
-	const encodeDelta = options.deltaReply ? createDeltaEncoder() : undefined;
+	if (options.compileSyntax && !options.loweringHeaders) throw new SelfhostMvpError('Syntax packets require lowering headers');
+	const encodeDelta = options.deltaReply ? createDeltaEncoder(compileChecked, options.compileSyntax) : undefined;
 	const bodiesEnabled = options.reuseModuleBodies === true;
 	if (options.deltaReply && !bodiesEnabled) throw new SelfhostMvpError('Delta replies require a checked body session');
 	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
@@ -423,10 +442,10 @@ export function createCheckedProjectSession(
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
 			const headerPaths = options.loweringHeaders ? new Set<string>() : undefined;
-			const wire = encodeDelta && request.loweringParses && request.bodies
+			const raw = encodeDelta && request.loweringParses && request.bodies
 				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies, headerPaths, compact)
-				: JSON.stringify(request);
-			const encoded = unwrapResult(compileChecked(wire), 'Virune checked project build failed');
+				: compileChecked(JSON.stringify(request));
+			const encoded = unwrapResult(raw, 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
 			exactKeys(reply, [
 				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),

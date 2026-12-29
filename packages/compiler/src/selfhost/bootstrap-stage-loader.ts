@@ -49,6 +49,24 @@ export function verifyBootstrapStageArtifact(artifact: BootstrapStageArtifact): 
 	}
 }
 
+// The Seed cannot re-export an imported AST type in the entry module.
+// Resolve the checked endpoint from the verified export table instead.
+// A missing capability denotes an older compiler. An ambiguous or
+// inconsistent claim is an invalid artifact, not a reason to downgrade.
+function checkedSyntaxPath(artifact: BootstrapStageArtifact): string | undefined {
+	const declared = artifact.exportedSymbols.filter(symbol => symbol.name === 'compileProjectCheckedSyntaxV6');
+	if (declared.length === 0) return undefined;
+	const [symbol] = declared;
+	if (declared.length !== 1 || symbol?.declarationKind !== 'FunctionDeclaration' || symbol.modulePath === artifact.entryPath
+		|| !artifact.dependencies.some(edge => edge.modulePath === artifact.entryPath && edge.sourceKind === 'virune'
+			&& edge.typeOnly === false && edge.resolvedPath === symbol.modulePath)) {
+		throw new Error('Invalid checked syntax provider');
+	}
+	const modules = artifact.modules.filter(module => module.sourcePath === symbol.modulePath);
+	if (modules.length !== 1) throw new Error('Expected a unique checked syntax provider');
+	return normalizeKernelPath(modules[0]!.outputPath, '$.checkedSyntaxProvider');
+}
+
 export async function materializeBootstrapStageCompiler(
 	artifact: BootstrapStageArtifact,
 	temporaryRoot: string,
@@ -57,6 +75,7 @@ export async function materializeBootstrapStageCompiler(
 	// Use exactly the verified values even while the filesystem work yields.
 	const { sha256: artifactSha256, entryPath } = artifact;
 	const modules = artifact.modules.map(module => ({ ...module }));
+	const syntaxPath = checkedSyntaxPath(artifact);
 	await mkdir(temporaryRoot, { recursive: true });
 	const root = await mkdtemp(join(temporaryRoot, 'selfhost-stage-'));
 	try {
@@ -85,9 +104,18 @@ export async function materializeBootstrapStageCompiler(
 			);
 		}
 		const entryModulePath = entryCandidates[0]!;
-		const moduleUrl = new URL(pathToFileURL(join(root, entryModulePath)).href);
-		moduleUrl.searchParams.set('stage', `${artifactSha256}-${Date.now()}-${Math.random()}`);
-		const loaded = await import(moduleUrl.href) as unknown;
+		// The only dynamic module paths are the verified entry and its
+		// uniquely declared syntax provider. Load the latter at the exact
+		// URL used by the entry so the two share one module instance.
+		const loadCandidate = async (target: 'entry' | 'syntax'): Promise<unknown> => {
+			const outputPath = target === 'entry' ? entryModulePath : syntaxPath;
+			if (outputPath === undefined) throw new Error('Missing checked syntax provider');
+			const moduleUrl = pathToFileURL(join(root, outputPath));
+			if (target === 'entry') moduleUrl.searchParams.set('stage', `${artifactSha256}-${Date.now()}-${Math.random()}`);
+			const loaded = await import(moduleUrl.href) as unknown;
+			return loaded;
+		};
+		const loaded = await loadCandidate('entry');
 		if (loaded === null || typeof loaded !== 'object') {
 			throw new Error('Bootstrap stage compiler candidate must be an ES module object');
 		}
@@ -119,6 +147,15 @@ export async function materializeBootstrapStageCompiler(
 		const assertActive = () => {
 			if (disposed) throw new Error('Materialized Self-host compiler has been disposed');
 		};
+		let compileSyntax: ((request: string, packets: readonly unknown[]) => ViruneResultValue<string>) | undefined;
+		if (syntaxPath !== undefined) {
+			const provider = await loadCandidate('syntax') as { readonly compileProjectCheckedSyntaxV6?: typeof compileSyntax };
+			compileSyntax = provider.compileProjectCheckedSyntaxV6;
+			if (typeof compileSyntax !== 'function' || typeof compileProjectCheckedV5 !== 'function'
+				|| typeof parseFrontendContract !== 'function') {
+				throw new Error('Incomplete checked syntax provider');
+			}
+		}
 		const openFrontendParseSession = () => {
 			assertActive();
 			if (typeof parseFrontendContract !== 'function') throw new Error('Self-host artifact has no frontend parser export');
@@ -140,6 +177,7 @@ export async function materializeBootstrapStageCompiler(
 						reuseModuleBodies: true,
 						deltaReply: true,
 						loweringHeaders: true,
+						...(compileSyntax ? { compileSyntax } : {}),
 					});
 				}
 				if (typeof compileProjectCheckedV4 === 'function') {

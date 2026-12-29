@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
 import { buildProject } from '../src/project/project.js';
 import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
@@ -49,7 +49,7 @@ async function buildCompilerFixture() {
 let compilerFixture: ReturnType<typeof buildCompilerFixture> | undefined;
 
 async function withGeneratedCompiler<T>(
-	run: (module: GeneratedCompiler, input: ProjectInput) => T | Promise<T>,
+	run: (module: GeneratedCompiler, input: ProjectInput, root: string) => T | Promise<T>,
 ): Promise<T> {
 	await mkdir(temporaryRoot, { recursive: true });
 	// Reuse the build of the same sources, but load a fresh compiler for each test.
@@ -57,7 +57,7 @@ async function withGeneratedCompiler<T>(
 	const root = await materializeBootstrapCompilerCandidate(artifact, temporaryRoot);
 	try {
 		const module = await loadBootstrapCompilerCandidate(root, 'dist/main.js');
-		return await run(module, kernelInputFromProjectBuild(build));
+		return await run(module, kernelInputFromProjectBuild(build), root);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -5859,6 +5859,70 @@ test('checker recovers through nested blocks without leaking their bindings', as
 			assert.equal(actual.accepted, false);
 			assert.deepEqual(actual.diagnostics, stable.diagnostics);
 			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
+test('checked syntax binds frozen frontend trees to exact revisions without encoding a second copy', async () => {
+	await withGeneratedCompiler(async (module, input, root) => {
+		const api = module as GeneratedCompiler & { parseFrontendContract: Parameters<typeof createFrontendParseSession>[1] };
+		type Compile = NonNullable<NonNullable<Parameters<typeof createCheckedProjectSession>[2]>['compileSyntax']>;
+		type Packets = Parameters<Compile>[1];
+		const { compileProjectCheckedSyntaxV6: compile } = await import(pathToFileURL(join(root, 'dist/project-compiler-contract.js')).href) as {
+			compileProjectCheckedSyntaxV6: Compile;
+		};
+		const parser = createFrontendParseSession('syntax', api.parseFrontendContract, () => {});
+		const fail = (): never => assert.fail('unexpected text protocol call');
+		const sent: { wire: string; packets: Packets }[] = [];
+		const session = createCheckedProjectSession(parser, fail, {
+			reuseModuleBodies: true, deltaReply: true, loweringHeaders: true,
+			compileSyntax(wire, packets) {
+				const envelope = JSON.parse(wire);
+				assert.equal(envelope.schema, 'virune.selfhost.project-checked.v6');
+				assert.equal(envelope.frontend.schema, 'virune.selfhost.project-frontend.v3');
+				assert.deepEqual(envelope.frontend.packets, []);
+				assert.deepEqual(packets.map(p => [p.path, p.source]), envelope.frontend.request.sources.map(
+					(s: ProjectInput['sources'][number]) => [s.path, s.text]));
+				assert.ok(packets.every(p => Object.isFrozen(p) && Object.isFrozen(p.parse.nodes)));
+				assert.throws(() => Object.assign(packets[0]!.parse.nodes[0] as object, { kind: 'Modified' }), TypeError);
+				sent.push({ wire, packets });
+				return compile(wire, packets);
+			},
+		});
+		const entry = 'import { read } from "./data.virune"\npub fn main() -> Int => read()\n';
+		for (const [expr, accepted] of [['42', true], ['42', true], ['"x"', false], ['(', false], ['43', true]] as const) {
+			const revision = {
+				...input, entryPath: 'src/main.virune',
+				sources: [
+					{ path: 'src/main.virune', text: entry },
+					{ path: 'src/data.virune', text: '// 😀\r\npub fn read() -> Int => ' + expr + '\n' },
+				],
+			};
+			const out = session.compile(revision);
+			const fresh = compileWithProjectCompilerBoundary(module, revision);
+			assert.equal(out.accepted, accepted, JSON.stringify(out.diagnostics));
+			assert.deepEqual({ ...out, stats: fresh.stats }, fresh);
+		}
+		const { packets, wire } = sent[0]!;
+		assert.equal(sent.length, 5);
+		assert.strictEqual(sent[1]!.packets[0], packets[0]);
+		assert.notStrictEqual(sent[2]!.packets[0], packets[0]);
+		assert.strictEqual(sent[4]!.packets[1], packets[1]);
+		const request = JSON.parse(wire);
+		const frontend = request.frontend;
+		for (const [encoded, trees] of [
+			[wire, packets.slice(1)],
+			[wire, [...packets].reverse()],
+			[wire, sent[2]!.packets],
+			[JSON.stringify({ ...request, schema: 'virune.selfhost.project-checked.v5' }), packets],
+			[JSON.stringify({ ...request, frontend: { ...frontend, schema: 'virune.selfhost.project-frontend.v2' } }), packets],
+			[JSON.stringify({ ...request, frontend: { ...frontend, packets } }), packets],
+		] as const) {
+			const raw = compile(encoded, trees);
+			assert.equal(raw.$tag, 'Ok');
+			const reply = JSON.parse(raw.$values[0] as string);
+			assert.equal(JSON.parse(reply.resultJson).diagnostics[0].code, 'SHP1013');
+			assert.deepEqual([reply.checks, reply.bodies, reply.loweringParses], [[], [], []]);
 		}
 	});
 });

@@ -82,6 +82,12 @@ function validatedParserJson(result: ViruneResultValue<string>, source: string):
 		throw new Error('Self-host frontend parser did not return one JSON packet');
 	}
 	const parseJson = result.$values[0];
+	validatedSyntax(parseJson, source);
+	return parseJson;
+}
+
+/** Checked V6 transfers only a validated, source-bound frontend packet. */
+export function validatedSyntax(parseJson: string, source: string) {
 	const packet: unknown = JSON.parse(parseJson);
 	const record = exactRecord(packet, ['accepted', 'root', 'nodes', 'diagnostics']);
 	if (typeof record.accepted !== 'boolean' || !integer(record.root)
@@ -115,7 +121,7 @@ function validatedParserJson(result: ViruneResultValue<string>, source: string):
 	if (record.accepted !== (diagnostics.length === 0)) {
 		throw new Error('Self-host frontend acceptance contradicts its diagnostics');
 	}
-	return parseJson;
+	return { accepted: record.accepted, root: record.root, nodes, diagnostics };
 }
 
 function validChildren(children: readonly unknown[], nodeIndex: number, accepted: boolean): boolean {

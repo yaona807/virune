@@ -229,7 +229,7 @@ record ProjectCompilerResultV1 derives Eq, Debug, Json {
 	stats: ProjectCompilerStatsV1
 }
 
-record ProjectLinkModulePayload derives Json {
+pub record ProjectLinkModulePayload derives Json {
 	path: String
 	source: String
 	parse: FrontendParseResult
@@ -4550,12 +4550,31 @@ fn validLoweringHeaders(build: ProjectCheckedFrontendBuildV5) -> Bool {
 
 pub fn compileProjectCheckedFrontendV5(encoded: String) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
 	let build = Json.decode<ProjectCheckedFrontendBuildV5>(Json.parse(encoded)?)?
-	if build.schema != "virune.selfhost.project-checked.v5" || !validCheckPacketOrder(build.checks) || !validLoweringHeaders(build) {
-		return checkedReply(rejectedFrontendBuild(build.frontend.request)?, [])
-	}
 	let frontend = build.frontend
+	if build.schema != "virune.selfhost.project-checked.v5" || frontend.schema != "virune.selfhost.project-frontend.v2" {
+		return checkedReply(rejectedFrontendBuild(frontend.request)?, [])
+	}
+	return compileCheckedPackets(build, frontend.packets)
+}
+
+// The fixed Seed cannot re-export imported signature types. Keep the
+// typed endpoint with its owner, beside the existing V5 decoder.
+pub fn compileProjectCheckedSyntaxV6(encoded: String, packets: List<ProjectLinkModulePayload>) -> Result<String, List<JsonError>> {
+	let build = Json.decode<ProjectCheckedFrontendBuildV5>(Json.parse(encoded)?)?
+	let frontend = build.frontend
+	if build.schema != "virune.selfhost.project-checked.v6" || frontend.schema != "virune.selfhost.project-frontend.v3" || List.isNotEmpty(frontend.packets) {
+		return Json.encode<ProjectCheckedReplyV3>(checkedReply(rejectedFrontendBuild(frontend.request)?, [])?)
+	}
+	return Json.encode<ProjectCheckedReplyV3>(compileCheckedPackets(build, packets)?)
+}
+
+fn compileCheckedPackets(build: ProjectCheckedFrontendBuildV5, packets: List<ProjectLinkModulePayload>) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
+	let frontend = build.frontend
+	if !validCheckPacketOrder(build.checks) || !validLoweringHeaders(build) {
+		return checkedReply(rejectedFrontendBuild(frontend.request)?, [])
+	}
 	let cache = checkedCache(build.checks, build.loweringParses, build.bodies, build.headers, true)
-	return compilePreparedPackets(frontend.request, frontend.schema == "virune.selfhost.project-frontend.v2", frontend.parsedModules, [], frontend.packets, cache)
+	return compilePreparedPackets(frontend.request, true, frontend.parsedModules, [], packets, cache)
 }
 
 fn checkedCache(checks: List<ProjectCheckPacketV1>, parses: List<ProjectLoweringParsePacketV1>, bodies: List<ProjectBodyPacketV1>, headers: List<ProjectLoweringHeaderV1>, deltaReply: Bool) -> ProjectSessionCache {
