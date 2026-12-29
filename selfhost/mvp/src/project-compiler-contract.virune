@@ -1481,7 +1481,7 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 			if !first {
 				bindings = bindings + ", "
 			}
-			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else binding.importedName
+			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else safeName(binding.importedName)
 			let localName = moduleBindingName(binding.localName)
 			bindings = bindings + importBindingText(emittedName, localName)
 			first = false
@@ -4857,7 +4857,13 @@ fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>, module
 		if hasRecordDeclaration(exports, path, name) {
 			let label = Json.encode<String>(name)?
 			let identity = Json.encode<String>("project:" + path + "#" + name)?
-			lines = List.append(lines, "export const " + safeName(name) + " = Object.freeze({ name: " + label + ", typeId: " + identity + " });")
+			let local = moduleBindingName(name)
+			let visible = safeName(name)
+			let prefix = if visible == local then "export " else ""
+			lines = List.append(lines, prefix + "const " + local + " = Object.freeze({ name: " + label + ", typeId: " + identity + " });")
+			if local != visible {
+				lines = List.append(lines, "export { " + local + " as " + visible + " };")
+			}
 		}
 		lines = List.append(lines, "")
 	}

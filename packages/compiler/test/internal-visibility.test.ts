@@ -72,6 +72,20 @@ test('same-project modules can import an internal component runtime binding', as
 	});
 });
 
+test('internal component names use the same escaped binding on both sides of a module edge', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'src/card.virune'), 'internal component Intl() uses JavaScript {\n\treturn view {\n\t\tdiv()\n\t}\n}\n', 'utf8');
+		await writeFile(join(root, 'src/main.virune'), 'import { Intl as eval } from "./card.virune"\npub fn run() -> Unit => Unit\n', 'utf8');
+		const result = await buildProject(root, { write: false, jsInteropProvider: jsxValidationProvider });
+		assert.deepEqual(errorCodes(result), []);
+		const card = result.modules.find(module => module.source.path === resolve(root, 'src/card.virune'));
+		const main = result.modules.find(module => module.source.path === resolve(root, 'src/main.virune'));
+		assert.match(card?.output?.code ?? '', /function \$v_Intl\(\$props\)/u);
+		assert.ok(card?.output?.code.includes('export { $v_Intl as Intl };'));
+		assert.ok(main?.output?.code.includes('import { Intl as $v_eval } from "./card.jsx";'));
+	});
+});
+
 test('private declarations remain unavailable to sibling modules', async () => {
 	await withProject(async root => {
 		await writeFile(join(root, 'src/helper.virune'), 'fn secret() -> Int => 7\n', 'utf8');

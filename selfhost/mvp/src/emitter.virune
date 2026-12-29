@@ -127,18 +127,14 @@ pub fn runtimeImportLine() -> String {
 	return "import { Err, None, Ok, Some, checkForeignBigInt, checkForeignBool, checkForeignFloat, checkForeignString, debugValue, decodeJsonValue, defensiveCopy, byteCreate, bytesConcat, bytesEmpty, bytesFromBase64, bytesFromHex, bytesFromUtf8, bytesGet, bytesLength, bytesReadInt32, bytesSet, bytesSlice, bytesToBase64, bytesToHex, bytesToUtf8, bytesWriteInt32, mutableBytesCreate, mutableBytesFill, mutableBytesFromBytes, mutableBytesGet, mutableBytesLength, mutableBytesSet, mutableBytesToBytes, durationHours, durationMilliseconds, durationMinutes, durationSeconds, durationToMilliseconds, encodeFfiValue, encodeJsonValue, floatToInt, int16Create, int16ToInt, int32Create, int32ToInt, int64Create, int64ToBigInt, int8Create, int8ToInt, intAdd, intDivide, intMultiply, intNegate, intRemainder, intSubtract, isPropagation, listAll, listAny, listAppend, listConcat, listDrop, listEnumerate, listFilter, listFind, listFirst, listFlatMap, listFold, listGet, listIsEmpty, listIsNotEmpty, listLast, listLength, listMap, listPrepend, listReverse, listTake, listUnique, listUniqueBy, listZip, makeRecord, makeVariant, mapEmpty, mapEntries, mapGet, mapHas, mapKeys, mapMapValues, mapMerge, mapRemove, mapSet, mapSize, mapValues, optionAndThen, optionCollect, optionFilter, optionMap, optionToResult, optionUnwrapOr, panic, parallel, parallelTry, parseJson, propagate, queueDequeue, queueEmpty, queueEnqueue, resultAndThen, resultCollect, resultCollectErrors, resultMap, resultMapError, resultOrElse, resultToOption, resultUnwrapOr, rootTaskContext, runDefers, runDefersAsync, safeCall, safeCallAsync, setAdd, setDifference, setEmpty, setFrom, setHas, setIntersection, setRemove, setSize, setToList, setUnion, stackEmpty, stackPop, stackPush, streamCollect, streamFilter, streamFromList, streamMap, streamTake, stringAt, stringCodePoints, stringContains, stringGraphemeLength, stringGraphemes, stringEndsWith, stringIsEmpty, stringIsNotEmpty, stringJoin, stringNormalizeNfc, stringNormalizeNfd, stringNormalizeNfkc, stringNormalizeNfkd, stringLength, stringReplace, stringSlice, stringSplit, stringStartsWith, stringToLowerCase, stringToUpperCase, stringTrim, stringTrimEnd, stringTrimStart, taskFirstOkBuiltin, taskMapParallelBuiltin, taskRaceBuiltin, taskRetryBuiltin, taskSleepBuiltin, taskSuperviseBuiltin, taskTimeoutBuiltin, uint16Create, uint16ToInt, uint32Create, uint32ToInt, uint64Create, uint64ToBigInt, uint8Create, uint8ToInt, updateRecord, valid, invalid, validationAndThen, validationCollect, validationMap, validateFfiValue, viruneEquals } from '@virune/runtime/v2/index.js';"
 }
 
-// Keep source keys and export names intact when escaping local bindings.
-fn localBindingName(name: String) -> String {
+// Strict-mode restrictions apply to local variables and module bindings,
+// including imports. Properties and exported names retain their spelling.
+pub fn moduleBindingName(name: String) -> String {
 	for reserved in ["arguments", "eval", "implements", "interface", "package", "private", "protected", "public", "enum"] {
 		if name == reserved {
 			return "$v_" + name
 		}
 	}
-	return moduleBindingName(name)
-}
-
-// Preserve the public spelling while keeping runtime helpers in scope.
-pub fn moduleBindingName(name: String) -> String {
 	let imports = runtimeImportLine()
 	if name == "Intl" || String.contains(imports, " " + name + ",") || String.contains(imports, " " + name + " }") {
 		return "$v_" + name
@@ -149,7 +145,7 @@ pub fn moduleBindingName(name: String) -> String {
 fn parameterNames(parameters: List<MvpParameter>) -> List<String> {
 	let mut values: List<String> = []
 	for parameter in parameters {
-		values = List.append(values, localBindingName(parameter.name))
+		values = List.append(values, moduleBindingName(parameter.name))
 	}
 	return values
 }
@@ -591,7 +587,7 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 fn emitPatternBindings(patternId: Int, valueCode: String, expressions: List<MvpHirExpression>, depth: Int) -> String {
 	let pattern = expressionAt(expressions, patternId)
 	if pattern.kind == "patternBinding" {
-		return indentation(depth) + "const " + localBindingName(pattern.text) + " = " + valueCode + ";\n"
+		return indentation(depth) + "const " + moduleBindingName(pattern.text) + " = " + valueCode + ";\n"
 	}
 	if pattern.kind != "patternVariant" && pattern.kind != "patternTuple" {
 		return ""
@@ -669,7 +665,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return emittedFunctionName(context, expression.text)
 	}
 	if expression.kind == "local" {
-		return localBindingName(expression.text)
+		return moduleBindingName(expression.text)
 	}
 	if expression.kind == "variant" {
 		return emitVariant(expression, context)
@@ -690,7 +686,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return emitCall(expression, context)
 	}
 	if expression.kind == "boundCall" {
-		return localBindingName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+		return moduleBindingName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
 	}
 	if expression.kind == "tuple" {
 		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
@@ -745,9 +741,9 @@ fn emitStatement(statementId: Int, statements: List<MvpHirStatement>, context: E
 	let statement = statementAt(statements, statementId)
 	let prefix = indentation(depth)
 	return match statement {
-		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
-		HirAssign(name, _, expressionId, _) => prefix + localBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
-		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + localBindingName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
+		HirLet(name, mutable, _, expressionId, _) => prefix + (if mutable then "let " else "const ") + moduleBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirAssign(name, _, expressionId, _) => prefix + moduleBindingName(name) + " = " + emitExpression(expressionId, context) + ";\n"
+		HirFor(name, _, iterableExpressionId, bodyStatementIds, _) => prefix + "for (const " + moduleBindingName(name) + " of " + emitExpression(iterableExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
 		HirWhile(conditionExpressionId, bodyStatementIds, _) => prefix + "while (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(bodyStatementIds, statements, context, depth + 1) + prefix + "}\n"
 		HirIf(conditionExpressionId, consequentStatementIds, alternateStatementIds, _) => prefix + "if (" + emitExpression(conditionExpressionId, context) + ") {\n" + emitStatements(consequentStatementIds, statements, context, depth + 1) + prefix + "}" + (if List.isEmpty(alternateStatementIds) then "\n" else " else {\n" + emitStatements(alternateStatementIds, statements, context, depth + 1) + prefix + "}\n")
 		HirBreak(_) => prefix + "break;\n"

@@ -18,12 +18,15 @@ export interface EmitOptions {
 
 const nativeChildrenProperty = '$viruneChildren';
 
-// Strict-mode binding restrictions do not apply to record keys or exports.
-// Keep local symbols distinct from generated references to base runtime imports.
+// Imports, declarations and local variables all introduce strict-mode
+// bindings. Their export names and object keys need no such escaping.
 const runtimeBindings = BASE_RUNTIME_IMPORT_LINE.slice(
 	BASE_RUNTIME_IMPORT_LINE.indexOf('{') + 1, BASE_RUNTIME_IMPORT_LINE.indexOf('}'),
 ).trim().split(', ');
-const moduleBindings = new Set([...runtimeBindings, 'Intl']);
+const moduleBindings = new Set([
+	...runtimeBindings, 'Intl',
+	'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum',
+]);
 function moduleBinding(name: string): string {
 	return moduleBindings.has(name) ? `$v_${name}` : safeName(name);
 }
@@ -32,11 +35,6 @@ function exportBinding(name: string): string {
 	const visible = safeName(name);
 	return local === visible ? local : `${local} as ${visible}`;
 }
-const reservedLocals = new Set([...moduleBindings, 'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum']);
-function localBinding(name: string): string {
-	return reservedLocals.has(name) ? `$v_${name}` : safeName(name);
-}
-
 
 export class JavaScriptEmitter {
 	readonly #writer: SourceWriter;
@@ -61,17 +59,17 @@ export class JavaScriptEmitter {
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
-			const local = symbol.kind === 'parameter' || symbol.kind === 'variable';
-			this.#symbolNames.set(id, local ? localBinding(symbol.name) : safeName(symbol.name));
+			// Builtins reference the runtime directly. Only user symbols
+			// need to avoid collisions with those runtime imports.
+			this.#symbolNames.set(id, symbol.kind === 'builtin' ? safeName(symbol.name) : moduleBinding(symbol.name));
 		}
 	}
 
 	public emit(module: A.ModuleNode): EmitResult {
 		this.#moduleDeclarations = module.declarations;
 		for (const declaration of module.declarations) {
-			if (declaration.kind === 'FunctionDeclaration' && declaration.symbolId !== undefined) {
-				const wrapper = declaration.attributes.some(item => item.name === 'jsExport');
-				this.#symbolNames.set(declaration.symbolId, wrapper ? `$impl_${safeName(declaration.name)}` : moduleBinding(declaration.name));
+			if (declaration.kind === 'FunctionDeclaration' && declaration.symbolId !== undefined && declaration.attributes.some(item => item.name === 'jsExport')) {
+				this.#symbolNames.set(declaration.symbolId, `$impl_${safeName(declaration.name)}`);
 			}
 		}
 		this.emitHeader(module);
@@ -196,28 +194,41 @@ export class JavaScriptEmitter {
 		}
 	}
 
+	private emitDataBinding(name: string, exported: boolean, code: string): void {
+		const alias = exported && moduleBindings.has(name);
+		this.#writer.line(`${exported && !alias ? 'export ' : ''}${code}`);
+		if (alias) this.#writer.line(`export { ${exportBinding(name)} };`);
+	}
+
 	private emitRecordDeclaration(declaration: A.RecordDeclaration): void {
 		this.#writer.line(`// record ${declaration.name}`);
-		if (this.moduleExported(declaration)) this.#writer.line(`export const ${safeName(declaration.name)} = Object.freeze({ name: ${JSON.stringify(declaration.name)}, typeId: ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))} });`);
+		if (this.moduleExported(declaration)) {
+			const identity = this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name);
+			this.emitDataBinding(declaration.name, true, `const ${moduleBinding(declaration.name)} = Object.freeze({ name: ${JSON.stringify(declaration.name)}, typeId: ${JSON.stringify(identity)} });`);
+		}
 	}
 
 	private emitEnumDeclaration(declaration: A.EnumDeclaration): void {
 		this.#writer.line(`// enum ${declaration.name}`);
+		const exported = this.moduleExported(declaration);
+		const identity = JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name));
+		const fields: string[] = [];
 		for (const variant of declaration.variants) {
-			const prefix = this.moduleExported(declaration) ? 'export ' : '';
-			const name = this.nameOf(variant.symbolId, variant.name);
-			if (variant.values.length === 0) this.#writer.line(`${prefix}const ${name} = Object.freeze(makeVariant(${JSON.stringify(variant.name)}, [], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}));`);
-			else {
+			const name = moduleBinding(variant.name);
+			const key = safeName(variant.name);
+			fields.push(name === key ? key : `${key}: ${name}`);
+			if (variant.values.length === 0) {
+				this.emitDataBinding(variant.name, exported, `const ${name} = Object.freeze(makeVariant(${JSON.stringify(variant.name)}, [], ${identity}));`);
+			} else {
 				const args = variant.values.map((_, index) => `$value${index}`).join(', ');
-				this.#writer.line(`${prefix}function ${name}(${args}) { return makeVariant(${JSON.stringify(variant.name)}, [${args}], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}); }`);
+				this.emitDataBinding(variant.name, exported, `function ${name}(${args}) { return makeVariant(${JSON.stringify(variant.name)}, [${args}], ${identity}); }`);
 			}
 		}
-		this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : ''}const ${safeName(declaration.name)} = Object.freeze({ ${declaration.variants.map(variant => safeName(variant.name)).join(', ')} });`);
+		this.emitDataBinding(declaration.name, exported, `const ${moduleBinding(declaration.name)} = Object.freeze({ ${fields.join(', ')} });`);
 	}
 
 	private emitNewtypeDeclaration(declaration: A.NewtypeDeclaration): void {
-		const prefix = this.moduleExported(declaration) ? 'export ' : '';
-		this.#writer.line(`${prefix}const ${safeName(declaration.name)} = Object.freeze({ create: value => value });`);
+		this.emitDataBinding(declaration.name, this.moduleExported(declaration), `const ${moduleBinding(declaration.name)} = Object.freeze({ create: value => value });`);
 	}
 
 	private emitFunction(declaration: A.FunctionDeclaration): void {
@@ -254,7 +265,8 @@ export class JavaScriptEmitter {
 	}
 
 	private emitComponent(declaration: A.ComponentDeclaration): void {
-		const prefix = this.moduleExported(declaration) ? 'export ' : '';
+		const alias = this.moduleExported(declaration) && moduleBindings.has(declaration.name);
+		const prefix = this.moduleExported(declaration) && !alias ? 'export ' : '';
 		const name = this.nameOf(declaration.symbolId, declaration.name);
 		this.#componentParameterReads.clear();
 		for (const parameter of declaration.parameters) {
@@ -281,6 +293,7 @@ export class JavaScriptEmitter {
 		this.#currentAsync = previousAsync;
 		this.#contextName = previousContextName;
 		this.#componentParameterReads.clear();
+		if (alias) this.#writer.line(`export { ${exportBinding(declaration.name)} };`);
 	}
 
 	private emitJsExportWrapper(declaration: A.FunctionDeclaration, implementationName: string): void {
@@ -702,7 +715,7 @@ export class JavaScriptEmitter {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
 			const path = match[1]!.replace(/^[^.]+/u, root => {
 				const symbol = this.#semantic.globalScope.lookup(root);
-				return symbol === undefined ? localBinding(root) : this.nameOf(symbol.id, root);
+				return symbol === undefined ? moduleBinding(root) : this.nameOf(symbol.id, root);
 			});
 			result += `\${${path}}`; cursor = (match.index ?? 0) + match[0].length;
 		}
