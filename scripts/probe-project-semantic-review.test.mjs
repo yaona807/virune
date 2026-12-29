@@ -97,6 +97,42 @@ test('type-only import removal contracts checked scope without changing function
 	assert.deepEqual(control, { base: closure.base, head: closure.base, entered: [], exited: [] });
 });
 
+test('project configuration distinguishes equal checked sources across different effective platforms', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	const baseManifest = '{"platform":"node"}\n';
+	const headManifest = '{"platform":"browser"}\n';
+	await writeFile(join(before, 'virune.json'), baseManifest);
+	await writeFile(join(after, 'virune.json'), headManifest);
+	const ordinary = await compareExperimentalProjectReview(before, after);
+	assert.deepEqual(ordinary, await compareExperimentalProjectReview(before, before));
+	const options = { includeProjectConfiguration: true };
+	const result = await compareExperimentalProjectReview(before, after, options);
+	const { experimentalProjectConfiguration: configuration, ...unchanged } = result;
+	assert.deepEqual(unchanged, ordinary);
+	const sha256 = value => createHash('sha256').update(value).digest('hex');
+	assert.deepEqual(configuration.base, { manifestSha256: sha256(baseManifest), languageVersion: '1.0', platform: 'node', target: 'es2022' });
+	assert.deepEqual(configuration.head, { manifestSha256: sha256(headManifest), languageVersion: '1.0', platform: 'browser', target: 'es2022' });
+	assert.match(configuration.scope, /Not a complete input closure/);
+	const cli = JSON.parse(execFileSync(process.execPath, ['scripts/probe-project-semantic-review.mjs', before, after, '--project-configuration'], { encoding: 'utf8' }));
+	assert.deepEqual(cli, result);
+	const reverse = (await compareExperimentalProjectReview(after, before, options)).experimentalProjectConfiguration;
+	assert.deepEqual(reverse, { ...configuration, base: configuration.head, head: configuration.base });
+	await writeFile(join(after, 'virune.json'), ' { "platform": "node" }\n');
+	const formatted = (await compareExperimentalProjectReview(before, after, options)).experimentalProjectConfiguration;
+	assert.equal(formatted.base.platform, formatted.head.platform);
+	assert.notEqual(formatted.base.manifestSha256, formatted.head.manifestSha256);
+	await rm(join(after, 'virune.json'));
+	const missing = (await compareExperimentalProjectReview(before, after, options)).experimentalProjectConfiguration;
+	assert.deepEqual(missing.head, { ...configuration.base, manifestSha256: null });
+	// The current compiler accepts this malformed platform via string coercion
+	// but keeps the array value. Do not publish it as a valid scalar profile.
+	await writeFile(join(after, 'virune.json'), '{"platform":["node"]}\n');
+	assert.deepEqual(await compareExperimentalProjectReview(before, after), ordinary);
+	await assert.rejects(compareExperimentalProjectReview(before, after, options), /Expected a scalar effective project platform/);
+});
+
 test('an unimported public sibling is compared when its module is in the entry closure', async t => {
 	const before = await project(t, helper(1), application);
 	const after = await project(t, helper(1) + 'pub fn unreferenced() -> Int => 1\n', application);

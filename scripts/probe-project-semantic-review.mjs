@@ -42,9 +42,16 @@ function visitCalls(body, visit) {
 	for (const child of Object.values(body)) visitCalls(child, visit);
 }
 
-async function sample(dir) {
+async function sample(dir, includeProjectConfiguration) {
 	const read = await createLocalProjectReader(dir);
-	const project = await buildProject(dir, { write: false, host: { readFile: async path => (await read(path)).toString('utf8') } });
+	const manifestPath = resolve(dir, 'virune.json');
+	let manifestSha256 = null;
+	const project = await buildProject(dir, { write: false, host: { readFile: async path => {
+		const bytes = await read(path);
+		// Bind the bytes actually supplied to the compiler, not a second manifest read.
+		if (includeProjectConfiguration && resolve(path) === manifestPath) manifestSha256 = digest(bytes);
+		return bytes.toString('utf8');
+	} } });
 	const errors = project.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
 	if (errors.length > 0) throw new Error(`Invalid project (${errors.length} errors): ${errors[0].code}: ${errors[0].message}`);
 	const facts = new Map();
@@ -85,7 +92,9 @@ async function sample(dir) {
 	}
 	const checkedSourceClosure = sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)]);
 	const sourceSha256 = digest(JSON.stringify(checkedSourceClosure));
-	return { facts, sourceSha256, checkedSourceClosure };
+	const { languageVersion, platform, target } = project.config;
+	if (includeProjectConfiguration) assert.equal(typeof platform, 'string', 'Expected a scalar effective project platform');
+	return { facts, sourceSha256, checkedSourceClosure, configuration: { manifestSha256, languageVersion, platform, target } };
 }
 
 function shortestObservedPath(facts, root, changed) {
@@ -214,10 +223,10 @@ function compareCheckedSourceClosure(base, head) {
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
 export async function compareExperimentalProjectReview(baseDir, headDir, {
 	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
-	includeUnresolvedCallSiteCounts = false, includeCheckedSourceClosure = false,
+	includeUnresolvedCallSiteCounts = false, includeCheckedSourceClosure = false, includeProjectConfiguration = false,
 } = {}) {
-	const base = await sample(baseDir);
-	const head = await sample(headDir);
+	const base = await sample(baseDir, includeProjectConfiguration === true);
+	const head = await sample(headDir, includeProjectConfiguration === true);
 	return {
 		prototype: 'checked-project-review-probe-v1',
 		scope: 'Partial project scope: only the configured entry and its import closure are checked; comparison covers source functions in those modules. Public functions in modules outside that closure are not compared. Paths follow checked direct identifier calls, at most one per observed public function and side. A missing path is not proof of no impact. An empty result does not rule out project-wide changes.',
@@ -227,6 +236,12 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
+		...(includeProjectConfiguration === true ? {
+			experimentalProjectConfiguration: {
+				scope: 'Effective language version, platform and target, plus the hash of manifest bytes read by the compiler (null if not read). Not a complete input closure, dependency identity or compatibility attestation.',
+				base: base.configuration, head: head.configuration,
+			},
+		} : {}),
 		...(includeCheckedSourceClosure === true ? {
 			experimentalCheckedSourceClosure: compareCheckedSourceClosure(base.checkedSourceClosure, head.checkedSourceClosure),
 		} : {}),
@@ -247,14 +262,15 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	const [baseDir, headDir, ...flags] = process.argv.slice(2);
 	if (baseDir === undefined || headDir === undefined
-		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts' && flag !== '--checked-source-closure')
+		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts' && flag !== '--checked-source-closure' && flag !== '--project-configuration')
 		|| new Set(flags).size !== flags.length) {
-		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts] [--checked-source-closure]');
+		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts] [--checked-source-closure] [--project-configuration]');
 	}
 	const options = {
 		includeObservedCallSiteCounts: flags.includes('--call-site-counts'),
 		includeUnresolvedCallSiteCounts: flags.includes('--unresolved-call-site-counts'),
 		includeCheckedSourceClosure: flags.includes('--checked-source-closure'),
+		includeProjectConfiguration: flags.includes('--project-configuration'),
 	};
 	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(baseDir, headDir, options), null, 2) + '\n');
 }
