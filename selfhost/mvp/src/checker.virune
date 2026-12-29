@@ -494,7 +494,7 @@ fn addHirStatement(statements: List<MvpHirStatement>, expressions: List<MvpHirEx
 }
 
 fn isNumeric(value: MvpType) -> Bool {
-	return value == MvpType.IntType || value == MvpType.FloatType
+	return value == MvpType.IntType || value == MvpType.FloatType || value == MvpType.NamedType("BigInt")
 }
 
 fn isOrdered(value: MvpType) -> Bool {
@@ -502,6 +502,9 @@ fn isOrdered(value: MvpType) -> Bool {
 }
 
 fn literalType(node: MvpExpression) -> Result<MvpType, MvpDiagnostic> {
+	if node.literalType == Some(MvpType.IntType) && !isSafeDecimalInt(node.text) {
+		return Err(errorDiagnostic("L2065", "Int literal is outside the JavaScript safe integer range; use BigInt", node.span))
+	}
 	return match node.literalType {
 		Some(value) => Ok(value)
 		None => Err(errorDiagnostic("L9001", "Literal expression is missing its type", node.span))
@@ -3902,9 +3905,6 @@ fn isSafeDecimalInt(text: String) -> Bool {
 
 fn checkLiteral(node: MvpExpression, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let valueType = literalType(node)?
-	if node.kind == "number" && valueType == MvpType.IntType && !isSafeDecimalInt(node.text) {
-		return Err(errorDiagnostic("L2065", "Int literal is outside the JavaScript safe integer range; use BigInt", node.span))
-	}
 	return Ok(addHir(expressions, MvpHirExpression {
 		kind: node.kind,
 		text: node.text,

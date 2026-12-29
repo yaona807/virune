@@ -1,4 +1,4 @@
-import type { FunctionDeclaration, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
+import type { FunctionDeclaration, RangePattern, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
 import type { SourceSpan } from '../source.js';
 
 // Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
@@ -31,6 +31,16 @@ export interface LocatedFunctionDeclaration extends FunctionDeclaration {
 
 export function expressionBodySpanOf(declaration: LocatedFunctionDeclaration): SourceSpan {
 	return declaration.expressionBodySpan ?? declaration.body.span;
+}
+
+// The numeric values no longer contain the radix or separators. Keep
+// both token spans for the checker, including after an AST clone.
+export interface LocatedRangePattern extends RangePattern {
+	readonly boundSpans?: readonly [SourceSpan, SourceSpan];
+}
+
+export function rangeBoundSpansOf(pattern: LocatedRangePattern): readonly [SourceSpan, SourceSpan] {
+	return pattern.boundSpans ?? [pattern.span, pattern.span];
 }
 
 const syntaxStarts = new WeakMap<object, number>();

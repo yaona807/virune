@@ -690,6 +690,10 @@ export class JavaScriptEmitter {
 	private literal(expression: A.LiteralExpression): string {
 		if (expression.literalKind === 'String') return this.interpolatedString(expression.value as string);
 		if (expression.literalKind === 'BigInt') return `${String(expression.value)}n`;
+		// An overflowing decimal must stay a numeric token. The JavaScript
+		// identifier Infinity could refer to a parameter or a local binding.
+		if (expression.value === Number.POSITIVE_INFINITY) return '1e309';
+		if (expression.value === Number.NEGATIVE_INFINITY) return '(-1e309)';
 		return String(expression.value);
 	}
 

@@ -1339,6 +1339,72 @@ fn parseTupleElements(cursor: Cursor, first: ParsedExpression, pattern: Bool) ->
 	}))
 }
 
+// Accumulate based literals exactly, including values beyond the Int
+// boundary. The checker applies that boundary to unsuffixed values only.
+fn basedIntegerText(text: String, big: Bool) -> String {
+	let radix = if String.startsWith(text, "0x") then 16n else 2n
+	let mut value = 0n
+	let end = String.length(text) - (if big then 1 else 0)
+	for character in String.codePoints(String.slice(text, 2, Some(end))) {
+		let mut digit = 0n
+		for spelling in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "aA", "bB", "cC", "dD", "eE", "fF"] {
+			if String.contains(spelling, character) {
+				break
+			}
+			digit = digit + 1n
+		}
+		value = value * radix + digit
+	}
+	let result = Debug.format(value)
+	return if big then result else String.slice(result, 0, Some(String.length(result) - 1))
+}
+
+// A validated decimal float without separators is also a JSON number.
+// JSON formats overflow as null. Keep it a numeric literal, independent
+// of bindings named Infinity. The parser handles unary minus separately.
+fn decimalFloatText(text: String) -> Result<String, List<JsonError>> {
+	let raw = Json.parse(text)?
+	let value = Json.decode<Float>(raw)?
+	let formatted = Debug.format(value)
+	return Ok(if formatted == "null" then "1e309" else formatted)
+}
+
+fn parseNumericLiteral(cursor: Cursor, expressions: ExpressionArena, pattern: Bool) -> Result<ParsedExpression, MvpDiagnostic> {
+	let token = tokenAt(cursor)
+	let mut text = ""
+	for character in String.codePoints(token.text) {
+		if character != "_" {
+			text = text + character
+		}
+	}
+	let big = String.slice(text, String.length(text) - 1, None) == "n"
+	let based = String.startsWith(text, "0x") || String.startsWith(text, "0b")
+	let floating = !based && (String.contains(text, ".") || String.contains(text, "e") || String.contains(text, "E"))
+	if pattern && (big || floating) {
+		return Err(parseError("Expected an integer pattern", token))
+	}
+	if based {
+		text = basedIntegerText(text, big)
+	}
+	if floating {
+		text = match decimalFloatText(text) {
+			Ok(value) => value
+			Err(_) => ""
+		}
+		if text == "" {
+			return Err(parseError("Invalid floating-point literal", token))
+		}
+	}
+	let valueType = if big then MvpType.NamedType("BigInt") else if floating then MvpType.FloatType else MvpType.IntType
+	return Ok(addExpression(advance(cursor), expressions, MvpExpression {
+		kind: if pattern then "patternLiteral" else "number",
+		text: text,
+		literalType: Some(valueType),
+		children: [],
+		span: token.span,
+	}))
+}
+
 fn parsePattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "(" {
@@ -1364,14 +1430,7 @@ fn parsePattern(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 		}))
 	}
 	if token.kind == MvpTokenKind.Number {
-		let numberType = if String.contains(token.text, ".") then MvpType.FloatType else MvpType.IntType
-		return Ok(addExpression(advance(cursor), expressions, MvpExpression {
-			kind: "patternLiteral",
-			text: token.text,
-			literalType: Some(numberType),
-			children: [],
-			span: token.span,
-		}))
+		return parseNumericLiteral(cursor, expressions, true)
 	}
 	if token.kind == MvpTokenKind.StringLiteral {
 		return Ok(addExpression(advance(cursor), expressions, MvpExpression {
@@ -1488,14 +1547,7 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 		}))
 	}
 	if token.kind == MvpTokenKind.Number {
-		let numberType = if String.contains(token.text, ".") then MvpType.FloatType else MvpType.IntType
-		return Ok(addExpression(advance(cursor), expressions, MvpExpression {
-			kind: "number",
-			text: token.text,
-			literalType: Some(numberType),
-			children: [],
-			span: token.span,
-		}))
+		return parseNumericLiteral(cursor, expressions, false)
 	}
 	if token.kind == MvpTokenKind.StringLiteral {
 		return Ok(addExpression(advance(cursor), expressions, MvpExpression {

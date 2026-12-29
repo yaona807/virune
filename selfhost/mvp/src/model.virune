@@ -1053,6 +1053,61 @@ fn isStringEscapeCharacter(value: String) -> Bool {
 	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
 }
 
+fn isRadixDigit(value: String, radix: Int) -> Bool {
+	if radix == 2 {
+		return value == "0" || value == "1"
+	}
+	return isDigit(value) || radix == 16 && (value >= "a" && value <= "f" || value >= "A" && value <= "F")
+}
+
+// The first digit has already been recognized. A separator belongs to
+// this token only between two digits in the same component.
+fn afterDigits(chars: List<String>, first: Int, radix: Int) -> Int {
+	let mut index = first + 1
+	while index < List.length(chars) {
+		let value = charAtOrEmpty(chars, index)
+		if isRadixDigit(value, radix) {
+			index = index + 1
+		} else {
+			if value != "_" || !isRadixDigit(charAtOrEmpty(chars, index + 1), radix) {
+				break
+			}
+			index = index + 2
+		}
+	}
+	return index
+}
+
+// Consume the longest numeric token allowed by the grammar. In particular
+// an initial decimal zero is a complete integer part, never an octal prefix.
+fn afterNumber(chars: List<String>, start: Int) -> Int {
+	let zero = charAtOrEmpty(chars, start) == "0"
+	let prefix = charAtOrEmpty(chars, start + 1)
+	if zero && (prefix == "x" || prefix == "b") {
+		let radix = if prefix == "x" then 16 else 2
+		if isRadixDigit(charAtOrEmpty(chars, start + 2), radix) {
+			let end = afterDigits(chars, start + 2, radix)
+			return if charAtOrEmpty(chars, end) == "n" then end + 1 else end
+		}
+	}
+	let mut index = if zero then start + 1 else afterDigits(chars, start, 10)
+	if charAtOrEmpty(chars, index) == "n" {
+		return index + 1
+	}
+	if charAtOrEmpty(chars, index) == "." && isDigit(charAtOrEmpty(chars, index + 1)) {
+		index = afterDigits(chars, index + 1, 10)
+	}
+	let exponent = charAtOrEmpty(chars, index)
+	if exponent == "e" || exponent == "E" {
+		let sign = charAtOrEmpty(chars, index + 1)
+		let digits = if sign == "+" || sign == "-" then index + 2 else index + 1
+		if isDigit(charAtOrEmpty(chars, digits)) {
+			return afterDigits(chars, digits, 10)
+		}
+	}
+	return index
+}
+
 pub fn lexMvp(source: String) -> MvpLexTransport {
 	let chars = String.codePoints(lowerTypeOnlyDeclarations(source))
 	let mut index = 0
@@ -1121,30 +1176,12 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			continue
 		}
 		if isDigit(value) {
+			let end = afterNumber(chars, index)
 			let mut text = ""
-			let mut decimalSeen = false
-			while index < List.length(chars) {
-				let character = match lexerCurrent(chars, index) {
-					Some(item) => item
-					None => ""
-				}
-				if isDigit(character) {
-					text = text + character
-					index = index + 1
-					column = column + 1
-					continue
-				}
-				if character == "." && !decimalSeen && (match lexerCurrent(chars, index + 1) {
-					Some(item) => isDigit(item)
-					None => false
-				}) {
-					decimalSeen = true
-					text = text + character
-					index = index + 1
-					column = column + 1
-					continue
-				}
-				break
+			while index < end {
+				text = text + charAtOrEmpty(chars, index)
+				index = index + 1
+				column = column + 1
 			}
 			tokens = List.append(tokens, lexerToken(MvpTokenKind.Number, text, start, lexerPosition(index, line, column)))
 			continue
