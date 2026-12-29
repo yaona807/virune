@@ -3357,6 +3357,78 @@ test('both lexers reject non-Virune string escapes independently of the consumin
 	});
 });
 
+test('string lowering resolves interpolation paths and preserves escaped text and source keys', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const patterns = [
+			['before\r{name}\r\nafter', 'before\r世界\r\nafter'],
+			['\\n "{name}"\t\n`{name}`', '\\n "世界"\t\n`世界`'],
+			['{{literal}} {name} {{name}}', '{literal} 世界 {name}'],
+			['{{{name}}} {{name} {name}}', '{{name}} {name} {name}'],
+			['${{name}} + ${name}', '${name} + $世界'],
+			['</script>\u2028🌱{name}\u2029', '</script>\u2028🌱世界\u2029'],
+			['{name}{name} {name1}/{_2}', '世界世界 41/42'],
+			['{{plain}} </script>\u2028\u2029', '{plain} </script>\u2028\u2029'],
+		] as const;
+		for (const [pattern, expected] of patterns) {
+			const text = 'fn greet(name: String) -> String {\n let name1 = 41\n let _2 = 42\n return ' + JSON.stringify(pattern)
+				+ '\n}\npub fn main() -> String => greet("世界")\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics, [], pattern);
+			assert.deepEqual(fresh.diagnostics, [], pattern);
+			assert.deepEqual(fresh.emittedModules, legacy.emittedModules, pattern);
+			for (const candidate of [fresh, await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(candidate.accepted, true, pattern);
+				assert.doesNotMatch(candidate.emittedModules[0]!.code, /<\/script>|[\u2028\u2029]/iu, pattern);
+				const run = await executeKernelOutputWithNode(request, candidate);
+				assert.equal(run.panic, null, pattern);
+				assert.equal(run.returnValue, expected, pattern);
+			}
+		}
+	});
+});
+
+test('interpolation uses ordinary checked bindings inside records, branches and functions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [text, expected] of [
+			['record Box { intAdd: Int }\npub fn main() -> String {\n let intAdd = 41\n let viruneEquals = Box { intAdd: intAdd + 1 }\n return "{intAdd}/{viruneEquals.intAdd}"\n}\n', '41/42'],
+			['pub fn main() -> String {\n let mut n = 1\n n = n + 1\n return "{n}"\n}\n', '2'],
+			['pub fn main() -> String => match Some(42) { Some(n) => "n={n}", None => "?" }\n', 'n=42'],
+			['pub fn main() -> String => match "{{x}}" { "{x}" => "yes", _ => "no" }\n', 'yes'],
+			['pub fn main() -> String => match "</script>" { "</script>" => "yes", _ => "no" }\n', 'yes'],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(candidate.diagnostics, [], text);
+			assert.doesNotMatch(candidate.emittedModules[0]!.code, /<\/script>/iu, text);
+			const run = await executeKernelOutputWithNode(request, candidate);
+			assert.deepEqual(run, await executeKernelOutputWithNode(request, legacy), text);
+			assert.equal(run.returnValue, expected, text);
+		}
+	});
+});
+
+test('interpolation rejects missing names and fields before publishing JavaScript', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [path, code] of [['missing', 'L1010'], ['item.missing', 'L2014']] as const) {
+			const text = 'record Item { n: Int }\r\npub fn main() -> String {\r\n let item = Item { n: 2 }\r\n return "🌱\\n{' + path + '}"\r\n}\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(candidate.accepted, false, path);
+			assert.deepEqual(candidate.emittedModules, [], path);
+			assert.deepEqual(candidate.diagnostics.map(item => item.code), [code], path);
+			const location = candidate.diagnostics[0]!.span!;
+			assert.equal(location.start.offset, text.indexOf(path), path);
+			assert.equal(text.slice(location.start.offset, location.end.offset + 1), path, path);
+		}
+	});
+});
+
 test('Url calls use the standard library and preserve decode failures', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);

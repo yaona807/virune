@@ -4018,7 +4018,7 @@ fn checkIdentifier(node: MvpExpression, context: CheckContext, expressions: List
 		let order = MvpType.NamedType("ByteOrder")
 		return Ok(addHir(expressions, MvpHirExpression {
 			kind: "string",
-			text: Debug.format(qualifiedVariantName(qualifiedSegments(node.text))),
+			text: qualifiedVariantName(qualifiedSegments(node.text)),
 			valueType: order,
 			children: [],
 			span: node.span,
@@ -6241,10 +6241,34 @@ fn checkTuple(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 	}, valueType))
 }
 
+fn checkInterpolation(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
+	let mut arena = expressions
+	let mut children: List<Int> = []
+	for childId in node.children {
+		let checked = checkExpression(childId, context, arena)?
+		if checked.valueType == MvpType.ErrorType {
+			let child = sourceExpressionAt(context, childId)?
+			return Err(errorDiagnostic("L2020", "Cannot infer the type of the interpolation", child.span))
+		}
+		children = List.append(children, checked.expressionId)
+		arena = checked.expressions
+	}
+	return Ok(addHir(arena, MvpHirExpression {
+		kind: "interpolation",
+		text: "",
+		valueType: MvpType.StringType,
+		children: children,
+		span: node.span,
+	}, MvpType.StringType))
+}
+
 fn checkExpression(expressionId: Int, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let node = sourceExpressionAt(context, expressionId)?
 	if node.kind == "bool" || node.kind == "number" || node.kind == "string" || node.kind == "unit" {
 		return checkLiteral(node, expressions)
+	}
+	if node.kind == "interpolation" {
+		return checkInterpolation(node, context, expressions)
 	}
 	if node.kind == "identifier" {
 		return checkIdentifier(node, context, expressions)

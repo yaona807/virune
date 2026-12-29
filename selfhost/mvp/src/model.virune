@@ -823,11 +823,35 @@ fn lexerCurrent(chars: List<String>, index: Int) -> String? {
 	return List.get(chars, index)
 }
 
-fn charAtOrEmpty(chars: List<String>, index: Int) -> String {
+pub fn charAtOrEmpty(chars: List<String>, index: Int) -> String {
 	return match lexerCurrent(chars, index) {
 		Some(foundCharacter) => foundCharacter
 		None => ""
 	}
+}
+
+// The lexer keeps a string as a single token. Its embedded paths follow
+// the same identifier rules as ordinary names. Doubled braces are text.
+pub fn interpolationPathEnd(chars: List<String>, open: Int) -> Int {
+	if charAtOrEmpty(chars, open - 1) == "{" {
+		return -1
+	}
+	let mut index = open + 1
+	while isLetter(charAtOrEmpty(chars, index)) {
+		index = index + 1
+		while isIdentifierPart(charAtOrEmpty(chars, index)) {
+			index = index + 1
+		}
+		let next = charAtOrEmpty(chars, index)
+		if next == "}" && charAtOrEmpty(chars, index + 1) != "}" {
+			return index
+		}
+		if next != "." {
+			return -1
+		}
+		index = index + 1
+	}
+	return -1
 }
 
 fn matchesWord(chars: List<String>, index: Int, expected: String) -> Bool {
