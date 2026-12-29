@@ -92,6 +92,16 @@ const semanticDiagnosticFixtures = [
 				help: null,
 			},
 			{
+				code: 'L1003',
+				severity: 'error',
+				sourcePath: 'src/main.virune',
+				span: {
+					start: { offset: 57, line: 3, column: 18 },
+					end: { offset: 57, line: 3, column: 19 },
+				},
+				help: null,
+			},
+			{
 				code: 'L1001',
 				severity: 'error',
 				sourcePath: 'src/main.virune',
