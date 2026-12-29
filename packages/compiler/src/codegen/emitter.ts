@@ -118,6 +118,14 @@ export class JavaScriptEmitter {
 		const local = moduleBinding(name);
 		const symbol = this.#semantic.globalScope.lookup(name);
 		if (symbol !== undefined) this.#symbolNames.set(symbol.id, local);
+		// A value import binds the enum object. Bare constructors from
+		// that declaration resolve to its properties, not extra imports.
+		const owner = symbol?.declaration;
+		if (symbol?.kind === 'type' && owner?.kind === 'EnumDeclaration' && 'variants' in owner) {
+			for (const variant of owner.variants) {
+				if (variant.symbolId !== undefined) this.#symbolNames.set(variant.symbolId, `${local}.${safeName(variant.name)}`);
+			}
+		}
 		return local;
 	}
 

@@ -9328,6 +9328,34 @@ test('Legacy data declarations keep their export names, variant keys and tags wh
 	});
 });
 
+test('Legacy bare constructors on explicit enum imports use the imported object and its original tag', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub enum State { Idle, Failed(Int), arguments(Int) }\n' };
+		for (const [binding, name, body, tag, payload] of [
+			['State', 'State', 'return Idle', 'Idle', []],
+			['State as S', 'S', 'return Failed(42)', 'Failed', [42]],
+			['State as eval', 'eval', 'let make = arguments\n return make(42)', 'arguments', [42]],
+			['State as class', 'class', 'return arguments(42)', 'arguments', [42]],
+		] as const) {
+			const text = `import { ${binding} } from "./helper.virune"\npub fn main() -> ${name} {\n ${body}\n}\n`;
+			const request = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.exitCode, 0, JSON.stringify(execution.panic));
+			assert.deepEqual(execution.returnValue, { $tag: tag, $values: payload });
+		}
+		const request = { ...input, entryPath, sources: [
+			helper,
+			{ path: entryPath, text: 'import type { State } from "./helper.virune"\npub fn main() -> State => Failed(42)\n' },
+		] };
+		const typeOnly = await compileWithLegacyKernel(request);
+		assert.equal(typeOnly.accepted, false);
+		assert.deepEqual(typeOnly.diagnostics.map(d => d.code), ['L1012']);
+	});
+});
+
 test('Legacy interpolation keeps builtin names alongside escaped local bindings', async () => {
 	await withGeneratedCompiler(async (_module, input) => {
 		const entryPath = 'src/main.virune';
