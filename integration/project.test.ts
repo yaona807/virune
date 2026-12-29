@@ -271,6 +271,32 @@ pub async fn asynchronous() -> Unit uses Console, Task {
 	}
 });
 
+test('defer keeps match literals safe for script embedding without changing their values', async () => {
+	const value = '</script>"\\path';
+	const literal = JSON.stringify(value);
+	const root = await project({ 'main.virune': `
+pub fn run(word: String) -> Unit uses Console {
+	if true {
+		defer match word {
+			${literal} => Console.print(${literal})
+			_ => Console.print("other")
+		}
+	}
+	Console.print("body")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const path = join(root, 'dist/main.js');
+	assert.doesNotMatch(await readFile(path, 'utf8'), /<\/script>/iu);
+	const module = await import(pathToFileURL(path).href) as { run(word: string): void };
+	const events: string[] = [];
+	const original = console.log;
+	console.log = event => { events.push(String(event)); };
+	try { module.run(value); module.run('other'); } finally { console.log = original; }
+	assert.deepEqual(events, ['body', value, 'body', 'other']);
+});
+
 test('defer unwinds all reached registrations when propagation leaves a loop', async () => {
 	const root = await project({ 'main.virune': `
 pub fn run() -> Int? uses Console {
