@@ -81,8 +81,9 @@ async function sample(dir) {
 			}
 		});
 	}
-	const sourceSha256 = digest(JSON.stringify(sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)])));
-	return { facts, sourceSha256 };
+	const checkedSourceClosure = sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)]);
+	const sourceSha256 = digest(JSON.stringify(checkedSourceClosure));
+	return { facts, sourceSha256, checkedSourceClosure };
 }
 
 function shortestObservedPath(facts, root, changed) {
@@ -196,10 +197,22 @@ function compareCheckedInternalSignatureDisplays(base, head) {
 	});
 }
 
+// Membership is relative to the checked import closure, not repository file
+// addition/removal. Keep the exact digest input so consumers can verify it.
+function compareCheckedSourceClosure(base, head) {
+	const basePaths = new Set(base.map(([path]) => path));
+	const headPaths = new Set(head.map(([path]) => path));
+	return {
+		base, head,
+		entered: [...headPaths].filter(path => !basePaths.has(path)),
+		exited: [...basePaths].filter(path => !headPaths.has(path)),
+	};
+}
+
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
 export async function compareExperimentalProjectReview(baseDir, headDir, {
 	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
-	includeUnresolvedCallSiteCounts = false,
+	includeUnresolvedCallSiteCounts = false, includeCheckedSourceClosure = false,
 } = {}) {
 	const base = await sample(baseDir);
 	const head = await sample(headDir);
@@ -212,6 +225,9 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
+		...(includeCheckedSourceClosure === true ? {
+			experimentalCheckedSourceClosure: compareCheckedSourceClosure(base.checkedSourceClosure, head.checkedSourceClosure),
+		} : {}),
 		// Opt-in display evidence only. Equal displays do not establish nominal
 		// compatibility; these observations do not change the graph or its paths.
 		...(includeInternalSignatureDisplays === true ? {
@@ -229,13 +245,14 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	const [baseDir, headDir, ...flags] = process.argv.slice(2);
 	if (baseDir === undefined || headDir === undefined
-		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts')
+		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts' && flag !== '--checked-source-closure')
 		|| new Set(flags).size !== flags.length) {
-		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts]');
+		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts] [--checked-source-closure]');
 	}
 	const options = {
 		includeObservedCallSiteCounts: flags.includes('--call-site-counts'),
 		includeUnresolvedCallSiteCounts: flags.includes('--unresolved-call-site-counts'),
+		includeCheckedSourceClosure: flags.includes('--checked-source-closure'),
 	};
 	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(baseDir, headDir, options), null, 2) + '\n');
 }
