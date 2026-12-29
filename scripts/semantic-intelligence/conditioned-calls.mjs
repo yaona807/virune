@@ -13,13 +13,13 @@ function accepts(arena, type, value) {
 
 // undefined means not known. No local writes, calls or conversions are
 // interpreted. A result describes the value *if* evaluation completes.
-function predicate(hir, fn, assumptions) {
+function inputValues(hir, fn, assumptions) {
 	const { arena, symbols } = hir.semantic;
 	const known = new Map();
 	for (const [name, value] of assumptions) {
 		const p = fn.parameters.find(item => item.name === name);
 		const s = symbols.get(p?.symbolId);
-		if (s?.kind !== 'parameter' || p.optional || !accepts(arena, s.typeId, value)) {
+		if (s?.kind !== 'parameter' || s.mutable || p.optional || !accepts(arena, s.typeId, value)) {
 			throw new Error('Unsupported parameter assumption');
 		}
 		known.set(s.id, value);
@@ -57,10 +57,36 @@ function predicate(hir, fn, assumptions) {
 				return (node.operator === '==') === Object.is(a, b);
 		}
 	}
-	return node => {
-		const result = read(node);
-		return typeof result === 'boolean' ? result : undefined;
-	};
+	return read;
+}
+
+// Use only unguarded, homogeneous literal arms with an optional final
+// wildcard. No exhaustiveness analysis or binding substitution.
+// Map equality agrees with viruneEquals on the accepted scalars (no -0 or NaN).
+function literalArms(hir, node) {
+	const table = new Map();
+	const type = hir.nodeTypes.get(node.target.id);
+	for (const [i, { pattern, guard }] of node.arms.entries()) {
+		if (guard) return;
+		if (pattern.kind === 'WildcardPattern' && i === node.arms.length - 1) table.set(undefined, i);
+		else if (pattern.kind === 'LiteralPattern' && accepts(hir.semantic.arena, type, pattern.value)) {
+			if (table.has(pattern.value)) return;
+			table.set(pattern.value, i);
+		} else return;
+	}
+	return table;
+}
+
+function rejection(guards, read) {
+	for (const { test, required, table } of guards) {
+		const value = read(test);
+		if (value === undefined) continue;
+		const condition = test.span.start.offset;
+		if (table) {
+			const selectedArm = table.get(value) ?? table.get(undefined);
+			if (selectedArm !== undefined && selectedArm !== required) return { matchTarget: condition, selectedArm };
+		} else if (value === !required) return { condition, value };
+	}
 }
 
 // Use the caller's existing HIR nodes for both types and containment.
@@ -76,36 +102,52 @@ function plan(hir, fn, outgoing) {
 			sites.set(key, { start, end, target, guards: [], blocks: new Set() });
 		}
 	}
+	function siteOf(node) {
+		if (node.kind !== 'CallExpression') return;
+		const { start, end } = node.callee.span;
+		return sites.get(start.offset + ':' + (end.offset + 1));
+	}
 	function forCalls(tree, action) {
 		walkAst(tree, node => {
-			if (node.kind !== 'CallExpression') return;
-			const { start, end } = node.callee.span;
-			const site = sites.get(start.offset + ':' + (end.offset + 1));
+			const site = siteOf(node);
 			if (site) action(site);
 		});
 	}
-	function guard(tree, test, required) {
-		forCalls(tree, site => site.guards.push({ test, required }));
+	function guard(tree, test, required, table) {
+		forCalls(tree, site => site.guards.push({ test, required, table }));
 	}
+	const found = new Set();
 	walkAst(fn.body, node => {
+		const site = siteOf(node);
+		if (site && found.has(site)) throw new Error('Ambiguous HIR call');
+		if (site) found.add(site);
+		if (nodes.has(node.id)) throw new Error('Repeated HIR node ID');
 		nodes.set(node.id, node);
 		if (node.kind === 'IfStatement' || node.kind === 'WhileStatement') {
 			conditions.set(node.condition.id, node.condition);
 		} else if (node.kind === 'ConditionalExpression') {
 			guard(node.thenExpression, node.condition, true);
 			guard(node.elseExpression, node.condition, false);
+		} else if (node.kind === 'MatchExpression') {
+			const table = literalArms(hir, node);
+			if (table) node.arms.forEach((arm, i) => guard(arm.expression, node.target, i, table));
 		} else if (node.kind === 'BinaryExpression' && ['&&', '||'].includes(node.operator)) {
 			// Even if x && false is known to be false, x still runs.
 			guard(node.right, node.left, node.operator === '&&');
 		}
 	});
 
+	if (found.size !== sites.size) throw new Error('Missing HIR call');
 	const mir = hir.mirFunctions.find(item => item.declarationNodeId === fn.id);
 	if (!mir && !fn.expressionBody) throw new Error('Missing checked control flow');
 	for (const { id, instructions, terminator: t } of mir?.blocks ?? []) {
-		const locate = tree => forCalls(tree, site => site.blocks.add(id));
+		const locate = tree => {
+			if (!tree) throw new Error('Missing MIR expression');
+			forCalls(tree, site => site.blocks.add(id));
+		};
 		for (const instruction of instructions) {
 			const statement = nodes.get(instruction.nodeId);
+			if (!statement) throw new Error('Missing HIR instruction');
 			// ForStatement evaluates the iterable here. The body has its own blocks.
 			locate(statement.kind === 'ForStatement' ? statement.iterable : statement);
 		}
@@ -115,7 +157,7 @@ function plan(hir, fn, outgoing) {
 	return { hir, fn, mir, conditions, sites: [...sites.values()].sort((a, b) => a.start - b.start || a.end - b.end) };
 }
 
-function reachable({ mir, conditions }, test, decisions) {
+function reachable({ mir, conditions }, read, decisions) {
 	const blocks = new Set();
 	if (!mir) return blocks;
 	blocks.add(mir.entry);
@@ -125,16 +167,18 @@ function reachable({ mir, conditions }, test, decisions) {
 		if (t.kind !== 'branch') continue;
 		// The iterable in a for loop is not a Boolean test.
 		const condition = conditions.get(t.conditionNodeId);
-		const value = condition && test(condition);
+		const value = condition && read(condition);
 		if (value !== false) blocks.add(t.thenTarget);
 		if (value !== true) blocks.add(t.elseTarget);
-		if (value !== undefined) decisions?.push({ block: id, condition: condition.span.start.offset, value });
+		if (typeof value === 'boolean') decisions?.push({ block: id, condition: condition.span.start.offset, value });
 	}
 	return blocks;
 }
 
 // Keep one query session local to one fresh project. Never carry the
 // node IDs, argument facts or branch decisions into another build.
+// Offsets are UTF-16. selectedArm is zero-based. Block explanations
+// refer to the existing MIR and the reachable branch decisions below.
 export function createConditionedQuery(project) {
 	const index = indexCalls(project);
 	const modules = new Map();
@@ -157,9 +201,9 @@ export function createConditionedQuery(project) {
 			plans.set(caller, plan(hir, fn, index.get(caller).outgoing));
 		}
 		const data = plans.get(caller);
-		const test = predicate(data.hir, data.fn, assumptions);
+		const read = inputValues(data.hir, data.fn, assumptions);
 		const decisions = explain ? [] : undefined;
-		const seen = reachable(data, test, decisions);
+		const seen = reachable(data, read, decisions);
 		const candidates = [];
 		const excluded = [];
 		const unplaced = [];
@@ -170,9 +214,9 @@ export function createConditionedQuery(project) {
 				if (explain) excluded.push({ ...site, blocks: [...blocks] });
 				continue;
 			}
-			const guard = guards.find(g => test(g.test) === !g.required);
-			if (guard) {
-				if (explain) excluded.push({ ...site, condition: guard.test.span.start.offset, value: !guard.required });
+			const reason = rejection(guards, read);
+			if (reason) {
+				if (explain) excluded.push({ ...site, ...reason });
 				continue;
 			}
 			candidates.push(site);

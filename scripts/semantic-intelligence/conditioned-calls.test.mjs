@@ -38,6 +38,15 @@ fn mutable(flag: Bool) -> Int {
 	return if local then step(0) else other(1)
 }
 fn lookup(s: String) -> Int => if s == "{{value}}" then step(0) else other(1)
+fn select(s: String, flag: Bool) -> Int => match s {
+	"😺" => match flag { true => step(1), false => other(2) }
+	"" => apply(3)
+	_ => step(4)
+}
+fn typed(n: Int) -> Int => match n { 0 => step(1), 9 => other(2), _ => apply(3) }
+fn guarded(n: Int) -> Int => match n { 0 if probe() => step(0), _ => other(2) }
+fn alternatives(n: Int) -> Int => match n { 1 | 2 => step(1), _ => other(2) }
+fn dispatch(flag: Bool) -> Int => match (probe() || flag) { true => step(1), false => other(2) }
 fn indirect(f: fn (Int) -> Int, x: Int) -> Int => f(x)
 fn deferred(run: Bool) -> Int => if run then indirect(fn (x: Int) => step(x), 0) else other(1)
 `;
@@ -100,6 +109,28 @@ test('iterator exhaustion, continue and while branches use different MIR edges',
 	check('iterate', { stop: false }, ['lib.virune#step', main('other')]);
 	check('repeat', { go: true }, [main('step')]);
 	check('repeat', { go: false }, [main('other')]);
+});
+
+test('matches on known scalars support nesting, defaults and repeated targets', () => {
+	const result = check('select', { s: '😺', flag: false }, [main('other')]);
+	assert.equal(result.excluded[0].matchTarget, source.indexOf('flag { true'));
+	assert.equal(result.excluded[0].selectedArm, 1);
+	assert.equal(result.excluded[1].selectedArm, 0);
+	check('select', { s: '' }, ['lib.virune#step']);
+	check('select', { s: '😺' }, [main('step'), main('other')]);
+	check('select', { flag: false }, [main('other'), 'lib.virune#step', main('step')]);
+	const fallback = check('select', { s: 'other' }, [main('step')]);
+	assert.equal(fallback.candidates[0].start, source.indexOf('step(4)'));
+	check('typed', { n: 0 }, [main('step')]);
+	check('typed', { n: 9 }, [main('other')]);
+	check('typed', { n: -1 }, ['lib.virune#step']);
+});
+
+test('match targets remain evaluated and unsupported arm choices stay open', () => {
+	check('guarded', { n: 9 }, [main('probe'), main('step'), main('other')]);
+	check('alternatives', { n: 1 }, [main('step'), main('other')]);
+	check('dispatch', { flag: true }, [main('probe'), main('step')]);
+	check('dispatch', { flag: false }, [main('probe'), main('step'), main('other')]);
 });
 
 test('mutable variables and interpolation syntax are not folded', () => {
