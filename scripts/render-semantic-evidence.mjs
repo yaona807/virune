@@ -33,8 +33,8 @@ function rowsFor(report) {
 	const detail = {
 		publicAbi: signature.changed ? 'Changed ' + quoted(signature.base) + ' -> ' + quoted(signature.head)
 			: 'Same checked signature ' + quoted(signature.head),
-		directEffects: 'Observed ' + list(calls.observedInBase) + ' -> ' + list(calls.observedInHead)
-			+ '. Added ' + list(calls.observedAdded) + '. Removed ' + list(calls.observedRemoved),
+		directEffects: 'Checked call requirements ' + list(calls.observedInBase) + ' -> ' + list(calls.observedInHead)
+			+ '. Observed additions ' + list(calls.observedAdded) + '. Observed removals ' + list(calls.observedRemoved),
 		transitiveEffects: 'Observed ' + list(base.transitiveEffects) + ' -> ' + list(head.transitiveEffects),
 		interop: 'External modules ' + interop(base) + ' -> ' + interop(head),
 		reachableFailures: 'Observed ' + list(base.reachableFailures) + ' -> ' + list(head.reachableFailures),
@@ -47,7 +47,10 @@ function rowsFor(report) {
 			if (!Object.hasOwn(detail, key)) throw new Error('Unsupported review dimension.');
 			const [left, right] = [base, head].map(root => root.dimensions[key].reasons.map(quoted).join(' '));
 			const reasons = left === right ? left : [left && 'Base ' + left, right && 'Head ' + right].filter(Boolean).join(' ');
-			const text = 'read/' + key + '  ' + detail[key] + '. Coverage ' + before + ' -> ' + after + '.';
+			let text = 'read/' + key + '  ' + detail[key] + '. Coverage ' + before + ' -> ' + after + '.';
+			if (key === 'directEffects' && (before !== 'modeled' || after !== 'modeled')) {
+				text += ' Unobserved changes remain possible.';
+			}
 			return { key, text: reasons ? text + ' ' + reasons : text };
 		}),
 	];

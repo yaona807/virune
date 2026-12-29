@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -170,6 +171,88 @@ pub fn read() -> String uses Network => readThroughHelper()
 	});
 });
 
+test('text and informational SARIF group the same facts including unknown removal and all source evidence', () => {
+	withFiles(({ directory, put }) => {
+		const base = put('direct.virune', corpus.sources['external-call']);
+		const head = put('unmodeled.virune', corpus.sources['unknown-callee']);
+		const options = ['--coverage-summary'];
+		const report = compare(base, head, ...options).json;
+		const digest = createHash('sha256').update(JSON.stringify(report)).digest('hex');
+		const result = invoke('--base', base, '--head', head, '--format', 'text', ...options);
+		assert.equal(result.status, 0, result.stderr);
+		assert.match(result.stdout, /partial root scope/u);
+		assert.match(result.stdout, /Observed removals unknown\. Coverage modeled -> partial\./u);
+		assert.match(result.stdout, /Unobserved changes remain possible/u);
+		assert.match(result.stdout, /Call target is outside/u);
+		assert.ok(result.stdout.includes(digest));
+		const { json, bytes } = compare(base, head, '--format', 'sarif', ...options);
+		assert.equal(json.version, '2.1.0');
+		assert.ok(!bytes.includes(directory));
+		const [run] = json.runs;
+		assert.deepEqual(run.properties.report, report);
+		assert.equal(run.properties.reportSha256, digest);
+		assert.equal(run.properties.virtualPaths, true);
+		assert.equal(run.columnKind, 'utf16CodeUnits');
+		assert.deepEqual(run.artifacts.map(item => item.hashes['sha-256']),
+			[report.base.closure.sourceManifestSha256, report.head.closure.sourceManifestSha256]);
+		assert.deepEqual(run.results.map(row => row.properties.dimension),
+			['source', ...report.comparison.coverage.map(item => item.dimension)]);
+		assert.deepEqual(run.results.map(row => row.message.text),
+			result.stdout.split('\n').filter(line => line.startsWith('read/')));
+		for (const row of run.results) {
+			assert.equal(row.kind, 'informational');
+			assert.equal(row.level, 'none');
+			assert.equal(row.ruleId, run.tool.driver.rules[row.ruleIndex].id);
+			assert.equal(row.properties.reference, digest + '/read/' + row.properties.dimension);
+			assert.equal(row.locations[0].physicalLocation.artifactLocation.uri, 'head/example.virune');
+			assert.equal(row.relatedLocations[0].physicalLocation.artifactLocation.uri, 'base/example.virune');
+		}
+	});
+});
+
+test('SARIF anchors include the last UTF-16 unit and retain repeated calls across CRLF lines', () => {
+	withFiles(({ put }) => {
+		const source = corpus.sources['external-call'].replace('discard request()',
+			'let note = "🙂"\n    discard request()\n\tdiscard request()').replaceAll('\n', '\r\n');
+		const base = put('a.virune', corpus.sources.local);
+		const head = put('b.virune', source);
+		const { json } = compare(base, head, '--format', 'sarif');
+		const result = json.runs[0].results.find(row => row.ruleId === 'virune.semantic.directEffects');
+		const [first, second, other] = [...result.locations, ...result.relatedLocations].map(x => x.physicalLocation);
+		assert.deepEqual(first.region, { startLine: 6, startColumn: 13, endLine: 6, endColumn: 22 });
+		assert.deepEqual(second.region, { startLine: 7, startColumn: 10, endLine: 7, endColumn: 19 });
+		assert.equal(other.artifactLocation.uri, 'base/example.virune');
+	});
+});
+
+test('source text stays data in every view, including workflow and SARIF message syntax', () => {
+	withFiles(({ put }) => {
+		const name = './##[warning]::notice::[click](./path){0}.js';
+		const source = corpus.sources['external-call'].replace('./client.js', name);
+		const path = put('input.virune', source);
+		for (const format of ['json', 'text', 'sarif']) {
+			const result = invoke('--base', path, '--head', path, '--format', format);
+			assert.equal(result.status, 0, result.stderr);
+			assert.doesNotMatch(result.stdout, /##\[|::notice::/u);
+			if (format === 'text') {
+				assert.doesNotMatch(result.stdout, /\[click\]|\{0\}/u);
+			} else {
+				const output = JSON.parse(result.stdout);
+				if (format === 'sarif') {
+					for (const row of output.runs[0].results) assert.doesNotMatch(row.message.text, /\[click\]|\{0\}/u);
+				}
+				const report = format === 'sarif' ? output.runs[0].properties.report : output;
+				assert.equal(report.head.roots[0].interop[0].specifier, name);
+			}
+		}
+		const missing = path + '\n##[warning]::error::';
+		const failure = invoke('--base', path, '--head', missing, '--format', 'sarif');
+		assert.equal(failure.status, 1);
+		assert.equal(failure.stdout, '');
+		assert.doesNotMatch(failure.stderr.trimEnd(), /[\r\n]|##\[|::error::/u);
+	});
+});
+
 test('repair evidence and independently checked behavior distinguish wrong-result and hidden-call candidates', async t => {
 	// Requirement: return "updated", preserve declared signature, and perform no request.
 	// Only these authored fixtures are compiled/executed; the analyzer remains static.
@@ -275,6 +358,9 @@ test('missing and duplicate argument flags fail with usage on stderr and no JSON
 		['--coverage-summary'],
 		['--base', 'a', '--head', 'b', '--coverage-summary', '--coverage-summary'],
 		['--base', 'a', '--head', 'b', '--coverage-summary', 'unexpected-value'],
+		['--base', 'a', '--head', 'b', '--format'],
+		['--base', 'a', '--head', 'b', '--format', 'other'],
+		['--base', 'a', '--head', 'b', '--format', 'json', '--format', 'sarif'],
 	]) {
 		const run = invoke(...args);
 		assert.equal(run.status, 1);
