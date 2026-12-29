@@ -9,6 +9,7 @@ async function execute(t: TestContext, text: string) {
 	const result = compileSource({ id: 1, path: 'src/main.virune', text }, { platform: 'node', sourceMap: false });
 	assert.deepEqual(result.diagnostics, []);
 	assert.ok(result.output);
+	assert.doesNotMatch(result.output.code, /<\/script>/iu);
 	const temp = join(dirname(fileURLToPath(import.meta.url)), '../../../../.test-tmp');
 	await mkdir(temp, { recursive: true });
 	const root = await mkdtemp(join(temp, 'record-keys-'));
@@ -94,4 +95,18 @@ test('parallel entry names remain data properties in both result modes', async t
 	const result = await api.attempt();
 	assert.equal(result.$tag, 'Ok');
 	assert.deepEqual(result.$values, [42]);
+});
+
+test('parallel entries preserve script-sensitive match values inside child tasks', async t => {
+	const value = '</script>"\\item';
+	const api = await execute(t, [
+		'async fn task(x: Int) -> Int => x',
+		'pub async fn run(key: String) -> Int {',
+		' let row = await parallel { __proto__: task(match key { ' + JSON.stringify(value) + ' => 42, _ => 0 }) }',
+		' return row.__proto__',
+		'}',
+		'',
+	].join('\n'));
+	assert.equal(await api.run(value), 42);
+	assert.equal(await api.run('other'), 0);
 });
