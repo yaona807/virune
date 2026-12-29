@@ -4565,29 +4565,62 @@ fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> 
 }
 
 fn missingDebug(value: MvpType, declarations: List<MvpNominalDeclaration>) -> Bool {
-	let element = match listElementType(value) {
-		Some(item) => Some(item)
-		None => optionalElementType(value)
+	return missingDebugComponent(typeName(value), declarations)
+}
+
+// Structural wrappers require Debug on every component. A nominal
+// application takes its trait from the declaration, not its arguments.
+fn missingDebugComponent(text: String, declarations: List<MvpNominalDeclaration>) -> Bool {
+	let shape = decomposeMvpTypeSpelling(text)
+	if shape.kind == "invalid" || shape.kind == "function" {
+		return true
 	}
-	return match element {
-		Some(inner) => missingDebug(inner, declarations)
-		None => match declarationFor(value, declarations) {
+	let name = shape.name
+	let arity = if name == "$Future" then 1 else builtinGenericTypeArity(name)
+	if arity >= 0 && (List.length(shape.components) != arity || name == "Stream") {
+		return true
+	}
+	if shape.kind == "tuple" || shape.kind == "optional" || arity >= 0 {
+		for item in shape.components {
+			if missingDebugComponent(item, declarations) {
+				return true
+			}
+		}
+		return false
+	}
+	// The type resolver diagnoses unbound names. Only test nominal derives
+	// when a declaration fact is available in this compilation.
+	return match declarationFor(MvpType.NamedType(name), declarations) {
 		Some(declaration) => !declaration.declaresDebug
-		None => false
+		None => builtinSourceTypeArity(name) >= 0 && !builtinSupportsDebug(name)
 	}
-	}
+}
+
+fn builtinSupportsDebug(name: String) -> Bool {
+	return name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Never" || name == "Duration" || name == "Byte" || isFixedIntegerNamespace(name) || name == "Bytes" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" || name == "HttpBody"
 }
 
 fn checkDebugFormatCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "Debug.format expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
+		return Err(errorDiagnostic("L2013", "Expected 1 arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
+	let checked = checkDebugOperand(node, context, expressions)?
+	return Ok(addHir(checked.expressions, MvpHirExpression {
+		kind: "runtimeCall",
+		text: "debugValue",
+		valueType: MvpType.StringType,
+		children: [checked.expressionId],
+		span: node.span,
+	}, MvpType.StringType))
+}
+
+fn checkDebugOperand(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpression(sourceId, context, expressions)?
 	if missingDebug(checked.valueType, context.declarations) {
 		return Err(errorDiagnostic("L2063", "Type " + traitDiagnosticName(checked.valueType, context.localRecordFields) + " does not support Debug", node.span))
 	}
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checked.expressionId], checked.expressions))
+	return Ok(checked)
 }
 
 fn checkPanicCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -4596,7 +4629,7 @@ fn checkPanicCall(node: MvpExpression, context: CheckContext, expressions: List<
 	}
 	let sourceId = childAt(node, 0)?
 	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.ErrorType, [checked.expressionId], checked.expressions))
+	return Ok(checkedBuiltinCall(node, MvpType.NamedType("Never"), [checked.expressionId], checked.expressions))
 }
 
 fn qualifiedVariantType(segments: List<String>) -> MvpType? {
@@ -5190,6 +5223,12 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
 	if typesCompatible(actual, expected) {
 		return true
+	} else {
+		if actual == MvpType.NamedType("Never") {
+			// A non-returning expression satisfies any destination. Keep this
+			// rule out of equality and invariant type argument comparisons.
+			return true
+		}
 	}
 	if !allowOptional {
 		return false
@@ -5928,14 +5967,23 @@ fn checkList(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	while index < List.length(node.children) {
 		let sourceId = childAt(node, index)?
 		let checked = checkExpression(sourceId, context, arena)?
+		expressionIds = List.append(expressionIds, checked.expressionId)
+		arena = checked.expressions
+		index = index + 1
+		// Retain the expression and its evaluation order. Only elements
+		// that can return a value constrain the inferred element type.
+		if checked.valueType == MvpType.NamedType("Never") {
+			continue
+		}
+		if elementType == MvpType.NamedType("Never") {
+			elementType = checked.valueType
+			continue
+		}
 		if !typesCompatible(checked.valueType, elementType) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, elementType, source.span))
 		}
 		elementType = preferredType(elementType, checked.valueType)
-		expressionIds = List.append(expressionIds, checked.expressionId)
-		arena = checked.expressions
-		index = index + 1
 	}
 	let valueType = match listType(elementType) {
 		Some(value) => value
@@ -6321,9 +6369,9 @@ fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>, 
 }
 
 // Failed expression checks carry one diagnostic. Recover independent argument
-// errors only when resolution stopped at the callee, before checking its inputs.
+// errors only when resolution or arity stopped the call before its inputs.
 fn recoverCalleeErrors(id: Int, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
-	if error.code != "L1010" && !(error.code == "L2012" && String.startsWith(error.message, "Value of type ")) {
+	if error.code != "L1010" && error.code != "L2013" && !(error.code == "L2012" && String.startsWith(error.message, "Value of type ")) {
 		return [error]
 	}
 	return match List.get(context.sourceExpressions, id) {
@@ -6359,6 +6407,9 @@ fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckCont
 		}
 		return [error]
 	}
+	if error.code == "L2013" {
+		return recoverCallInputs(call, error, context)
+	}
 	if call.kind != "call" || String.contains(call.text, ".") {
 		return [error]
 	}
@@ -6374,6 +6425,12 @@ fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckCont
 
 fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
 	let mut errors = [error]
+	// A Debug operand is inferred without context, including in recovery.
+	// Other resolved signatures may need the parameter types to check literals.
+	let mut debugOperand = call.kind == "call" && call.text == "Debug.format"
+	if error.code == "L2013" && !debugOperand {
+		return errors
+	}
 	if error.code == "L1010" {
 		errors = List.append(errors, errorDiagnostic("L2012", "Value of type <invalid> is not callable", error.span))
 	}
@@ -6383,7 +6440,9 @@ fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckCo
 			skipCallee = false
 			continue
 		}
-		errors = match checkExpression(child, context, []) {
+		let result = if debugOperand then checkDebugOperand(call, context, []) else checkExpression(child, context, [])
+		debugOperand = false
+		errors = match result {
 			Ok(_) => errors
 			Err(nested) => List.concat(errors, recoverCalleeErrors(child, nested, context))
 		}
