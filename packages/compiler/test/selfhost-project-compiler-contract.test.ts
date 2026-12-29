@@ -6408,6 +6408,43 @@ test('project diagnostics keep empty List inference separate from assignment and
 	});
 });
 
+test('a rejected record edit reports checks completed before import validation stopped', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = () => createCheckedProjectSession(
+			createFrontendParseSession('partial-record-check', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const request = (field: string) => ({
+			...input, entryPath: 'src/main.virune',
+			sources: [
+				{ path: 'src/base.virune', text: 'pub fn base() -> Int => 1\n' },
+				{ path: 'src/data.virune', text: 'pub record Box { ' + field + ': Int }\n' },
+				{ path: 'src/main.virune', text: 'import { Box } from "./data.virune"\nimport { base } from "./base.virune"\n'
+					+ 'pub fn main() -> Int {\n let box = Box { value: 42 }\n return base()\n}\n' },
+			],
+		});
+		const session = open();
+		const valid = request('value');
+		const original = session.compile(valid);
+		assert.equal(original.accepted, true);
+		const renamed = request('renamed');
+		const rejected = session.compile(renamed);
+		const fresh = open().compile(renamed);
+		assert.deepEqual({ ...rejected, stats: fresh.stats }, fresh);
+		assert.equal(rejected.accepted, false);
+		assert.deepEqual(rejected.emittedModules, []);
+		assert.deepEqual(projectCompilerResultToKernelOutput(rejected).diagnostics, (await compileWithLegacyKernel(renamed)).diagnostics);
+		assert.equal(rejected.stats.reusedCheckedModules, 1);
+		assert.equal(rejected.stats.checkedModules + 1, fresh.stats.checkedModules);
+		assert.equal(fresh.stats.reusedCheckedModules, 0);
+		assert.deepEqual({ ...session.compile(valid), stats: original.stats }, original);
+	});
+});
+
 test('inferred record applications validate the whole layout and preserve runtime keys', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
