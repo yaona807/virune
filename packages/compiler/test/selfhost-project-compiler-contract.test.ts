@@ -140,6 +140,115 @@ test('project kernel call arity diagnostics match Legacy through nested calls', 
 	});
 });
 
+test('pipelines apply the input once at the lowest precedence and preserve nested callees', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const functions = 'fn add(x: Int, y: Int) -> Int => x + y\nfn twice(x: Int) -> Int => x * 2\n';
+		const higher = 'fn add2(x: Int) -> Int => x + 2\nfn plus(y: Int) -> fn(Int) -> Int => add2\n';
+		for (const [text, expected] of [
+			[functions + 'pub fn main() -> Int => 18\r\n |>\r\n add(3)\r\n |> twice\r\n', 42],
+			[functions + 'pub fn main() -> Int => 1 + 2 * 3 |> twice()\n', 14],
+			[functions + 'pub fn main() -> Int => 2 |> add(20 |> twice)\n', 42],
+			['fn negate(x: Bool) -> Bool => !x\npub fn main() -> Bool => true || false |> negate\n', false],
+			[higher + 'pub fn main() -> Int => 40 |> (2 |> plus())\n', 42],
+			[higher + 'pub fn main() -> Int => 40 |> plus(2)()\n', 42],
+			[functions + 'fn pick() -> fn(Int, Int) -> Int => add\npub fn main() -> Int => 40 |> pick()(2)\n', 42],
+			[functions + 'pub fn main() -> Int => 21 |> (if true then twice else twice)\n', 42],
+			[functions + 'pub fn main() -> Int {\n let f = twice\n return 21 |> f\n}\n', 42],
+			['fn size(xs: List<Int>) -> Int => List.length(xs)\npub fn main() -> Int => [] |> size\n', 0],
+			[functions + 'pub fn main() -> Int {\n 2 |> twice\n return 42\n}\n', 42],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, true, text);
+			for (const output of [legacy, await kernel.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.deepEqual(output.diagnostics, [], text);
+				assert.equal(output.accepted, true, text);
+				assert.equal((await executeKernelOutputWithNode(request, output)).returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('pipelines retain contextual constructor types, imports and must-use statements', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const helper = { path: 'src/helper.virune', text: 'pub fn add(x: Int, y: Int) -> Int => x + y\n' };
+		for (const [text, accepted] of [
+			['import { add } from "./helper.virune"\npub fn main() -> Int => 40 |> add(2)\n', true],
+			['pub fn main() -> Result<Int, String> => 42 |> Ok()\n', true],
+			['pub fn main() -> Int? => 42 |> Some\n', true],
+			['fn step(n: Int) -> Result<Int, String> => Ok(n)\npub fn main() -> Int {\n 2 |> step()\n return 42\n}\n', false],
+			['fn step(n: Int) -> Result<Int, String> => Ok(n)\npub fn main() -> Int {\n discard 2 |> step()\n return 42\n}\n', true],
+		] as const) {
+			const entry = { path: entryPath, text };
+			const request = { ...input, entryPath, sources: text.startsWith('import') ? [helper, entry] : [entry] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.equal(legacy.accepted, accepted, text);
+			assert.equal(result.accepted, accepted, text);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(result.emittedModules, legacy.emittedModules, text);
+		}
+	});
+});
+
+test('pipeline diagnostics keep the original target and argument spans', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const prefix = 'fn add(x: Int, y: Int) -> Int => x + y\nfn twice(x: Int) -> Int => x * 2\npub fn main() -> Int => ';
+		for (const [expression, codes] of [
+			['"🚀" |> twice()', ['L2043']],
+			['41 |> add(true)', ['L2043']],
+			['1 |> add', ['L2019']],
+			['1 |> add()', ['L2018']],
+			['1 |> (add)()', ['L2018']],
+			['false |> add()', ['L2043', 'L2018']],
+			['missing |> add()', ['L1010', 'L2018']],
+			['false |> twice(extra)', ['L2043', 'L2018', 'L1010']],
+			['1 |> add(false, extra)', ['L2018', 'L2043', 'L1010']],
+			['twice(1 |> twice(2))', ['L2018']],
+			['42 |> 3()', ['L2012']],
+			['42 |> 3', ['L2019']],
+			['41 |> missing()', ['L1010', 'L2012']],
+			['41 |> missing', ['L1010', 'L2019']],
+			['unknown |> 3(other)', ['L1010', 'L2012', 'L1010']],
+			['missing |> absent(other)', ['L1010', 'L1010', 'L2012', 'L1010']],
+		] as const) {
+			const text = prefix + expression + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const result = await kernel.compile(request);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), codes, expression);
+			assert.equal(result.accepted, false, expression);
+			assert.deepEqual(result.diagnostics, legacy.diagnostics, expression);
+			assert.deepEqual(result.emittedModules, [], expression);
+		}
+	});
+});
+
+test('pipeline arity keeps UTF-16 project ranges half open up to the kernel boundary', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const target of ['join', 'join()']) {
+			const text = '// 🌠\r\nfn join(x: String, y: Int) -> Int => y\r\npub fn main() -> Int => "🚀" |> ' + target + '\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const raw = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(raw.accepted, false);
+			assert.deepEqual(raw.emittedModules, []);
+			assert.equal(raw.diagnostics.length, 1);
+			const { start, end } = raw.diagnostics[0]!.span;
+			assert.equal(text.slice(start.offset, end.offset), target);
+			assert.deepEqual(projectCompilerResultToKernelOutput(raw).diagnostics, legacy.diagnostics);
+			assert.deepEqual(stageKernelOutput(raw).diagnostics, legacy.diagnostics);
+		}
+	});
+});
+
 test('generated compiler exposes deterministic integrated full-language capability', async () => {
 	await withGeneratedCompiler((module) => {
 		assert.equal(hasSelfhostProjectCompilerExports(module), true);

@@ -1012,7 +1012,7 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 }
 
 fn isDoubleSymbol(value: String) -> Bool {
-	return value == "->" || value == "<=" || value == ">=" || value == "==" || value == "!=" || value == "&&" || value == "||"
+	return value == "->" || value == "<=" || value == ">=" || value == "==" || value == "!=" || value == "&&" || value == "||" || value == "|>"
 }
 
 fn recognizedDoubleSymbol(first: String, second: String) -> String? {

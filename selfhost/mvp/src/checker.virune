@@ -448,11 +448,50 @@ fn findBinding(bindings: List<Binding>, name: String) -> Binding? {
 	return None
 }
 
-fn sourceExpressionAt(context: CheckContext, expressionId: Int) -> Result<MvpExpression, MvpDiagnostic> {
+fn sourceSyntaxAt(context: CheckContext, expressionId: Int) -> Result<MvpExpression, MvpDiagnostic> {
 	return match List.get(context.sourceExpressions, expressionId) {
 		Some(value) => Ok(value)
 		None => Err(errorDiagnostic("L9001", "Missing source expression arena entry", zeroSpan()))
 	}
+}
+
+// Insert the input before the explicit arguments. Read the original right
+// operand so a nested pipeline remains a callee, even if it ends in a call.
+fn pipelineCall(node: MvpExpression, context: CheckContext) -> Result<MvpExpression, MvpDiagnostic> {
+	let input = childAt(node, 0)?
+	let targetId = childAt(node, 1)?
+	let target = sourceSyntaxAt(context, targetId)?
+	if target.kind == "identifier" || target.kind == "call" {
+		return Ok(MvpExpression {
+			kind: "call",
+			text: target.text,
+			literalType: None,
+			children: List.concat([input], target.children),
+			span: node.span,
+		})
+	}
+	let mut ids = [targetId, input]
+	if target.kind == "invoke" {
+		// Invocation syntax keeps the callee at index zero.
+		ids = [childAt(target, 0)?, input]
+		let mut index = 1
+		while index < List.length(target.children) {
+			ids = List.append(ids, childAt(target, index)?)
+			index = index + 1
+		}
+	}
+	return Ok(MvpExpression {
+		kind: "invoke",
+		text: "()",
+		literalType: None,
+		children: ids,
+		span: node.span,
+	})
+}
+
+fn sourceExpressionAt(context: CheckContext, expressionId: Int) -> Result<MvpExpression, MvpDiagnostic> {
+	let node = sourceSyntaxAt(context, expressionId)?
+	return if node.kind == "pipeline" then pipelineCall(node, context) else Ok(node)
 }
 
 fn sourceStatementAt(context: CheckContext, statementId: Int) -> Result<MvpStatement, MvpDiagnostic> {
@@ -6443,7 +6482,68 @@ fn recoverCalleeErrors(id: Int, error: MvpDiagnostic, context: CheckContext) -> 
 	}
 }
 
+fn callNameSpan(call: MvpExpression) -> MvpSpan {
+	let start = call.span.start
+	let width = String.length(call.text)
+	return span(start, MvpPosition {
+		offset: start.offset + width,
+		line: start.line,
+		column: start.column + width,
+	})
+}
+
+fn recoverCalleeInChildren(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
+	for child in call.children {
+		let contains = match List.get(context.sourceExpressions, child) {
+			Some(node) => node.span.start.offset <= error.span.start.offset && node.span.end.offset >= error.span.end.offset
+			None => false
+		}
+		if contains {
+			return recoverCalleeErrors(child, error, context)
+		}
+	}
+	return [error]
+}
+
+// Only a failed application needs the distinction between a unary target
+// and an explicit argument list. Leave errors inside either operand alone.
+fn recoverPipelineTarget(node: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> Result<List<MvpDiagnostic>, MvpDiagnostic> {
+	let target = sourceSyntaxAt(context, childAt(node, 1)?)?
+	let callee = if target.kind == "invoke" then sourceSyntaxAt(context, childAt(target, 0)?)? else target
+	let atCallee = error.span == callee.span && (error.code == "L2012" || error.code == "L1010" && callee.kind == "identifier")
+	if error.span != node.span && !atCallee {
+		return Ok(recoverCalleeInChildren(node, error, context))
+	}
+	let call = pipelineCall(node, context)?
+	if target.kind != "call" && target.kind != "invoke" {
+		let invalid = errorDiagnostic("L2019", "Pipeline target must be a function accepting the piped value", target.span)
+		let errors = recoverCallInputs(call, invalid, context)
+		return Ok(if error.code == "L1010" then List.concat([errorDiagnostic(error.code, error.message, target.span)], errors) else errors)
+	}
+	if error.code == "L2013" {
+		// Use the resolved type for the count, never the text of L2013.
+		let checked = if target.kind == "call" then checkIdentifier(target, context, [])? else checkExpression(childAt(target, 0)?, context, [])?
+		return match functionTypeText(checked.valueType) {
+			Some(signature) => Ok(recoverPipelineArity(call, target.span, functionParameterNames(signature), context))
+			None => Ok([error])
+		}
+	}
+	let location = if target.kind == "call" then callNameSpan(target) else callee.span
+	return Ok(recoverCallInputs(call, errorDiagnostic(error.code, error.message, location), context))
+}
+
+fn recoverPipelineArity(call: MvpExpression, target: MvpSpan, parameters: List<String>, context: CheckContext) -> List<MvpDiagnostic> {
+	let error = errorDiagnostic("L2018", "Pipeline target expects " + Debug.format(List.length(parameters)) + " arguments", target)
+	return recoverArguments(call, error, parameters, context)
+}
+
 fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
+	if call.kind == "pipeline" {
+		return match recoverPipelineTarget(call, error, context) {
+			Ok(values) => values
+			Err(_) => [error]
+		}
+	}
 	// For an invocation the parser keeps the callee as the first child.
 	// Its range already names the identifier, even inside parentheses.
 	if call.kind == "invoke" {
@@ -6459,16 +6559,7 @@ fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckCont
 		}
 	}
 	if call.span != error.span {
-		for child in call.children {
-			let contains = match List.get(context.sourceExpressions, child) {
-				Some(node) => node.span.start.offset <= error.span.start.offset && node.span.end.offset >= error.span.end.offset
-				None => false
-			}
-			if contains {
-				return recoverCalleeErrors(child, error, context)
-			}
-		}
-		return [error]
+		return recoverCalleeInChildren(call, error, context)
 	}
 	if error.code == "L2013" {
 		return recoverCallInputs(call, error, context)
@@ -6476,17 +6567,14 @@ fn recoverCalleeAt(call: MvpExpression, error: MvpDiagnostic, context: CheckCont
 	if call.kind != "call" || String.contains(call.text, ".") {
 		return [error]
 	}
-	let start = call.span.start
-	let width = String.length(call.text)
-	let nameSpan = span(start, MvpPosition {
-		offset: start.offset + width,
-		line: start.line,
-		column: start.column + width,
-	})
-	return recoverCallInputs(call, errorDiagnostic(error.code, error.message, nameSpan), context)
+	return recoverCallInputs(call, errorDiagnostic(error.code, error.message, callNameSpan(call)), context)
 }
 
 fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
+	return recoverArguments(call, error, [], context)
+}
+
+fn recoverArguments(call: MvpExpression, error: MvpDiagnostic, parameters: List<String>, context: CheckContext) -> List<MvpDiagnostic> {
 	let mut errors = [error]
 	// A Debug operand is inferred without context, including in recovery.
 	// Other resolved signatures may need the parameter types to check literals.
@@ -6497,13 +6585,18 @@ fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckCo
 	if error.code == "L1010" {
 		errors = List.append(errors, errorDiagnostic("L2012", "Value of type <invalid> is not callable", error.span))
 	}
+	let mut index = 0
 	let mut skipCallee = call.kind == "invoke"
 	for child in call.children {
 		if skipCallee {
 			skipCallee = false
 			continue
 		}
-		let result = if debugOperand then checkDebugOperand(call, context, []) else checkExpression(child, context, [])
+		let result = if debugOperand then checkDebugOperand(call, context, []) else match List.get(parameters, index) {
+			Some(name) => checkExpectedExpression(child, typeFromName(name), context, [])
+			None => checkExpression(child, context, [])
+		}
+		index = index + 1
 		debugOperand = false
 		errors = match result {
 			Ok(_) => errors

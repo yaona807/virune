@@ -433,6 +433,13 @@ fn semanticDiagnostic(value: ProjectSemanticDiagnostic) -> ProjectCompilerDiagno
 	}
 }
 
+fn locatedMvpDiagnostic(source: ParsedMvpProjectSource, value: MvpDiagnostic, inclusiveEnd: Bool) -> ProjectCompilerDiagnosticV1 {
+	let location = mvpDiagnostic(source.path, value).span
+	let start = legacyDiagnosticPosition(source.text, location.start, false)
+	let end = legacyDiagnosticPosition(source.text, location.end, inclusiveEnd)
+	return sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end)))
+}
+
 fn stats(counts: ProjectParseCounts, checkedModules: Int, reusedCheckedModules: Int, emittedModules: Int) -> ProjectCompilerStatsV1 {
 	return ProjectCompilerStatsV1 {
 		parsedModules: counts.parsed,
@@ -3961,14 +3968,16 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
+			// Pipeline target spans cover the original right operand.
+			if value.code == "L2018" || value.code == "L2019" {
+				diagnostics = List.append(diagnostics, locatedMvpDiagnostic(source, value, false))
+				continue
+			}
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
 			let tokenRange = value.code == "L2013" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ")
 			if tokenRange || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" || value.code == "L2012" && value.message == "Value of type Unknown is not callable" {
-				let location = mvpDiagnostic(source.path, value).span
-				let start = legacyDiagnosticPosition(source.text, location.start, false)
-				let end = legacyDiagnosticPosition(source.text, location.end, !tokenRange)
-				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
+				diagnostics = List.append(diagnostics, locatedMvpDiagnostic(source, value, !tokenRange))
 				continue
 			}
 			if value.code == "MatchResultMismatch" {
