@@ -77,27 +77,21 @@ pub fn frontendError(message: String, valueSpan: FrontendSpan) -> FrontendDiagno
 	}
 }
 
-record ScannerState {
-	index: Int
-	line: Int
-	column: Int
-}
-
 record ScannedNumber {
-	state: ScannerState
+	state: FrontendPosition
 	text: String
 	kind: FrontendTokenKind
 	diagnostics: List<FrontendDiagnostic>
 }
 
 record ScannedString {
-	state: ScannerState
+	state: FrontendPosition
 	text: String
 	diagnostics: List<FrontendDiagnostic>
 }
 
 record ScannedComment {
-	state: ScannerState
+	state: FrontendPosition
 	comment: FrontendComment
 }
 
@@ -112,24 +106,19 @@ fn characterOrEmpty(chars: List<String>, index: Int) -> String {
 	}
 }
 
-fn position(state: ScannerState) -> FrontendPosition {
-	return frontendPosition(state.index, state.line, state.column)
+// Source offsets and scanner indices both count Unicode code points.
+// The immutable cursor is also the endpoint of the preceding token.
+// Horizontal runs need a position only at a token or diagnostic boundary.
+fn positionAt(start: FrontendPosition, offset: Int) -> FrontendPosition {
+	return frontendPosition(offset, start.line, start.column + (offset - start.offset))
 }
 
-fn lexAdvance(state: ScannerState, amount: Int) -> ScannerState {
-	return ScannerState {
-		index: state.index + amount,
-		line: state.line,
-		column: state.column + amount,
-	}
+fn lexAdvance(state: FrontendPosition, amount: Int) -> FrontendPosition {
+	return positionAt(state, state.offset + amount)
 }
 
-fn advanceNewLine(state: ScannerState, width: Int) -> ScannerState {
-	return ScannerState {
-		index: state.index + width,
-		line: state.line + 1,
-		column: 1,
-	}
+fn advanceNewLine(state: FrontendPosition, width: Int) -> FrontendPosition {
+	return frontendPosition(state.offset + width, state.line + 1, 1)
 }
 
 fn token(kind: FrontendTokenKind, text: String, start: FrontendPosition, end: FrontendPosition) -> FrontendToken {
@@ -140,11 +129,14 @@ fn token(kind: FrontendTokenKind, text: String, start: FrontendPosition, end: Fr
 	}
 }
 
+fn endToken(at: FrontendPosition) -> FrontendToken {
+	return token(FrontendTokenKind.EndOfFile, "", at, at)
+}
+
 fn lexTokenAt(tokens: List<FrontendToken>, index: Int) -> FrontendToken {
-	let fallback = frontendPosition(0, 1, 1)
 	return match List.get(tokens, index) {
 		Some(value) => value
-		None => token(FrontendTokenKind.EndOfFile, "", fallback, fallback)
+		None => endToken(frontendPosition(0, 1, 1))
 	}
 }
 
@@ -224,97 +216,95 @@ fn numberCharacterAllowed(value: String, base: String) -> Bool {
 	return isAsciiDigit(value)
 }
 
-fn scanBasedNumber(chars: List<String>, initial: ScannerState, base: String) -> ScannedNumber {
-	let start = position(initial)
-	let mut state = lexAdvance(initial, 2)
-	let mut text = characterOrEmpty(chars, initial.index) + characterOrEmpty(chars, initial.index + 1)
+fn scanBasedNumber(chars: List<String>, initial: FrontendPosition, base: String) -> ScannedNumber {
+	let mut index = initial.offset + 2
+	let mut text = characterOrEmpty(chars, initial.offset) + characterOrEmpty(chars, initial.offset + 1)
 	let mut digits = 0
-	while state.index < List.length(chars) && numberCharacterAllowed(characterOrEmpty(chars, state.index), base) {
-		let value = characterOrEmpty(chars, state.index)
+	while index < List.length(chars) && numberCharacterAllowed(characterOrEmpty(chars, index), base) {
+		let value = characterOrEmpty(chars, index)
 		text = text + value
 		if value != "_" {
 			digits = digits + 1
 		}
-		state = lexAdvance(state, 1)
+		index = index + 1
 	}
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	if digits == 0 || invalidSeparator(text) {
-		diagnostics = List.append(diagnostics, frontendError("Invalid numeric literal " + text, frontendSpan(start, position(state))))
+		diagnostics = List.append(diagnostics, frontendError("Invalid numeric literal " + text, frontendSpan(initial, positionAt(initial, index))))
 	}
 	let mut kind = FrontendTokenKind.IntLiteral
-	if characterOrEmpty(chars, state.index) == "n" {
+	if characterOrEmpty(chars, index) == "n" {
 		text = text + "n"
-		state = lexAdvance(state, 1)
+		index = index + 1
 		kind = FrontendTokenKind.BigIntLiteral
 	}
 	return ScannedNumber {
-		state: state,
+		state: positionAt(initial, index),
 		text: text,
 		kind: kind,
 		diagnostics: diagnostics,
 	}
 }
 
-fn scanDecimalNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
-	let start = position(initial)
-	let mut state = initial
+fn scanDecimalNumber(chars: List<String>, initial: FrontendPosition) -> ScannedNumber {
+	let mut index = initial.offset
 	let mut text = ""
-	while state.index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, state.index)) || characterOrEmpty(chars, state.index) == "_") {
-		text = text + characterOrEmpty(chars, state.index)
-		state = lexAdvance(state, 1)
+	while index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, index)) || characterOrEmpty(chars, index) == "_") {
+		text = text + characterOrEmpty(chars, index)
+		index = index + 1
 	}
 	let mut kind = FrontendTokenKind.IntLiteral
-	if characterOrEmpty(chars, state.index) == "." && isAsciiDigit(characterOrEmpty(chars, state.index + 1)) {
+	if characterOrEmpty(chars, index) == "." && isAsciiDigit(characterOrEmpty(chars, index + 1)) {
 		kind = FrontendTokenKind.FloatLiteral
 		text = text + "."
-		state = lexAdvance(state, 1)
-		while state.index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, state.index)) || characterOrEmpty(chars, state.index) == "_") {
-			text = text + characterOrEmpty(chars, state.index)
-			state = lexAdvance(state, 1)
+		index = index + 1
+		while index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, index)) || characterOrEmpty(chars, index) == "_") {
+			text = text + characterOrEmpty(chars, index)
+			index = index + 1
 		}
 	}
-	let exponent = characterOrEmpty(chars, state.index)
+	let exponent = characterOrEmpty(chars, index)
 	let mut exponentDigits = 0
 	if exponent == "e" || exponent == "E" {
 		kind = FrontendTokenKind.FloatLiteral
 		text = text + exponent
-		state = lexAdvance(state, 1)
-		let sign = characterOrEmpty(chars, state.index)
+		index = index + 1
+		let sign = characterOrEmpty(chars, index)
 		if sign == "+" || sign == "-" {
 			text = text + sign
-			state = lexAdvance(state, 1)
+			index = index + 1
 		}
-		while state.index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, state.index)) || characterOrEmpty(chars, state.index) == "_") {
-			let value = characterOrEmpty(chars, state.index)
+		while index < List.length(chars) && (isAsciiDigit(characterOrEmpty(chars, index)) || characterOrEmpty(chars, index) == "_") {
+			let value = characterOrEmpty(chars, index)
 			text = text + value
 			if value != "_" {
 				exponentDigits = exponentDigits + 1
 			}
-			state = lexAdvance(state, 1)
+			index = index + 1
 		}
 	}
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	if invalidSeparator(text) || (exponent == "e" || exponent == "E") && exponentDigits == 0 {
-		diagnostics = List.append(diagnostics, frontendError("Invalid numeric literal " + text, frontendSpan(start, position(state))))
+		diagnostics = List.append(diagnostics, frontendError("Invalid numeric literal " + text, frontendSpan(initial, positionAt(initial, index))))
 	}
-	if kind == FrontendTokenKind.IntLiteral && characterOrEmpty(chars, state.index) == "n" {
+	if kind == FrontendTokenKind.IntLiteral && characterOrEmpty(chars, index) == "n" {
 		text = text + "n"
-		state = lexAdvance(state, 1)
+		index = index + 1
 		kind = FrontendTokenKind.BigIntLiteral
 	}
 	return ScannedNumber {
-		state: state,
+		state: positionAt(initial, index),
 		text: text,
 		kind: kind,
 		diagnostics: diagnostics,
 	}
 }
 
-fn scanNumber(chars: List<String>, initial: ScannerState) -> ScannedNumber {
-	if characterOrEmpty(chars, initial.index) == "0" && (characterOrEmpty(chars, initial.index + 1) == "x" || characterOrEmpty(chars, initial.index + 1) == "X") {
+fn scanNumber(chars: List<String>, initial: FrontendPosition) -> ScannedNumber {
+	if characterOrEmpty(chars, initial.offset) == "0" && (characterOrEmpty(chars, initial.offset + 1) == "x" || characterOrEmpty(chars, initial.offset + 1) == "X") {
 		return scanBasedNumber(chars, initial, "hex")
 	}
-	if characterOrEmpty(chars, initial.index) == "0" && (characterOrEmpty(chars, initial.index + 1) == "b" || characterOrEmpty(chars, initial.index + 1) == "B") {
+	if characterOrEmpty(chars, initial.offset) == "0" && (characterOrEmpty(chars, initial.offset + 1) == "b" || characterOrEmpty(chars, initial.offset + 1) == "B") {
 		return scanBasedNumber(chars, initial, "binary")
 	}
 	return scanDecimalNumber(chars, initial)
@@ -326,32 +316,31 @@ fn isStringEscapeCharacter(value: String) -> Bool {
 	return value == "\"" || value == "\\" || value == "n" || value == "r" || value == "t"
 }
 
-fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
-	let start = position(initial)
-	let mut state = lexAdvance(initial, 1)
+fn scanString(chars: List<String>, initial: FrontendPosition) -> ScannedString {
+	let mut index = initial.offset + 1
 	let mut text = "\""
 	let mut escaped = false
-	let mut escapeStart = start
+	let mut escapeStart = initial.offset
 	let mut diagnostics: List<FrontendDiagnostic> = []
 	let mut closed = false
 	let mut done = false
-	while state.index < List.length(chars) && !done {
-		let value = characterOrEmpty(chars, state.index)
+	while index < List.length(chars) && !done {
+		let value = characterOrEmpty(chars, index)
 		if value == "\n" || value == "\r" {
 			done = true
 		} else {
 			let startsEscape = value == "\\" && !escaped
 			if startsEscape {
-				escapeStart = position(state)
+				escapeStart = index
 			}
 			text = text + value
-			state = lexAdvance(state, 1)
+			index = index + 1
 			if value == "\"" && !escaped {
 				closed = true
 				done = true
 			} else {
 				if escaped && !isStringEscapeCharacter(value) {
-					diagnostics = List.append(diagnostics, frontendError("Invalid string escape", frontendSpan(escapeStart, position(state))))
+					diagnostics = List.append(diagnostics, frontendError("Invalid string escape", frontendSpan(positionAt(initial, escapeStart), positionAt(initial, index))))
 				}
 				if startsEscape {
 					escaped = true
@@ -362,10 +351,10 @@ fn scanString(chars: List<String>, initial: ScannerState) -> ScannedString {
 		}
 	}
 	if !closed {
-		diagnostics = List.append(diagnostics, frontendError("Unterminated string literal", frontendSpan(start, position(state))))
+		diagnostics = List.append(diagnostics, frontendError("Unterminated string literal", frontendSpan(initial, positionAt(initial, index))))
 	}
 	return ScannedString {
-		state: state,
+		state: positionAt(initial, index),
 		text: text,
 		diagnostics: diagnostics,
 	}
@@ -387,11 +376,10 @@ fn commentMarkerWidth(kind: FrontendCommentKind) -> Int {
 	return if kind == FrontendCommentKind.Ordinary then 2 else 3
 }
 
-fn scanComment(chars: List<String>, initial: ScannerState) -> ScannedComment {
-	let start = position(initial)
-	let kind = commentKind(chars, initial.index)
+fn scanComment(chars: List<String>, initial: FrontendPosition) -> ScannedComment {
+	let kind = commentKind(chars, initial.offset)
 	let markerWidth = commentMarkerWidth(kind)
-	let mut index = initial.index + markerWidth
+	let mut index = initial.offset + markerWidth
 	if characterOrEmpty(chars, index) == " " {
 		index = index + 1
 	}
@@ -404,13 +392,13 @@ fn scanComment(chars: List<String>, initial: ScannerState) -> ScannedComment {
 		body = body + value
 		index = index + 1
 	}
-	let state = lexAdvance(initial, index - initial.index)
+	let state = positionAt(initial, index)
 	return ScannedComment {
 		state: state,
 		comment: FrontendComment {
 			kind: kind,
 			text: body,
-			span: frontendSpan(start, position(state)),
+			span: frontendSpan(initial, state),
 		},
 	}
 }
@@ -708,16 +696,12 @@ fn normalizeNewLines(rawTokens: List<FrontendToken>) -> List<FrontendToken> {
 
 pub fn scanFrontend(source: String) -> FrontendLexResult {
 	let chars = String.codePoints(source)
-	let mut state = ScannerState {
-		index: 0,
-		line: 1,
-		column: 1,
-	}
+	let mut state = frontendPosition(0, 1, 1)
 	let mut rawTokens: List<FrontendToken> = []
 	let mut chunks: List<FrontendLexResult> = []
 	let mut comments: List<FrontendComment> = []
 	let mut diagnostics: List<FrontendDiagnostic> = []
-	while state.index < List.length(chars) {
+	while state.offset < List.length(chars) {
 		if List.length(rawTokens) == 128 {
 			chunks = List.append(chunks, FrontendLexResult {
 				tokens: rawTokens,
@@ -726,28 +710,35 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 			})
 			rawTokens = []
 		}
-		let value = characterOrEmpty(chars, state.index)
-		if isHorizontalWhitespace(value) {
-			state = lexAdvance(state, 1)
-			continue
+		let mut value = characterOrEmpty(chars, state.offset)
+		let mut index = state.offset
+		while isHorizontalWhitespace(value) {
+			index = index + 1
+			value = characterOrEmpty(chars, index)
+		}
+		if index != state.offset {
+			state = positionAt(state, index)
+			if index == List.length(chars) {
+				break
+			}
 		}
 		if value == "\n" || value == "\r" {
-			let start = position(state)
-			let width = if value == "\r" && characterOrEmpty(chars, state.index + 1) == "\n" then 2 else 1
+			let start = state
+			let width = if value == "\r" && characterOrEmpty(chars, state.offset + 1) == "\n" then 2 else 1
 			state = advanceNewLine(state, width)
-			rawTokens = List.append(rawTokens, token(FrontendTokenKind.NewLine, "\n", start, position(state)))
+			rawTokens = List.append(rawTokens, token(FrontendTokenKind.NewLine, "\n", start, state))
 			continue
 		}
-		if value == "/" && characterOrEmpty(chars, state.index + 1) == "/" {
+		if value == "/" && characterOrEmpty(chars, state.offset + 1) == "/" {
 			let scanned = scanComment(chars, state)
 			state = scanned.state
 			comments = List.append(comments, scanned.comment)
 			continue
 		}
-		let start = position(state)
+		let start = state
 		if isIdentifierStart(value) {
 			let mut text = value
-			let mut end = state.index + 1
+			let mut end = state.offset + 1
 			while end < List.length(chars) {
 				let part = characterOrEmpty(chars, end)
 				if !isIdentifierPart(part) {
@@ -756,26 +747,26 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 				text = text + part
 				end = end + 1
 			}
-			state = lexAdvance(state, end - state.index)
+			state = positionAt(state, end)
 			let kind = if isKeyword(text) then FrontendTokenKind.Keyword else FrontendTokenKind.Identifier
-			rawTokens = List.append(rawTokens, token(kind, text, start, position(state)))
+			rawTokens = List.append(rawTokens, token(kind, text, start, state))
 			continue
 		}
 		if isAsciiDigit(value) {
 			let scanned = scanNumber(chars, state)
 			state = scanned.state
 			diagnostics = List.concat(diagnostics, scanned.diagnostics)
-			rawTokens = List.append(rawTokens, token(scanned.kind, scanned.text, start, position(state)))
+			rawTokens = List.append(rawTokens, token(scanned.kind, scanned.text, start, state))
 			continue
 		}
 		if value == "\"" {
 			let scanned = scanString(chars, state)
 			state = scanned.state
 			diagnostics = List.concat(diagnostics, scanned.diagnostics)
-			rawTokens = List.append(rawTokens, token(FrontendTokenKind.StringLiteral, scanned.text, start, position(state)))
+			rawTokens = List.append(rawTokens, token(FrontendTokenKind.StringLiteral, scanned.text, start, state))
 			continue
 		}
-		let triple = tripleSymbol(value, characterOrEmpty(chars, state.index + 1), characterOrEmpty(chars, state.index + 2))
+		let triple = tripleSymbol(value, characterOrEmpty(chars, state.offset + 1), characterOrEmpty(chars, state.offset + 2))
 		if match triple {
 			Some(_) => true
 			None => false
@@ -785,10 +776,10 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 				None => ""
 			}
 			state = lexAdvance(state, 3)
-			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, text, start, position(state)))
+			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, text, start, state))
 			continue
 		}
-		let double = doubleSymbol(value, characterOrEmpty(chars, state.index + 1))
+		let double = doubleSymbol(value, characterOrEmpty(chars, state.offset + 1))
 		if match double {
 			Some(_) => true
 			None => false
@@ -798,19 +789,18 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 				None => ""
 			}
 			state = lexAdvance(state, 2)
-			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, text, start, position(state)))
+			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, text, start, state))
 			continue
 		}
 		if isSingleSymbol(value) {
 			state = lexAdvance(state, 1)
-			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, value, start, position(state)))
+			rawTokens = List.append(rawTokens, token(FrontendTokenKind.Symbol, value, start, state))
 			continue
 		}
 		state = lexAdvance(state, 1)
-		diagnostics = List.append(diagnostics, frontendError("Unexpected character " + value, frontendSpan(start, position(state))))
+		diagnostics = List.append(diagnostics, frontendError("Unexpected character " + value, frontendSpan(start, state)))
 	}
-	let end = position(state)
-	rawTokens = List.append(rawTokens, token(FrontendTokenKind.EndOfFile, "", end, end))
+	rawTokens = List.append(rawTokens, endToken(state))
 	return FrontendLexResult {
 		tokens: normalizeNewLines(finishTokenChunks(chunks, rawTokens)),
 		comments: comments,

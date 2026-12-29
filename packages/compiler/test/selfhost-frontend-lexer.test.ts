@@ -87,6 +87,32 @@ test('frontend lexer preserves comment metadata and normalizes CRLF positions', 
 	}
 });
 
+test('frontend lexer keeps diagnostic and token boundaries separate across horizontal runs', async () => {
+	const loaded = await loadFrontendLexer();
+	try {
+		const result = lex(loaded.module, '\t  "😀\\q" 0x_n 12e-\r\n\t0b101_1n // 🙉\r\n    ');
+		const point = (offset: number, line = 1, column = offset + 1): Position => ({ offset, line, column });
+		const span = (start: Position, end: Position): Span => ({ start, end });
+		assert.deepEqual(result.diagnostics.map(item => [item.message, item.span]), [
+			['Invalid string escape', span(point(5), point(7))],
+			['Invalid numeric literal 0x_', span(point(9), point(12))],
+			['Invalid numeric literal 12e-', span(point(14), point(18))],
+		]);
+		assert.deepEqual(result.tokens.map(item => [item.text, item.span]), [
+			['"😀\\q"', span(point(3), point(8))],
+			['0x_n', span(point(9), point(13))],
+			['12e-', span(point(14), point(18))],
+			['\n', span(point(18), point(20, 2, 1))],
+			['0b101_1n', span(point(21, 2, 2), point(29, 2, 10))],
+			['\n', span(point(34, 2, 15), point(36, 3, 1))],
+			['', span(point(40, 3, 5), point(40, 3, 5))],
+		]);
+		assert.deepEqual(result.comments.map(item => item.span), [span(point(30, 2, 11), point(34, 2, 15))]);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend lexer preserves code-point spans after long same-line runs', async () => {
 	const loaded = await loadFrontendLexer();
 	try {

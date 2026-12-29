@@ -419,6 +419,48 @@ test('invalid type modifiers are reported before alias lowering and linking', as
 	});
 });
 
+test('a local enum field preserves the whole record layout across checked revisions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('local-record-layout', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply: true, reuseUnchangedResult: false },
+		);
+		const entryPath = 'src/main.virune';
+		for (const newline of ['\n', '\r\n']) {
+			for (const [field, type, code] of [
+				['mark', 'Int', ''],
+				['mark', 'Bool', 'L2043'],
+				['tag', 'Flag', ''],
+				['tag', 'Int', 'L2043'],
+				['absent', 'Int', 'L2014'],
+				['mark', 'Int', ''],
+			] as const) {
+				const text = [
+					'// 🌱',
+					'record Envelope { tag: Flag, mark: Int, kept: Bool }',
+					'enum Flag { Up, Down }',
+					'fn read(x: Envelope) -> ' + type + ' => x.' + field,
+					'pub fn main() -> Int => 42',
+					'',
+				].join(newline);
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.deepEqual(legacy.diagnostics.map(item => item.code), code ? [code] : [], text);
+				assert.equal(fresh.accepted, !code, text);
+				assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh, text);
+				if (code) assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('project preview aligns missing block closers at physical EOF', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

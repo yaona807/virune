@@ -4939,7 +4939,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 	let mut declaredRecords: List<String> = importedTypes
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind == "RecordDeclaration" && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
+		// A local enum can be a field type without a constructor layout.
+		// Keep provider discovery separate from this validated local scope.
+		let localType = declaration.kind == "RecordDeclaration" || uniqueNames && declaration.kind == "EnumDeclaration"
+		if localType && List.isEmpty(declarationTypeParameterNames(nodes, declaration)) {
 			declaredRecords = List.append(declaredRecords, declaration.text)
 		}
 	}
