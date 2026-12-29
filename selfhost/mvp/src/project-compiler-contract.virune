@@ -15,9 +15,9 @@ import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinSourceTypeArity, builtinSourceReferenceArity, builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { MvpCompilation, MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, compactTypeName, decomposeMvpTypeSpelling, functionParameterNames, functionReturnName, genericArgument, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName, splitTypeNames } from "./model.virune"
-import { MvpLocalTypeAlias, isMvpScalarType, isMvpScalarResultName, parseMvpSourceWithAliasesJson } from "./parser.virune"
+import { MvpLocalTypeAlias, isMvpScalarType, isMvpScalarResultName, parseMvpSourceWithAliasesJson, parseMvpSourceForDiagnosticsJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
-import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, LinkModule, LinkNode, linkModules } from "./project-linker.virune"
+import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, LinkModule, LinkNode, linkModules } from "./project-linker.virune"
 import { ProjectSemanticDiagnostic, ProjectSemanticModule, ProjectSemanticReference, ProjectSemanticRequest, ProjectSemanticResult, ProjectSemanticSymbol, checkProjectSemantics } from "./project-semantic.virune"
 
 record ProjectCompilerCapabilityV1 derives Eq, Debug, Json {
@@ -213,6 +213,10 @@ record ProjectLoweringSummary {
 	checks: List<ProjectCheckPacketV1>
 	loweringParses: List<ProjectLoweringParsePacketV1>
 	bodies: List<ProjectBodyPacketV1>
+}
+
+record ProjectCheckDiagnostics derives Json {
+	diagnostics: List<MvpDiagnostic>
 }
 
 record MvpParseTransport derives Json {
@@ -1389,6 +1393,18 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 	return Ok(ImportedSignatures {
 		values: signatures,
 		diagnostics: diagnostics,
+	})
+}
+
+// Recovery needs the checker's diagnostics only. Do not run the body
+// emitter or manufacture exports from a partially parsed project.
+fn checkDiagnosticsOnly(checkedJson: String) -> Result<MvpCompilation, List<JsonError>> {
+	let checked = Json.decode<ProjectCheckDiagnostics>(Json.parse(checkedJson)?)?
+	return Ok(MvpCompilation {
+		accepted: false,
+		diagnostics: checked.diagnostics,
+		codeBody: "",
+		exports: [],
 	})
 }
 
@@ -2740,6 +2756,19 @@ fn parseLoweringSource(source: String, aliases: List<MvpLocalTypeAlias>) -> Resu
 	return parseMvpSourceWithAliasesJson(source, aliases)
 }
 
+fn parseRecoverySource(source: ProjectCompilerSourceV1, aliases: List<MvpLocalTypeAlias>, failedImports: List<ProjectLinkDependency>) -> Result<String, List<JsonError>> {
+	let mut unavailable: List<String> = []
+	for edge in failedImports {
+		if edge.modulePath == source.path {
+			unavailable = List.append(unavailable, edge.specifier)
+		}
+	}
+	if List.isEmpty(unavailable) {
+		return parseLoweringSource(source.text, aliases)
+	}
+	return parseMvpSourceForDiagnosticsJson(source.text, aliases, unavailable)
+}
+
 fn cachedBodyCode(bodies: List<ProjectBodyPacketV1>, path: String, jsExportsJson: String, nativeExportsJson: String) -> String? {
 	for body in bodies {
 		if body.path == path && body.jsExportsJson == jsExportsJson && body.nativeExportsJson == nativeExportsJson {
@@ -3658,8 +3687,16 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	return Json.encode<List<String>>(witnesses)
 }
 
-fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
+fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, cache: ProjectSessionCache, recovery: List<ProjectLinkDependency>?) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let diagnosticsOnly = match recovery {
+		Some(_) => true
+		None => false
+	}
+	let failedImports: List<ProjectLinkDependency> = match recovery {
+		Some(values) => values
+		None => []
+	}
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
 	let mut loweringHits: List<String> = []
@@ -3723,7 +3760,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let parsedEncoded = match priorParse {
 			Some(value) => value
-			None => parseLoweringSource(source.text, checkedAliases)?
+			None => if diagnosticsOnly then parseRecoverySource(source, checkedAliases, failedImports)? else parseLoweringSource(source.text, checkedAliases)?
 		}
 		let raw = Json.parse(parsedEncoded)?
 		let parsed = Json.decode<MvpParseTransport>(raw)?
@@ -3930,7 +3967,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				// The project publishes the Linker's exports, not this list.
 				exports: [],
 		}
-			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
+			None => if diagnosticsOnly then checkDiagnosticsOnly(checkedJson)? else compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
 			if value.code == "L1005" {
@@ -6133,16 +6170,20 @@ fn typedLinkerModules(modules: List<ProjectLinkModulePayload>) -> List<LinkModul
 	let mut result: List<LinkModule> = []
 	for projectModule in modules {
 		let mut nodes: List<LinkNode> = []
-		for node in projectModule.parse.nodes {
-			if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
-				nodes = List.append(nodes, LinkNode {
-					id: node.id,
-					kind: node.kind,
-					text: node.text,
-					start: node.span.start.offset,
-					end: node.span.end.offset,
-					children: node.children,
-				})
+		// A failed parse still identifies a path for incoming edges. Its
+		// partial syntax tree cannot supply declarations or outgoing edges.
+		if projectModule.parse.accepted {
+			for node in projectModule.parse.nodes {
+				if String.contains(node.kind, "Declaration") || node.kind == "ImportSource" {
+					nodes = List.append(nodes, LinkNode {
+						id: node.id,
+						kind: node.kind,
+						text: node.text,
+						start: node.span.start.offset,
+						end: node.span.end.offset,
+						children: node.children,
+					})
+				}
 			}
 		}
 		result = List.append(result, LinkModule {
@@ -6155,19 +6196,64 @@ fn typedLinkerModules(modules: List<ProjectLinkModulePayload>) -> List<LinkModul
 }
 
 fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: ProjectParseSummary, cache: ProjectSessionCache) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
-	if !List.isEmpty(parsed.diagnostics) {
+	let linked = linkModules(request.entryPath, typedLinkerModules(parsed.modules))
+	if List.isEmpty(parsed.diagnostics) {
+		return compileLinkedProject(request, parsed, linked, request.sources, linked.dependencies, None, cache)
+	}
+	// The original diagnostics make this revision a rejection. Retain the
+	// dependency graph, but bind names only from reachable, parsed providers.
+	let mut reachableModules: List<ProjectLinkModulePayload> = []
+	let mut valid: List<ProjectLinkModulePayload> = []
+	let mut sources: List<ProjectCompilerSourceV1> = []
+	let mut paths: List<String> = []
+	for projectModule in parsed.modules {
+		if !containsPath(linked.reachableModules, projectModule.path) {
+			continue
+		}
+		reachableModules = List.append(reachableModules, projectModule)
+		if projectModule.parse.accepted {
+			valid = List.append(valid, projectModule)
+			paths = List.append(paths, projectModule.path)
+			sources = List.append(sources, ProjectCompilerSourceV1 {
+				path: projectModule.path,
+				text: projectModule.source,
+			})
+		}
+	}
+	if !containsPath(paths, request.entryPath) {
 		return checkedReply(rejectedResult(request, parsed.diagnostics, emptyCompilerDependencies(), emptyCompilerExports(), parsed.counts, 0, 0)?, [])
 	}
-	let linked = linkModules(request.entryPath, typedLinkerModules(parsed.modules))
+	let reachable = if List.isEmpty(linked.unreachableModules) then linked else linkModules(request.entryPath, typedLinkerModules(reachableModules))
+	let mut providers: List<ProjectLinkDependency> = []
+	let mut unavailable: List<ProjectLinkDependency> = []
+	for edge in reachable.dependencies {
+		if edge.sourceKind != "virune" || containsPath(paths, optionText(edge.resolvedPath)) {
+			providers = List.append(providers, edge)
+			continue
+		}
+		if edge.typeOnly {
+			unavailable = List.append(unavailable, edge)
+		}
+	}
+	// A partial environment is never a cache receipt, even if the text of
+	// an importer did not change. Keep only the validated frontend counts.
+	return compileLinkedProject(request, ProjectParseSummary {
+		diagnostics: parsed.diagnostics,
+		modules: valid,
+		counts: parsed.counts,
+	}, reachable, sources, providers, Some(unavailable), sessionCacheV1(false, []))
+}
+
+fn compileLinkedProject(request: ProjectCompilerRequestV1, parsed: ProjectParseSummary, linked: ProjectLinkResult, sources: List<ProjectCompilerSourceV1>, providers: List<ProjectLinkDependency>, recovery: List<ProjectLinkDependency>?, cache: ProjectSessionCache) -> Result<ProjectCheckedReplyV3, List<JsonError>> {
 	let dependencies = compilerDependencies(linked.dependencies)
 	let exportedSymbols = compilerExports(linked.exportedSymbols)
 	if !linked.accepted {
-		return checkedReply(rejectedResult(request, appendLinkDiagnostics(emptyCompilerDiagnostics(), linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
+		return checkedReply(rejectedResult(request, appendLinkDiagnostics(parsed.diagnostics, linked.diagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
 	let definitions = packageDeclarations(parsed.modules)
-	let forwarded = forwardedRecords(parsed.modules, linked.dependencies, linked.exportedSymbols)
+	let forwarded = forwardedRecords(parsed.modules, providers, linked.exportedSymbols)
 	let visible = visibleRecordExports(linked.exportedSymbols, forwarded)
-	let packageLinks = packageFunctionLinks(visible, definitions, parsed.modules, linked.dependencies)
+	let packageLinks = packageFunctionLinks(visible, definitions, parsed.modules, providers)
 	// Only expose record facts to lowering when every import passed package
 	// and re-export checks. The linker retains the original public exports.
 	let mut records: List<ProjectLinkExport> = []
@@ -6185,14 +6271,14 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Err(_) => []
 	}
 	let publicAliasImports: List<ImportedScalarAlias> = []
-	let recordScope = projectRecordScope(records, parsed.modules, linked.dependencies, accessible, localLinks, forwarded)?
-	let aliasBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = if hasPublicAliases(linked.exportedSymbols) || List.isNotEmpty(recordScope) then resolvedPublicAliasImports(parsed.modules, linked.dependencies, linked.exportedSymbols, recordScope) else Ok(publicAliasImports)
+	let recordScope = projectRecordScope(records, parsed.modules, providers, accessible, localLinks, forwarded)?
+	let aliasBindings: Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> = if hasPublicAliases(linked.exportedSymbols) || List.isNotEmpty(recordScope) then resolvedPublicAliasImports(parsed.modules, providers, linked.exportedSymbols, recordScope) else Ok(publicAliasImports)
 	let aliasBindingDiagnostics: List<ProjectCompilerDiagnosticV1> = match aliasBindings {
 		Ok(_) => []
 		Err(value) => [value]
 	}
 	if List.isNotEmpty(aliasBindingDiagnostics) {
-		return checkedReply(rejectedResult(request, aliasBindingDiagnostics, dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(parsed.diagnostics, aliasBindingDiagnostics), dependencies, exportedSymbols, parsed.counts, 0, 0)?, [])
 	}
 	let aliasImports = match aliasBindings {
 		Ok(values) => values
@@ -6229,7 +6315,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
 	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {
-		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(parsed.diagnostics, semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
@@ -6244,7 +6330,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				frontendDiagnostics = List.concat(frontendDiagnostics, moduleIndependentAliasArityDiagnostics(projectModule))
 			}
 		}
-		return checkedReply(rejectedResult(request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(parsed.diagnostics, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let mut aliasDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
@@ -6255,11 +6341,11 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {
-		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(parsed.diagnostics, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
-	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, cache)?
-	if !List.isEmpty(lowered.diagnostics) {
-		return checkedReply(rejectedResult(request, lowered.diagnostics, dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
+	let lowered = lowerProjectSources(records, sources, parsed.modules, providers, accessible, aliasImports, recordScope, localLinks, cache, recovery)?
+	if List.isNotEmpty(parsed.diagnostics) || !List.isEmpty(lowered.diagnostics) {
+		return checkedReply(rejectedResult(request, List.concat(parsed.diagnostics, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
 	let emitted: ProjectEmitterResult = emitProject(ProjectEmitterRequest {
 		entryPath: request.entryPath,

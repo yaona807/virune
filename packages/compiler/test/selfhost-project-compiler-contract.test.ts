@@ -5926,6 +5926,91 @@ test('checked V2 only carries exact-source lowering parses within the accepted s
 	});
 });
 
+test('a failed provider retains reachable edges and importer diagnostics without publishing partial checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		type Packets = { checks: unknown[]; loweringParses: unknown[]; bodies: unknown[] };
+		const request = (files: Record<string, string>): ProjectInput => ({
+			...input,
+			entryPath: 'src/main.virune',
+			sources: Object.entries(files).map(([name, source]) => ({
+				path: 'src/' + name + '.virune',
+				text: ('// 🌱\n' + source + '\n').replaceAll('\n', '\r\n'),
+			})),
+		});
+		const valid = 'pub fn value() -> Int => 42';
+		const broken = 'pub fn value( -> Int {\n';
+		const main = 'import { value as read } from "./a.virune"\npub fn main() -> Int => read()';
+		const good = request({ a: valid, main });
+		const partial = request({ a: valid + '\npub fn bad( -> Int {\n', main });
+		const twoFailures = request({
+			a: broken, b: broken,
+			main: 'import { value } from "./a.virune"\nimport { value as other } from "./b.virune"\n'
+				+ 'pub fn main() -> Int {\n discard value()\n return other()\n}',
+		});
+		const chain = request({
+			a: broken,
+			b: 'import { value } from "./a.virune"\npub fn mid() -> Int => value()',
+			main: 'import { mid } from "./b.virune"\npub fn main() -> Int => mid()',
+		});
+		const typeOnly = request({ a: broken, main: 'import type { Missing } from "./a.virune"\npub fn main() -> Int => 1' });
+		const failedEntry = request({ a: valid, main: 'import { value } from "./a.virune"\npub fn main( -> Int {\n' });
+		for (const deltaReply of [false, true]) {
+			let sent: Packets;
+			let received: Packets;
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('provider-recovery', api.parseFrontendContract, () => {}),
+				encoded => {
+					sent = JSON.parse(encoded) as Packets;
+					const raw = deltaReply ? api.compileProjectCheckedV4(encoded) : api.compileProjectCheckedV3(encoded);
+					assert.equal(raw.$tag, 'Ok');
+					received = JSON.parse(raw.$values[0] as string) as Packets;
+					return raw;
+				},
+				{ reuseUnchangedResult: false, reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+			);
+			let previousFailed = false;
+			const empty = (packets: Packets) => {
+				assert.deepEqual(packets.checks, []);
+				assert.deepEqual(packets.loweringParses, []);
+				assert.deepEqual(packets.bodies, []);
+			};
+			for (const revision of [good, partial, partial, good, chain, twoFailures, typeOnly, failedEntry, good]) {
+				const stable = await compileWithLegacyKernel(revision);
+				const fresh = compileWithProjectCompilerBoundary(module, revision);
+				const warm = session.compile(revision);
+				const result = projectCompilerResultToKernelOutput(warm);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+				assert.equal(stable.accepted, revision === good);
+				assert.equal(result.accepted, stable.accepted);
+				assert.deepEqual(result.diagnostics, stable.diagnostics);
+				assert.deepEqual(stageKernelOutput(warm).diagnostics, stable.diagnostics);
+				assert.deepEqual(result.dependencies, stable.dependencies);
+				assert.deepEqual(result.exportedSymbols, stable.exportedSymbols);
+				if (previousFailed) empty(sent!);
+				previousFailed = !stable.accepted;
+				assert.equal(warm.stats.reusedCheckedModules, 0);
+				if (stable.accepted) {
+					assert.equal((await executeKernelOutputWithNode(revision, result)).returnValue, 42);
+				} else {
+					if (revision === partial) {
+						assert.deepEqual(result.diagnostics.map(item => item.code), ['L0002', 'L0002', 'L1010', 'L2012']);
+						assert.ok(warm.stats.reusedParsedModules >= 1);
+					}
+					assert.equal(warm.stats.checkedModules, revision === failedEntry ? 0 : revision === chain ? 2 : 1);
+					assert.deepEqual(warm.emittedModules, []);
+					empty(received!);
+				}
+			}
+		}
+	});
+});
+
+
 test('checked V2 revalidates a cached diagnostic packet on rejected-to-accepted recovery', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

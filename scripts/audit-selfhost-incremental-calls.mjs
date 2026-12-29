@@ -4,18 +4,19 @@ import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { benchmarkRevisions, benchmarkWorkloads } from './benchmark-selfhost-incremental.mjs';
 import { createFrontendParseSession } from '../packages/compiler/dist/src/selfhost/frontend-parse-session.js';
-import { createCheckedProjectSession } from '../packages/compiler/dist/src/selfhost/project-compiler-adapter.js';
+import { createCheckedProjectSession, projectKernelDiagnostics } from '../packages/compiler/dist/src/selfhost/project-compiler-adapter.js';
 
 const prefix = new URL('../selfhost/mvp/dist/', import.meta.url).href;
 const reusable = ['parseFrontendContract', 'parseMvpSourceWithAliasesJson', 'checkMvpEncoded', 'emitMvp'];
 const names = [...reusable, 'recordCheckKey', 'projectBodyStatements'];
+const tracked = [...names, 'checkDiagnosticsOnly', 'parseMvpSourceForDiagnosticsJson'];
 const found = new Set();
 const hook = registerHooks({
 	load(url, context, next) {
 		const result = next(url, context);
 		if (!url.startsWith(prefix) || !url.endsWith('.js')) return result;
 		const source = result.source.toString().replace(/^(?:export )?function (\w+)\([^\n]*\) \{$/gm, (header, name) => {
-			if (!names.includes(name)) return header;
+			if (!tracked.includes(name)) return header;
 			assert(!found.has(name), `Ambiguous generated function ${name}`);
 			found.add(name);
 			return header + `globalThis.__viruneAudit.${name}++;`;
@@ -25,7 +26,7 @@ const hook = registerHooks({
 });
 const compiler = await import(prefix + 'main.js');
 hook.deregister();
-assert.deepEqual(found, new Set(names), 'Generated function layout changed');
+assert.deepEqual(found, new Set(tracked), 'Generated function layout changed');
 
 function open() {
 	return createCheckedProjectSession(
@@ -35,18 +36,31 @@ function open() {
 	);
 }
 
-function assertCheckerWork(calls, stats) {
+function assertCheckerWork(calls, stats, product) {
 	assert.equal(calls.checkMvpEncoded, stats.checkedModules);
+	// A broken provider has no signature or valid cache key. Every check
+	// in this revision must instead have exactly one diagnostic projection.
+	if (calls.checkDiagnosticsOnly !== 0) {
+		assert.equal(product.accepted, false);
+		assert.deepEqual(product.emittedModules, []);
+		assert.equal(calls.checkDiagnosticsOnly, calls.checkMvpEncoded);
+		assert.equal(calls.recordCheckKey, 0);
+		assert.equal(calls.emitMvp, 0);
+		assert.equal(calls.projectBodyStatements, 0);
+		assert.equal(stats.reusedCheckedModules, 0);
+		assert.equal(stats.reusedEmittedModules, 0);
+		return;
+	}
 	assert.equal(calls.recordCheckKey, calls.checkMvpEncoded + stats.reusedCheckedModules);
 }
 
 function measure(session, input) {
-	const calls = Object.fromEntries(names.map(name => [name, 0]));
+	const calls = Object.fromEntries(tracked.map(name => [name, 0]));
 	globalThis.__viruneAudit = calls;
 	try {
 		const { stats, ...product } = session.compile(input);
 		assert.equal(calls.parseFrontendContract, stats.parsedModules);
-		assertCheckerWork(calls, stats);
+		assertCheckerWork(calls, stats, product);
 		return { calls, product, stats };
 	} finally {
 		delete globalThis.__viruneAudit;
@@ -107,6 +121,13 @@ function audit(workload, revisions) {
 		const fresh = measure(open(), input);
 		assert.equal(warm.product.accepted, accepted);
 		assert.deepEqual(warm.product, fresh.product);
+		const recoveryChecks = workload === 'recovery' && name === 'malformed-leaf' ? 1 : 0;
+		for (const result of [warm, fresh]) assert.equal(result.calls.checkDiagnosticsOnly, recoveryChecks);
+		if (recoveryChecks > 0) {
+			assert.deepEqual(projectKernelDiagnostics(warm.product.diagnostics, { includeNotes: false }).map(item => item.code), ['L0002', 'L0002', 'L1010', 'L2012']);
+			assert.equal(warm.product.dependencies.length, 1);
+			assert.equal(warm.product.exportedSymbols.length, 1);
+		}
 		if (name === 'rename-field') assertFieldRename(warm, fresh);
 		if (name === 'field-type-break') {
 			assert.equal(warm.product.diagnostics[0].code, 'L2043');
