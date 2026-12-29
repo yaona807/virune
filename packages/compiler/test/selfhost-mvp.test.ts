@@ -68,7 +68,7 @@ test('Stage 0 builds the Virune MVP and Legacy/Self-host accepted semantics and 
 	}
 });
 
-test('MVP lexer retains token order, spans and EOF across chunk boundaries', async () => {
+test('MVP lexer retains token order, spans and EOF across chunk boundaries and skipped text', async () => {
 	const loaded = await loadMvpModule();
 	try {
 		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
@@ -97,6 +97,39 @@ test('MVP lexer retains token order, spans and EOF across chunk boundaries', asy
 			assert.equal(eof.span.start.offset, source.length);
 			assert.equal(eof.span.end.offset, source.length);
 		}
+
+		type Position = { offset: number; line: number; column: number };
+		type Span = { start: Position; end: Position };
+		const { lexMvp } = await import(pathToFileURL(join(loaded.root, 'model.js')).href) as {
+			readonly lexMvp: (source: string) => {
+				tokens: { text: string; span: Span }[];
+				diagnostics: { code: string; span: Span }[];
+			};
+		};
+		const { tokens, diagnostics } = lexMvp('ab(2.3)->"🎲"//匠\r\n \tx#z\t');
+		const point = (p: Position) => [p.offset, p.line, p.column];
+		assert.deepEqual(tokens.map(t => [t.text, ...point(t.span.start), ...point(t.span.end)]), [
+			['ab', 0, 1, 1, 2, 1, 3],
+			['(', 2, 1, 3, 3, 1, 4],
+			['2.3', 3, 1, 4, 6, 1, 7],
+			[')', 6, 1, 7, 7, 1, 8],
+			['->', 7, 1, 8, 9, 1, 10],
+			['"🎲"', 9, 1, 10, 12, 1, 13],
+			['\n', 16, 1, 17, 17, 2, 1],
+			['x', 19, 2, 3, 20, 2, 4],
+			['z', 21, 2, 5, 22, 2, 6],
+			['', 23, 2, 7, 23, 2, 7],
+		]);
+		assert.deepEqual(diagnostics.map(d => [d.code, ...point(d.span.start), ...point(d.span.end)]), [
+			['L0001', 20, 2, 4, 21, 2, 5],
+		]);
+		for (let i = 1; i <= 5; i++) assert.equal(tokens[i - 1]!.span.end, tokens[i]!.span.start);
+
+		const words = lexMvp('recorded enum2 pubx _record\npub record R {}\ninternal record Q {}\nenum E {}\n"record"');
+		assert.deepEqual(words.diagnostics, []);
+		assert.deepEqual(words.tokens.map(t => t.text), [
+			'recorded', 'enum2', 'pubx', '_record', '\n', '\n', '\n', '\n', '"record"', '',
+		]);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
