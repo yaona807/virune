@@ -16,6 +16,8 @@ export interface EmitOptions {
 	readonly repetitionHost?: RepetitionHostEmitBinding;
 }
 
+// Unit must not read a JavaScript identifier that a Virune binding can shadow.
+const unitExpression = '(void 0)';
 const nativeChildrenProperty = '$viruneChildren';
 
 // Strict-mode binding restrictions do not apply to record keys or exports.
@@ -377,7 +379,7 @@ export class JavaScriptEmitter {
 		this.#writer.mark(statement.span);
 		switch (statement.kind) {
 			case 'LetStatement': this.#writer.line(`${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value)};`); break;
-			case 'ReturnStatement': this.#writer.line(statement.value === undefined ? 'return undefined;' : `return ${this.expression(statement.value)};`); break;
+			case 'ReturnStatement': this.#writer.line(this.returnStatement(statement)); break;
 			case 'IfStatement': this.emitIf(statement); break;
 			case 'ForStatement': {
 				this.#writer.line(`for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable)}) {`);
@@ -411,6 +413,11 @@ export class JavaScriptEmitter {
 		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement)); this.#writer.line('}'); }
 	}
 
+	private returnStatement(statement: A.ReturnStatement, contextName = this.#contextName): string {
+		const value = statement.value === undefined ? unitExpression : this.expression(statement.value, contextName);
+		return `return ${value};`;
+	}
+
 	private expression(expression: A.Expression, contextName = this.#contextName): string {
 		const raw = this.expressionRaw(expression, contextName);
 		switch (expression.foreignBridge) {
@@ -418,7 +425,7 @@ export class JavaScriptEmitter {
 			case 'bool': return `checkForeignBool(${raw})`;
 			case 'float': return `checkForeignFloat(${raw})`;
 			case 'bigint': return `checkForeignBigInt(${raw})`;
-			case 'unit': return `(${raw}, undefined)`;
+			case 'unit': return `(${raw}, ${unitExpression})`;
 			case 'unknown': return `$viruneValidateSafeFfiValue(${raw}, ${this.safeFfiBoundary(`{ kind: 'unknown' }`)})`;
 			default: return raw;
 		}
@@ -655,7 +662,7 @@ export class JavaScriptEmitter {
 		const prefix = '\t'.repeat(indent);
 		switch (statement.kind) {
 			case 'LetStatement': return [`${prefix}${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
-			case 'ReturnStatement': return [`${prefix}${statement.value === undefined ? 'return undefined;' : `return ${this.expression(statement.value, contextName)};`}`];
+			case 'ReturnStatement': return [prefix + this.returnStatement(statement, contextName)];
 			case 'AssignmentStatement':
 				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
 				return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
@@ -717,7 +724,7 @@ export class JavaScriptEmitter {
 			const componentRead = this.#componentParameterReads.get(expression.symbolId);
 			if (componentRead !== undefined) return componentRead;
 		}
-		if (expression.name === 'Unit') return 'undefined';
+		if (expression.name === 'Unit') return unitExpression;
 		if (expression.name === 'expect') return '$viruneExpect';
 		if (['Some', 'None', 'Ok', 'Err', 'panic'].includes(expression.name)) return expression.name;
 		return this.nameOf(expression.symbolId, expression.name);
@@ -749,7 +756,7 @@ export class JavaScriptEmitter {
 		const callee = this.expression(expression.callee, contextName);
 		if (expression.foreignConstruct === true) return `new (${callee})(${args.join(', ')})`;
 		if (expression.foreignCall !== true && this.acceptsTaskContext(expression.callee)) args.push(contextName);
-		if (callee === '$viruneExpect') return `(${args[0] ?? 'false'} ? undefined : panic('Expectation failed'))`;
+		if (callee === '$viruneExpect') return `(${args[0] ?? 'false'} ? ${unitExpression} : panic('Expectation failed'))`;
 		return `${callee}(${args.join(', ')})`;
 	}
 
