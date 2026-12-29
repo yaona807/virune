@@ -108,6 +108,26 @@ test('invalid, absent and unconfirmed input cannot prove no dependencies', async
 	assert.deepEqual(jsonRecords(valid)[0].unknown, ['unconfirmed-builtin']);
 });
 
+test('the fixture reader ignores strings and refuses ambiguous or nonliteral descriptors', async () => {
+	const p = await project(`record Item derives Json { x: String }
+fn save(v: Item) -> Result<String, List<JsonError>> => Json.encode(v)
+`);
+	const [module] = p.modules;
+	const { code } = module.output;
+	const invocation = code.split('\n').find(line => line.includes('encodeJsonValue('));
+	assert.ok(invocation);
+	const replace = text => emittedConversions({
+		...p,
+		modules: [{ ...module, output: { ...module.output, code: code.replace(invocation, () => text) } }],
+	});
+	const expected = emittedConversions(p);
+	assert.equal(expected.length, 1);
+	assert.deepEqual(replace('const example = ' + JSON.stringify(invocation) + ';\n' + invocation), expected);
+	assert.throws(() => replace(invocation + invocation));
+	assert.throws(() => replace(invocation.replace("kind: 'string'", 'kind: dynamic()')));
+	assert.throws(() => replace(invocation.replace(', { kind:', ',\n{ kind:')));
+});
+
 test('all named kernel JSON calls match the record definitions read from source', async () => {
 	observations(await checkLocalProject(resolve('selfhost/kernel')), kernel);
 	const inferred = await sample('kernel', true);
