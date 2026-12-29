@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,6 +65,33 @@ test('an unimported public addition stays outside the declared entry closure', a
 	assert.match(result.scope, /configured entry and its import closure/u);
 	assert.match(result.scope, /Public functions in modules outside that closure are not compared/u);
 	assert.match(result.scope, /A missing path is not proof of no impact/u);
+});
+
+test('type-only import removal contracts checked scope without changing function coverage', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const types = 'pub record Payload { value: Int }\n';
+	const before = await project(t, types, 'import { Payload } from "./helper.virune"\nrecord Local { payload: Payload }\n' + entry);
+	const after = await project(t, types, entry);
+	const options = { includeCheckedSourceClosure: true };
+	const ordinary = await compareExperimentalProjectReview(before, after);
+	const result = await compareExperimentalProjectReview(before, after, options);
+	assert.deepEqual(result.coverage.base, result.coverage.head);
+	assert.deepEqual(result.implementationTextChanged, []);
+	assert.deepEqual(result.added, []);
+	assert.deepEqual(result.removed, []);
+	const { experimentalCheckedSourceClosure: closure, ...unchanged } = result;
+	assert.deepEqual(unchanged, ordinary);
+	assert.deepEqual(closure.exited, ['src/helper.virune']);
+	assert.deepEqual(closure.entered, []);
+	assert.deepEqual(closure.base.map(([path]) => path), ['src/helper.virune', 'src/main.virune']);
+	assert.deepEqual(closure.head.map(([path]) => path), ['src/main.virune']);
+	const sha256 = value => createHash('sha256').update(value).digest('hex');
+	assert.equal(closure.base[0][1], sha256(types));
+	for (const side of ['base', 'head']) assert.equal(sha256(JSON.stringify(closure[side])), result.sourceSha256[side]);
+	const reverse = (await compareExperimentalProjectReview(after, before, options)).experimentalCheckedSourceClosure;
+	assert.deepEqual(reverse, { base: closure.head, head: closure.base, entered: closure.exited, exited: [] });
+	const control = (await compareExperimentalProjectReview(before, before, options)).experimentalCheckedSourceClosure;
+	assert.deepEqual(control, { base: closure.base, head: closure.base, entered: [], exited: [] });
 });
 
 test('an unimported public sibling is compared when its module is in the entry closure', async t => {
