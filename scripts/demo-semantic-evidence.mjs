@@ -4,8 +4,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
-import { lex } from '../packages/compiler/dist/src/syntax/tokens.js';
-import { parse } from '../packages/compiler/dist/src/syntax/parser.js';
+import { FatArrow, LBrace, lex, NewLine, RBrace } from '../packages/compiler/dist/src/syntax/tokens.js';
 import { syntaxStartOf } from '../packages/compiler/dist/src/syntax/syntax-metadata.js';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
@@ -42,29 +41,34 @@ function evidenceSpan(node, sourcePath) {
 	return { sourcePath, startOffset: node.span.start.offset, endOffset: node.span.end.offset };
 }
 
-// Legacy AST anchors can cover just the return type or first statement.
-// Bind this checked declaration to the compiler's concrete syntax for
-// presentation only. This neither checks a second program nor changes spans.
+// Function and block spans can be just a return type and first statement.
+// The checked declaration supplies the start, body form and sibling boundary.
+// Use compiler tokens to exclude leading attributes, comments and line ends.
 function functionEvidence(source, sourcePath, ast, declaration) {
-	const lexed = lex(source);
-	const parsed = parse(lexed.tokens);
-	const declarations = parsed.cst.children.declaration ?? [];
-	const fn = declarations[ast.declarations.indexOf(declaration)]?.children.functionDeclaration?.[0];
-	const parts = fn?.children;
-	const startOffset = fn?.location?.startOffset;
-	const endOffset = parts?.usesClause?.[0]?.location?.endOffset
-		?? parts?.typeReference?.[0]?.location?.endOffset ?? parts?.RParen?.[0]?.endOffset;
-	const body = (declaration.expressionBody ? parts?.expression : parts?.block)?.[0]?.location;
-	if (lexed.errors.length || parsed.errors.length || declarations.length !== ast.declarations.length
-		|| parts?.Identifier?.[0]?.image !== declaration.name || startOffset !== syntaxStartOf(declaration)
-		|| ![startOffset, endOffset, body?.startOffset, body?.endOffset].every(Number.isSafeInteger)
-		|| startOffset < 0 || startOffset > endOffset || endOffset >= body.startOffset
-		|| body.startOffset > body.endOffset || body.endOffset >= source.length) {
+	const { tokens, errors } = lex(source);
+	const startOffset = syntaxStartOf(declaration);
+	const next = ast.declarations[ast.declarations.indexOf(declaration) + 1];
+	const limit = next ? next.attributes[0]?.span.start.offset ?? syntaxStartOf(next) : source.length;
+	const typeEnd = declaration.returnType?.span.end.offset ?? startOffset;
+	const delimiter = declaration.expressionBody ? FatArrow : LBrace;
+	const split = tokens.findIndex(t => t.startOffset > typeEnd && t.tokenType === delimiter);
+	const endOffset = tokens[split - 1]?.endOffset;
+	const first = tokens[declaration.expressionBody ? split + 1 : split];
+	const last = tokens.findLast(t => t.startOffset < limit && t.tokenType !== NewLine);
+	const bodyStart = first?.startOffset;
+	const bodyEnd = last?.endOffset;
+	if (errors.length || split < 1 || !tokens.some(t => t.startOffset === startOffset && t.image === 'pub')
+		|| ![startOffset, endOffset, bodyStart, bodyEnd, limit].every(Number.isSafeInteger)
+		|| startOffset < 0 || startOffset > endOffset || endOffset >= bodyStart || bodyStart > bodyEnd
+		|| bodyEnd >= limit || limit > source.length
+		|| (!declaration.expressionBody && last.tokenType !== RBrace)
+		|| (declaration.expressionBody && (bodyStart !== declaration.expressionBodySpan?.start.offset
+			|| bodyEnd !== declaration.expressionBodySpan?.end.offset))) {
 		throw new Error('Cannot bind the checked function to its syntax.');
 	}
 	return {
 		header: { sourcePath, startOffset, endOffset },
-		body: { sourcePath, startOffset: body.startOffset, endOffset: body.endOffset },
+		body: { sourcePath, startOffset: bodyStart, endOffset: bodyEnd },
 	};
 }
 
