@@ -5303,6 +5303,22 @@ fn checkMatchCoverage(expressions: List<MvpHirExpression>, start: Int, declarati
 	return diagnostics
 }
 
+fn matchArmContext(context: CheckContext, bindings: List<Binding>) -> CheckContext {
+	return CheckContext {
+		projectDiagnostics: context.projectDiagnostics,
+		isAsync: context.isAsync,
+		declarations: context.declarations,
+		validationTypeArities: context.validationTypeArities,
+		localRecordFields: context.localRecordFields,
+		signatures: context.signatures,
+		bindings: bindings,
+		returnType: context.returnType,
+		loopDepth: context.loopDepth,
+		sourceExpressions: context.sourceExpressions,
+		sourceStatements: context.sourceStatements,
+	}
+}
+
 fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
 	let arm = sourceExpressionAt(context, armSourceId)?
 	if arm.kind != "matchArm" {
@@ -5311,19 +5327,7 @@ fn checkExpectedMatchArm(armSourceId: Int, targetType: MvpType, expectedType: Mv
 	let patternSourceId = childAt(arm, 0)?
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
-	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, CheckContext {
-		projectDiagnostics: context.projectDiagnostics,
-		isAsync: context.isAsync,
-		declarations: context.declarations,
-		validationTypeArities: context.validationTypeArities,
-		localRecordFields: context.localRecordFields,
-		signatures: context.signatures,
-		bindings: checkedPattern.bindings,
-		returnType: context.returnType,
-		loopDepth: context.loopDepth,
-		sourceExpressions: context.sourceExpressions,
-		sourceStatements: context.sourceStatements,
-	}, checkedPattern.expressions)?
+	let checkedBody = checkExpectedExpression(bodySourceId, expectedType, matchArmContext(context, checkedPattern.bindings), checkedPattern.expressions)?
 	return Ok(addHir(checkedBody.expressions, MvpHirExpression {
 		kind: "matchArm",
 		text: arm.text,
@@ -6026,19 +6030,7 @@ fn checkMatchArm(armSourceId: Int, targetType: MvpType, context: CheckContext, e
 	let patternSourceId = childAt(arm, 0)?
 	let bodySourceId = childAt(arm, 1)?
 	let checkedPattern = checkPattern(patternSourceId, targetType, context, expressions)?
-	let checkedBody = checkExpression(bodySourceId, CheckContext {
-		projectDiagnostics: context.projectDiagnostics,
-		isAsync: context.isAsync,
-		declarations: context.declarations,
-		validationTypeArities: context.validationTypeArities,
-		localRecordFields: context.localRecordFields,
-		signatures: context.signatures,
-		bindings: checkedPattern.bindings,
-		returnType: context.returnType,
-		loopDepth: context.loopDepth,
-		sourceExpressions: context.sourceExpressions,
-		sourceStatements: context.sourceStatements,
-	}, checkedPattern.expressions)?
+	let checkedBody = checkExpression(bodySourceId, matchArmContext(context, checkedPattern.bindings), checkedPattern.expressions)?
 	return Ok(addHir(checkedBody.expressions, MvpHirExpression {
 		kind: "matchArm",
 		text: arm.text,
@@ -6572,35 +6564,68 @@ fn recoverCallInputs(call: MvpExpression, error: MvpDiagnostic, context: CheckCo
 	return errors
 }
 
-// A result mismatch discards the expression arena. Recover only the
-// scrutinee and patterns in their original scope, without running the arm
-// bodies again or publishing a match with an invalid result type.
-fn rejectedMatchCoverage(node: MvpExpression, context: CheckContext) -> Result<List<MvpDiagnostic>, MvpDiagnostic> {
+// A failed expression has no HIR to scan. Walk its source tree once for
+// coverage only, without rechecking enclosing operators or call results.
+// Nested match bodies must use the bindings of their own pattern.
+fn discardedExpressionCoverage(id: Int, context: CheckContext) -> List<MvpDiagnostic> {
+	return match sourceExpressionAt(context, id) {
+		Ok(node) => discardedNodeCoverage(node, context)
+		Err(_) => []
+	}
+}
+
+fn discardedNodeCoverage(node: MvpExpression, context: CheckContext) -> List<MvpDiagnostic> {
+	if node.kind == "match" {
+		return match discardedMatchCoverage(node, context) {
+			Ok(diagnostics) => diagnostics
+			Err(_) => []
+		}
+	}
+	let mut diagnostics: List<MvpDiagnostic> = []
+	for child in node.children {
+		diagnostics = List.concat(diagnostics, discardedExpressionCoverage(child, context))
+	}
+	return diagnostics
+}
+
+fn discardedMatchCoverage(node: MvpExpression, context: CheckContext) -> Result<List<MvpDiagnostic>, MvpDiagnostic> {
 	let targetId = childAt(node, 0)?
-	let target = checkExpression(targetId, context, [])?
+	let result = checkExpression(targetId, context, [])
+	if match result {
+		Ok(_) => false
+		Err(_) => true
+	} {
+		// No target type is available. Only its subexpressions are independent.
+		return Ok(discardedExpressionCoverage(targetId, context))
+	}
+	let target = result?
 	let mut expressions = target.expressions
+	let mut diagnostics = checkMatchCoverage(expressions, 0, context.declarations, context.projectDiagnostics)
 	let mut patterns: List<MvpHirExpression> = []
 	let mut index = 1
 	while index < List.length(node.children) {
 		let arm = sourceExpressionAt(context, childAt(node, index)?)?
-		let checked = checkPattern(childAt(arm, 0)?, target.valueType, context, expressions)?
+		let pattern = checkPattern(childAt(arm, 0)?, target.valueType, context, expressions)
+		let bodyId = childAt(arm, 1)?
+		index = index + 1
+		if match pattern {
+			Ok(_) => false
+			Err(_) => true
+		} {
+			continue
+		}
+		let checked = pattern?
 		expressions = checked.expressions
 		patterns = List.append(patterns, checkedMatchExpression(expressions, checked.expressionId))
-		index = index + 1
+		let body = matchArmContext(context, checked.bindings)
+		diagnostics = List.concat(diagnostics, discardedExpressionCoverage(bodyId, body))
+	}
+	if List.length(patterns) + 1 != List.length(node.children) {
+		return Ok(diagnostics)
 	}
 	let scrutinee = checkedMatchExpression(expressions, target.expressionId)
-	return Ok(matchCoverage(scrutinee, patterns, expressions, context.declarations, node.span))
-}
-
-fn recoverMatchError(root: Int, node: MvpExpression, error: MvpDiagnostic, context: CheckContext) -> List<MvpDiagnostic> {
-	if node.kind != "match" || node.span != error.span {
-		return recoverCalleeErrors(root, error, context)
-	}
-	let primary = if error.code == "L2043" then errorDiagnostic("MatchValueMismatch", error.message, error.span) else error
-	return match rejectedMatchCoverage(node, context) {
-		Ok(coverage) => List.concat([primary], coverage)
-		Err(_) => [primary]
-	}
+	let location = if context.projectDiagnostics then node.span else scrutinee.span
+	return Ok(List.concat(diagnostics, matchCoverage(scrutinee, patterns, expressions, context.declarations, location)))
 }
 
 fn recoverStatementErrors(statementId: Int, errors: List<MvpDiagnostic>, context: CheckContext) -> List<MvpDiagnostic> {
@@ -6621,16 +6646,19 @@ fn recoverStatementErrors(statementId: Int, errors: List<MvpDiagnostic>, context
 	}
 	let mut recovered: List<MvpDiagnostic> = []
 	for error in errors {
-		if context.projectDiagnostics && (error.code == "MatchResultMismatch" || error.code == "ReturnMismatch" || error.code == "L2043") {
-			recovered = match List.get(context.sourceExpressions, root) {
-				Some(node) => List.concat(recovered, recoverMatchError(root, node, error, context))
-				None => List.append(recovered, error)
-			}
+		let mismatch = context.projectDiagnostics && error.code == "L2043" && (match List.get(context.sourceExpressions, root) {
+			Some(node) => node.kind == "match" && node.span == error.span
+			None => false
+		})
+		if mismatch {
+			recovered = List.append(recovered, errorDiagnostic("MatchValueMismatch", error.message, error.span))
 		} else {
 			recovered = List.concat(recovered, recoverCalleeErrors(root, error, context))
 		}
 	}
-	return recovered
+	// Recover once per failed statement, even if the failure produced
+	// multiple diagnostics. Control bodies handle their own expressions.
+	return List.concat(recovered, discardedExpressionCoverage(root, context))
 }
 
 fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedBlock, List<MvpDiagnostic>> {
@@ -6704,16 +6732,6 @@ fn sourceExpressionErrors(context: CheckContext, id: Int) -> Result<MvpExpressio
 	}
 }
 
-// A failed body discards the entire control statement. checkBlock covers
-// the body's own expressions. Its input can also contain the condition,
-// iterable and a successfully checked sibling branch of this statement.
-fn checkControlBody(ids: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, inputs: List<MvpHirExpression>, statementStart: Int) -> Result<CheckedBlock, List<MvpDiagnostic>> {
-	return match checkBlock(ids, context, statements, inputs) {
-		Ok(value) => Ok(value)
-		Err(errors) => Err(List.concat(checkMatchCoverage(inputs, statementStart, context.declarations, context.projectDiagnostics), errors))
-	}
-}
-
 fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedStatement, List<MvpDiagnostic>> {
 	if isGlobalBuiltinValueName(name) || (match findBinding(context.bindings, name) {
 		Some(_) => true
@@ -6751,7 +6769,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
-	let checkedBody = checkControlBody(bodyStatementIds, loopContext, statements, checkedIterable.expressions, List.length(expressions))?
+	let checkedBody = checkBlock(bodyStatementIds, loopContext, statements, checkedIterable.expressions)?
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirFor(name, loopType, checkedIterable.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
@@ -6774,7 +6792,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 		sourceExpressions: context.sourceExpressions,
 		sourceStatements: context.sourceStatements,
 	}
-	let checkedBody = checkControlBody(bodyStatementIds, loopContext, statements, checkedCondition.expressions, List.length(expressions))?
+	let checkedBody = checkBlock(bodyStatementIds, loopContext, statements, checkedCondition.expressions)?
 	return Ok(addHirStatement(checkedBody.statements, checkedBody.expressions, context.bindings, MvpHirStatement.HirWhile(checkedCondition.expressionId, checkedBody.statementIds, statementSpan)))
 }
 
@@ -6784,16 +6802,14 @@ fn checkIf(sourceConditionId: Int, consequentStatementIds: List<Int>, alternateS
 		let source = sourceExpressionErrors(context, sourceConditionId)?
 		return Err([typeMismatch(checkedCondition.valueType, MvpType.BoolType, source.span)])
 	}
-	let start = List.length(expressions)
-	let consequent = checkControlBody(consequentStatementIds, context, statements, checkedCondition.expressions, start)
+	let consequent = checkBlock(consequentStatementIds, context, statements, checkedCondition.expressions)
 	return match consequent {
-		Ok(value) => finishIf(checkedCondition.expressionId, value, alternateStatementIds, statementSpan, context, start)
+		Ok(value) => finishIf(checkedCondition.expressionId, value, alternateStatementIds, statementSpan, context, List.length(checkedCondition.expressions))
 		Err(errors) => Err(List.concat(errors, discardedBranchDiagnostics(alternateStatementIds, context, statements, checkedCondition.expressions)))
 	}
 }
 
-// The consequent has already reported the condition. The alternate
-// cannot be published, even when all of its statements type-check.
+// A failed consequent discards even a successfully typed alternate.
 fn discardedBranchDiagnostics(ids: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, inputs: List<MvpHirExpression>) -> List<MvpDiagnostic> {
 	return match checkBlock(ids, context, statements, inputs) {
 		Ok(value) => checkMatchCoverage(value.expressions, List.length(inputs), context.declarations, context.projectDiagnostics)
@@ -6801,9 +6817,11 @@ fn discardedBranchDiagnostics(ids: List<Int>, context: CheckContext, statements:
 	}
 }
 
-fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, statementStart: Int) -> Result<CheckedStatement, List<MvpDiagnostic>> {
-	let alternate = checkControlBody(alternateStatementIds, context, consequent.statements, consequent.expressions, statementStart)?
-	return Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
+fn finishIf(conditionId: Int, consequent: CheckedBlock, alternateStatementIds: List<Int>, statementSpan: MvpSpan, context: CheckContext, consequentStart: Int) -> Result<CheckedStatement, List<MvpDiagnostic>> {
+	return match checkBlock(alternateStatementIds, context, consequent.statements, consequent.expressions) {
+		Ok(alternate) => Ok(addHirStatement(alternate.statements, alternate.expressions, context.bindings, MvpHirStatement.HirIf(conditionId, consequent.statementIds, alternate.statementIds, statementSpan)))
+		Err(errors) => Err(List.concat(checkMatchCoverage(consequent.expressions, consequentStart, context.declarations, context.projectDiagnostics), errors))
+	}
 }
 
 // A failed field lookup has no usable type. A dotted path may be a

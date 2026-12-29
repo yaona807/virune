@@ -9023,6 +9023,48 @@ test('match coverage retains independent statement and result errors', async () 
 	});
 });
 
+test('match coverage survives failed expressions under the original pattern bindings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const int = '(match 1 { 1 => 1 })';
+		const bool = '(match true { true => true })';
+		const duplicate = '(match true { true => 42, true => 1, false => 0 })';
+		for (const [expression, invalidOperand] of [
+			[`${int} + missing`, true],
+			[`missing + ${int}`, true],
+			[`${int} + true`],
+			[`if ${bool} then 1 else missing`],
+			[`if true then missing else ${int}`],
+			[`absent(${int})`],
+			['List.append(match true { true => [1] }, missing)'],
+			[`((${int}, missing), ${duplicate})`],
+			[`[missing, ${int}]`],
+			[`match true { true => ${int}, false => missing }`],
+			['match true { true => missing }'],
+			['match Some(true) { Some(x) => (match x { true => 1 }), None => missing }'],
+			['match Some(1) { Some(x) => (match x { 1 => 1 }), None => missing }'],
+			['match (match true { true => 1 }) { 1 => missing }'],
+			[`match (${int} + missing) { 1 => 1 }`, true],
+		] as const) {
+			const text = `pub fn main() -> Int {\nlet n = ${expression}\nreturn 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(output.accepted, false, text);
+			assert.deepEqual(output.emittedModules, [], text);
+			assert.ok(legacy.diagnostics.some(item => item.code.startsWith('L30')), text);
+			if (invalidOperand) {
+				// The additional type errors on arithmetic with an unknown name
+				// are independent of coverage. Check every other diagnostic.
+				const independent = (item: { code: string }) => item.code !== 'L2043';
+				assert.deepEqual(output.diagnostics.filter(independent), legacy.diagnostics.filter(independent), text);
+			} else {
+				assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+			}
+		}
+	});
+});
+
 test('match coverage retains typed sibling branches and loop inputs exactly once after a block fails', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
