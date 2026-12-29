@@ -1,21 +1,11 @@
 // Trusted complete local clone only. No checkout, external diff, textconv,
 // working-tree filters, network fetch or execution of historical programs.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { git } from './local-git.mjs';
 import { lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { root, stage, pairs, pathPattern, directory, verify } from './inputs.mjs';
 
-function git(args) {
-	return execFileSync('git', args, {
-		cwd: root, maxBuffer: 4 * 1024 * 1024, timeout: 15000, stdio: 'pipe',
-		env: {
-			PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-			GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '',
-			GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
-		},
-	});
-}
 const strings = new Map();
 function materialize(pair, side) {
 	const commit = side === 'old' ? pair.base : pair.head;
