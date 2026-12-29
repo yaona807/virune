@@ -50,14 +50,15 @@ export function typesInDependencyOrder(
 	declarations: ReadonlyMap<string, TypeDeclaration>,
 	bindings?: ReadonlyMap<number, string | null>,
 ): readonly TypeDeclaration[] {
+	const dependents = new Map<string, string[]>();
 	const visited = new Set<string>();
-	const ordered = new Set<string>();
+	const finished: string[] = [];
 	// Iterative postorder keeps long chains off the JavaScript call stack.
-	const pending: (string | { name: string; dependencies: string[] })[] = [...declarations.keys()].reverse();
+	const pending: (string | { finish: string })[] = [...declarations.keys()].reverse();
 	while (pending.length > 0) {
 		const item = pending.pop()!;
 		if (typeof item !== 'string') {
-			if (item.dependencies.every(name => ordered.has(name))) ordered.add(item.name);
+			finished.push(item.finish);
 			continue;
 		}
 		if (visited.has(item)) continue;
@@ -68,13 +69,33 @@ export function typesInDependencyOrder(
 			if (target?.kind === 'TypeAliasDeclaration'
 				|| ((target?.kind === 'RecordDeclaration' || target?.kind === 'EnumDeclaration') && target.typeParameters.length > 0)) {
 				dependencies.push(name);
+				const users = dependents.get(name);
+				if (users === undefined) dependents.set(name, [item]);
+				else users.push(item);
 			}
 		}
-		pending.push({ name: item, dependencies });
+		pending.push({ finish: item });
 		for (let i = dependencies.length - 1; i >= 0; i--) pending.push(dependencies[i]!);
 	}
-	// Keep recursive components and their dependents in their original slots.
-	// Ordering a declaration never provides a proof about a cyclic reference.
-	const names = ordered.values();
-	return [...declarations].map(([name, declaration]) => ordered.has(name) ? declarations.get(names.next().value!)! : declaration);
+
+	// Walk the reverse graph in decreasing finish order (Kosaraju). A
+	// recursive component still needs all its external dependencies first.
+	const components: TypeDeclaration[][] = [];
+	const componentOf = new Map<string, TypeDeclaration[]>();
+	while (finished.length > 0) {
+		const root = finished.pop()!;
+		if (componentOf.has(root)) continue;
+		const component: TypeDeclaration[] = [];
+		components.push(component);
+		const work = [root];
+		while (work.length > 0) {
+			const name = work.pop()!;
+			if (componentOf.has(name)) continue;
+			componentOf.set(name, component);
+			for (const user of dependents.get(name) ?? []) work.push(user);
+		}
+	}
+	// Preserve the original order inside each cycle.
+	for (const [name, declaration] of declarations) componentOf.get(name)!.push(declaration);
+	return components.reverse().flat();
 }

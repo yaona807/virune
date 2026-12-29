@@ -2324,38 +2324,8 @@ export class TypeChecker {
 		reference.resolvedTypeId = typeId; return typeId;
 	}
 
-	private containsForeignType(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return false;
-		seen.add(typeId);
-		const type = this.arena.get(typeId);
-		switch (type.kind) {
-			case 'foreign': return true;
-			case 'function': return type.parameters.some(item => this.containsForeignType(item, seen)) || this.containsForeignType(type.result, seen);
-			case 'list': case 'set': return this.containsForeignType(type.element, seen);
-			case 'map': return this.containsForeignType(type.key, seen) || this.containsForeignType(type.value, seen);
-			case 'tuple': return type.items.some(item => this.containsForeignType(item, seen));
-			case 'option': case 'future': return this.containsForeignType(type.value, seen);
-			case 'result': return this.containsForeignType(type.value, seen) || this.containsForeignType(type.error, seen);
-			case 'named': return type.arguments.some(item => this.containsForeignType(item, seen)) || (type.underlying !== undefined && this.containsForeignType(type.underlying, seen));
-			default: return false;
-		}
-	}
-
-	private containsOpenEffect(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return false;
-		seen.add(typeId);
-		const type = this.arena.get(typeId);
-		switch (type.kind) {
-			case 'function': return type.effects.includes('*') || type.parameters.some(item => this.containsOpenEffect(item, seen)) || this.containsOpenEffect(type.result, seen);
-			case 'list': case 'set': return this.containsOpenEffect(type.element, seen);
-			case 'map': return this.containsOpenEffect(type.key, seen) || this.containsOpenEffect(type.value, seen);
-			case 'tuple': return type.items.some(item => this.containsOpenEffect(item, seen));
-			case 'option': case 'future': return this.containsOpenEffect(type.value, seen);
-			case 'result': return this.containsOpenEffect(type.value, seen) || this.containsOpenEffect(type.error, seen);
-			case 'named': return type.arguments.some(item => this.containsOpenEffect(item, seen)) || (type.underlying !== undefined && this.containsOpenEffect(type.underlying, seen)) || [...(type.fields?.values() ?? [])].some(item => this.containsOpenEffect(item, seen)) || [...(type.variants?.values() ?? [])].flat().some(item => this.containsOpenEffect(item, seen));
-			default: return false;
-		}
-	}
+	private containsForeignType(typeId: TypeId): boolean { return this.#types.contains(typeId, 'foreign'); }
+	private containsOpenEffect(typeId: TypeId): boolean { return this.#types.contains(typeId, 'openEffect'); }
 
 	private isSafeFfiType(typeId: TypeId, seen = new Set<TypeId>()): boolean {
 		const type = this.arena.get(typeId);
