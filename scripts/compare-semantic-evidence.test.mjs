@@ -102,6 +102,26 @@ test('an explicit coverage summary adds counts without upgrading partial or unkn
 	});
 });
 
+test('the pinned JSON reporter needs no optional renderer, even to report input errors', () => {
+	withFiles(({ directory, put }) => {
+		const isolated = put('compare.mjs', readFileSync(cli));
+		symlinkSync(fileURLToPath(new URL('./demo-semantic-evidence.mjs', import.meta.url)), join(directory, 'demo-semantic-evidence.mjs'));
+		const args = ['--base', put('base.virune', corpus.sources.local), '--head', put('head.virune', corpus.sources['external-call'])];
+		const expected = invoke(...args);
+		assert.equal(expected.status, 0, expected.stderr);
+		for (const flags of [[], ['--format', 'json']]) {
+			const result = invokeAt(isolated, ...args, ...flags);
+			assert.equal(result.status, 0, result.stderr);
+			assert.equal(result.stdout, expected.stdout);
+		}
+		const missing = invokeAt(isolated, ...args, '--format', 'sarif');
+		assert.equal(missing.status, 1);
+		assert.equal(missing.stdout, '');
+		assert.equal(missing.stderr, 'Optional review renderer is unavailable.\n');
+		assert.equal(invokeAt(isolated).stderr, invoke().stderr);
+	});
+});
+
 test('entry aliases produce the same reports and errors as the direct script', () => {
 	withFiles(({ directory, put }) => {
 		const alias = join(directory, 'compare alias.mjs');

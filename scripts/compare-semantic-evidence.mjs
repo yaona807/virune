@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { buildDemoIdentity, snapshotDemoSource } from './demo-semantic-evidence.mjs';
-import { renderReview, safeLogText } from './render-semantic-evidence.mjs';
 
 const SOURCE_BYTES_LIMIT = 64 * 1024;
 const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file> [--coverage-summary] [--format json|text|sarif]';
@@ -116,7 +115,17 @@ function compare(before, after, includeCoverageSummary) {
 	};
 }
 
-function run(args) {
+function escapeUnit(char) {
+	return '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0');
+}
+
+// JSON escapes preserve parsed values. Also neutralize legacy workflow
+// commands that some runners detect even in the middle of a log line.
+function safeLogText(text) {
+	return text.replace(/::|##\[|[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/gu, token => [...token].map(escapeUnit).join(''));
+}
+
+async function run(args) {
 	const { basePath, headPath, includeCoverageSummary, format } = parseArguments(args);
 	const identity = buildDemoIdentity();
 	const { source: baseText, snapshot: base } = buildSnapshot(basePath, 'Base', identity);
@@ -131,11 +140,17 @@ function run(args) {
 		base,
 		head,
 	};
-	return renderReview(report, { base: baseText, head: headText }, format);
+	// The bound JSON experiment pins this reporter. Its output must not
+	// depend on a separately identified, optional presentation module.
+	if (format === 'json') return safeLogText(JSON.stringify(report, null, 2));
+	const { renderReview } = await import('./render-semantic-evidence.mjs').catch(() => {
+		throw new Error('Optional review renderer is unavailable.');
+	});
+	return renderReview(report, { base: baseText, head: headText }, format, { safeLogText, escapeUnit });
 }
 
 try {
-	process.stdout.write(run(process.argv.slice(2)) + '\n');
+	process.stdout.write(await run(process.argv.slice(2)) + '\n');
 } catch (error) {
 	process.stderr.write(safeLogText(JSON.stringify(error.message).slice(1, -1)) + '\n');
 	process.exitCode = 1;

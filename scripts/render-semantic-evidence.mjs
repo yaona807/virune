@@ -6,26 +6,10 @@ function sha256(value) {
 	return createHash('sha256').update(value).digest('hex');
 }
 
-function escapeUnit(char) {
-	return '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0');
-}
-
-// JSON escapes preserve parsed values. Also neutralize legacy workflow
-// commands that some runners detect even in the middle of a log line.
-export function safeLogText(text) {
-	return text.replace(/::|##\[|[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/gu, token => [...token].map(escapeUnit).join(''));
-}
-
-function quoted(value) {
+function rowsFor(report, { safeLogText, escapeUnit }) {
 	// Keep source text out of SARIF message placeholders and embedded links.
-	return safeLogText(JSON.stringify(value).replace(/[[\]{}]/gu, escapeUnit));
-}
-
-function list(values) {
-	return values === null ? 'unknown' : '[' + values.map(quoted).join(', ') + ']';
-}
-
-function rowsFor(report) {
+	const quoted = value => safeLogText(JSON.stringify(value).replace(/[[\]{}]/gu, escapeUnit));
+	const list = values => values === null ? 'unknown' : '[' + values.map(quoted).join(', ') + ']';
 	const { sourceChanged, checkedSignature: signature, checkedCallRequirements: calls, coverage } = report.comparison;
 	const [base] = report.base.roots;
 	const [head] = report.head.roots;
@@ -122,14 +106,13 @@ function sarif(report, sources, rows, identity) {
 	};
 }
 
-export function renderReview(report, sources, format) {
-	if (format === 'json') return safeLogText(JSON.stringify(report, null, 2));
-	const rows = rowsFor(report);
+export function renderReview(report, sources, format, encoding) {
+	const rows = rowsFor(report, encoding);
 	const identity = {
 		reportSha256: sha256(JSON.stringify(report)),
 		rendererSha256: sha256(readFileSync(new URL(import.meta.url))),
 	};
-	if (format === 'sarif') return safeLogText(JSON.stringify(sarif(report, sources, rows, identity)));
+	if (format === 'sarif') return encoding.safeLogText(JSON.stringify(sarif(report, sources, rows, identity)));
 	if (format !== 'text') throw new Error('Unsupported review format.');
 	return [
 		'Virune experimental review of read() with partial root scope',
