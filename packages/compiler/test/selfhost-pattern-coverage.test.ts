@@ -135,6 +135,25 @@ test('missing, guarded, duplicate, and post-wildcard arms match legacy diagnosti
 	}
 });
 
+test('a literal asterisk only covers one string value', async () => {
+	const loaded = await loadCoverageModule();
+	try {
+		const result = evaluate(loaded.module, {
+			source,
+			checks: [
+				check('StringTarget', [literal('*', 80)], 79),
+				check('StringTarget', [literal('*', 82), wildcard(83)], 81),
+				check('StringTarget', [literal('*', 85), literal('*', 86), wildcard(87)], 84),
+			],
+		});
+		assert.deepEqual(result.checks.map(item => item.exhaustive), [false, true, true]);
+		assert.deepEqual(result.checks.map(item => item.arms.map(arm => arm.reachable)), [[true], [true, true], [true, false, true]]);
+		assert.deepEqual(codes(result), ['L3005', 'L3002']);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('unknown targets and malformed or guarded unknown arms return diagnostics instead of panicking', async () => {
 	const loaded = await loadCoverageModule();
 	try {
