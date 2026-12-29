@@ -2538,6 +2538,30 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
 }
 
+// The Stable AST anchors these expressions at the first child CST.
+// The frontend retains grouping delimiters that the compact arena drops.
+fn deferredExpressionSpan(modules: List<ProjectLinkModulePayload>, path: String, text: String, location: ParserSpan) -> ParserSpan {
+	for source in modules {
+		if source.path != path {
+			continue
+		}
+		let nodes = source.parse.nodes
+		for node in nodes {
+			if node.span.start.offset != location.start.offset || node.span.end.offset != location.end.offset {
+				continue
+			}
+			if node.kind == "ConditionalExpression" || node.kind == "MatchExpression" || node.kind == "TupleExpression" || node.kind == "RecordExpression" {
+				let child = match List.get(node.children, 0) {
+					Some(index) => projectAstNodeAt(nodes, index)
+					None => node
+				}
+				return recordDiagnosticSpan(text, nodes, child)
+			}
+		}
+	}
+	return parserSpan(legacyDiagnosticPosition(text, location.start, false), legacyDiagnosticPosition(text, location.end, true))
+}
+
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
 	for provider in modules {
 		if provider.path != binding.targetPath {
@@ -3975,6 +3999,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
+				if value.code == "L2071" {
+					let location = deferredExpressionSpan(frontendModules, source.path, source.text, mvpDiagnostic(source.path, value).span)
+					diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, location)))
+					continue
+				}
 				if value.code == "L2097" || value.code == "L2023" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)

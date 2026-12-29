@@ -4068,6 +4068,109 @@ test('checked V2 and V3 preserve discard in fresh and reused module receipts', a
 	});
 });
 
+test('defer lowers once per callable and preserves registration order across nested blocks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('defer', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const simple = 'fn cleanup() -> Unit => Unit\npub fn main() -> Int {\n\tdefer cleanup()\n\treturn 1\n}\n';
+		const cases: [string, number | string][] = [
+			[simple, 1],
+			['fn cleanup() -> Unit => Unit\nfn read(x: Int?) -> Int? {\n defer cleanup()\n let n = x?\n return Some(n)\n}\n'
+				+ 'pub fn main() -> Int => Option.unwrapOr(read(None), 42)\n', 42],
+			['fn fail(word: String) -> Unit => panic(word)\npub fn main() -> Int {\n'
+				+ ' for word in ["one", "two", "three"] {\n  defer fail(word)\n  if word == "one" {\n   continue\n  }\n  break\n }\n'
+				+ ' defer fail("last")\n panic("primary")\n}\n', 'Resource cleanup failed with 3 error(s)'],
+			['async fn close(word: String) -> Unit => panic(word)\npub async fn main() -> Int {\n'
+				+ ' if true {\n  defer await close("first")\n }\n defer await close("second")\n return 1\n}\n', 'Resource cleanup failed with 2 error(s)'],
+			['fn fail(word: String) -> Never => panic(word)\npub fn main() -> Int {\n defer fail("late")\n return 1\n}\n', 'Resource cleanup failed with 1 error(s)'],
+			['fn cleanup() -> Unit => Unit\nfn read(x: Bool) -> Int {\n'
+				+ ' defer match x { true => cleanup(), false => Unit }\n return match x { true => 42, false => 0 }\n}\n'
+				+ 'pub fn main() -> Int => match read(true) { 42 => 42, _ => 0 }\n', 42],
+			[simple, 1],
+		];
+		for (const [text, expected] of cases) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(legacy.diagnostics, [], text);
+			assert.deepEqual(fresh.diagnostics, [], text);
+			const checked = session.compile(request);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, text);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.deepEqual(output.emittedModules, legacy.emittedModules, text);
+			const execution = await executeKernelOutputWithNode(request, output);
+			assert.deepEqual(execution, await executeKernelOutputWithNode(request, legacy), text);
+			if (typeof expected === 'number') assert.equal(execution.returnValue, expected, text);
+			else assert.equal(execution.panic?.message, expected, text);
+		}
+	});
+});
+
+test('defer validates the expression before publication and preserves independent diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [body, codes] of [
+			['defer value()', ['L2071']],
+			['defer 42', ['L2071']],
+			['defer 40 + 2', ['L2071']],
+			['defer 1 + false', ['L2071', 'L2043']],
+			['defer 1 < true', ['L2015', 'L2071']],
+			['defer 1 == false', ['L2071', 'L2043']],
+			['defer true && 0', ['L2071', 'L2043']],
+			['defer value', ['L2071']],
+			['defer value(1)', ['L2013', 'L2071']],
+			['defer double(false)', ['L2071', 'L2043']],
+			['defer action(false)', ['L2043']],
+			['defer (1, 2)', ['L2071']],
+			['defer R { n: 1 }', ['L2071']],
+			['defer if true then 1 else 2', ['L2071']],
+			['defer match (true) { true => 1, false => Unit }', ['L2042', 'L2071']],
+			['defer missing()', ['L1010', 'L2012', 'L2071']],
+			['defer (missing)()', ['L1010', 'L2012', 'L2071']],
+			['defer (action)(missing())', ['L1010', 'L2012']],
+			['defer value()\r\n defer false', ['L2071', 'L2071']],
+		] as const) {
+			const text = '// 🌱\r\nrecord R { n: Int }\r\nfn value() -> Int => 1\r\n'
+				+ 'fn action(n: Int) -> Unit => Unit\r\nfn double(n: Int) -> Int => n * 2\r\n'
+				+ 'pub fn main() -> Int {\r\n ' + body + '\r\n return 1\r\n}\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(output.emittedModules, [], text);
+		}
+	});
+});
+
+test('defer checks the imported result and withholds all project output on failure', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const helper = { path: 'src/helper.virune', text: 'pub fn close() -> Unit => Unit\npub fn read() -> Int => 42\n' };
+		const entryPath = 'src/main.virune';
+		for (const action of ['close', 'read']) {
+			const text = 'import { close, read } from "./helper.virune"\npub fn main() -> Int {\n defer ' + action + '()\n return 42\n}\n';
+			const request = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), action === 'read' ? ['L2071'] : []);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
+			if (action === 'close') {
+				assert.deepEqual(output.emittedModules, legacy.emittedModules);
+				assert.equal((await executeKernelOutputWithNode(request, output)).returnValue, 42);
+			} else {
+				assert.deepEqual(output.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('frontend-accepted executable syntax unsupported by MVP lowering fails closed before checking or emission', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput: ProjectInput = {
@@ -4075,7 +4178,7 @@ test('frontend-accepted executable syntax unsupported by MVP lowering fails clos
 			entryPath: 'src/main.virune',
 			sources: [{
 				path: 'src/main.virune',
-				text: 'fn cleanup() -> Unit => Unit\npub fn main() -> Int {\n\tdefer cleanup()\n\treturn 1\n}\n',
+				text: 'pub fn main() -> Int {\n\tdefer (fn() -> Unit => Unit)()\n\treturn 1\n}\n',
 			}],
 		};
 		const result = compileWithProjectCompilerBoundary(module, projectInput);

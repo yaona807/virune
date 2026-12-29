@@ -703,6 +703,7 @@ const parsedStatements: StatementLayouts = new Map([
 	['LetValue', [5, 3]], ['AssignValue', [3, 1]], ['ForValue', [4, 1, 2]],
 	['WhileValue', [3, 0, 1]], ['IfValue', [4, 0, 1, 2]], ['ReturnValue', [2, 0]],
 	['BreakValue', [1, null]], ['ContinueValue', [1, null]],
+	['DeferValue', [2, 0]],
 	['DiscardValue', [2, 0]],
 	['CallStatement', [2, 0]],
 ]);
@@ -710,6 +711,7 @@ const checkedStatements: StatementLayouts = new Map([
 	['HirLet', [5, 3]], ['HirAssign', [4, 2]], ['HirFor', [5, 2, 3]],
 	['HirWhile', [3, 0, 1]], ['HirIf', [4, 0, 1, 2]], ['HirReturn', [2, 0]],
 	['HirBreak', [1, null]], ['HirContinue', [1, null]],
+	['HirDefer', [2, 0]],
 	['HirDiscard', [2, 0]],
 	['HirCallStatement', [2, 0]],
 ]);
