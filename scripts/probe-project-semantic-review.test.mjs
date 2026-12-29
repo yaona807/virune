@@ -7,6 +7,7 @@ import test from 'node:test';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
 import { measureProjectReviewCase, scoreProjectReviewObservations } from './measure-project-semantic-review-case.mjs';
+import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
 async function project(context, helperText, mainText, typesText) {
 	const root = await mkdtemp(join(tmpdir(), 'virune-project-review-'));
@@ -374,4 +375,30 @@ test('unmatched project identity is rejected rather than scored', async t => {
 	await mkdir(join(root, 'src'));
 	await writeFile(join(root, 'src', 'main.virune'), 'pub fn main() -> Int => 0\n');
 	await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /Checked source closure differs/);
+});
+
+
+test('local compiled JS inventories are path-relative, ordered, and byte-sensitive', async t => {
+	const roots = await Promise.all([mkdtemp(join(tmpdir(), 'local-build-a-')), mkdtemp(join(tmpdir(), 'local-build-b-'))]);
+	t.after(() => Promise.all(roots.map(root => rm(root, { recursive: true, force: true }))));
+	for (const [index, root] of roots.entries()) {
+		await mkdir(join(root, 'dist', 'nested'), { recursive: true });
+		const sources = [['a.js', 'export const a = 1;'], ['nested/z.js', 'export const z = 2;']];
+		for (const [path, text] of index === 0 ? sources : sources.reverse()) {
+			await writeFile(join(root, 'dist', path), text);
+		}
+		await writeFile(join(root, 'dist', 'ignored.d.ts'), String(index));
+	}
+	const sha256 = value => createHash('sha256').update(value).digest('hex');
+	const expected = sha256(JSON.stringify([
+		['dist/a.js', sha256('export const a = 1;')],
+		['dist/nested/z.js', sha256('export const z = 2;')],
+	]));
+	assert.equal(compiledJsTreeSha256(roots[0], 'dist'), expected);
+	assert.equal(compiledJsTreeSha256(roots[1], 'dist'), expected);
+	await writeFile(join(roots[1], 'dist', 'a.js'), 'export const a = 1; // changed bytes');
+	assert.notEqual(compiledJsTreeSha256(roots[1], 'dist'), expected);
+	await rm(join(roots[1], 'dist', 'a.js'));
+	await rm(join(roots[1], 'dist', 'nested', 'z.js'));
+	assert.throws(() => compiledJsTreeSha256(roots[1], 'dist'), /No build output/);
 });
