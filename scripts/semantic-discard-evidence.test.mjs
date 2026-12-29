@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { buildProject } from '@virune/compiler/experimental';
+import { measureDiscardCorpus, scoreDiscardCounts } from './measure-semantic-discards.mjs';
 import { compareExperimentalDiscardCounts as compare } from './semantic-discard-evidence.mjs';
 
 const entry = 'src/main.virune';
@@ -102,4 +103,61 @@ test('refuse invalid, reused, incompatible or unanchored observations', async ()
 	const b = await check(source(required));
 	b.modules[0].source.text = b.modules[0].source.text.replace('discard', '       ');
 	assert.throws(() => compare(a, b), /keyword anchor/u);
+});
+
+test('a change in an imported annotation can affect byte-identical caller sites', async () => {
+	const caller = source('import { Job as Work, make } from "./helper.virune"\n', 'discard make()');
+	const provider = 'pub record Job { n: Int }\npub fn make() -> Job => Job { n: 1 }\n';
+	const a = await check(caller, 'plain', { 'src/helper.virune': provider });
+	const b = await check(caller, 'marked', { 'src/helper.virune': '@mustUse\n' + provider });
+	assert.equal(pair(a, b).change, 'increase');
+	assert.equal(pair(a, b).before.sites[0].typeKind, 'named');
+	assert.equal(pair(a, b).after.sites[0].typeKind, 'named');
+	assert.deepEqual(compare(a, b).baseSources[1], compare(a, b).headSources[1]);
+});
+
+test('a newtype constructor uses the declaring module’s create member', async () => {
+	const value = 'newtype Ticket = Int\nfn next() -> Ticket => Ticket.create(1)\n';
+	assert.equal(pair(await check(source(value)), await check(source('@mustUse\n' + value))).change, 'increase');
+});
+
+test('all checked sites survive past the diagnostic cap, censored answers are not negative answers', async () => {
+	const run = n => check(source(required, Array(n).fill('discard next()').join('\n\t')));
+	const { before, after, change } = pair(await run(101), await run(102));
+	assert.deepEqual([before.required, after.required, change], [101, 102, 'increase']);
+	const score = scoreDiscardCounts([{
+		id: 'D', status: 'paired', batch: [null, null], expected: { counts: [101, 102], change: true, control: null },
+	}], 'batch');
+	assert.deepEqual(score, { tp: 0, fp: 0, fn: 0, tn: 0, exact: 0, unknown: 1, unavailable: 0 });
+});
+
+test('check hand-labeled lexical sites, retaining invalid and unpaired cases separately', async () => {
+	const { rows, scores } = await measureDiscardCorpus();
+	assert.equal(rows.length, 56);
+	assert.equal(rows.filter(row => row.id.startsWith('P')).length, 4);
+	for (const row of rows) {
+		const { expected, id } = row;
+		assert.ok(expected.reason.trim());
+		if (expected.control) {
+			assert.equal(row.status, expected.control === 'invalid' ? 'unavailable' : 'unpaired', id);
+		} else if (row.status === 'unavailable') {
+			// Keep both original Ticket(1) fixtures. The corrected spelling
+			// appears in a separate test above, outside the measured cohort.
+			assert.ok(['D13', 'D16'].includes(id));
+			assert.deepEqual(row.diagnostics[1], ['L2012']);
+		} else {
+			assert.equal(row.status, 'paired');
+			assert.deepEqual(row.projected, expected.counts, id);
+			assert.equal(expected.change, expected.counts[0] !== expected.counts[1]);
+			for (const [i, side] of ['base', 'head'].entries()) {
+				assert.deepEqual(row.sites[i].map(site => ({
+					path: entry, start: site.startOffset, end: site.endOffset,
+					required: site.checkedMustUse === 'yes', nested: site.nestedInLambda,
+				})), expected[side], id);
+			}
+		}
+	}
+	for (const { tp, fp, fn, tn, unknown, unavailable } of Object.values(scores)) {
+		assert.equal(tp + fp + fn + tn + unknown + unavailable, 48);
+	}
 });
