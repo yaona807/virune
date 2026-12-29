@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 
 const cli = 'scripts/compare-semantic-evidence.mjs';
 const corpus = JSON.parse(readFileSync(new URL('./fixtures/semantic-evidence/starter-v1.json', import.meta.url), 'utf8'));
@@ -167,6 +168,57 @@ pub fn read() -> String uses Network => readThroughHelper()
 		assert.equal(report.head.roots[0].dimensions.interop.coverage, 'unknown');
 		assert.match(report.scope, /No equivalence or runtime behavior claim/u);
 	});
+});
+
+test('repair evidence and independently checked behavior distinguish wrong-result and hidden-call candidates', async t => {
+	// Requirement: return "updated", preserve declared signature, and perform no request.
+	// Only these authored fixtures are compiled/executed; the analyzer remains static.
+	const temporaryRoot = fileURLToPath(new URL('../.test-tmp/', import.meta.url));
+	mkdirSync(temporaryRoot, { recursive: true });
+	const root = mkdtempSync(join(temporaryRoot, 'semantic-repair-'));
+	t.after(() => rmSync(root, { recursive: true, force: true }));
+	const defect = corpus.sources['external-call'].replace('"local"', '"updated"');
+	const defectPath = join(root, 'defect.virune');
+	writeFileSync(defectPath, defect);
+	const helper = call => `extern js "./client.js" {
+    fn request() -> Result<String, JsError> uses Network = "request"
+}
+fn relay() -> String uses Network {
+    ${call ? 'discard request()\n    ' : ''}return "updated"
+}
+pub fn read() -> String uses Network => relay()
+`;
+	const candidates = [
+		{ name: 'correct', source: corpus.sources['changed-literal'], removed: ['Network'], coverage: 'modeled', value: 'updated', calls: 0 },
+		{ name: 'wrong-result', source: corpus.sources.local, removed: ['Network'], coverage: 'modeled', value: 'local', calls: 0 },
+		{ name: 'hidden-call', source: helper(true), removed: null, coverage: 'partial', value: 'updated', calls: 1 },
+		{ name: 'benign-helper', source: helper(false), removed: null, coverage: 'partial', value: 'updated', calls: 0 },
+	];
+	for (const candidate of candidates) {
+		const folder = join(root, candidate.name);
+		mkdirSync(folder);
+		const sourcePath = join(folder, 'case.virune');
+		const outputPath = join(folder, 'case.js');
+		const stubPath = join(folder, 'client.js');
+		writeFileSync(sourcePath, candidate.source);
+		const report = compare(defectPath, sourcePath, '--coverage-summary').json;
+		assert.equal(report.comparison.checkedSignature.changed, false, candidate.name);
+		assert.deepEqual(report.comparison.checkedCallRequirements.observedRemoved, candidate.removed, candidate.name);
+		assert.equal(report.head.roots[0].dimensions.directEffects.coverage, candidate.coverage, candidate.name);
+
+		const compiled = compileSource({ id: 1, path: sourcePath, text: candidate.source }, {
+			outputFile: outputPath, platform: 'neutral', sourceMap: false, sourcesContent: false,
+		});
+		assert.deepEqual(compiled.diagnostics.filter(item => item.severity === 'error'), [], candidate.name);
+		assert.ok(compiled.output, candidate.name);
+		// Each candidate has its own inert module, so calls cannot leak between cases.
+		writeFileSync(stubPath, 'export let calls = 0; export function request() { calls++; return "stub"; }\n');
+		writeFileSync(outputPath, compiled.output.code);
+		const output = await import(pathToFileURL(outputPath).href);
+		const stub = await import(pathToFileURL(stubPath).href);
+		assert.equal(output.read(), candidate.value, candidate.name);
+		assert.equal(stub.calls, candidate.calls, candidate.name);
+	}
 });
 
 test('retains the source-change marker even with no observed changes to the tracked facts', () => {
