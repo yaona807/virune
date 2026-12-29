@@ -10906,3 +10906,163 @@ test('member lookup respects declared payload types, generic arguments and calla
 		}
 	});
 });
+
+test('generic Result calls receive the destination before match and conditional arms are joined', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('result-context', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const result = 'Result<Int, String>';
+		const pick = (body: string) => 'if flag then ' + body + ' else Err("bad")';
+		const match = (body: string) => 'match flag {\n true => ' + body + '\n false => Err("bad")\n}';
+		for (const [construction, codes] of [
+			['Ok(42)', []],
+			['wrap(42)', []],
+			['Ok(true)', ['L2042']],
+			['wrap(true)', ['L2042']],
+			['Ok()', ['L2013']],
+			['Ok([])', ['L2042', 'L2030']],
+			['Ok(missing)', ['L2042', 'L1010']],
+			['Ok(42)', []],
+		] as const) {
+			for (const body of [match(pick(construction)), pick(match(construction)), 'take(' + pick(construction) + ')']) {
+				const text = [
+					'// 🌱',
+					'fn wrap<T,E>(value: T) -> Result<T,E> => Ok(value)',
+					'fn take(value: ' + result + ') -> ' + result + ' => value',
+					'pub fn main(flag: Bool) -> ' + result + ' => ' + body,
+					'',
+				].join('\n').replaceAll('\n', '\r\n');
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				const output = projectCompilerResultToKernelOutput(warm);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+				assert.deepEqual(legacy.diagnostics.map(issue => issue.code), codes, text);
+				assert.equal(output.accepted, codes.length === 0, text);
+				assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+				if (!output.accepted) assert.deepEqual(output.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+
+test('rejected constructors retain the inferred arguments of records and calls without emitting a body', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('rejected-constructors', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const [declaration, use, codes] of [
+			['record Box<T,E> { field: Result<T,E> }', 'Box { field: Ok(1) }', []],
+			['record Box<T,E> { field: Result<T,E>? }', 'Box { field: Ok() }', ['L2045', 'L2045', 'L2013']],
+			['record Box<T,E> { field: Result<Result<T, Int>,E> }', 'Box { field: Ok(Err()) }', ['L2043', 'L2013']],
+			['fn take<T,E>(field: Result<Result<T, Int>,E>) -> Int => 42', 'take(Ok(Err()))', ['L2043', 'L2013']],
+			['record Box<T,E> { field: Result<List<T>, E> }', 'Box { field: Ok([]) }', ['L2045', 'L2030']],
+			['fn take<T,E>(field: Result<List<T>, E>) -> Int => 42', 'take(Ok([]))', ['L2030']],
+			['record Box<T> { field: List<T> }', 'Box { field: [unknown] }', ['L2045', 'L1010']],
+			['record Box<T> { key: T, field: List<T> }', 'Box { key: 1, field: [unknown] }', ['L2043', 'L1010']],
+			['record Box<T> { key: T, field: List<T> }', 'Box { field: [unknown], key: 1 }', ['L2045', 'L1010']],
+			['record Box<T> { field: T? }', 'Box { field: Some(missing) }', ['L2045', 'L1010']],
+			['record Box<T,E> { field: Result<T,E> }', 'Box { field: Ok(1) }', []],
+		] as const) {
+			const text = ['// 🎯', declaration, 'pub fn main() -> Int {', ' let box = ' + use, ' return 42', '}', ''].join('\r\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			const checked = projectCompilerResultToKernelOutput(warm);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(legacy.diagnostics.map(issue => issue.code), codes, text);
+			assert.equal(checked.accepted, codes.length === 0, text);
+			assert.deepEqual(checked.diagnostics, legacy.diagnostics, text);
+			if (!checked.accepted) assert.deepEqual(checked.emittedModules, [], text);
+		}
+	});
+});
+
+
+test('local record templates keep provider identity through inference, explicit arguments and rejected edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('template-scope', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const left = 'Left { value: 42 }';
+		const right = 'Right { value: 42 }';
+		const layout = 'pub record Remote { value: Int }\n';
+		for (const [constructor, newline] of [['Box', '\n'], ['Box<Int>', '\r\n']] as const) {
+			for (const [annotation, fixed, read, codes] of [
+				['Left', left, 'x.fixed.value', []],
+				['Left', right, 'x.item', ['L2043']],
+				['Left', 'Remote { value: 42 }', 'x.item', ['L2043']],
+				['Alias', left, 'x.item', []],
+				['Alias', left, 'x.fixed.value', ['L2014']],
+				['List<Alias>', '[' + left + ']', 'x.item', ['L2043']],
+				['List<Left>', '[' + right + ']', 'x.item', ['L2043']],
+				['Left?', 'Some(' + right + ')', 'x.item', ['L2043']],
+				['Result<Left, String>', 'Ok(' + right + ')', 'x.fixed.value', ['L2043', 'L2014']],
+				['Result<Left, String>', 'Ok(' + left + ')', 'x.item', []],
+				['Result<T, String>', 'Err("skipped")', 'x.item', []],
+				['Result<T, String>', 'Ok(true)', 'x.item', ['L2043']],
+				['Left', left, 'x.fixed.value', []],
+			] as const) {
+				const source = [
+					'// 🌱',
+					'import { Remote as Left } from "./a.virune"',
+					'import { Remote as Right } from "./b.virune"',
+					'record Remote { value: Int }',
+					'type Alias = Left',
+					'record Box<T> { item: T, fixed: ' + annotation + ' }',
+					'pub fn main() -> Int {',
+					' let x = ' + constructor + ' { item: 42, fixed: ' + fixed + ' }',
+					' return ' + read,
+					'}',
+					'',
+				].join(newline);
+				const project = { ...input, entryPath, sources: [
+					{ path: entryPath, text: source },
+					{ path: 'src/a.virune', text: layout },
+					{ path: 'src/b.virune', text: layout },
+				] };
+				const stable = await compileWithLegacyKernel(project);
+				const fresh = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, source);
+				const candidate = projectCompilerResultToKernelOutput(warm);
+				assert.deepEqual(stable.diagnostics.map(issue => issue.code), codes, source);
+				assert.equal(stable.accepted, codes.length === 0, source);
+				assert.equal(candidate.accepted, stable.accepted, source);
+				assert.deepEqual(candidate.diagnostics, stable.diagnostics, source);
+				if (stable.accepted) {
+					const reference = await executeKernelOutputWithNode(project, stable);
+					assert.equal(reference.returnValue, 42);
+					assert.deepEqual(await executeKernelOutputWithNode(project, candidate), reference);
+				} else {
+					assert.deepEqual(candidate.emittedModules, [], source);
+				}
+			}
+		}
+	});
+});
