@@ -57,6 +57,7 @@ test('one field per call, through renaming, shadowing, updates and control flow'
 		}
 	}
 	assert.deepEqual(projectReturns(project), original);
+	assert.equal(traceReturn(original, root('local'), 'left').status, 'unknown');
 	assert.deepEqual(projectRecordReturns({ ...project, modules: [...project.modules].reverse() }), results);
 	assert.throws(() => traceReturn(results, root('cross'), 'absent'), /field/);
 	const selected = traceReturn(results, root('cross'), 'left');

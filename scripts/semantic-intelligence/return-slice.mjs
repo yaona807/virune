@@ -211,7 +211,7 @@ function reaching(symbol, statements, site, predecessors) {
 	return definitions;
 }
 
-function dependencies(fn, mir, hir, nodes, summaries, projection) {
+function dependencies(fn, mir, hir, nodes, summaries, projectors) {
 	if (!mir && !(summaries && fn.expressionBody)) throw new Unsupported('no-mir');
 	if (fn.async || fn.effects.length) throw new Unsupported('async-or-effects');
 	const parameters = new Map(fn.parameters.map(p => [p.symbolId, p.name]));
@@ -219,12 +219,16 @@ function dependencies(fn, mir, hir, nodes, summaries, projection) {
 	// The compiler deliberately emits no MIR for expression bodies. With
 	// no local statements there is just one checked HIR result to inspect.
 	if (!mir) {
-		const calls = [];
 		const { id, span: { start: { line, offset } } } = fn.body;
-		const reads = operands(hir, fn.body, summaries, calls, projection);
-		const inputs = [...reads].map(symbol => parameters.get(symbol));
-		if (inputs.includes(undefined)) throw new Unsupported('nonlocal-read');
-		return [{ id, kind: 'return', line, offset, inputs, definitions: [], predicates: [], calls }];
+		function result(projection) {
+			const calls = [];
+			const reads = operands(hir, fn.body, summaries, calls, projection);
+			const inputs = [...reads].map(symbol => parameters.get(symbol));
+			if (inputs.includes(undefined)) throw new Unsupported('nonlocal-read');
+			return { id, kind: 'return', line, offset, inputs, definitions: [], predicates: [], calls };
+		}
+		projectors?.set(id, result);
+		return [result()];
 	}
 	const { successors, predecessors } = graph(mir);
 	const statements = new Map();
@@ -234,7 +238,7 @@ function dependencies(fn, mir, hir, nodes, summaries, projection) {
 		function add(kind, id, expression, writes) {
 			const { line, offset } = expression.span.start;
 			const calls = [];
-			const reads = operands(hir, expression, summaries, calls, kind === 'return' ? projection : undefined);
+			const reads = operands(hir, expression, summaries, calls);
 			sites.push({ block, position: sites.length, id, kind, line, offset, writes, reads, calls });
 		}
 		for (const { nodeId, kind } of instructions) {
@@ -258,15 +262,23 @@ function dependencies(fn, mir, hir, nodes, summaries, projection) {
 	for (const sites of statements.values()) {
 		for (const site of sites) {
 			const { id, kind, line, offset } = site;
-			const inputs = [];
-			const definitions = new Set();
-			for (const symbol of site.reads) {
-				if (parameters.has(symbol)) inputs.push(parameters.get(symbol));
-				else for (const source of reaching(symbol, statements, site, predecessors)) definitions.add(source);
-			}
 			const predicates = control.get(site.block).map(block => mir.blocks[block].terminator.conditionNodeId);
-			facts.push({ id, kind, line, offset, inputs, definitions: [...definitions], predicates,
-				...(summaries ? { calls: site.calls } : {}) });
+			function fact(reads, calls) {
+				const inputs = [];
+				const definitions = new Set();
+				for (const symbol of reads) {
+					if (parameters.has(symbol)) inputs.push(parameters.get(symbol));
+					else for (const source of reaching(symbol, statements, site, predecessors)) definitions.add(source);
+				}
+				return { id, kind, line, offset, inputs, definitions: [...definitions], predicates,
+					...(summaries ? { calls } : {}) };
+			}
+			facts.push(fact(site.reads, site.calls));
+			if (kind === 'return') projectors?.set(id, projection => {
+				const calls = [];
+				const reads = operands(hir, nodes.get(id), summaries, calls, projection);
+				return fact(reads, calls);
+			});
 		}
 	}
 	return facts.sort((a, b) => a.offset - b.offset || a.id - b.id);
@@ -328,12 +340,13 @@ function summarizeProject(project, allArguments, records) {
 			}
 		}
 		const fn = functions.get(id);
+		const fields = records && fn.recordFields();
 		const context = { links, records };
-		const whole = summarize(fn.analyze(context));
-		const fields = records && whole.status === 'normal-returns' && fn.recordFields();
-		if (fields) {
+		const local = fn.analyze(context, fields ? new Map() : undefined);
+		const whole = summarize(local);
+		if (fields && whole.status === 'normal-returns') {
 			whole.fields = new Map();
-			for (const name of fields.keys()) whole.fields.set(name, summarize(fn.analyze(context, name)));
+			for (const name of fields.keys()) whole.fields.set(name, summarize(fn.project(local, name)));
 		}
 		results.set(id, whole);
 		for (const caller of incoming.keys()) {
@@ -352,6 +365,9 @@ function summarizeProject(project, allArguments, records) {
 // distinct actual positions while sharing the same callee body.
 export function traceReturn(results, root, field) {
 	if (!results.has(root)) throw new Error('Function outside the checked scope');
+	if (field !== undefined && results.get(root).status !== 'unknown' && !results.get(root).fields) {
+		return { root, field, status: 'unknown', reason: 'no-record-summary' };
+	}
 	function select(id, key) {
 		const whole = results.get(id);
 		if (!whole) throw new Error('Incomplete summary set');
@@ -390,16 +406,28 @@ function prepareReturns(module) {
 	const bodies = new Map(hir.mirFunctions.map(mir => [mir.declarationNodeId, mir]));
 	return hir.module.declarations.filter(fn => fn.kind === 'FunctionDeclaration').map(fn => {
 		const { name } = fn;
-		function analyze(summaries, field) {
+		function attempt(build) {
 			try {
-				const projection = field === undefined ? undefined : { key: field, values: [] };
-				const facts = dependencies(fn, bodies.get(fn.id), hir, nodes, summaries, projection);
-				return { name, status: 'normal-returns', parameters: fn.parameters.map(p => p.name), facts,
-					...(projection && { projection }) };
+				return { name, status: 'normal-returns', parameters: fn.parameters.map(p => p.name), ...build() };
 			} catch (error) {
 				if (!(error instanceof Unsupported)) throw error;
 				return { name, status: 'unknown', reason: error.message, ...(error.cause ? { site: error.cause } : {}) };
 			}
+		}
+		function analyze(summaries, projectors) {
+			return attempt(() => ({
+				facts: dependencies(fn, bodies.get(fn.id), hir, nodes, summaries, projectors),
+				...(projectors && { projectors }),
+			}));
+		}
+		// Reuse every non-return fact and the control graph. The private
+		// callbacks live only while processing this function in this check.
+		function project(local, key) {
+			return attempt(() => {
+				const projection = { key, values: [] };
+				const facts = local.facts.map(site => site.kind === 'return' ? local.projectors.get(site.id)(projection) : site);
+				return { facts, projection };
+			});
 		}
 		function recordFields() {
 			const { arena, symbols } = hir.semantic;
@@ -408,7 +436,7 @@ function prepareReturns(module) {
 			const type = arena.get(signature.result);
 			if (type.kind === 'named' && type.declarationKind === 'record' && type.definitionId) return type.fields;
 		}
-		return { name, analyze, recordFields };
+		return { name, analyze, recordFields, project };
 	});
 }
 
