@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { serializeExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
+import { measureExperimentalCallableCorpus } from './measure-semantic-project-snapshot.mjs';
 import { projectCheckedCallable } from './semantic-project-signature.mjs';
 import { snapshotExperimentalEntry as snapshot } from './semantic-project-snapshot.mjs';
 
@@ -122,4 +124,36 @@ test('intern by structure and never report a prefix for unsupported, recursive o
 	assert.deepEqual(project([top, int, { kind: 'list', element: 2 }]), { reason: 'cyclic-signature' });
 	const deep = Array.from({ length: 130 }, (_, i) => ({ kind: 'option', value: i + 3 }));
 	assert.deepEqual(project([top, int, ...deep, int]), { reason: 'signature-limit' });
+});
+
+test('keep source labels and evaluation failures separate from compiler observations', async () => {
+	const labels = JSON.parse(readFileSync(new URL('./fixtures/semantic-evidence/callable-expectations-v1.json', import.meta.url)));
+	const { rows, evaluation } = await measureExperimentalCallableCorpus();
+	assert.equal(rows.length, 54);
+	assert.equal(rows.filter(x => x.id.startsWith('P')).length, 4);
+	for (const label of labels.pairs) {
+		const row = rows.find(item => item.id === label.id);
+		assert.ok(label.reason);
+		if (label.expected === 'invalid') {
+			assert.equal(row.projected, 'unavailable', label.id);
+			assert.match(row.head.rejected, /^L\d+$/u);
+		} else if (row.projected === 'unavailable') {
+			// Retain originally intended outcomes even when the current checker
+			// rejects Future or a reference to an alias's type parameter.
+			assert.ok(['T24', 'T44'].includes(label.id));
+			assert.equal(row.base.rejected, 'L2040');
+		} else {
+			assert.equal(row.sentinel, label.sentinel, label.id);
+			if (row.projected === 'unknown') {
+				assert.equal(label.id, 'T46');
+				assert.deepEqual(row.head.reasons, ['unresolved-alias']);
+			} else assert.equal(row.projected, label.expected, label.id);
+		}
+	}
+	for (const counts of Object.values(evaluation)) {
+		assert.equal(Object.values(counts).reduce((a, b) => a + b), 46);
+	}
+	assert.equal(evaluation.projected.fp, 0);
+	assert.equal(evaluation.projected.fn, 0);
+	assert.ok(evaluation.projected.tp >= 28);
 });
