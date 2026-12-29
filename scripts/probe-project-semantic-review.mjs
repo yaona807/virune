@@ -142,6 +142,22 @@ function compareObservedCallSiteCounts(base, head) {
 	});
 }
 
+// A null count means the caller is absent from the observed side, not
+// that it has zero unresolved calls. Aggregate counts can hide transfers
+// between callers; neither counts nor categories resolve indirect targets.
+function compareUnresolvedCallSiteCounts(base, head) {
+	return sorted(new Set([...base.keys(), ...head.keys()])).flatMap(caller => {
+		const before = base.get(caller)?.unknown;
+		const after = head.get(caller)?.unknown;
+		const kinds = sorted(new Set([...(before?.keys() ?? []), ...(after?.keys() ?? [])]));
+		return kinds.flatMap(kind => {
+			const oldCount = before === undefined ? null : (before.get(kind) ?? 0);
+			const newCount = after === undefined ? null : (after.get(kind) ?? 0);
+			return oldCount !== newCount ? [{ caller, kind, before: oldCount, after: newCount }] : [];
+		});
+	});
+}
+
 function compareFacts(base, head) {
 	const common = sorted([...base.keys()].filter(key => head.has(key)));
 	const added = sorted([...head.keys()].filter(key => !base.has(key)));
@@ -183,6 +199,7 @@ function compareCheckedInternalSignatureDisplays(base, head) {
 // Trusted local projects only. Not a canonical Snapshot, release gate, or equivalence check.
 export async function compareExperimentalProjectReview(baseDir, headDir, {
 	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
+	includeUnresolvedCallSiteCounts = false,
 } = {}) {
 	const base = await sample(baseDir);
 	const head = await sample(headDir);
@@ -203,13 +220,22 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 		...(includeObservedCallSiteCounts === true ? {
 			experimentalObservedDirectCallSiteCountChanges: compareObservedCallSiteCounts(base.facts, head.facts),
 		} : {}),
+		...(includeUnresolvedCallSiteCounts === true ? {
+			experimentalUnresolvedCallSiteCountChanges: compareUnresolvedCallSiteCounts(base.facts, head.facts),
+		} : {}),
 	};
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-	const dirs = process.argv.slice(2);
-	const includeObservedCallSiteCounts = dirs.length === 3 && dirs[2] === '--call-site-counts';
-	if (includeObservedCallSiteCounts) dirs.pop();
-	if (dirs.length !== 2) throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts]');
-	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(...dirs, { includeObservedCallSiteCounts }), null, 2) + '\n');
+	const [baseDir, headDir, ...flags] = process.argv.slice(2);
+	if (baseDir === undefined || headDir === undefined
+		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts')
+		|| new Set(flags).size !== flags.length) {
+		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts]');
+	}
+	const options = {
+		includeObservedCallSiteCounts: flags.includes('--call-site-counts'),
+		includeUnresolvedCallSiteCounts: flags.includes('--unresolved-call-site-counts'),
+	};
+	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(baseDir, headDir, options), null, 2) + '\n');
 }
