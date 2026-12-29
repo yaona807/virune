@@ -34,9 +34,11 @@ function enclosing(module, offset) {
 }
 
 export async function checkAddition(project, owner, field) {
-	assert.match(field, /^[A-Za-z][A-Za-z0-9_]*$/u);
+	assert.match(field, /^[A-Za-z_][A-Za-z0-9_]*$/u, 'Expected a field identifier');
 	assert.ok(!project.diagnostics.some(d => d.severity === 'error'), 'Expected a checked baseline');
-	const { source, declaration } = records(project).get(owner);
+	const record = records(project).get(owner);
+	assert.ok(record, 'Unknown record');
+	const { source, declaration } = record;
 	assert.ok(!declaration.fields.some(f => f.name === field), 'Field already present');
 	const end = recordDeclarationSpanOf(declaration).end.offset;
 	assert.equal(source.text[end], '}', 'Expected a complete declaration range');
