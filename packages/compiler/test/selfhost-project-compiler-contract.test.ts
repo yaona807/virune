@@ -9156,6 +9156,74 @@ test('adjacent record bindings keep generic applications separate from provider 
 	});
 });
 
+test('project indexing requires a proven facet for each suffix, including nested index operands', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['x[0]', 'x["s"]', 'x[0][0]', 'x[x[0]]', 'x[y]', 'x[y][z]', 'x[y[z]]', 'y[z]', 'y[0]', 'x[]', 'x[0,1]', 'x[\n0\n]', 'List.length(x)']) {
+			const text = `//! 🐦日本語\nfn read(x: List<Int>) -> Int => ${expression}\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.equal(stable.accepted, expression === 'List.length(x)', expression);
+			assert.equal(candidate.accepted, stable.accepted, expression);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			if (!stable.accepted) {
+				const expected = expression === 'x[]' || expression === 'x[0,1]' ? ['L0002']
+					: expression === 'x[y]' ? ['L2121', 'L1010']
+					: expression === 'x[y][z]' ? ['L2121', 'L2121', 'L1010', 'L1010']
+					: expression === 'x[y[z]]' ? ['L2121', 'L1010', 'L2121', 'L1010']
+					: expression === 'y[z]' ? ['L1010', 'L2121', 'L1010']
+					: expression === 'y[0]' ? ['L1010', 'L2121']
+					: Array(expression.split('[').length - 1).fill('L2121');
+				assert.deepEqual(candidate.diagnostics.map(item => item.code), expected);
+				assert.deepEqual(candidate.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('index recovery keeps bindings from the selected match arm and its enclosing arms', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const expression of ['y[i]', 'y[i][z]', 'x[y][i]', 'y[i[z]]', 'y[missing]', 'match x { Some(j) => y[i][j][z], None => 0 }', 'match x { Some(j) => y[i][j], None => y[missing] }']) {
+			const text = [
+				'fn read(x: Int?) -> Int => match x { Some(i) => ' + expression + ', None => 0 }',
+				'pub fn main() -> Int => 42',
+				'',
+			].join('\n');
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const candidate = await kernel.compile(project);
+			assert.equal(stable.accepted, false);
+			assert.ok(stable.diagnostics.some(item => item.message === 'Unknown name y'));
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics, expression);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
+
+test('index recovery uses each declaring source for Unicode diagnostic ranges', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [first, second] of [['// 🐦\r\n', '// a\n'], ['// a\n', '// 🐦🐦\r\n']]) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/lib.virune', text: first + 'pub fn read(x: List<Int>) -> Int => x[missing]\n' },
+				{ path: entryPath, text: second + 'import { read } from "./lib.virune"\nfn other(y: List<Int>) -> Int => y[absent]\npub fn main() -> Int => 42\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const candidate = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2121', 'L1010', 'L2121', 'L1010']);
+			assert.deepEqual(candidate.diagnostics, stable.diagnostics);
+			assert.equal(candidate.accepted, false);
+			assert.deepEqual(candidate.emittedModules, []);
+		}
+	});
+});
+
 test('optional record fields preserve nominal elements without depending on declaration order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -9901,6 +9969,299 @@ test('imported record entry errors retain declared fields during checking and re
 			assert.equal(fresh.accepted, codes.length === 0);
 			if (codes.length) assert.deepEqual(warm.emittedModules, []);
 		}
+	});
+});
+
+test('compound project indexes preserve all child and parent errors across fresh and warm checks', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV1: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV1,
+		);
+		const cases = [
+			'x[0] + x[1]', 'y[z + w]', 'x[0] + 1', '1 + x[0]', 'x[z + z]',
+			'y[z + w] + x[0]', 'match x { _ => y[z + w] }',
+			'x[[z,w]]', 'if true then x[y] else x[z]', '-x[0]', 'y[(z == w) == (u == v)]',
+		];
+		for (const expression of cases) {
+			for (const body of ['=> ' + expression, '{\n\tdiscard ' + expression + '\n\treturn 0\n}']) {
+				const text = '//! 🚀テスト\r\nfn read(x: List<Int>) -> Int ' + body + '\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				assert.equal(stable.accepted, false);
+				for (const result of [await kernel.compile(request), projectCompilerResultToKernelOutput(session.compile(request)), projectCompilerResultToKernelOutput(session.compile(request))]) {
+					assert.equal(result.accepted, false);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, body);
+					assert.deepEqual(result.emittedModules, []);
+				}
+			}
+		}
+		const repaired = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => List.length([7, 8])\n' }] };
+		const fresh = await kernel.compile(repaired);
+		const warm = projectCompilerResultToKernelOutput(session.compile(repaired));
+		assert.equal(fresh.accepted, true);
+		assert.equal(warm.accepted, true);
+		assert.deepEqual(warm.diagnostics, (await compileWithLegacyKernel(repaired)).diagnostics);
+		assert.deepEqual(warm.emittedModules, fresh.emittedModules);
+		assert.equal((await executeKernelOutputWithNode(repaired, warm)).returnValue, 2);
+	});
+});
+
+test('failed indexed expressions keep common types, statement scopes and independent argument diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply, reuseUnchangedResult: false },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const entryPath = 'src/main.virune';
+		const header = '// 🌱\nfn pair(a: Int, b: Int) -> Bool => false\nfn read(x: List<Int>, n: Int) -> Int ';
+		for (const [body, codes] of [
+			['=> match n { 0 => !x[0], _ => 1 }', ['L2042', 'L2043', 'L2121']],
+			['=> match n { 0 => 1, _ => !x[0] }', ['L2042', 'L2043', 'L2121']],
+			['=> match n { 0 => !x[0], 1 => 1 }', ['L2042', 'L3005', 'L2043', 'L2121']],
+			['=> match n { 0 => false, 1 => 2, _ => x[0] }', ['L2042', 'L2121']],
+			['=> match n { 0 => [x[0]], _ => [false] }', ['L2042', 'L2121']],
+			['=> match x[0] { 0 => missing, _ => 1 }', ['L2121', 'L2043', 'L1010']],
+			['{\n if x[0] {\n discard missing\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n if x[0] {\n let k = 1\n discard k\n } else {\n discard k\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n while x[0] {\n discard missing\n break\n }\n return 0\n}', ['L2043', 'L2121', 'L1010']],
+			['{\n for item in x[0] {\n discard item\n discard missing\n }\n return 0\n}', ['L2004', 'L2121', 'L1010']],
+			['{\n let n = x[missing]\n return n\n}', ['L1007', 'L2121', 'L1010']],
+			['{\n for Debug in [1] {\n discard Debug\n discard other\n }\n return n\n}', ['L1008', 'L1010']],
+			['{\n let List = n\n let k: Int = List\n return k\n}', ['L1007', 'L2043']],
+			['{\n let n = "not bound"\n return n\n}', ['L1007']],
+			['{\n if missing {\n discard left\n } else {\n discard right\n }\n return n\n}', ['L1010', 'L2043', 'L1010', 'L1010']],
+			['{\n while missing && other {\n discard missingBody\n break\n }\n return n\n}', ['L1010', 'L2043', 'L1010', 'L2043', 'L1010']],
+			['{\n if missing() {\n discard other\n }\n return n\n}', ['L1010', 'L2012', 'L2043', 'L1010']],
+			['{\n if if (true) then false else 1 {\n discard n\n }\n return n\n}', ['L2042', 'L2043']],
+			['{\n if match n { 0 => 1, _ => 2 } {\n discard n\n }\n return n\n}', ['L2043']],
+			['{\n if ((n), missing) {\n discard n\n }\n return n\n}', ['L2043', 'L1010']],
+			['{\n if Some((n, missing)) {\n discard n\n }\n return n\n}', ['L2043', 'L1010']],
+			['{\n if [] {\n discard n\n }\n return n\n}', ['L2030', 'L2043']],
+			['{\n if x[missing].a.b {\n discard other\n }\n return n\n}', ['L2121', 'L2014', 'L2014', 'L2043', 'L1010', 'L1010']],
+			['{\n if pair(n, (missing, other)) {\n discard n\n }\n return n\n}', ['L1010', 'L2043', 'L1010']],
+			['{\n if pair(n, Some(missing)) {\n discard n\n }\n return n\n}', ['L2043', 'L1010']],
+			['{\n if pair(n, n) {\n discard n\n }\n return n\n}', []],
+			['=> pair(false, x[0])', ['L2043', 'L2043', 'L2121']],
+			['=> pair(x[0], false)', ['L2043', 'L2121', 'L2043']],
+			['=> pair(false, x[missing])', ['L2043', 'L2043', 'L2121', 'L1010']],
+			['=> pair(x[0])', ['L2013', 'L2043', 'L2121']],
+			['=> pair(missing, another)', ['L2043', 'L1010', 'L1010']],
+			['{\n return pair(false, x[0])\n}', ['L2043', 'L2043', 'L2043', 'L2121']],
+			['=> n', []],
+		] as const) {
+			const text = (header + body + '\npub fn main() -> Int => 42\n').replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, body);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics, body);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, body);
+			assert.equal(fresh.accepted, legacy.accepted, body);
+			if (!legacy.accepted) assert.deepEqual(fresh.emittedModules, [], body);
+			for (const session of [full, delta]) {
+				const current = session.compile(request);
+				assert.deepEqual({ ...current, stats: fresh.stats }, fresh, body);
+				const repeated = session.compile(request);
+				assert.deepEqual({ ...repeated, stats: fresh.stats }, fresh, body);
+			}
+		}
+	});
+});
+
+test('index recovery preserves earlier statement errors and checks later typed call arguments', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-value-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const header = '//! 🚀テスト\r\nfn pair(a: Int, b: Int) -> Int => 0\nfn maybe(a: Int, b: Int?) -> Int => 0\n';
+		for (const [body, required, forbidden] of [
+			['{\n let a = 1\n a = missing + 1\n discard x[0]\n return 0\n}', ['L2010', 'L2121'], ['Unknown name missing']],
+			['{\n let a = 1\n a = y[z]\n discard x[0]\n return 0\n}', ['L2010', 'L2121'], ['Unknown name y', 'Unknown name z']],
+			['{\n absent = y[z]\n discard x[0]\n return 0\n}', ['L1009', 'L2121'], ['Unknown name y', 'Unknown name z']],
+			['=> pair(x[y], z)', ['L2121', 'L1010', 'L1010'], []],
+			['=> pair(x[y], z + w)', ['L2121', 'L1010', 'L1010', 'L1010', 'L2016'], []],
+			['=> maybe(x[y], None)', ['L2121', 'L1010'], ['Cannot infer the Optional type of None without an expected type']],
+			['=> pair(x[0], false)', ['L2121', 'L2043'], []],
+		] as const) {
+			const text = header + 'fn read(x: List<Int>) -> Int ' + body + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.equal(stable.accepted, false, text);
+			assert.deepEqual(stable.diagnostics.map(d => d.code).sort(), [...required].sort(), text);
+			assert.ok(!stable.diagnostics.some(d => (forbidden as readonly string[]).includes(d.message)), text);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			const deltaWarm = delta.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(deltaWarm, warm, text);
+			const kernel = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(kernel.accepted, false, text);
+			assert.deepEqual(kernel.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			assert.deepEqual(kernel.emittedModules, [], text);
+		}
+		const valid = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => List.length([7, 8])\n' }] };
+		const fresh = compileWithProjectCompilerBoundary(module, valid);
+		const warm = full.compile(valid);
+		assert.equal(fresh.accepted, true);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.deepEqual(delta.compile(valid), warm);
+		assert.equal((await executeKernelOutputWithNode(valid, projectCompilerResultToKernelOutput(warm))).returnValue, 2);
+		const standaloneRequest = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int {\n let items = [7,8]\n return items[0]\n}\n' }] };
+		const standalone = await compileWithSelfhostMvp(module, standaloneRequest);
+		assert.equal(standalone.accepted, true);
+		assert.equal((await executeKernelOutputWithNode(standaloneRequest, standalone)).returnValue, 7);
+	});
+});
+
+test('index recovery retains contextual branch types, both Boolean operands, and independent match coverage', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-contextual-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const header = '//! 🚀テスト\r\nfn take(value: Int?) -> Int => 0\n';
+		for (const [source, codes, ascii] of [
+			['fn read(x: List<Int>) -> Int? => if true then x[0] else None', ['L2121']],
+			['fn read(x: List<Int>) -> Int? => if false then None else x[0]', ['L2121']],
+			['fn read(x: List<Int>) -> List<Int> => if true then x[0] else []', ['L2121']],
+			['fn read(x: List<Int>) -> Int => take(if true then x[0] else None)', ['L2121']],
+			['fn read(x: List<Int>) -> Int? {\n let y: Int? = if true then x[0] else None\n return y\n}', ['L2121']],
+			['fn read(x: List<Int>) -> Int? {\n let mut y: Int? = None\n y = if true then x[0] else None\n return y\n}', ['L2121']],
+			['fn read(x: Int?) -> Int? => match x { Some(i) => i[0], None => None }', ['L2121']],
+			['fn read(x: List<Int>) -> Int => x[1 && 2]', ['L2121', 'L2043', 'L2043']],
+			['fn read(x: List<Int>) -> Int => x[1 || 2]', ['L2121', 'L2043', 'L2043']],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i[0] }', ['L2121', 'L3004']],
+			['fn read(x: List<Int>, n: Int) -> Int => match n { 0 => x[0] }', ['L2121', 'L3005']],
+			// The ordinary coverage path must use the same coordinates, with
+			// and without supplementary Unicode before the declaring source.
+			['fn read(x: Int?) -> Int => match x { Some(i) => i }', ['L3004']],
+			['fn read(n: Int) -> Int => match n { 0 => 0 }', ['L3005']],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i[0] }', ['L2121', 'L3004'], true],
+			['fn read(x: List<Int>, n: Int) -> Int => match n { 0 => x[0] }', ['L2121', 'L3005'], true],
+			['fn read(x: Int?) -> Int => match x { Some(i) => i }', ['L3004'], true],
+			['fn read(n: Int) -> Int => match n { 0 => 0 }', ['L3005'], true],
+		] as const) {
+			const text = (ascii ? header.replace('🚀テスト', 'ascii') : header) + source + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, false, source);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code).sort(), [...codes].sort(), source);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			const deltaWarm = delta.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, source);
+			assert.deepEqual(deltaWarm, warm, source);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(output.accepted, false, source);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(output.emittedModules, [], source);
+		}
+		const valid = { ...input, entryPath, sources: [{ path: entryPath, text: 'pub fn main() -> Int => 42\n' }] };
+		const fresh = compileWithProjectCompilerBoundary(module, valid);
+		const warm = full.compile(valid);
+		assert.equal(fresh.accepted, true);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.deepEqual(delta.compile(valid), warm);
+		assert.equal((await executeKernelOutputWithNode(valid, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+	});
+});
+
+test('index recovery validates concrete destination results and all declared record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('index-destination-recovery', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const header = "//! 🚀テスト\r\nfn take(n: Int) -> Int => 0\nfn pass(n: Int) -> Bool => false\nfn takeBool(n: Bool) -> Int => 0\nfn takeMaybe(n: Bool?) -> Int => 0\nrecord Pair {\n first: Int\n second: Int\n}\nrecord MaybePair {\n first: Int\n second: Int?\n}\nrecord Outer {\n value: Pair\n note: Int\n}\nrecord Box<T> {\n first: T\n second: T?\n}\n";
+		for (const [source, codes] of [
+			["fn read(x: List<Int>) -> Int => take(!x[0])", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => take(x[0] == 1)", ["L2121","L2043","L2043"]],
+			["fn read(x: List<Int>) -> Int => take(pass(x[0]))", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => takeBool(!x[0])", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => takeMaybe(!x[0])", ["L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int => !x[0]", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n return !x[0]\n}", ["L2043","L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n let y: Int = !x[0]\n return y\n}", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Int {\n let mut y: Int = 0\n y = !x[0]\n return y\n}", ["L2043","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: x[0], second: missing }", ["L2121","L1010"]],
+			["fn read(x: List<Int>) -> MaybePair => MaybePair { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: !x[0], second: missing }", ["L2043","L2043","L2121","L1010"]],
+			["fn read(x: List<Int>) -> Outer => Outer { value: Pair { first: x[0], second: missing }, note: absent }", ["L2121","L1010","L1010"]],
+			["fn read(x: List<Int>) -> Int => take(Pair { first: x[0], second: missing })", ["L2043","L2121","L1010"]],
+			["fn read(x: List<Int>) -> Box<Int> => Box { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Box<Int> => Box<Int> { first: x[0], second: None }", ["L2121"]],
+			["fn read(x: List<Int>) -> Int => take(if true then !x[0] else 1)", ["L2042","L2043","L2121"]],
+			["fn read(x: List<Int>) -> Pair => Pair { first: x[0], second: pass(1) }", ["L2121","L2043"]],
+			["fn read(x: List<Int>) -> Int => takeBool(if true then !x[0] else false)", ["L2043","L2121"]],
+		] as const) {
+			const text = header + source + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.equal(legacy.accepted, false, source);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code).sort(), [...codes].sort(), source);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const warm = full.compile(request);
+			const deltaWarm = delta.compile(request);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, source);
+			assert.deepEqual(deltaWarm, warm, source);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(output.accepted, false, source);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(stageKernelOutput(fresh).diagnostics, legacy.diagnostics, source);
+			assert.deepEqual(output.emittedModules, [], source);
+		}
+		const valid = { ...input, entryPath, sources: [{ path: entryPath, text: 'record Pair {\n first: Int\n second: Int\n}\npub fn main() -> Int {\n let p = Pair { first: 42, second: 0 }\n return p.first\n}\n' }] };
+		const fresh = compileWithProjectCompilerBoundary(module, valid);
+		const warm = full.compile(valid);
+		assert.equal(fresh.accepted, true);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.deepEqual(delta.compile(valid), warm);
+		assert.equal((await executeKernelOutputWithNode(valid, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
 	});
 });
 

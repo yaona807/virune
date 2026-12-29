@@ -335,7 +335,9 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
-	let missingItem = String.startsWith(value.message, "Expected another item before ")
+	let missingIndex = value.message == "Expected an index before ]"
+	let missingBracket = value.message == "Expected ] after an index expression"
+	let missingItem = missingIndex || missingBracket || String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
 	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
 		return value
@@ -348,7 +350,7 @@ fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> Pa
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: if missingCloser then "Expected RParen, received " + actual else value.message,
+		message: if missingCloser then "Expected RParen, received " + actual else if missingIndex then "Unexpected token " + actual else if missingBracket then "Expected RBracket, received " + actual else value.message,
 		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
@@ -2510,17 +2512,17 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
-// Legacy anchors incompatible match results to the complete scrutinee CST.
-// The MVP expression arena drops grouping parentheses. Recover the range
-// from the matching frontend node using the owning source and match start.
-fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+// Legacy uses the condition, scrutinee or first tuple item. Recover
+// the full range, including grouping parentheses removed by the MVP.
+fn expressionResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1, expressionKind: String) -> ProjectCompilerDiagnosticV1 {
+	let code = if item.code == "MatchDestinationMismatch" || item.code == "ConditionalDestinationMismatch" || item.code == "TupleDestinationMismatch" then "L2043" else "L2042"
 	for source in modules {
 		if source.path != path {
 			continue
 		}
 		let nodes = source.parse.nodes
 		for node in nodes {
-			if node.kind != "MatchExpression" || node.span.start.offset != item.span.start.offset {
+			if node.kind != expressionKind || node.span.start.offset != item.span.start.offset {
 				continue
 			}
 			let target = match List.get(node.children, 0) {
@@ -2528,14 +2530,14 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 				None => node
 			}
 			let location = recordDiagnosticSpan(text, nodes, target)
-			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+			return sourceDiagnostic(path, parserDiagnostic(code, item.message, location))
 		}
 	}
 	// Always project the internal diagnostic code, even if no frontend
-	// match node is available. Do not invent an unrelated source range.
+	// expression node is available. Do not invent an unrelated source range.
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
-	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+	return sourceDiagnostic(path, parserDiagnostic(code, item.message, parserSpan(start, end)))
 }
 
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
@@ -3965,9 +3967,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "MatchResultMismatch" {
+			if value.code == "MatchResultMismatch" || value.code == "ConditionalResultMismatch" || value.code == "MatchDestinationMismatch" || value.code == "ConditionalDestinationMismatch" || value.code == "TupleDestinationMismatch" {
 				let item = mvpDiagnostic(source.path, value)
-				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
+				let kind = if value.code == "MatchResultMismatch" || value.code == "MatchDestinationMismatch" then "MatchExpression" else if value.code == "TupleDestinationMismatch" then "TupleExpression" else "ConditionalExpression"
+				diagnostics = List.append(diagnostics, expressionResultDiagnostic(frontendModules, source.path, source.text, item, kind))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
@@ -3983,7 +3986,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" {
+			if value.code == "L1007" || value.code == "L1008" || value.code == "L1009" || value.code == "L2004" || value.code == "L2042" || value.code == "L2010" || value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2017" || value.code == "L2030" || value.code == "L2049" || value.code == "L2121" || value.code == "L3004" || value.code == "L3005" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
