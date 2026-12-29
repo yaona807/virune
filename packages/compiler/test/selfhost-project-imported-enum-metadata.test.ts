@@ -178,17 +178,19 @@ test('imported enum metadata remains fail-closed outside the supported public va
 		const kernel = createSelfhostProjectKernel(module);
 
 		await t.test('unknown variant', async () => {
-			const output = await kernel.compile(projectInput(
+			const input = projectInput(
 				'pub enum Status {\n\tPending\n}\n',
 				'import { Status } from "./domain.virune"\n\npub fn main() -> Status {\n\treturn Status.Missing\n}\n',
-			));
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const output = await kernel.compile(input);
+			assert.equal(legacy.accepted, false);
+			assert.deepEqual(legacy.emittedModules.map(item => item.sourcePath), ['src/domain.virune']);
+			assert.deepEqual(output.emittedModules, []);
 			assert.equal(output.accepted, false);
 			assertEntryNotEmitted(output, 'unknown variant must not emit the rejected entry module');
-			assert.ok(output.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L1010'
-				&& item.message === 'Unknown name Status.Missing'
-			));
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L2014']);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
 		});
 
 		await t.test('private enum import never creates runtime constructor metadata', async () => {
@@ -217,11 +219,8 @@ test('imported enum metadata remains fail-closed outside the supported public va
 			const output = await kernel.compile(input);
 			assert.equal(output.accepted, false);
 			assertEntryNotEmitted(output, 'unimported enum use must not emit the rejected entry module');
-			assert.ok(output.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L1010'
-				&& item.message === 'Unknown name Status.Pending'
-			));
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L1010', 'L2014']);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
 		});
 
 		await t.test('zero-payload enum variant remains a value rather than a zero-argument function', async () => {
@@ -235,11 +234,8 @@ test('imported enum metadata remains fail-closed outside the supported public va
 			const output = await kernel.compile(input);
 			assert.equal(output.accepted, false);
 			assertEntryNotEmitted(output, 'invalid zero-payload call must not emit the rejected entry module');
-			assert.ok(output.diagnostics.some(item =>
-				item.sourcePath === 'src/main.virune'
-				&& item.code === 'L1010'
-				&& item.message === 'Unknown name Status.Pending'
-			));
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L2012']);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics);
 		});
 
 		await t.test('payload type mismatch uses the declared payload type', async () => {
@@ -348,6 +344,56 @@ test('imported enum metadata remains fail-closed outside the supported public va
 				&& item.message === 'Unknown name Box.Full'
 			));
 		});
+	});
+});
+
+test('qualified constructor references and rejected calls keep their declaration and source ranges', async () => {
+	await withGeneratedCompiler(async module => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('qualified-constructors', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3,
+			{ reuseModuleBodies: true, reuseUnchangedResult: true },
+		);
+		for (const newline of ['\n', '\r\n']) {
+			for (const [body, codes] of [
+				['let make = S.Failed\n return make(42)', []],
+				['return S.Failed', ['L2043', 'L2043']],
+				['return S.Failed()', ['L2013']],
+				['return S.Missing', ['L2014']],
+				['return S.Missing(absent)', ['L2012', 'L2014', 'L1010']],
+				['return Absent.Failed(42)', ['L1010', 'L2012', 'L2014']],
+				['return S.Pending(42)', ['L2012']],
+				['return apply(S.Failed)', []],
+			] as const) {
+				const input = projectInput(
+					'pub enum Status {\n Pending\n Failed(Int)\n}\n',
+					('import { Status as S } from "./domain.virune"\n'
+						+ 'fn apply(f: fn(Int) -> S) -> S => f(42)\n'
+						+ 'pub fn main() -> S {\n // 🌱\n ' + body + '\n}\n').replaceAll('\n', newline),
+				);
+				const legacy = await compileWithLegacyKernel(input);
+				const fresh = compileWithProjectCompilerBoundary(module, input);
+				const actual = projectCompilerResultToKernelOutput(fresh);
+				assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, body);
+				assert.equal(legacy.accepted, codes.length === 0, body);
+				assert.equal(actual.accepted, legacy.accepted, body);
+				assert.deepEqual(actual.diagnostics, legacy.diagnostics, body);
+				assert.deepEqual({ ...session.compile(input), stats: fresh.stats }, fresh, body);
+				for (const product of [legacy, actual]) {
+					if (product.accepted) {
+						const result = await executeKernelOutputWithNode(input, product);
+						assert.equal(result.exitCode, 0, body);
+						assert.deepEqual(result.returnValue, { $tag: 'Failed', $values: [42] }, body);
+					} else {
+						assertEntryNotEmitted(product, body);
+					}
+				}
+			}
+		}
 	});
 });
 
@@ -485,6 +531,186 @@ test('enum namespace properties retain source names when JavaScript bindings nee
 			const actual = await executeKernelOutputWithNode(input, self);
 			assert.deepEqual(actual.returnValue, { $tag: tag, $values: values });
 			assert.deepEqual(actual, await executeKernelOutputWithNode(input, legacy));
+		}
+	});
+});
+
+test('enum constructors preserve keys under strict bindings and runtime imports', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [local, name, values] of [
+			['eval', 'arguments', []],
+			['private', 'intAdd', [42]],
+			['makeVariant', 'interface', [42]],
+		] as const) {
+			const input = projectInput(
+				'pub enum package {\n arguments\n intAdd(Int)\n interface(Int)\n}\n',
+				[
+					`import { package as ${local} } from "./domain.virune"`,
+					`pub fn main() -> ${local} {`,
+					` let member = ${local}.${name}`,
+					values.length === 0 ? ' return member' : ' return member(40 + 2)',
+					'}',
+					'',
+				].join('\n'),
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const self = await kernel.compile(input);
+			assert.equal(legacy.accepted, true, JSON.stringify(legacy.diagnostics));
+			assert.equal(self.accepted, true, JSON.stringify(self.diagnostics));
+			assert.deepEqual(self.exportedSymbols, legacy.exportedSymbols);
+			const actual = await executeKernelOutputWithNode(input, self);
+			assert.equal(actual.exitCode, 0, JSON.stringify(actual.panic));
+			assert.deepEqual(actual.returnValue, { $tag: name, $values: values });
+		}
+	});
+});
+
+test('imported variants reserve names in the consumer and keep their provider diagnostic range', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		for (const newline of ['\n', '\r\n']) {
+			const domain = ['// 🌱', 'pub enum Status {', ' Pending', ' Failed(Int)', '}', ''].join(newline);
+			for (const [local, extra, codes] of [
+				['Pending', '', ['L1004', 'L1005']],
+				['Failed', '', ['L1004', 'L1005']],
+				['Alias', 'fn Failed() -> Int => 42', ['L1005']],
+			] as const) {
+				const input = projectInput(domain, [
+					`import { Status as ${local} } from "./domain.virune"`, extra,
+					`pub fn main() -> ${local} => ${local}.Pending`, '',
+				].join(newline));
+				const legacy = await compileWithLegacyKernel(input);
+				const self = await kernel.compile(input);
+				assert.equal(legacy.accepted, false);
+				assert.deepEqual(legacy.diagnostics.map(item => item.code), codes);
+				assert.equal(self.accepted, false);
+				assert.deepEqual(self.diagnostics, legacy.diagnostics);
+				assertEntryNotEmitted(self, 'a conflicting enum alias must not acquire a runtime binding');
+			}
+			for (const kind of ['', 'type ']) {
+				for (const [local, body] of [
+					['Failed', 'fn Failed() -> Int => 42\npub fn main() -> Int => Failed()'],
+					['Alias', 'pub fn main() -> Int {\n let Failed = 42\n return Failed\n}'],
+				] as const) {
+					const input = projectInput(domain, [
+						'// 🌊', `import ${kind}{ Status as ${local} } from "./domain.virune"`, ...body.split('\n'), '',
+					].join(newline));
+					const legacy = await compileWithLegacyKernel(input);
+					const self = await kernel.compile(input);
+					assert.equal(legacy.accepted, false);
+					assert.equal(self.accepted, false);
+					assert.deepEqual(self.diagnostics, legacy.diagnostics);
+					assert.deepEqual(self.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('bare and qualified enum constructors resolve to the same imported object', async () => {
+	await withGeneratedCompiler(async module => {
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [source, tag, payload] of [
+			['return Pending', 'Pending', []],
+			['return Failed(42)', 'Failed', [42]],
+			['let create = Failed\n return create(42)', 'Failed', [42]],
+			['let create = S.Failed\n return create(42)', 'Failed', [42]],
+		] as const) {
+			const input = projectInput(
+				'pub enum Status { Pending, Failed(Int) }\n',
+				`import { Status as S } from "./domain.virune"\npub fn main() -> S {\n ${source}\n}\n`,
+			);
+			const stable = await compileWithLegacyKernel(input);
+			const self = await kernel.compile(input);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(self.accepted, true, JSON.stringify(self.diagnostics));
+			assert.deepEqual(self.exportedSymbols, stable.exportedSymbols);
+			const execution = await executeKernelOutputWithNode(input, self);
+			assert.equal(execution.exitCode, 0, JSON.stringify(execution.panic));
+			assert.deepEqual(execution.returnValue, { $tag: tag, $values: payload });
+		}
+		const input = projectInput(
+			'pub enum Status { Pending, Failed(Int) }\n',
+			'import { Status as S } from "./domain.virune"\npub fn main() -> S => S\n',
+		);
+		const legacy = await compileWithLegacyKernel(input);
+		const self = await kernel.compile(input);
+		assert.equal(legacy.accepted, true);
+		assert.equal(self.accepted, true, JSON.stringify(self.diagnostics));
+		const expected = await executeKernelOutputWithNode(input, legacy);
+		const actual = await executeKernelOutputWithNode(input, self);
+		assert.equal(expected.exitCode, 0);
+		assert.equal(actual.exitCode, 0);
+		assert.deepEqual(actual.returnValue, expected.returnValue);
+	});
+});
+
+test('type-only enum imports validate the provider without introducing a runtime binding', async () => {
+	await withGeneratedCompiler(async module => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('enum-type-only', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		for (const [kind, value, accepted] of [
+			['type ', '42', true],
+			['', '42', true],
+			['type ', '42', true],
+			['type ', 'S.Pending', false],
+			['type ', '42', true],
+		] as const) {
+			const input = projectInput(
+				'pub enum Status { Pending, Failed(Int) }\n',
+				`import ${kind}{ Status as S } from "./domain.virune"\nfn pass(s: S) -> S => s\npub fn main() -> ${accepted ? 'Int' : 'S'} => ${value}\n`,
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const fresh = compileWithProjectCompilerBoundary(module, input);
+			const result = session.compile(input);
+			assert.equal(legacy.accepted, accepted, JSON.stringify(legacy.diagnostics));
+			assert.equal(result.accepted, accepted, JSON.stringify(result.diagnostics));
+			assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+			if (!accepted) {
+				assert.deepEqual(result.diagnostics.map(d => d.code), ['L1012']);
+				assert.deepEqual(result.emittedModules, []);
+				assert.equal(result.stats.reusedParsedModules, 1);
+				assert.equal(result.stats.checkedModules, 2);
+				assert.equal(result.stats.reusedCheckedModules, 0);
+				assert.equal(result.stats.reusedEmittedModules, 0);
+			} else {
+				const entry = result.emittedModules.find(m => m.sourcePath === input.entryPath);
+				assert.ok(entry);
+				assert.equal(entry.code.includes('./domain.js'), kind === '');
+			}
+		}
+		// A type-only value use rejects the build. Its declaration must
+		// still drive independent call, argument and member diagnostics.
+		for (const [body, codes] of [
+			['Failed(42)', ['L1012']],
+			['S.Failed()', ['L1012', 'L2013']],
+			['Failed(42, 43)', ['L1012', 'L2013']],
+			['S.Pending()', ['L1012', 'L2012']],
+			['S.Missing()', ['L1012', 'L2012', 'L2014']],
+			['S.Failed(true)', ['L1012', 'L2043']],
+		] as const) {
+			const input = projectInput(
+				'pub enum Status { Pending, Failed(Int) }\r\n',
+				`// 🌱\r\nimport type { Status as S } from "./domain.virune"\r\npub fn main() -> S => ${body}\r\n`,
+			);
+			const legacy = await compileWithLegacyKernel(input);
+			const fresh = compileWithProjectCompilerBoundary(module, input);
+			const warm = session.compile(input);
+			assert.equal(legacy.accepted, false);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), codes, body);
+			assert.equal(warm.accepted, false);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+			assert.deepEqual(projectCompilerResultToKernelOutput(warm).diagnostics, legacy.diagnostics, body);
+			assert.deepEqual(warm.emittedModules, []);
+			assert.equal(warm.stats.reusedCheckedModules, 0);
+			assert.equal(warm.stats.reusedEmittedModules, 0);
 		}
 	});
 });

@@ -6,14 +6,14 @@
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, checkMvpProjectTypesJson } from "./checker.virune"
-import { emitMvpProjectJson, nativeJsExportBinding, safeName } from "./emitter.virune"
+import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticMember, SemanticType } from "./frontend-semantic-model.virune"
 import { checkFrontendDataTypesJson, isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 import { compactTypeName, genericArgument, MvpExport, MvpExpression, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpImportBinding, listType, optionalType, MvpCompilation, MvpDiagnostic, MvpFunction, MvpImport, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpType, isRepresentableMvpJsExport, errorDiagnostic, optionalElementType, typeFromName, typeName, functionParameterNames, functionReturnName } from "./model.virune"
-import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithAliasesJson } from "./parser.virune"
+import { MvpLocalTypeAlias, isMvpScalarType, parseMvpSourceWithImportsJson } from "./parser.virune"
 import { ProjectEmitterDependency, ProjectEmitterExport, ProjectEmitterModule, ProjectEmitterRequest, ProjectEmitterResult, ProjectEmittedModule, emitProject } from "./project-emitter.virune"
 import { ProjectLinkDependency, ProjectLinkDiagnostic, ProjectLinkExport, ProjectLinkResult, linkProjectJson } from "./project-linker.virune"
 import { ProjectSemanticDiagnostic, ProjectSemanticModule, ProjectSemanticReference, ProjectSemanticRequest, ProjectSemanticResult, ProjectSemanticSymbol, checkProjectSemantics } from "./project-semantic.virune"
@@ -833,15 +833,29 @@ fn importedReceiverDiagnostics(projectModule: ProjectLinkModulePayload, name: St
 			let message = "Type-only import " + name + " cannot be used as a value"
 			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L1012", message, span)))
 		} else {
-			// The Project adapter converts L1010 token ends to inclusive offsets.
-			let reference = parserSpan(start, legacyDiagnosticPosition(projectModule.source, receiver.span.end, false))
-			let unknown = parserDiagnostic("L1010", "Unknown name " + name, reference)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, unknown))
-			let missing = parserDiagnostic("L2014", "Type <invalid> has no field " + node.text, span)
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, missing))
+			diagnostics = List.concat(diagnostics, missingMemberDiagnostics(projectModule, receiver, node, "", false))
 		}
 	}
 	return diagnostics
+}
+
+fn missingMemberDiagnostics(projectModule: ProjectLinkModulePayload, receiver: FrontendAstNode, field: FrontendAstNode, owner: String, called: Bool) -> List<ProjectCompilerDiagnosticV1> {
+	let start = legacyDiagnosticPosition(projectModule.source, receiver.span.start, false)
+	let span = parserSpan(start, legacyDiagnosticPosition(projectModule.source, field.span.end, true))
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	if owner == "" {
+		// The Project adapter converts L1010 token ends to inclusive offsets.
+		let reference = parserSpan(start, legacyDiagnosticPosition(projectModule.source, receiver.span.end, false))
+		let unknown = parserDiagnostic("L1010", "Unknown name " + receiver.text, reference)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, unknown))
+	}
+	if called {
+		let invalid = parserDiagnostic("L2012", "Value of type <invalid> is not callable", span)
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, invalid))
+	}
+	let name = if owner == "" then "<invalid>" else owner
+	let missing = parserDiagnostic("L2014", "Type " + name + " has no field " + field.text, span)
+	return List.append(diagnostics, sourceDiagnostic(projectModule.path, missing))
 }
 
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>) -> Result<List<PackageFunctionLink>, List<ProjectCompilerDiagnosticV1>> {
@@ -879,7 +893,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					let kind = directProjectExportKind(exports, owner, imported)
 					if kind != "" {
-						if typeOnly && dataTypeDeclaration(kind) {
+						if typeOnly && dataTypeDeclaration(kind) && kind != "EnumDeclaration" {
 							diagnostics = List.concat(diagnostics, importedReceiverDiagnostics(projectModule, localName, true))
 						}
 						if dataTypeDeclaration(kind) {
@@ -1357,10 +1371,6 @@ fn compileMvpSource(checkedJson: String, jsExports: List<String>, nativeExports:
 	return Json.decode<MvpCompilation>(raw)
 }
 
-fn runtimeImportLine() -> String {
-	return "import { Err, None, Ok, Some, checkForeignBigInt, checkForeignBool, checkForeignFloat, checkForeignString, debugValue, decodeJsonValue, defensiveCopy, byteCreate, bytesConcat, bytesEmpty, bytesFromBase64, bytesFromHex, bytesFromUtf8, bytesGet, bytesLength, bytesReadInt32, bytesSet, bytesSlice, bytesToBase64, bytesToHex, bytesToUtf8, bytesWriteInt32, mutableBytesCreate, mutableBytesFill, mutableBytesFromBytes, mutableBytesGet, mutableBytesLength, mutableBytesSet, mutableBytesToBytes, durationHours, durationMilliseconds, durationMinutes, durationSeconds, durationToMilliseconds, encodeFfiValue, encodeJsonValue, floatToInt, int16Create, int16ToInt, int32Create, int32ToInt, int64Create, int64ToBigInt, int8Create, int8ToInt, intAdd, intDivide, intMultiply, intNegate, intRemainder, intSubtract, isPropagation, listAll, listAny, listAppend, listConcat, listDrop, listEnumerate, listFilter, listFind, listFirst, listFlatMap, listFold, listGet, listIsEmpty, listIsNotEmpty, listLast, listLength, listMap, listPrepend, listReverse, listTake, listUnique, listUniqueBy, listZip, makeRecord, makeVariant, mapEmpty, mapEntries, mapGet, mapHas, mapKeys, mapMapValues, mapMerge, mapRemove, mapSet, mapSize, mapValues, optionAndThen, optionCollect, optionFilter, optionMap, optionToResult, optionUnwrapOr, panic, parallel, parallelTry, parseJson, propagate, queueDequeue, queueEmpty, queueEnqueue, resultAndThen, resultCollect, resultCollectErrors, resultMap, resultMapError, resultOrElse, resultToOption, resultUnwrapOr, rootTaskContext, runDefers, runDefersAsync, safeCall, safeCallAsync, setAdd, setDifference, setEmpty, setFrom, setHas, setIntersection, setRemove, setSize, setToList, setUnion, stackEmpty, stackPop, stackPush, streamCollect, streamFilter, streamFromList, streamMap, streamTake, stringAt, stringCodePoints, stringContains, stringGraphemeLength, stringGraphemes, stringEndsWith, stringIsEmpty, stringIsNotEmpty, stringJoin, stringNormalizeNfc, stringNormalizeNfd, stringNormalizeNfkc, stringNormalizeNfkd, stringLength, stringReplace, stringSlice, stringSplit, stringStartsWith, stringToLowerCase, stringToUpperCase, stringTrim, stringTrimEnd, stringTrimStart, taskFirstOkBuiltin, taskMapParallelBuiltin, taskRaceBuiltin, taskRetryBuiltin, taskSleepBuiltin, taskSuperviseBuiltin, taskTimeoutBuiltin, uint16Create, uint16ToInt, uint32Create, uint32ToInt, uint64Create, uint64ToBigInt, uint8Create, uint8ToInt, updateRecord, valid, invalid, validationAndThen, validationCollect, validationMap, validateFfiValue, viruneEquals } from '@virune/runtime/v2/index.js';"
-}
-
 fn splitLines(value: String) -> List<String> {
 	let mut completedLines: List<String> = []
 	// List.append copies its input. Accumulate short batches so a large
@@ -1446,7 +1456,7 @@ fn functionImportLine(modulePath: String, importValue: MvpImport, modules: List<
 				bindings = bindings + ", "
 			}
 			let emittedName = if packageAccess || hasFieldName(jsExports, binding.importedName) then nativeJsExportBinding(binding.importedName) else if enumAllowed then safeName(binding.importedName) else binding.importedName
-			let localName = if packageAccess || enumAllowed then safeName(binding.localName) else binding.localName
+			let localName = if enumAllowed then moduleBindingName(binding.localName) else if packageAccess then safeName(binding.localName) else binding.localName
 			bindings = bindings + importBindingText(emittedName, localName)
 			first = false
 		}
@@ -2356,12 +2366,124 @@ fn localImportName(item: String, name: String) -> String {
 
 // Resolve the value namespace before lowering. The same binder diagnostics
 // apply to records and enum namespaces, even in a nested block or pattern.
-fn enumImportValueNames(projectModule: ProjectLinkModulePayload, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<String> {
-	let mut names: List<String> = []
+record ImportedVariantBinding {
+	name: String
+	owner: String
+	span: ParserSpan
+}
+
+record EnumImportScope {
+	path: String
+	typeOnly: List<String>
+	rejectedUses: List<ProjectCompilerDiagnosticV1>
+	diagnosticImports: List<MvpImport>
+	names: List<String>
+	variants: List<ImportedVariantBinding>
+}
+
+// The enum's synthetic declaration in the importing module reserves
+// its variant names, even when the enum itself has been renamed.
+// The diagnostic points to the provider's first payload annotation,
+// or to the synthetic declaration origin for a payloadless variant.
+fn importedVariantBindings(modules: List<ProjectLinkModulePayload>, owner: String, name: String) -> List<ImportedVariantBinding> {
+	let mut variants: List<ImportedVariantBinding> = []
+	for provider in modules {
+		if provider.path != owner {
+			continue
+		}
+		let nodes = provider.parse.nodes
+		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+			let declaration = projectAstNodeAt(nodes, id)
+			if declaration.kind != "EnumDeclaration" || declaration.text != name {
+				continue
+			}
+			for child in declaration.children {
+				let body = projectAstNodeAt(nodes, child)
+				if body.kind != "EnumBody" {
+					continue
+				}
+				for variantId in body.children {
+					let variant = projectAstNodeAt(nodes, variantId)
+					let span = match List.get(variant.children, 0) {
+						Some(payload) => projectAstNodeAt(nodes, payload).span
+						None => fallbackSpan()
+					}
+					variants = List.append(variants, ImportedVariantBinding {
+						name: variant.text,
+						owner: owner,
+						span: if List.isEmpty(variant.children) then span else parserSpan(legacyDiagnosticPosition(provider.source, span.start, false), legacyDiagnosticPosition(provider.source, span.end, true)),
+					})
+				}
+			}
+		}
+		break
+	}
+	return variants
+}
+
+// An enum namespace reserves its variants as bare names, including
+// through a renamed type-only import. A known member uses the entire
+// access as its span. A failed lookup checks the receiver separately.
+fn typeOnlyEnumUses(projectModule: ProjectLinkModulePayload, local: String, variants: List<ImportedVariantBinding>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut names: List<String> = [local]
+	for variant in variants {
+		if !frontendHasLocalDeclarationName(projectModule, variant.name) {
+			names = List.append(names, variant.name)
+		}
+	}
 	let nodes = projectModule.parse.nodes
+	let mut members: List<(Int, ParserSpan)> = []
+	for node in nodes {
+		if node.kind == "FieldExpression" && hasFieldName(names, node.text) {
+			let receiver = projectAstNodeAt(nodes, match List.get(node.children, 0) {
+				Some(id) => id
+				None => -1
+			})
+			if receiver.kind == "IdentifierExpression" && receiver.text == local {
+				for variant in variants {
+					if node.text == variant.name {
+						members = List.append(members, (receiver.id, node.span))
+						break
+					}
+				}
+			}
+		}
+	}
+	for node in nodes {
+		if node.kind != "IdentifierExpression" || !hasFieldName(names, node.text) {
+			continue
+		}
+		let mut location = node.span
+		for member in members {
+			location = match member {
+				(id, span) => if id == node.id then span else location
+			}
+		}
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, location.start, false), legacyDiagnosticPosition(projectModule.source, location.end, true))
+		let message = "Type-only import " + node.text + " cannot be used as a value"
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L1012", message, span)))
+	}
+	return diagnostics
+}
+
+fn enumImportScope(projectModule: ProjectLinkModulePayload, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> EnumImportScope {
+	let mut typeOnly: List<String> = []
+	let mut rejectedUses: List<ProjectCompilerDiagnosticV1> = []
+	let mut diagnosticImports: List<MvpImport> = []
+	let mut names: List<String> = []
+	let mut variants: List<ImportedVariantBinding> = []
+	let nodes = projectModule.parse.nodes
+	let mut functions: List<String> = []
 	for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
 		let declaration = projectAstNodeAt(nodes, id)
-		if declaration.kind != "ImportDeclaration" || String.contains(declaration.text, " type") {
+		if declaration.kind == "FunctionDeclaration" {
+			functions = List.append(functions, declaration.text)
+		}
+	}
+	for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind != "ImportDeclaration" {
 			continue
 		}
 		for dependency in dependencies {
@@ -2376,13 +2498,55 @@ fn enumImportValueNames(projectModule: ProjectLinkModulePayload, dependencies: L
 						let local = localImportName(item.text, definition.name)
 						if item.kind == "ImportItem" && local != "" {
 							names = List.append(names, local)
+							let members = importedVariantBindings(modules, owner, definition.name)
+							variants = List.concat(variants, members)
+							let mut rejected = hasFieldName(functions, local)
+							if String.contains(declaration.text, " type") {
+								typeOnly = List.append(typeOnly, local)
+								let errors = typeOnlyEnumUses(projectModule, local, members)
+								rejectedUses = List.concat(rejectedUses, errors)
+								rejected = rejected || List.isNotEmpty(errors)
+							}
+							if rejected {
+								// Diagnostic signatures never enter the executable import table.
+								let span = MvpSpan {
+									start: mvpDeclarationPosition(item.span.start),
+									end: mvpDeclarationPosition(item.span.end),
+								}
+								let binding = MvpImportBinding {
+									importedName: definition.name,
+									localName: local,
+									span: span,
+								}
+								diagnosticImports = List.append(diagnosticImports, MvpImport {
+									specifier: dependency.specifier,
+									bindings: [binding],
+									span: span,
+								})
+							}
 						}
 					}
 				}
 			}
 		}
 	}
-	return names
+	return EnumImportScope {
+		path: projectModule.path,
+		typeOnly: typeOnly,
+		rejectedUses: rejectedUses,
+		diagnosticImports: diagnosticImports,
+		names: names,
+		variants: variants,
+	}
+}
+
+fn typeOnlyEnumNames(scopes: List<EnumImportScope>, path: String) -> List<String> {
+	for scope in scopes {
+		if scope.path == path {
+			return scope.typeOnly
+		}
+	}
+	return []
 }
 
 fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
@@ -2512,7 +2676,7 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 	return Ok(values)
 }
 
-fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedScalarAlias>) -> Result<String, List<JsonError>> {
+fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedScalarAlias>, typeOnlyEnums: List<String>) -> Result<String, List<JsonError>> {
 	let mut values: List<String> = []
 	for alias in aliases {
 		values = List.append(values, alias.name)
@@ -2525,6 +2689,12 @@ fn loweringAliasKey(aliases: List<MvpLocalTypeAlias>, imported: List<ImportedSca
 		values = List.append(values, binding.name)
 		values = List.append(values, owner)
 	}
+	// Preserve the Host's flat name/target pairs. Only the presence
+	// of a validated type-only enum name affects this parse.
+	for name in typeOnlyEnums {
+		values = List.append(values, name)
+		values = List.append(values, "type-only:enum")
+	}
 	return Json.encode<List<String>>(values)
 }
 
@@ -2535,10 +2705,6 @@ fn lowerParsePacket(packets: List<ProjectLoweringParsePacketV1>, source: Project
 		}
 	}
 	return None
-}
-
-fn parseLoweringSource(source: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
-	return parseMvpSourceWithAliasesJson(source, aliases)
 }
 
 fn cachedBodyCode(bodies: List<ProjectBodyPacketV1>, path: String, jsExportsJson: String, nativeExportsJson: String) -> String? {
@@ -3333,7 +3499,27 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 	return Json.encode<List<String>>(witnesses)
 }
 
-fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
+fn appendCheckedDiagnostics(previous: List<ProjectCompilerDiagnosticV1>, problems: List<MvpDiagnostic>, projectModule: ProjectLinkModulePayload, frontendModules: List<ProjectLinkModulePayload>, diagnosticImports: List<MvpImport>, variants: List<ProjectExternalSignature>, enumValues: List<ImportedEnumValue>, dependencies: List<ProjectLinkDependency>, enumProviders: List<EnumProvider>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics = previous
+	for value in problems {
+		if value.code == "L1010" || value.code == "L2013" {
+			let errors = enumExpressionDiagnostics(value, projectModule, diagnosticImports, variants, enumValues, dependencies, enumProviders)
+			if List.isNotEmpty(errors) {
+				diagnostics = List.concat(diagnostics, errors)
+				continue
+			}
+		}
+		if value.code == "ReturnMismatch" || value.code == "L2043" {
+			let item = mvpDiagnostic(projectModule.path, errorDiagnostic("L2043", value.message, value.span))
+			diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, projectModule.path, item, value.code == "ReturnMismatch"))
+			continue
+		}
+		diagnostics = List.append(diagnostics, mvpDiagnostic(projectModule.path, value))
+	}
+	return diagnostics
+}
+
+fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCompilerSourceV1>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, aliasImports: List<ImportedScalarAlias>, recordScope: List<ProjectRecordImport>, enumScopes: List<EnumImportScope>, packageLinks: List<PackageFunctionLink>, diagnosticOnly: Bool, cache: ProjectSessionCache) -> Result<ProjectLoweringSummary, List<JsonError>> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let mut parsedSources: List<ParsedMvpProjectSource> = []
 	let mut loweringParses: List<ProjectLoweringParsePacketV1> = []
@@ -3385,7 +3571,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				target: binding.target,
 			})
 		}
-		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliasesWithRecords, importedAliases)? else ""
+		let typeOnlyEnums = typeOnlyEnumNames(enumScopes, source.path)
+		let aliasesJson = if cache.parseEnabled then loweringAliasKey(aliasesWithRecords, importedAliases, typeOnlyEnums)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
 		if match priorParse {
 			Some(_) => true
@@ -3395,7 +3582,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let parsedEncoded = match priorParse {
 			Some(value) => value
-			None => parseLoweringSource(source.text, checkedAliases)?
+			None => parseMvpSourceWithImportsJson(source.text, checkedAliases, typeOnlyEnums)?
 		}
 		let raw = Json.parse(parsedEncoded)?
 		let parsed = Json.decode<MvpParseTransport>(raw)?
@@ -3435,7 +3622,15 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut enumProviders: List<EnumProvider> = []
 	for provider in frontendModules {
 		let names = runtimeEnumNames(parsedSources, frontendModules, exports, dependencies, provider.path)
-		if List.isNotEmpty(names) {
+		let mut diagnosticProvider = false
+		for scope in enumScopes {
+			for item in scope.diagnosticImports {
+				if dependencyTargetPath(dependencies, scope.path, item.specifier) == provider.path {
+					diagnosticProvider = true
+				}
+			}
+		}
+		if List.isNotEmpty(names) || diagnosticProvider {
 			// The fixed Seed cannot import a public signature returning a foreign record.
 			let rawProvider = Json.parse(checkFrontendDataTypesJson(provider.source)?)?
 			enumProviders = List.append(enumProviders, EnumProvider {
@@ -3528,8 +3723,24 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let localEnums = runtimeEnumNamesForPath(enumProviders, source.path)
 		let decodeTypes = if usesJsonDecoder(source.moduleValue) then enumDecodeBindings(source, enumProviders, dependencies, frontendModules)? else ""
-		let importedVariants = importedEnumSignatures(source, frontendModules, exports, dependencies, recordScope, enumProviders)?
-		let mut variants = importedVariants
+		let mut variants = importedEnumSignatures(source, frontendModules, exports, dependencies, recordScope, enumProviders)?
+		let mut diagnosticImports = source.moduleValue.imports
+		for scope in enumScopes {
+			if scope.path != source.path {
+				continue
+			}
+			// Recover argument and member errors from the same validated
+			// signatures as a value import. Binding errors forbid emission.
+			for item in scope.diagnosticImports {
+				let owner = dependencyTargetPath(dependencies, source.path, item.specifier)
+				for binding in item.bindings {
+					variants = List.append(variants, enumNamespaceMarker(binding))
+					let members = enumConstructorSignatures(source, binding.importedName, binding.localName, binding.span, owner, frontendModules, exports, dependencies, recordScope, enumProviders)?
+					variants = List.concat(variants, members)
+				}
+			}
+			diagnosticImports = List.concat(diagnosticImports, scope.diagnosticImports)
+		}
 		for provider in frontendModules {
 			if provider.path != source.path || List.isEmpty(localEnums) {
 				continue
@@ -3547,6 +3758,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				}
 			}
 		}
+		let enumValues = importedEnumValues(variants, source.moduleValue.functions)
 		let externalJson = Json.encode<List<ProjectExternalSignature>>(List.concat(signatures, variants))?
 		let recordAliases = recordScopeAliases(recordScope, source.path)
 		let importedFields = recordScopeFields(recordScope, frontendModules, source.path)?
@@ -3560,14 +3772,17 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let fields = List.concat(importedFields, localFields)
 		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
 		let unequalEnums = enumsWithoutEquality(source, enumTraits, dependencies)
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, localEnums, unequalEnums, decodeTypes, emptyApplications)? else externalJson
+		// Checked receipts cover an entire project. A synthetic binding
+		// may supply diagnostics, but never a reusable successful check.
+		let useChecks = cache.checkEnabled && !diagnosticOnly
+		let checkKey = if useChecks then recordCheckKey(externalJson, recordAliases, fields, localEnums, unequalEnums, decodeTypes, emptyApplications)? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
 		let proofRequired = publicAliases || hasFieldName(priorLoweringPaths, source.path)
 		let loweringProven = !proofRequired || hasFieldName(loweringHits, source.path)
 		let noCached: String? = None
-		let cached = if loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
+		let cached = if useChecks && loweringProven then hasCheckedPacket(cache.checks, source, checkKey) else noCached
 		let reused = match cached {
 			Some(_) => true
 			None => false
@@ -3579,9 +3794,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => if List.isEmpty(variants) && List.isEmpty(localEnums) && decodeTypes == "" then checkMvpProjectTypesJson(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, unequalEnums)? else normalizeExternalVariantHir(checkMvpProjectTypesJson(prepareExternalVariantInput(source.parsedEncoded, variants)?, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, unequalEnums)?, variants, localEnums, decodeTypes)?
+			None => if List.isEmpty(variants) && List.isEmpty(localEnums) && decodeTypes == "" then checkMvpProjectTypesJson(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, unequalEnums)? else normalizeExternalVariantHir(checkMvpProjectTypesJson(prepareExternalVariantInput(source.moduleValue, variants, enumValues)?, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, unequalEnums)?, variants, localEnums, decodeTypes)?
 		}
-		if cache.checkEnabled {
+		if useChecks {
 			checks = List.append(checks, ProjectCheckPacketV1 {
 				path: source.path,
 				text: source.text,
@@ -3600,6 +3815,11 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let projectModule = match projectModuleValue {
 			Some(value) => value
 			None => panic("Missing project module while emitting public enum runtime")
+		}
+		if diagnosticOnly {
+			let checked = Json.decode<MvpCheckTransport>(Json.parse(checkedJson)?)?
+			diagnostics = appendCheckedDiagnostics(diagnostics, checked.diagnostics, projectModule, frontendModules, diagnosticImports, variants, enumValues, dependencies, enumProviders)
+			continue
 		}
 		let runtimeSummary = publicEnumRuntimeLines(projectModule, exports, localEnums, enumProviders)?
 		for value in runtimeSummary.diagnostics {
@@ -3625,14 +3845,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
-		for value in compilation.diagnostics {
-			if value.code == "ReturnMismatch" || value.code == "L2043" {
-				let item = mvpDiagnostic(source.path, errorDiagnostic("L2043", value.message, value.span))
-				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
-				continue
-			}
-			diagnostics = List.append(diagnostics, mvpDiagnostic(source.path, value))
-		}
+		diagnostics = appendCheckedDiagnostics(diagnostics, compilation.diagnostics, projectModule, frontendModules, diagnosticImports, variants, enumValues, dependencies, enumProviders)
 		if compilation.accepted {
 			if List.isNotEmpty(jsExports.diagnostics) {
 				diagnostics = List.concat(diagnostics, jsExports.diagnostics)
@@ -5249,10 +5462,15 @@ fn importBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 	return diagnostics
 }
 
-fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, exports: List<ProjectLinkExport>, recordNames: List<String>) -> List<ProjectCompilerDiagnosticV1> {
+record ModuleValueDiagnostics {
+	declarations: List<ProjectCompilerDiagnosticV1>
+	imported: List<ProjectCompilerDiagnosticV1>
+}
+
+fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasImports: List<ImportedScalarAlias>, exports: List<ProjectLinkExport>, recordNames: List<String>, enums: EnumImportScope) -> ModuleValueDiagnostics {
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
-	let mut dataValueNames = recordNames
+	let mut dataValueNames = List.concat(recordNames, enums.names)
 	let mut valueNames: List<String> = []
 	for binding in aliasImports {
 		if binding.importer == projectModule.path {
@@ -5265,6 +5483,7 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasI
 			dataValueNames = List.append(dataValueNames, declaration.text)
 		}
 	}
+	let mut imported: List<ProjectCompilerDiagnosticV1> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
@@ -5272,8 +5491,17 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasI
 		if isValue {
 			let name = declaration.text
 			if hasFieldName(dataValueNames, name) || hasFieldName(valueNames, name) {
-				let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", declaration.span)
-				diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, collision))
+				// A conflict with an imported enum is checked at the
+				// declaration signature. Keep the existing declaration
+				// range for collisions between module-local values.
+				let enumConflict = declaration.kind == "FunctionDeclaration" && hasFieldName(enums.names, name)
+				let span = if enumConflict then declarationDiagnosticSpan(projectModule.source, nodes, declaration) else declaration.span
+				let collision = sourceDiagnostic(projectModule.path, parserDiagnostic("L1005", "Name " + name + " is already defined", span))
+				if enumConflict {
+					imported = List.append(imported, collision)
+				} else {
+					diagnostics = List.append(diagnostics, collision)
+				}
 			} else {
 				valueNames = List.append(valueNames, name)
 			}
@@ -5310,7 +5538,21 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, aliasI
 			}
 		}
 	}
-	return diagnostics
+	for variant in enums.variants {
+		let name = variant.name
+		let registered = hasFieldName(dataValueNames, name)
+		if registered {
+			let duplicate = parserDiagnostic("L1004", "Duplicate enum variant " + name, variant.span)
+			imported = List.append(imported, sourceDiagnostic(variant.owner, duplicate))
+		}
+		if registered || hasFieldName(valueNames, name) || hasFieldName(moduleNames, name) {
+			let collision = parserDiagnostic("L1005", "Name " + name + " is already defined", variant.span)
+			imported = List.append(imported, sourceDiagnostic(variant.owner, collision))
+		} else {
+			moduleNames = List.append(moduleNames, name)
+		}
+	}
+	return ModuleValueDiagnostics { declarations: diagnostics, imported: imported }
 }
 
 fn predeclaredProjectTypeName(name: String) -> Bool {
@@ -5513,6 +5755,8 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		Err(_) => publicAliasImports
 	}
 	let semantics: ProjectSemanticResult = checkProjectSemantics(semanticRequest(parsed.modules, linked.exportedSymbols))
+	let mut enumScopes: List<EnumImportScope> = []
+	let mut variantErrors: List<ProjectCompilerDiagnosticV1> = []
 	let mut frontendDiagnostics: List<ProjectCompilerDiagnosticV1> = match packageLinks {
 		Ok(_) => []
 		Err(values) => values
@@ -5530,15 +5774,25 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in moduleRecordDiagnostics(projectModule, recordScope, aliasImports) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
-		let importedNames = List.concat(recordImportValueNames(projectModule.path, recordScope), enumImportValueNames(projectModule, linked.dependencies, linked.exportedSymbols))
-		for value in moduleValueBindingDiagnostics(projectModule, aliasImports, linked.exportedSymbols, importedNames) {
-			frontendDiagnostics = List.append(frontendDiagnostics, value)
+		let enums = enumImportScope(projectModule, parsed.modules, linked.dependencies, linked.exportedSymbols)
+		if List.isNotEmpty(enums.typeOnly) || List.isNotEmpty(enums.diagnosticImports) {
+			enumScopes = List.append(enumScopes, enums)
+			variantErrors = List.concat(variantErrors, enums.rejectedUses)
 		}
-		frontendDiagnostics = List.concat(frontendDiagnostics, importBinderDiagnostics(projectModule, importedNames))
+		let recordNames = recordImportValueNames(projectModule.path, recordScope)
+		let values = moduleValueBindingDiagnostics(projectModule, aliasImports, linked.exportedSymbols, recordNames, enums)
+		frontendDiagnostics = List.concat(frontendDiagnostics, values.declarations)
+		frontendDiagnostics = List.concat(frontendDiagnostics, importBinderDiagnostics(projectModule, recordNames))
+		variantErrors = List.concat(variantErrors, values.imported)
+		let mut reserved = enums.names
+		for variant in enums.variants {
+			reserved = List.append(reserved, variant.name)
+		}
+		variantErrors = List.concat(variantErrors, importBinderDiagnostics(projectModule, reserved))
 	}
 	// Source declaration diagnostics take precedence over the derived export table.
 	if List.isEmpty(frontendDiagnostics) && !semantics.accepted {
-		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(emptyCompilerDiagnostics(), semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, appendSemanticDiagnostics(variantErrors, semantics.diagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	// Check field and payload annotations only after their declarations are valid.
 	if List.isEmpty(frontendDiagnostics) {
@@ -5553,7 +5807,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				frontendDiagnostics = List.concat(frontendDiagnostics, moduleIndependentAliasArityDiagnostics(projectModule))
 			}
 		}
-		return checkedReply(rejectedResult(request, frontendDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(variantErrors, frontendDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
 	let mut aliasDiagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in parsed.modules {
@@ -5564,9 +5818,15 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {
-		return checkedReply(rejectedResult(request, aliasDiagnostics, dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
+		return checkedReply(rejectedResult(request, List.concat(variantErrors, aliasDiagnostics), dependencies, exportedSymbols, parsed.counts, semantics.checkedModules, 0)?, [])
 	}
-	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, localLinks, cache)?
+	let lowered = lowerProjectSources(records, request.sources, parsed.modules, linked.dependencies, accessible, aliasImports, recordScope, enumScopes, localLinks, List.isNotEmpty(variantErrors), cache)?
+	// A conflicting constructor does not invalidate its provider's
+	// signature. Keep independent argument and arity errors, but discard
+	// all outputs and check receipts from the invalid importing scope.
+	if List.isNotEmpty(variantErrors) {
+		return checkedReply(rejectedResult(request, List.concat(variantErrors, lowered.diagnostics), dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, [])
+	}
 	if !List.isEmpty(lowered.diagnostics) {
 		return checkedReply(rejectedResult(request, lowered.diagnostics, dependencies, exportedSymbols, parsed.counts, lowered.checkedModules, lowered.reusedCheckedModules)?, lowered.checks)
 	}
@@ -6130,10 +6390,10 @@ fn externalVariantName(signature: ProjectExternalSignature) -> String {
 fn externalVariantSourceName(signature: ProjectExternalSignature) -> String {
 	let base = externalVariantBase(signature)
 	let variant = externalVariantName(signature)
-	if String.length(base) == 0 || String.length(variant) == 0 || variant == externalNamespaceMarkerVariant() {
+	if String.length(base) == 0 || String.length(variant) == 0 {
 		return ""
 	}
-	return safeName(base) + "." + safeName(variant)
+	return if variant == externalNamespaceMarkerVariant() then moduleBindingName(base) else moduleBindingName(base) + "." + safeName(variant)
 }
 
 // Validate the signature shape when constructing the table. Qualify a
@@ -6221,11 +6481,69 @@ fn blockedExternalVariantExpression(value: MvpExpression) -> MvpExpression {
 	}
 }
 
-fn prepareExternalVariantExpression(value: MvpExpression, signatures: List<ProjectExternalSignature>) -> MvpExpression {
-	if value.kind != "call" && value.kind != "identifier" || !String.contains(value.text, ".") {
+record ImportedEnumValue {
+	name: String
+	signature: ProjectExternalSignature
+}
+
+// Bind bare names only for an explicit enum in the active scope.
+// A diagnostic-only import cannot publish an artifact or check receipt.
+// Local constructors and indirect dependencies have no namespace marker.
+fn importedEnumValues(signatures: List<ProjectExternalSignature>, functions: List<MvpFunction>) -> List<ImportedEnumValue> {
+	let mut enumValues: List<ImportedEnumValue> = []
+	for signature in signatures {
+		if externalVariantName(signature) == externalNamespaceMarkerVariant() {
+			let base = externalVariantBase(signature)
+			for member in signatures {
+				if member.name != signature.name && externalVariantBase(member) == base {
+					enumValues = List.append(enumValues, ImportedEnumValue {
+						name: base,
+						signature: signature,
+					})
+					break
+				}
+			}
+		}
+	}
+	for signature in signatures {
+		let name = externalVariantName(signature)
+		if name != "" && name != externalNamespaceMarkerVariant() && externalNamespaceOwned(signatures, externalVariantBase(signature)) {
+			// A duplicate is diagnosed by the declaration binder. Keep the
+			// local function's own signature for independent call checking.
+			let mut local = false
+			for function in functions {
+				if function.name == name {
+					local = true
+					break
+				}
+			}
+			if local {
+				continue
+			}
+			enumValues = List.append(enumValues, ImportedEnumValue {
+				name: name,
+				signature: signature,
+			})
+		}
+	}
+	return enumValues
+}
+
+fn importedEnumValueSignature(values: List<ImportedEnumValue>, name: String) -> ProjectExternalSignature? {
+	for value in values {
+		if value.name == name {
+			return Some(value.signature)
+		}
+	}
+	return None
+}
+
+fn prepareExternalVariantExpression(value: MvpExpression, signatures: List<ProjectExternalSignature>, enumValues: List<ImportedEnumValue>) -> MvpExpression {
+	if value.kind != "call" && value.kind != "identifier" {
 		return value
 	}
-	let signatureValue = findExternalVariantSignature(signatures, value.text)
+	let qualified = String.contains(value.text, ".")
+	let signatureValue = if qualified then findExternalVariantSignature(signatures, value.text) else importedEnumValueSignature(enumValues, value.text)
 	if match signatureValue {
 		Some(_) => true
 		None => false
@@ -6248,7 +6566,7 @@ fn prepareExternalVariantExpression(value: MvpExpression, signatures: List<Proje
 				span: value.span,
 			}
 		}
-		if value.kind == "call" && parameterCount > 0 {
+		if parameterCount > 0 {
 			return MvpExpression {
 				kind: value.kind,
 				text: signature.name,
@@ -6259,6 +6577,9 @@ fn prepareExternalVariantExpression(value: MvpExpression, signatures: List<Proje
 		}
 		return blockedExternalVariantExpression(value)
 	}
+	if !qualified {
+		return value
+	}
 	let base = qualifiedSourceBase(value.text)
 	if String.length(base) > 0 && externalNamespaceOwned(signatures, base) {
 		return blockedExternalVariantExpression(value)
@@ -6266,10 +6587,10 @@ fn prepareExternalVariantExpression(value: MvpExpression, signatures: List<Proje
 	return value
 }
 
-fn prepareExternalVariantFunction(value: MvpFunction, signatures: List<ProjectExternalSignature>) -> MvpFunction {
+fn prepareExternalVariantFunction(value: MvpFunction, signatures: List<ProjectExternalSignature>, enumValues: List<ImportedEnumValue>) -> MvpFunction {
 	let mut expressions: List<MvpExpression> = []
 	for expression in value.expressions {
-		expressions = List.append(expressions, prepareExternalVariantExpression(expression, signatures))
+		expressions = List.append(expressions, prepareExternalVariantExpression(expression, signatures, enumValues))
 	}
 	return MvpFunction {
 		isAsync: value.isAsync,
@@ -6284,30 +6605,30 @@ fn prepareExternalVariantFunction(value: MvpFunction, signatures: List<ProjectEx
 	}
 }
 
-fn prepareExternalVariantInput(encoded: String, signatures: List<ProjectExternalSignature>) -> Result<String, List<JsonError>> {
-	let raw = Json.parse(encoded)?
-	let parsed = Json.decode<MvpParseTransport>(raw)?
-	if match parsed.parsedModule {
-		Some(_) => false
-		None => true
-	} {
-		return Ok(encoded)
-	}
-	let moduleValue = match parsed.parsedModule {
-		Some(value) => value
-		None => panic("Missing parsed MVP module after presence check")
-	}
+// Only successfully parsed sources reach lowering. Preserve the typed
+// module and serialize just the rewritten input to the checker.
+fn prepareExternalVariantInput(moduleValue: MvpModule, signatures: List<ProjectExternalSignature>, enumValues: List<ImportedEnumValue>) -> Result<String, List<JsonError>> {
 	let mut functions: List<MvpFunction> = []
 	for function in moduleValue.functions {
-		functions = List.append(functions, prepareExternalVariantFunction(function, signatures))
+		functions = List.append(functions, prepareExternalVariantFunction(function, signatures, enumValues))
 	}
 	return Json.encode<MvpParseTransport>(MvpParseTransport {
 		parsedModule: Some(MvpModule {
 			imports: moduleValue.imports,
 			functions: functions,
 		}),
-		diagnostics: parsed.diagnostics,
+		diagnostics: [],
 	})
+}
+
+// Only the checked HIR may contain an encoded namespace marker.
+fn normalizedEnumSignature(signatures: List<ProjectExternalSignature>, name: String) -> ProjectExternalSignature? {
+	for signature in signatures {
+		if signature.name == name {
+			return Some(signature)
+		}
+	}
+	return None
 }
 
 fn normalizeExternalVariantExpression(value: MvpHirExpression, signatures: List<ProjectExternalSignature>, localEnums: List<String>, decodeTypes: String) -> MvpHirExpression {
@@ -6325,25 +6646,25 @@ fn normalizeExternalVariantExpression(value: MvpHirExpression, signatures: List<
 	if value.kind == "variant" && hasFieldName(localEnums, typeName(value.valueType)) {
 		return MvpHirExpression {
 			kind: if List.isEmpty(value.children) then "local" else "externalVariant",
-			text: safeName(typeName(value.valueType)) + "." + safeName(value.text),
+			text: moduleBindingName(typeName(value.valueType)) + "." + safeName(value.text),
 			valueType: value.valueType,
 			children: value.children,
 			span: value.span,
 		}
 	}
-	if value.kind != "call" {
+	if value.kind != "call" && value.kind != "function" {
 		return value
 	}
-	let signatureValue = findExternalVariantSignature(signatures, value.text)
-	if value.kind == "call" && (match signatureValue {
+	let signatureValue = normalizedEnumSignature(signatures, value.text)
+	if match signatureValue {
 		Some(_) => true
 		None => false
-	}) {
+	} {
 		let signature = match signatureValue {
 			Some(item) => item
 			None => panic("Missing external enum HIR signature after presence check")
 		}
-		if List.isEmpty(signature.parameters) {
+		if value.kind == "function" || List.isEmpty(signature.parameters) {
 			return MvpHirExpression {
 				kind: "local",
 				text: externalVariantSourceName(signature),
@@ -6361,6 +6682,109 @@ fn normalizeExternalVariantExpression(value: MvpHirExpression, signatures: List<
 		}
 	}
 	return value
+}
+
+// A missing signature alone does not prove a missing member. A generic
+// enum or an unsupported payload may have no representable constructor.
+fn missingEnumMember(imports: List<MvpImport>, path: String, name: String, field: String, dependencies: List<ProjectLinkDependency>, providers: List<EnumProvider>) -> Bool {
+	for item in imports {
+		for binding in item.bindings {
+			if binding.localName != name {
+				continue
+			}
+			let owner = dependencyTargetPath(dependencies, path, item.specifier)
+			for provider in providers {
+				if provider.path != owner || !provider.semantic.accepted {
+					continue
+				}
+				for declaration in provider.semantic.declarations {
+					if declaration.kind != "enum" || !declaration.isPublic || declaration.name != binding.importedName || List.isNotEmpty(declaration.typeParameters) {
+						continue
+					}
+					for id in declaration.memberIds {
+						if match semanticMember(provider.semantic.members, id) {
+							Some(member) => member.declarationId != declaration.id || member.kind != "variant" || member.name == field
+							None => true
+						} {
+							return false
+						}
+					}
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Recover only a rejected enum expression at the checker's exact
+// range. The frontend owns the receiver and callee ranges independently
+// of how the MVP represents a call or encodes a blocked constructor.
+fn enumCallDiagnostics(value: MvpDiagnostic, projectModule: ProjectLinkModulePayload, field: FrontendAstNode, expression: FrontendAstNode, signature: ProjectExternalSignature) -> List<ProjectCompilerDiagnosticV1> {
+	let base = externalVariantBase(signature)
+	let called = expression.kind == "CallExpression"
+	let arity = List.length(signature.parameters)
+	if value.code == "L2013" && called && arity > 0 {
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, expression.span.start, false), legacyDiagnosticPosition(projectModule.source, expression.span.end, true))
+		return [sourceDiagnostic(projectModule.path, parserDiagnostic(value.code, value.message, span))]
+	}
+	if value.code == "L1010" && called && arity == 0 {
+		let span = parserSpan(legacyDiagnosticPosition(projectModule.source, field.span.start, false), legacyDiagnosticPosition(projectModule.source, field.span.end, true))
+		return [sourceDiagnostic(projectModule.path, parserDiagnostic("L2012", "Value of type " + base + " is not callable", span))]
+	}
+	return []
+}
+
+fn enumExpressionDiagnostics(value: MvpDiagnostic, projectModule: ProjectLinkModulePayload, imports: List<MvpImport>, signatures: List<ProjectExternalSignature>, enumValues: List<ImportedEnumValue>, dependencies: List<ProjectLinkDependency>, providers: List<EnumProvider>) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	for expression in nodes {
+		let called = expression.kind == "CallExpression"
+		if expression.span.start.offset != value.span.start.offset || expression.span.end.offset != value.span.end.offset {
+			continue
+		}
+		if expression.kind == "IdentifierExpression" && value.code == "L1010" {
+			let span = parserSpan(legacyDiagnosticPosition(projectModule.source, expression.span.start, false), legacyDiagnosticPosition(projectModule.source, expression.span.end, false))
+			return [sourceDiagnostic(projectModule.path, parserDiagnostic(value.code, value.message, span))]
+		}
+		if !called && expression.kind != "FieldExpression" {
+			continue
+		}
+		let field = if called then projectAstNodeAt(nodes, match List.get(expression.children, 0) {
+			Some(id) => id
+			None => -1
+		}) else expression
+		if called && field.kind == "IdentifierExpression" {
+			for binding in enumValues {
+				if binding.name == field.text {
+					return enumCallDiagnostics(value, projectModule, field, expression, binding.signature)
+				}
+			}
+			continue
+		}
+		if field.kind != "FieldExpression" {
+			continue
+		}
+		let receiver = projectAstNodeAt(nodes, match List.get(field.children, 0) {
+			Some(id) => id
+			None => -1
+		})
+		let base = receiver.text
+		if receiver.kind != "IdentifierExpression" || frontendHasLocalDeclarationName(projectModule, base) || List.isNotEmpty(importBinderDiagnostics(projectModule, [base])) {
+			continue
+		}
+		if !externalNamespaceOwned(signatures, base) {
+			if value.code == "L1010" && importLocalBindingCount(imports, base) == 0 && !isGlobalBuiltinValueName(base) {
+				return missingMemberDiagnostics(projectModule, receiver, field, "", called)
+			}
+			continue
+		}
+		let signature = findExternalVariantSignature(signatures, base + "." + field.text)
+		return match signature {
+			Some(item) => enumCallDiagnostics(value, projectModule, field, expression, item)
+			None => if value.code == "L1010" && missingEnumMember(imports, projectModule.path, base, field.text, dependencies, providers) then missingMemberDiagnostics(projectModule, receiver, field, base, called) else []
+		}
+	}
+	return []
 }
 
 fn normalizeExternalVariantDiagnostic(value: MvpDiagnostic) -> MvpDiagnostic {
@@ -6480,6 +6904,17 @@ fn runtimeMetadataFailure(path: String) -> ProjectRuntimeSummary {
 	}
 }
 
+// A binding can collide with a runtime helper or be forbidden in an
+// ES module. Importers and namespace properties still use the public key.
+fn appendEnumBinding(lines: List<String>, name: String, code: String) -> List<String> {
+	let local = moduleBindingName(name)
+	let visible = safeName(name)
+	if local == visible {
+		return List.append(lines, "export " + code)
+	}
+	return List.append(List.append(lines, code), "export { " + local + " as " + visible + " };")
+}
+
 fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, names: List<String>, enumProviders: List<EnumProvider>) -> Result<ProjectRuntimeSummary, List<JsonError>> {
 	let exportCount = List.length(names)
 	if exportCount == 0 {
@@ -6563,16 +6998,16 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List
 					}
 				}
 				memberNames = List.append(memberNames, member.name)
-				let runtimeName = safeName(member.name)
+				let runtimeName = moduleBindingName(member.name)
+				let key = safeName(member.name)
 				if !firstMember {
 					namespaceBindings = namespaceBindings + ", "
 				}
 				let encodedVariant = Json.encode<String>(member.name)?
-				// Legacy emits shorthand properties. Access and declaration use the same binding.
-				namespaceBindings = namespaceBindings + runtimeName
+				namespaceBindings = namespaceBindings + (if key == runtimeName then key else key + ": " + runtimeName)
 				firstMember = false
 				if List.isEmpty(member.typeIds) {
-					lines = List.append(lines, "export const " + runtimeName + " = Object.freeze(makeVariant(" + encodedVariant + ", [], " + encodedTypeId + "));")
+					lines = appendEnumBinding(lines, member.name, "const " + runtimeName + " = Object.freeze(makeVariant(" + encodedVariant + ", [], " + encodedTypeId + "));")
 				} else {
 					let mut constructorArguments = ""
 					let mut firstArgument = true
@@ -6585,10 +7020,10 @@ fn publicEnumRuntimeLines(projectModule: ProjectLinkModulePayload, exports: List
 						firstArgument = false
 						index = index + 1
 					}
-					lines = List.append(lines, "export function " + runtimeName + "(" + constructorArguments + ") { return makeVariant(" + encodedVariant + ", [" + constructorArguments + "], " + encodedTypeId + "); }")
+					lines = appendEnumBinding(lines, member.name, "function " + runtimeName + "(" + constructorArguments + ") { return makeVariant(" + encodedVariant + ", [" + constructorArguments + "], " + encodedTypeId + "); }")
 				}
 			}
-			lines = List.append(lines, "export const " + safeName(declaration.name) + " = Object.freeze({ " + namespaceBindings + " });")
+			lines = appendEnumBinding(lines, declaration.name, "const " + moduleBindingName(declaration.name) + " = Object.freeze({ " + namespaceBindings + " });")
 			lines = List.append(lines, "")
 		}
 	}

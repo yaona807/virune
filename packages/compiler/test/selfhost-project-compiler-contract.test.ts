@@ -3658,9 +3658,27 @@ for (const target of importedArityTargets) {
 			};
 			const afterRevision = session.compile(revised);
 			assert.equal(afterRevision.accepted, false);
-			assert.deepEqual(afterRevision.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [
-				['L2041', 'Box expects 1 type arguments, received 2', path],
-			]);
+			const arity = ['L2041', 'Box expects 1 type arguments, received 2', path];
+			const stableRevision = await compileWithLegacyKernel(revised);
+			assert.deepEqual(projectCompilerResultToKernelOutput(afterRevision).diagnostics, stableRevision.diagnostics);
+			// Both providers now declare Item. Legacy reports that collision
+			// as well as the independent change in the arity of Box.
+			assert.deepEqual(afterRevision.diagnostics.map(item => [item.code, item.message, item.sourcePath]),
+				target.kind === 'enum' ? [['L1005', 'Name Item is already defined', helper.path], arity] : [arity]);
+			if (target.kind === 'enum') {
+				const isolated = {
+					...revised,
+					sources: revised.sources.map(source => source.path === helper.path
+						? { ...source, text: source.text.replace('Item(T)', 'OnlyHere(T)') }
+						: source),
+				};
+				const checked = session.compile(isolated);
+				const stable = await compileWithLegacyKernel(isolated);
+				assert.equal(checked.accepted, false);
+				assert.deepEqual(checked.diagnostics.map(item => [item.code, item.message, item.sourcePath]), [arity]);
+				assert.deepEqual(projectCompilerResultToKernelOutput(checked).diagnostics, stable.diagnostics);
+				assert.deepEqual(checked.emittedModules, []);
+			}
 			assert.deepEqual(afterRevision.diagnostics, compileWithProjectCompilerBoundary(module, revised).diagnostics);
 			assert.deepEqual(afterRevision.emittedModules, []);
 

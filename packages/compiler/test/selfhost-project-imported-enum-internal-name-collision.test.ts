@@ -104,10 +104,9 @@ test('imported enum aliases take precedence over Self-host internal qualified en
 		const unknown = await kernel.compile(unknownVariantInput);
 		assert.equal(unknown.accepted, false, 'Self-host must not fall through to the internal MvpType qualified-variant allowlist');
 		assertEntryNotEmitted(unknown, 'Self-host must not emit the rejected entry module');
-		assert.ok(unknown.diagnostics.some(item =>
-			item.sourcePath === 'src/main.virune'
-			&& item.code === 'L1010'
-			&& item.message === 'Unknown name MvpType.IntType'
-		));
+		assert.deepEqual(legacyUnknown.diagnostics.map(item => [item.sourcePath, item.code, item.message]), [
+			['src/main.virune', 'L2014', 'Type MvpType has no field IntType'],
+		]);
+		assert.deepEqual(unknown.diagnostics, legacyUnknown.diagnostics);
 	});
 });

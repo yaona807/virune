@@ -160,6 +160,17 @@ fn nominalDiagnosticName(name: String) -> String {
 }
 
 fn diagnosticTypeName(value: MvpType) -> String {
+	let callable = match functionTypeText(value) {
+		Some(text) => text
+		None => ""
+	}
+	if callable != "" {
+		let mut parameters: List<String> = []
+		for parameter in functionParameterNames(callable) {
+			parameters = List.append(parameters, diagnosticTypeName(typeFromName(parameter)))
+		}
+		return "fn(" + String.join(parameters, ", ") + ") -> " + diagnosticTypeName(typeFromName(functionReturnName(callable)))
+	}
 	if match value {
 		TupleType(_) => false
 		_ => true
@@ -5599,6 +5610,35 @@ fn recoveredStatementBindings(statement: MvpStatement, bindings: List<Binding>, 
 	}
 }
 
+// An unresolved qualified callee can stop before any argument is checked.
+// Report independent argument failures in the original lexical context.
+// This error path never transfers a partial expression to the emitter.
+fn rejectedCallErrors(errors: List<MvpDiagnostic>, context: CheckContext) -> List<MvpDiagnostic> {
+	if List.length(errors) != 1 {
+		return errors
+	}
+	for error in errors {
+		if error.code != "L1010" {
+			return errors
+		}
+		for call in context.sourceExpressions {
+			if call.kind != "call" || call.span.start.offset != error.span.start.offset || call.span.end.offset != error.span.end.offset || !String.contains(call.text, ".") {
+				continue
+			}
+			let mut diagnostics = errors
+			let arena: List<MvpHirExpression> = []
+			for child in call.children {
+				diagnostics = match checkExpression(child, context, arena) {
+					Ok(_) => diagnostics
+					Err(problem) => List.append(diagnostics, problem)
+				}
+			}
+			return diagnostics
+		}
+	}
+	return errors
+}
+
 fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: List<MvpHirStatement>, expressions: List<MvpHirExpression>) -> Result<CheckedBlock, List<MvpDiagnostic>> {
 	let mut blockBindings = context.bindings
 	let mut checkedStatementIds: List<Int> = []
@@ -5606,7 +5646,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 	let mut expressionArena = expressions
 	let mut diagnostics: List<MvpDiagnostic> = []
 	for sourceStatementId in sourceStatementIds {
-		let checked = checkStatement(sourceStatementId, CheckContext {
+		let scope = CheckContext {
 			isAsync: context.isAsync,
 			declarations: context.declarations,
 			localRecordFields: context.localRecordFields,
@@ -5617,7 +5657,8 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 			loopDepth: context.loopDepth,
 			sourceExpressions: context.sourceExpressions,
 			sourceStatements: context.sourceStatements,
-		}, statementArena, expressionArena)
+		}
+		let checked = checkStatement(sourceStatementId, scope, statementArena, expressionArena)
 		checkedStatementIds = match checked {
 			Ok(value) => List.append(checkedStatementIds, value.statementId)
 			Err(_) => checkedStatementIds
@@ -5639,7 +5680,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		}
 		diagnostics = match checked {
 			Ok(_) => diagnostics
-			Err(errors) => List.concat(diagnostics, errors)
+			Err(errors) => List.concat(diagnostics, rejectedCallErrors(errors, scope))
 		}
 	}
 	if List.isNotEmpty(diagnostics) {
