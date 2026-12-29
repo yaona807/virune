@@ -71,6 +71,29 @@ fn write(v: Item) -> Result<String, List<JsonError>> => v |> Json.encode<Item>()
 	assert.equal(results.scores.checked.tp, 1);
 });
 
+test('a spelled pipeline target alone cannot establish a complete decode', async () => {
+	const p = await project(`record Item derives Json { x: Int }
+fn direct(v: Unknown) -> Result<Item, List<JsonError>> => Json.decode<Item>(v)
+fn piped(v: Unknown) -> Result<Item, List<JsonError>> => v |> Json.decode<Item>()
+`);
+	const [direct, piped] = jsonRecords(p);
+	assert.deepEqual(direct.records, [{ definition: 'project:main.virune#Item', via: [] }]);
+	assert.deepEqual(direct.unknown, []);
+	assert.equal(piped.fn, 'piped');
+	// The pipeline may lack the result annotation on the lowered call.
+	// Allow a future compiler to provide it, but never count an empty
+	// answer or an opaque emitted descriptor as a successful match.
+	if (piped.records.length) {
+		assert.deepEqual(piped.records, direct.records);
+		assert.deepEqual(piped.unknown, []);
+	} else assert.deepEqual(piped.unknown, ['missing-target']);
+	const descriptor = emittedConversions(p).find(s => s.fn === 'piped');
+	const withheld = descriptor.opaque || piped.unknown.length > 0;
+	const results = await measure(p);
+	assert.equal(results.withheldSites, Number(withheld));
+	assert.equal(results.scores.checked.tp, withheld ? 1 : 2);
+});
+
 test('invalid, absent and unconfirmed input cannot prove no dependencies', async () => {
 	const p = await project('fn broken() -> Int => absent\n');
 	assert.throws(() => jsonRecords(p), /valid checked/);
