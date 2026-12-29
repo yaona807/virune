@@ -230,3 +230,28 @@ test('a missing parameter-list close does not consume the return type or next de
 		await rm(loaded.root, { recursive: true, force: true });
 	}
 });
+
+// A long element exhausts the bounded token window. Retrying against the
+// complete input must preserve the caller's grammar in both directions.
+test('arrow annotations and application tuples keep their context across token windows', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		for (const depth of [0, 16]) {
+			const element = 'List<'.repeat(depth) + 'Int' + '>'.repeat(depth);
+			const type = '(' + element + ') -> Int';
+			const annotated = parse(loaded.module, 'pub fn call(callback: ' + type + ') -> Int => 1\npub fn after() -> Int => 2\n');
+			assert.equal(annotated.accepted, true, JSON.stringify(annotated.diagnostics));
+			assert.ok(annotated.nodes.some(item => item.kind === 'FunctionTypeReference'));
+			assert.ok(annotated.nodes.some(item => item.kind === 'FunctionDeclaration' && item.text === 'after'));
+
+			const source = 'fn read(raw: Unknown) -> Int {\n let x = Json.decode<' + type + '>(raw)\n return 1\n}\n';
+			const applied = parse(loaded.module, source);
+			assert.equal(applied.accepted, false);
+			assert.deepEqual(applied.diagnostics.map(item => [item.code, item.message, item.span.start.offset]), [
+				['L0002', 'Expected Comma, received )', source.indexOf(')', source.indexOf(type))],
+			]);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});

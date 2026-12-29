@@ -1,12 +1,6 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
+import { MvpCheckResult, MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, typeName, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 import { isUrlMember } from "./builtin-names.virune"
-
-record MvpCheckTransport derives Json {
-	hirModule: MvpHirModule?
-	diagnostics: List<MvpDiagnostic>
-	exports: List<MvpExport>
-}
 
 record EmitContext {
 	isAsync: Bool
@@ -453,6 +447,118 @@ fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "(" + receiver + ")." + expression.text
 }
 
+// Preserve a quoted string's value when embedding record identities,
+// field metadata and defaults in generated JavaScript.
+pub fn escapeDescriptorLiteral(encoded: String) -> String {
+	let mut escaped: List<String> = []
+	for character in String.codePoints(encoded) {
+		let value = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == " " then "\\u2028" else if character == " " then "\\u2029" else character
+		escaped = List.append(escaped, value)
+	}
+	return String.join(escaped, "")
+}
+
+fn jsonLiteral(value: String) -> String {
+	return match Json.encode<String>(value) {
+		Ok(code) => escapeDescriptorLiteral(code)
+		Err(_) => panic("Cannot encode descriptor name")
+	}
+}
+
+fn jsonApplicationDescriptor(recordInfo: MvpHirExpression, context: EmitContext) -> String {
+	if recordInfo.kind == "jsonBytes" {
+		return "{ kind: 'bytes' }"
+	}
+	if recordInfo.kind == "jsonUnknown" {
+		return "{ kind: 'unknown' }"
+	}
+	if recordInfo.kind == "jsonLeaf" {
+		return match boundaryDescriptor(recordInfo.valueType) {
+			Some(shape) => shape
+			None => panic("Missing checked JSON leaf descriptor")
+		}
+	}
+	if recordInfo.kind == "jsonTuple" {
+		let mut items: List<String> = []
+		for id in recordInfo.children {
+			items = List.append(items, jsonApplicationDescriptor(expressionAt(context.expressions, id), context))
+		}
+		return "{ kind: 'tuple', items: [" + String.join(items, ", ") + "] }"
+	}
+	if recordInfo.kind == "jsonMap" || recordInfo.kind == "jsonResult" {
+		let first = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 0)), context)
+		let second = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 1)), context)
+		if recordInfo.kind == "jsonMap" {
+			return "{ kind: 'map', key: " + first + ", value: " + second + " }"
+		}
+		return "{ kind: 'result', value: " + first + ", error: " + second + " }"
+	}
+	if recordInfo.kind == "jsonList" || recordInfo.kind == "jsonOption" || recordInfo.kind == "jsonSet" {
+		let nested = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(recordInfo, 0)), context)
+		let prefix = if recordInfo.kind == "jsonList" then "{ kind: 'list', item: " else if recordInfo.kind == "jsonSet" then "{ kind: 'set', item: " else "{ kind: 'option', value: "
+		return prefix + nested + " }"
+	}
+	if recordInfo.kind == "jsonEnum" {
+		let mut variants: List<String> = []
+		for id in recordInfo.children {
+			let variant = expressionAt(context.expressions, id)
+			let mut parts: List<String> = []
+			for child in variant.children {
+				parts = List.append(parts, jsonApplicationDescriptor(expressionAt(context.expressions, child), context))
+			}
+			variants = List.append(variants, "[" + jsonLiteral(variant.text) + "]: [" + String.join(parts, ", ") + "]")
+		}
+		return "{ kind: 'enum', name: " + jsonLiteral(typeName(recordInfo.valueType)) + ", typeId: " + recordInfo.text + ", variants: { " + String.join(variants, ", ") + " } }"
+	}
+	let mut fields: List<String> = []
+	for id in recordInfo.children {
+		let field = expressionAt(context.expressions, id)
+		let mut descriptor = jsonApplicationDescriptor(expressionAt(context.expressions, childAt(field, 0)), context)
+		if List.length(field.children) > 1 {
+			let mut properties = ["type: " + descriptor]
+			let mut index = 1
+			while index < List.length(field.children) {
+				let child = childAt(field, index)
+				let property = expressionAt(context.expressions, child)
+				if property.kind == "jsonName" {
+					properties = List.append(properties, "jsonName: " + jsonLiteral(property.text))
+				} else {
+					if property.kind == "jsOptional" {
+						properties = List.append(properties, "missingAsNone: true, omitWhenNone: true")
+					} else {
+						properties = List.append(properties, "hasDefault: true, defaultValue: " + emitExpression(child, context))
+					}
+				}
+				index = index + 1
+			}
+			descriptor = "{ " + String.join(properties, ", ") + " }"
+		}
+		fields = List.append(fields, "[" + jsonLiteral(field.text) + "]: " + descriptor)
+	}
+	let name = typeName(recordInfo.valueType)
+	let identity = recordInfo.text
+	let strict = if recordInfo.kind == "strictJsonRecord" then ", strict: true" else ""
+	return "{ kind: 'record', name: " + jsonLiteral(name) + ", typeId: " + identity + ", fields: { " + String.join(fields, ", ") + " }" + strict + " }"
+}
+
+// Standalone code historically emits JSON.stringify directly. Only
+// descriptor trees with unchanged primitive leaves and lists can take this
+// route; Unit, Unknown and all nominal/tagged/collection shapes still use
+// the checked runtime encoder.
+fn plainJsonEncodingShape(info: MvpHirExpression, context: EmitContext) -> Bool {
+	if info.kind == "jsonLeaf" {
+		return info.valueType == MvpType.BoolType || info.valueType == MvpType.IntType || info.valueType == MvpType.FloatType || info.valueType == MvpType.StringType
+	}
+	return info.kind == "jsonList" && plainJsonEncodingShape(expressionAt(context.expressions, childAt(info, 0)), context)
+}
+
+// Dense ordinary lists of unchanged primitive values stringify exactly
+// as the checked encoder's dense copy. Verify that representation once;
+// unusual host values (including holes or accessors) use the runtime path.
+fn emitPlainJsonEncode(value: String, descriptor: String) -> String {
+	return "((input, shape) => { const plain = (value, shape) => { if (shape.kind === 'list') { if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype || Object.hasOwn(value, 'forEach') || Object.hasOwn(value, 'toJSON') || Object.hasOwn(Array.prototype, 'toJSON')) return false; for (let index = 0; index < value.length; index++) { const item = Object.getOwnPropertyDescriptor(value, index); if (!item || !Object.hasOwn(item, 'value') || !plain(item.value, shape.item)) return false; } return true; } return shape.kind === 'string' ? typeof value === 'string' : shape.kind === 'bool' ? typeof value === 'boolean' : typeof value === 'number'; }; if (!plain(input, shape)) return encodeJsonValue(input, shape); try { return ({$tag: \"Ok\", $values: [JSON.stringify(input)]}); } catch (error) { return encodeJsonValue(input, shape); } })(" + value + ", " + descriptor + ")"
+}
+
 fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	let calleeId = childAt(expression, 0)
 	let calleeExpression = expressionAt(context.expressions, calleeId)
@@ -461,6 +567,10 @@ fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	while index < List.length(expression.children) {
 		argumentValues = List.append(argumentValues, emitExpression(childAt(expression, index), context))
 		index = index + 1
+	}
+	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(calleeExpression.children) == 1 && List.length(argumentValues) == 1 {
+		let info = expressionAt(context.expressions, childAt(calleeExpression, 0))
+		return "decodeJsonValue(" + textAt(argumentValues, 0) + ", " + jsonApplicationDescriptor(info, context) + ")"
 	}
 	if calleeExpression.kind == "function" && calleeExpression.text == "Json.decode" && List.length(argumentValues) == 1 {
 		return emitJsonDecode(textAt(argumentValues, 0))
@@ -671,6 +781,12 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	if expression.kind == "local" {
 		return localBindingName(expression.text)
 	}
+	if expression.kind == "nominalVariant" {
+		let variant = expressionAt(context.expressions, childAt(expression, 0))
+		let payloads = emitArguments(variant.children, context)
+		let factory = if context.projectRuntimeVariants then "makeVariant" else "$runtime.makeVariant"
+		return factory + "(" + jsonLiteral(variant.text) + ", [" + String.join(payloads, ", ") + "], " + expression.text + ")"
+	}
 	if expression.kind == "variant" {
 		return emitVariant(expression, context)
 	}
@@ -679,6 +795,15 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	}
 	if expression.kind == "field" || expression.kind == "projectField" {
 		return emitField(expression, context)
+	}
+	if expression.kind == "jsonEncode" {
+		let value = emitExpression(childAt(expression, 0), context)
+		let info = expressionAt(context.expressions, childAt(expression, 1))
+		let descriptor = jsonApplicationDescriptor(info, context)
+		if !context.projectRuntimeVariants && plainJsonEncodingShape(info, context) {
+			return emitPlainJsonEncode(value, descriptor)
+		}
+		return "encodeJsonValue(" + value + ", " + descriptor + ")"
 	}
 	if expression.kind == "invoke" {
 		return emitInvoke(expression, context)
@@ -813,7 +938,7 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 			if (expression.kind == "call" || expression.kind == "function") && isUrlMember(expression.text) {
 				needsUrl = true
 			}
-			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall") {
+			if !projectRuntimeVariants && (expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" || expression.kind == "nominalVariant") {
 				needsRuntime = true
 			}
 		}
@@ -827,32 +952,27 @@ fn emitMvp(moduleValue: MvpHirModule, projectRuntimeVariants: Bool, requestedExp
 	return code
 }
 
+// Keep the envelope independent of the selected code generator. Both
+// paths transport diagnostics and exports from the model declaration.
+fn encodeCompilation(accepted: Bool, diagnostics: List<MvpDiagnostic>, code: String, exports: List<MvpExport>) -> Result<String, List<JsonError>> {
+	return Json.encode<MvpCompilation>(MvpCompilation {
+		accepted: accepted,
+		diagnostics: diagnostics,
+		codeBody: code,
+		exports: exports,
+	})
+}
+
 fn emitMvpWithRuntimeMode(encoded: String, projectRuntimeVariants: Bool, jsExports: List<String>, nativeExports: List<String>) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
-	let checked = Json.decode<MvpCheckTransport>(raw)?
-	if List.isNotEmpty(checked.diagnostics) || (match checked.hirModule {
-		Some(_) => false
-		None => true
-	}) {
-		return Json.encode<MvpCompilation>(MvpCompilation {
-			accepted: false,
-			diagnostics: checked.diagnostics,
-			codeBody: "",
-			exports: checked.exports,
-		})
+	let checked = Json.decode<MvpCheckResult>(raw)?
+	if List.isNotEmpty(checked.diagnostics) {
+		return encodeCompilation(false, checked.diagnostics, "", checked.exports)
 	}
-	let hir = match checked.hirModule {
-		Some(value) => value
-		None => MvpHirModule {
-		functions: [],
+	return match checked.hirModule {
+		None => encodeCompilation(false, checked.diagnostics, "", checked.exports)
+		Some(hir) => encodeCompilation(true, checked.diagnostics, emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports), checked.exports)
 	}
-	}
-	return Json.encode<MvpCompilation>(MvpCompilation {
-		accepted: true,
-		diagnostics: [],
-		codeBody: emitMvp(hir, projectRuntimeVariants, jsExports, nativeExports),
-		exports: checked.exports,
-	})
 }
 
 pub fn emitMvpJson(encoded: String) -> Result<String, List<JsonError>> {

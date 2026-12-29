@@ -3,6 +3,7 @@ import { FrontendPosition, FrontendSpan, FrontendToken, FrontendTokenKind, unpac
 import { FrontendAstNode, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
 
 record DetailState {
+	declaration: Bool
 	index: Int
 	baseId: Int
 	nodes: List<FrontendAstNode>
@@ -70,6 +71,7 @@ fn withIndex(state: DetailState, index: Int) -> DetailState {
 	return DetailState {
 		index: index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: state.nodes,
 		diagnostics: state.diagnostics,
 	}
@@ -79,6 +81,7 @@ fn withNodes(state: DetailState, nodes: List<FrontendAstNode>) -> DetailState {
 	return DetailState {
 		index: state.index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: nodes,
 		diagnostics: state.diagnostics,
 	}
@@ -88,6 +91,7 @@ fn withDiagnostics(state: DetailState, diagnostics: List<ParserDiagnostic>) -> D
 	return DetailState {
 		index: state.index,
 		baseId: state.baseId,
+		declaration: state.declaration,
 		nodes: state.nodes,
 		diagnostics: diagnostics,
 	}
@@ -165,7 +169,7 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	let mut state = stateValue
 	let start = state.index
 	let value = tokenAt(tokens, state.index)
-	if value.text == "[" {
+	if state.declaration && value.text == "[" {
 		state = advance(state)
 		let element = parseTypeReference(state, tokens)
 		state = consumeExpected(element.state, tokens, "]", "after a list type")
@@ -191,6 +195,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		state = advance(state)
 		state = skipNewLines(state, tokens)
 		let mut children: List<Int> = []
+		let mut comma = false
+		if !state.declaration && !functionType && isText(state, tokens, ")") {
+			state = addDiagnostic(state, tokens, "Unexpected token )")
+		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ")") {
 			let item = parseTypeReference(state, tokens)
 			state = item.state
@@ -198,9 +206,10 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				children = List.append(children, item.id)
 			}
 			if isText(state, tokens, ",") {
+				comma = true
 				state = skipNewLines(advance(state), tokens)
-				if functionType && isText(state, tokens, ")") {
-					state = addDiagnostic(state, tokens, "Expected a parameter type")
+				if (functionType || !state.declaration) && isText(state, tokens, ")") {
+					state = addDiagnostic(state, tokens, "Unexpected token )")
 				}
 			} else {
 				if !isText(state, tokens, ")") {
@@ -211,12 +220,21 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 				}
 			}
 		}
+		// Declaration annotations also represent historical arrow types.
+		// A parenthesized application argument must be a tuple.
+		if !state.declaration && !functionType && !comma && List.length(children) == 1 && isText(state, tokens, ")") {
+			// Without a comma there is no tuple to attach to the caller.
+			return ParsedDetail {
+				state: advance(addDiagnostic(state, tokens, "Expected Comma, received )")),
+				id: -1,
+			}
+		}
 		state = consumeExpected(state, tokens, ")", "after a tuple type")
 		let listKind = if functionType then "TypeList" else "TupleTypeReference"
 		let listText = if functionType then ")" else "()"
 		let tuple = addNode(state, tokens, listKind, listText, listStart, state.index, children, [])
 		state = tuple.state
-		if functionType || isText(state, tokens, "->") {
+		if functionType || state.declaration && isText(state, tokens, "->") {
 			state = consumeExpected(state, tokens, "->", "after function-type parameters")
 			let resultType = parseTypeReference(state, tokens)
 			state = resultType.state
@@ -234,8 +252,8 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 		}
 		return tuple
 	}
-	if value.kind != FrontendTokenKind.Identifier && value.kind != FrontendTokenKind.Keyword {
-		state = addDiagnostic(state, tokens, "Expected a type reference")
+	if (value.kind != FrontendTokenKind.Identifier || value.text == "_") && !(state.declaration && value.kind == FrontendTokenKind.Keyword) {
+		state = addDiagnostic(state, tokens, "Unexpected token " + value.text)
 		return ParsedDetail {
 			state: state,
 			id: -1,
@@ -248,30 +266,58 @@ fn parseTypePrimary(stateValue: DetailState, tokens: List<FrontendToken>) -> Par
 	if isText(state, tokens, "<") {
 		state = skipNewLines(advance(state), tokens)
 		let mut children: List<Int> = [rootId]
+		let mut insertedClose = false
 		if isText(state, tokens, ">") {
-			state = addDiagnostic(state, tokens, "Expected a type reference in generic arguments")
+			state = addDiagnostic(state, tokens, "Unexpected token >")
 		}
 		while !atEnd(state, tokens) && !isText(state, tokens, ">") {
 			let argument = parseTypeReference(state, tokens)
 			state = argument.state
 			if argument.id >= 0 {
 				children = List.append(children, argument.id)
+			} else {
+				if !state.declaration && !isText(state, tokens, ",") && !isText(state, tokens, ">") {
+					return argument
+				}
 			}
 			if isText(state, tokens, ",") {
 				state = skipNewLines(advance(state), tokens)
 				if isText(state, tokens, ">") {
-					state = addDiagnostic(state, tokens, "Expected a type reference after , in generic arguments")
+					state = addDiagnostic(state, tokens, "Unexpected token >")
 				}
 			} else {
 				if !isText(state, tokens, ">") {
-					state = addDiagnostic(state, tokens, "Expected , or > in generic arguments")
+					// Do not consume a statement or declaration boundary during
+					// recovery. The caller must still be able to parse the next item.
+					let current = tokenAt(tokens, state.index)
+					if current.kind == FrontendTokenKind.NewLine || atEnd(state, tokens) || current.text == "}" || current.text == "=" {
+						return ParsedDetail {
+							state: addDiagnostic(state, tokens, "Expected > after generic arguments"),
+							id: -1,
+						}
+					}
+					state = addDiagnostic(state, tokens, "Expected Greater, received " + current.text)
+					// An optional suffix can follow the enclosing generic.
+					// Recover a missing close without consuming this suffix.
+					if !state.declaration && isText(state, tokens, "?") {
+						insertedClose = true
+						break
+					}
+					if !state.declaration && tokenAt(tokens, state.index + 1).text != ">" {
+						return ParsedDetail {
+							state: state,
+							id: -1,
+						}
+					}
 					if !atEnd(state, tokens) {
 						state = advance(state)
 					}
 				}
 			}
 		}
-		state = consumeExpected(state, tokens, ">", "after generic arguments")
+		if !insertedClose {
+			state = consumeExpected(state, tokens, ">", "after generic arguments")
+		}
 		let generic = addNode(state, tokens, "GenericTypeReference", value.text, start, state.index, children, [])
 		state = generic.state
 		rootId = generic.id
@@ -367,41 +413,6 @@ fn parseDerives(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedD
 	return addNode(state, tokens, "Derives", "", start, state.index, traits, [])
 }
 
-fn parseRecordBody(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
-	let start = stateValue.index
-	let mut state = consumeExpected(stateValue, tokens, "{", "to begin a record declaration")
-	state = skipNewLines(state, tokens)
-	let mut fields: List<Int> = []
-	while !atEnd(state, tokens) && !isText(state, tokens, "}") {
-		let fieldStart = state.index
-		let name = tokenAt(tokens, state.index).text
-		if tokenAt(tokens, state.index).kind == FrontendTokenKind.Identifier {
-			state = advance(state)
-		} else {
-			state = addDiagnostic(state, tokens, "Expected a record field name")
-			if !atEnd(state, tokens) {
-				state = advance(state)
-			}
-		}
-		state = consumeExpected(state, tokens, ":", "after a record field name")
-		let fieldType = parseTypeReference(state, tokens)
-		state = fieldType.state
-		let mut fieldChildren: List<Int> = []
-		if fieldType.id >= 0 {
-			fieldChildren = List.append(fieldChildren, fieldType.id)
-		}
-		let field = addNode(state, tokens, "RecordField", name, fieldStart, state.index, fieldChildren, [])
-		state = field.state
-		fields = List.append(fields, field.id)
-		if isText(state, tokens, ",") {
-			state = advance(state)
-		}
-		state = skipNewLines(state, tokens)
-	}
-	state = consumeExpected(state, tokens, "}", "to end a record declaration")
-	return addNode(state, tokens, "RecordBody", "", start, state.index, fields, [])
-}
-
 fn parseEnumBody(stateValue: DetailState, tokens: List<FrontendToken>) -> ParsedDetail {
 	let start = stateValue.index
 	let mut state = consumeExpected(stateValue, tokens, "{", "to begin an enum declaration")
@@ -454,12 +465,12 @@ fn parseEnumBody(stateValue: DetailState, tokens: List<FrontendToken>) -> Parsed
 				}
 			}
 		}
-		let variant = addNode(state, tokens, "EnumVariant", name, variantStart, state.index, payload, [])
-		state = variant.state
-		variants = List.append(variants, variant.id)
 		if isText(state, tokens, ",") {
 			state = advance(state)
 		}
+		let variant = addNode(state, tokens, "EnumVariant", name, variantStart, state.index, payload, [])
+		state = variant.state
+		variants = List.append(variants, variant.id)
 		state = skipNewLines(state, tokens)
 	}
 	state = consumeExpected(state, tokens, "}", "to end an enum declaration")
@@ -475,10 +486,16 @@ fn consumeDeclarationLine(stateValue: DetailState, tokens: List<FrontendToken>) 
 }
 
 fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind: String, documentation: List<String>) -> DetailedDeclarationTransport {
+	// Type arguments and annotation types share the same recursive
+	// grammar but differ on declaration-only spellings.
+	if kind == "TypeArgument" {
+		return parseTypeReferenceAt(tokens, startIndex, baseId, false)
+	}
 	let start = startIndex
 	let mut state = DetailState {
 		index: startIndex,
 		baseId: baseId,
+		declaration: true,
 		nodes: [],
 		diagnostics: [],
 	}
@@ -512,28 +529,26 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 		state = traitList.state
 		children = List.append(children, traitList.id)
 	}
-	if kind == "RecordDeclaration" {
-		let body = parseRecordBody(state, tokens)
+	if kind == "EnumDeclaration" {
+		let body = parseEnumBody(state, tokens)
 		state = skipNewLines(body.state, tokens)
 		children = List.append(children, body.id)
 	} else {
-		if kind == "EnumDeclaration" {
-			let body = parseEnumBody(state, tokens)
-			state = skipNewLines(body.state, tokens)
-			children = List.append(children, body.id)
+		if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
+			state = consumeExpected(state, tokens, "=", "before an underlying type")
+			let underlying = parseTypeReference(state, tokens)
+			state = underlying.state
+			if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
+				state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
+			}
+			state = consumeDeclarationLine(state, tokens)
+			if underlying.id >= 0 {
+				children = List.append(children, underlying.id)
+			}
 		} else {
-			if kind == "NewtypeDeclaration" || kind == "TypeAliasDeclaration" {
-				state = consumeExpected(state, tokens, "=", "before an underlying type")
-				let underlying = parseTypeReference(state, tokens)
-				state = underlying.state
-				if !atEnd(state, tokens) && tokenAt(tokens, state.index).kind != FrontendTokenKind.NewLine {
-					state = addDiagnostic(state, tokens, "Expected another item before " + tokenAt(tokens, state.index).text)
-				}
-				state = consumeDeclarationLine(state, tokens)
-				if underlying.id >= 0 {
-					children = List.append(children, underlying.id)
-				}
-			} else {
+			// Record fields can contain expressions. Return the header
+			// and the exact opening brace cursor to the core parser.
+			if kind != "RecordDeclaration" {
 				state = consumeDeclarationLine(state, tokens)
 			}
 		}
@@ -547,10 +562,11 @@ fn parseDetailed(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, kind
 	}
 }
 
-fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, baseId: Int) -> DetailedDeclarationTransport {
+fn parseTypeReferenceAt(tokens: List<FrontendToken>, startIndex: Int, baseId: Int, declaration: Bool) -> DetailedDeclarationTransport {
 	let initial = DetailState {
 		index: startIndex,
 		baseId: baseId,
+		declaration: declaration,
 		nodes: [],
 		diagnostics: [],
 	}
@@ -561,6 +577,10 @@ fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, bas
 		diagnostics: parsed.state.diagnostics,
 		root: parsed.id,
 	}
+}
+
+fn parseTypeReferenceTransport(tokens: List<FrontendToken>, startIndex: Int, baseId: Int) -> DetailedDeclarationTransport {
+	return parseTypeReferenceAt(tokens, startIndex, baseId, true)
 }
 
 pub fn parseTypeReferenceJson(tokensEncoded: String, startIndex: Int, baseId: Int) -> Result<String, List<JsonError>> {
