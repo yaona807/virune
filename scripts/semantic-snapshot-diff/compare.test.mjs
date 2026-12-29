@@ -228,7 +228,7 @@ function run(bytes, args = [digest('a'), digest('a')], status = 0) {
 }
 
 test('summary references the complete, deterministic JSON and does not echo source text', () => {
-	const name = '読/み~\n::warning::ANNOTATION##[error]\u2028';
+	const name = '読/み~\n:::warning::::ANNOTATION###[error]\u2028\u202e\u0085\u2066';
 	const a = snapshot('0', [name]);
 	const b = snapshot('1', [name, '❄']);
 	b.roots[0].transitiveEffects = ['Network'];
@@ -238,7 +238,7 @@ test('summary references the complete, deterministic JSON and does not echo sour
 	const bytes = encode(a).bytes + '\n' + encode(b).bytes;
 	const json = run(bytes);
 	assert.equal(json, run(bytes + '\n'));
-	assert.doesNotMatch(json, /::|##\[|\u2028/u);
+	assert.doesNotMatch(json, /::|##\[|[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/u);
 	const result = JSON.parse(json);
 	assert.deepEqual(result, compare(a, b));
 	assert.equal(result.baseSnapshotSha256, hash(Buffer.from(JSON.stringify(result.base))));
@@ -256,14 +256,101 @@ test('summary references the complete, deterministic JSON and does not echo sour
 test('CLI refuses invalid or extra records and incompatible models without a zero-count summary', () => {
 	const bytes = encode(snapshot('0')).bytes;
 	const pair = bytes + '\n' + bytes;
-	for (const data of [bytes, pair + '\n\n', pair + '\n{}', '{\n{}', Buffer.alloc(2 * MAX_SNAPSHOT_BYTES + 3)]) {
+	for (const data of [bytes, pair + '\n\n', pair + '\n{}', '{\n{}']) {
 		const result = JSON.parse(run(data, undefined, 1));
 		assert.equal(result.comparison, null);
 		assert.equal(result.status, 'incomplete');
 	}
+	const over = JSON.parse(run(Buffer.alloc(2 * MAX_SNAPSHOT_BYTES + 3), undefined, 1));
+	assert.equal(over.status, 'incomplete');
+	assert.deepEqual(over.reasons, ['pair-size-limit']);
 	assert.equal(JSON.parse(run(pair, [], 1)).status, 'incomplete');
 	const text = run(pair, [digest('0'), digest('1'), '--summary'], 1);
 	assert.match(text, /comparison incompatible/u);
 	assert.match(text, /No comparison available/u);
 	assert.doesNotMatch(text, /added=0|observed additions=0/u);
+});
+
+test('unconfirmed observations and lost coverage stay visible in the bounded summary', () => {
+	const a = snapshot('0');
+	const b = snapshot('1');
+	a.roots[0].transitiveEffects = ['Network'];
+	b.roots[0].dimensions.transitiveEffects = state('opaque');
+	b.roots[0].dimensions.discard = state('unknown');
+	b.roots[0].discard = 'unknown';
+	const text = run(encode(a).bytes + '\n' + encode(b).bytes, [digest('f'), digest('f'), '--summary']);
+	assert.match(text, /comparison partial/u);
+	assert.match(text, /transitiveEffects .+unconfirmed base-only=1 coverage changes=1/u);
+	assert.match(text, /discard .+unresolved transitions=1 coverage changes=1/u);
+});
+
+// Deliberately hide some true occurrences, never insert a false one.
+// This tests the comparison contract independently of compiler extraction.
+function occurrence(key, side, truth, coverage, retain) {
+	const value = snapshot(side, ['0', '後~判定/🔗', '終']);
+	const r = value.roots[1];
+	r.dimensions[key] = state(coverage);
+	const seen = truth && (coverage === 'modeled' || retain);
+	if (key === 'discard') r.discard = seen ? 'yes' : coverage === 'modeled' ? 'no' : 'unknown';
+	else if (key === 'publicAbi') {
+		if (seen) r.publicAbi.push({ symbol: 'new/~価', declarationKind: 'fn', signature: 'fn() -> Int' });
+	} else if (key === 'interop') {
+		if (seen) r.interop.push({ specifier: 'mod/#/🌿', tier: 'unsafe', assumptions: [] });
+	} else {
+		if (seen) r[key] = [key === 'reachableFailures' ? 'Offline' : 'Network'];
+		if (key === 'directEffects') {
+			r.transitiveEffects = r.directEffects;
+			r.dimensions.transitiveEffects = state(coverage);
+		}
+	}
+	return { value, seen, modeled: coverage === 'modeled', truth };
+}
+
+function possible(side) {
+	return side.seen || side.modeled ? [side.seen] : [true, false];
+}
+
+function evaluate(keys, retention) {
+	const levels = ['modeled', 'partial', 'opaque', 'unknown'];
+	const methods = { subtraction: {}, bothModeled: {}, directional: {} };
+	function score(method, expected, observed) {
+		const bucket = observed === null ? (expected ? 'missingPositive' : 'missingNegative')
+			: expected === observed ? (expected ? 'tp' : 'tn') : (expected ? 'fn' : 'fp');
+		method[bucket] = (method[bucket] ?? 0) + 1;
+	}
+	for (const key of keys) for (const [x, y] of retention) {
+		const sides = (id, keep) => levels.flatMap(level =>
+			[false, true].map(truth => occurrence(key, id, truth, level, keep)));
+		for (const before of sides('0', x)) for (const after of sides('1', y)) {
+			const comparison = compare(before.value, after.value);
+			const row = comparison.comparison.roots.find(item => item.root === '後~判定/🔗');
+			const d = row.dimensions[key];
+			for (const [direction, to, from] of [['added', after, before], ['removed', before, after]]) {
+				const changed = to.truth && !from.truth;
+				const naive = to.seen && !from.seen;
+				const yes = key === 'discard' ? d.transition === direction : d[direction]?.length > 0;
+				const observed = yes ? true : from.seen || (to.modeled && !to.seen) ? false : null;
+				const answers = new Set(possible(to).flatMap(a => possible(from).map(b => a && !b)));
+				assert.equal(observed, answers.size === 1 ? [...answers][0] : null);
+				score(methods.subtraction, changed, naive);
+				score(methods.bothModeled, changed, to.modeled && from.modeled ? naive : null);
+				score(methods.directional, changed, observed);
+			}
+		}
+	}
+	return methods;
+}
+
+test('directional claims agree with all completions under omission, including unanswerable positives', () => {
+	const first = ['directEffects', 'transitiveEffects', 'reachableFailures', 'discard'];
+	assert.deepEqual(evaluate(first, [[false, false], [true, true]]), {
+		subtraction: { tp: 160, tn: 744, fp: 24, fn: 96 },
+		bothModeled: { tp: 16, tn: 48, missingPositive: 240, missingNegative: 720 },
+		directional: { tp: 40, tn: 408, missingPositive: 216, missingNegative: 360 },
+	});
+	assert.deepEqual(evaluate(['publicAbi', 'interop'], [[false, true], [true, false]]), {
+		subtraction: { tp: 80, tn: 336, fp: 48, fn: 48 },
+		bothModeled: { tp: 8, tn: 24, missingPositive: 120, missingNegative: 360 },
+		directional: { tp: 20, tn: 204, missingPositive: 108, missingNegative: 180 },
+	});
 });
