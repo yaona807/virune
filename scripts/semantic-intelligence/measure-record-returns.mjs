@@ -49,21 +49,24 @@ const entry = (expr, key) => expr?.kind === 'RecordExpression' && expr.entries.f
 // A strong shallow control. Select identifiers in the returned entry.
 // Optionally look through one resolved call when the entry directly
 // names a formal. Fall back to the whole result on local definitions.
-function shallow(functions, fn, key, whole, forward) {
-	if (!whole.parameters) return;
+function shallow(functions, fn, key, whole, mode) {
+	const localOnly = mode === 'entryOnly';
+	if (!whole.parameters && !localOnly) return;
 	const expr = returned(fn);
 	let part = entry(expr, key);
-	if (forward && expr?.kind === 'CallExpression') {
+	if ((mode === 'oneCall' || mode === 'oneCallLiteral') && expr?.kind === 'CallExpression') {
 		const calls = whole.sites.find(s => s.kind === 'return').calls;
 		const link = calls.find(c => c.start === expr.callee.span.start.offset);
 		const callee = functions.get(link?.target);
 		const value = callee && entry(returned(callee), key);
+		if (mode === 'oneCallLiteral' && value?.kind === 'LiteralExpression') return [];
 		if (value?.kind === 'IdentifierExpression') {
 			const i = callee.parameters.findIndex(p => p.symbolId === value.symbolId);
 			if (i >= 0) part = expr.arguments[i];
 		}
 	}
-	if (!part) return whole.parameters;
+	const fallback = localOnly ? undefined : whole.parameters;
+	if (!part) return fallback;
 	const names = new Set();
 	const params = new Map(fn.parameters.map(p => [p.symbolId, p.name]));
 	let local = false;
@@ -73,10 +76,10 @@ function shallow(functions, fn, key, whole, forward) {
 			if (fn.body.statements?.some(s => s.kind === 'LetStatement' && s.symbolId === node.symbolId)) local = true;
 		}
 	});
-	return local ? whole.parameters : names;
+	return local ? fallback : names;
 }
 
-async function measure(project, expected, main) {
+function measure(project, expected, main) {
 	const functions = new Map();
 	let records = 0, fields = 0;
 	for (const { source, ast, semantic } of project.modules) {
@@ -94,7 +97,7 @@ async function measure(project, expected, main) {
 	const supported = rows => [...rows.values()].filter(r => r.status === 'normal-returns').length;
 	const original = supported(projectReturns(project));
 	const rows = projectRecordReturns(project);
-	const inputs = {}, sites = {}, failures = [], unknown = {};
+	const inputs = {}, sites = {}, failures = [], oneCallDifferences = [], unknown = {};
 	let queries = 0;
 	for (const [id, cases] of Object.entries(expected)) {
 		const fn = functions.get(id);
@@ -109,8 +112,14 @@ async function measure(project, expected, main) {
 			if (trace.status === 'unknown') unknown[trace.reason] = (unknown[trace.reason] ?? 0) + 1;
 			collect(inputs, 'sameName', wanted, names.filter(name => name === field));
 			collect(inputs, 'whole', wanted, whole.parameters);
-			collect(inputs, 'direct', wanted, shallow(functions, fn, field, whole, false));
-			collect(inputs, 'oneCall', wanted, shallow(functions, fn, field, whole, true));
+			// The last two controls were added after the initial results.
+			for (const mode of ['direct', 'oneCall', 'oneCallLiteral', 'entryOnly']) {
+				const observed = shallow(functions, fn, field, whole, mode);
+				const difference = collect(inputs, mode, wanted, observed);
+				if (difference && observed && mode === 'oneCallLiteral') {
+					oneCallDifferences.push({ id, field, wanted, observed: [...observed] });
+				}
+			}
 			if (collect(inputs, 'field', wanted, trace.parameters) || trace.status === 'unknown') {
 				failures.push({ id, field, wanted, observed: trace.parameters, reason: trace.reason });
 			}
@@ -127,21 +136,23 @@ async function measure(project, expected, main) {
 			if (collect(sites, 'field', need, selected)) failures.push({ id, field, need, selected });
 		}
 	}
+	const answered = [...rows.values()].reduce((n, row) => n + (row.fields ? supported(row.fields) : 0), 0);
 	return {
 		functions: functions.size, original, withRecords: supported(rows), records, fields,
-		labeled: Object.keys(expected).length, queries, inputs, ...(main ? { sites } : {}), failures, unknown,
+		answered, labeled: Object.keys(expected).length, queries, inputs,
+		...(main ? { sites } : {}), failures, oneCallDifferences, unknown,
 	};
 }
 
 if (process.argv.length !== 3) throw new Error('Expected one trusted MVP directory');
 const root = resolve(process.argv[2]);
 const files = await inputs(root);
-const main = await measure(await checkFixture(files, root), mvp, true);
+const main = measure(await checkFixture(files, root), mvp, true);
 const other = {};
 for (const path of new Set(Object.keys(detached).map(id => id.split('#')[0]))) {
 	const config = { ...JSON.parse(files['virune.json']), entry: path };
 	const project = await checkFixture({ ...files, 'virune.json': JSON.stringify(config) }, root);
 	const labels = Object.fromEntries(Object.entries(detached).filter(([id]) => id.startsWith(path + '#')));
-	other[path] = await measure(project, labels, false);
+	other[path] = measure(project, labels, false);
 }
 process.stdout.write(JSON.stringify({ main, other }, null, 2) + '\n');
