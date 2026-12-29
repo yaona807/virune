@@ -105,7 +105,7 @@ function publicFunctions(project: ProjectBuildResult): Map<string, SignatureOrig
 	for (const { ast, semantic, source } of project.modules) {
 		if (!ast || !semantic) throw new Error('Missing checked module');
 		const path = relative(project.root, source.path).split(sep).join('/');
-		if (isAbsolute(path) || path === '..' || path.startsWith('../') || path.includes('\\')) {
+		if (!path || isAbsolute(path) || path === '..' || path.startsWith('../') || path.includes('\\')) {
 			throw new Error('Expected project-relative module paths');
 		}
 		for (const fn of ast.declarations) {
@@ -126,14 +126,16 @@ function publicFunctions(project: ProjectBuildResult): Map<string, SignatureOrig
  * Internal experiment for two fresh builds by the same compiler and profile.
  * Scope is the declared positions of nominal types in checked public source
  * functions. It excludes member layout, instantiations at call sites, package
- * versions, and ABI compatibility. Null denotes a function absent on one side.
+ * versions, and ABI compatibility. Null means absent from the checked
+ * public source functions on one side. This can also reflect a scope change.
  */
 export function compareExperimentalSignatureOrigins(
 	base: ProjectBuildResult,
 	head: ProjectBuildResult,
 ): readonly SignatureOriginComparison[] {
 	if (typeof base.config.platform !== 'string' || base.config.platform !== head.config.platform
-		|| base.config.languageVersion !== head.config.languageVersion || base.config.target !== head.config.target) {
+		|| base.config.languageVersion !== head.config.languageVersion || base.config.target !== head.config.target
+		|| base.config.entry !== head.config.entry || base.config.sourceDir !== head.config.sourceDir) {
 		throw new Error('Incompatible project profiles for signature origin evidence');
 	}
 	const before = publicFunctions(base);
