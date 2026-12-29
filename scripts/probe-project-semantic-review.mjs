@@ -48,9 +48,18 @@ async function sample(dir, includeProjectConfiguration) {
 	let manifestSha256 = null;
 	const project = await buildProject(dir, { write: false, host: { readFile: async path => {
 		const bytes = await read(path);
+		// Replacing invalid UTF-8 would let different byte sequences share a
+		// source digest with valid replacement-character text. Preserve BOMs
+		// as the existing Buffer decoder did; reject malformed input.
+		let text;
+		try {
+			text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+		} catch {
+			throw new Error('Expected a valid UTF-8 project file.');
+		}
 		// Bind the bytes actually supplied to the compiler, not a second manifest read.
 		if (includeProjectConfiguration && resolve(path) === manifestPath) manifestSha256 = digest(bytes);
-		return bytes.toString('utf8');
+		return text;
 	} } });
 	const errors = project.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
 	if (errors.length > 0) throw new Error(`Invalid project (${errors.length} errors): ${errors[0].code}: ${errors[0].message}`);
