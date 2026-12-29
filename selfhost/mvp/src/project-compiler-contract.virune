@@ -2458,8 +2458,8 @@ fn loweredReturnSpan(source: String, nodes: List<FrontendAstNode>, location: Par
 		}
 		for id in statement.children {
 			let value = projectAstNodeAt(nodes, id)
-			let inner = flowExpression(nodes, value)
-			if inner.span.start.offset == location.start.offset && inner.span.end.offset == location.end.offset {
+			let inner = completeExpressionSpan(nodes, flowExpression(nodes, value))
+			if inner.start.offset <= location.start.offset && location.end.offset <= inner.end.offset {
 				return Some(recordDiagnosticSpan(source, nodes, value))
 			}
 		}
@@ -2524,10 +2524,9 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 								None => [item]
 							}
 						}
-						if body.span.start.offset <= item.span.start.offset && item.span.end.offset <= body.span.end.offset {
-							let bodyStart = legacyDiagnosticPosition(source.source, body.span.start, false)
-							let bodyEnd = legacyDiagnosticPosition(source.source, body.span.end, true)
-							return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(bodyStart, bodyEnd)))]
+						let outer = completeExpressionSpan(nodes, body)
+						if outer.start.offset <= item.span.start.offset && item.span.end.offset <= outer.end.offset {
+							return [sourceDiagnostic(path, parserDiagnostic(item.code, item.message, recordDiagnosticSpan(source.source, nodes, body)))]
 						}
 					}
 				}
@@ -5231,7 +5230,7 @@ fn legacyDiagnosticPosition(source: String, position: ParserPosition, inclusiveE
 // Operator and postfix nodes can start at the operator rather than the
 // receiver. Recover the full expression before converting the frontend's
 // code-point range to Legacy UTF-16 offsets with an inclusive end.
-fn recordDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, value: FrontendAstNode) -> ParserSpan {
+fn completeExpressionSpan(nodes: List<FrontendAstNode>, value: FrontendAstNode) -> ParserSpan {
 	let mut first = value
 	while List.isNotEmpty(first.children) {
 		let child = match List.get(first.children, 0) {
@@ -5243,9 +5242,12 @@ fn recordDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, value: Fro
 		}
 		first = child
 	}
-	let start = legacyDiagnosticPosition(source, first.span.start, false)
-	let end = legacyDiagnosticPosition(source, value.span.end, true)
-	return parserSpan(start, end)
+	return parserSpan(first.span.start, value.span.end)
+}
+
+fn recordDiagnosticSpan(source: String, nodes: List<FrontendAstNode>, value: FrontendAstNode) -> ParserSpan {
+	let span = completeExpressionSpan(nodes, value)
+	return parserSpan(legacyDiagnosticPosition(source, span.start, false), legacyDiagnosticPosition(source, span.end, true))
 }
 
 fn recordEntryDiagnostics(projectModule: ProjectLinkModulePayload, declarationNodes: List<FrontendAstNode>, bodyId: Int, expression: FrontendAstNode, arity: Int) -> List<ProjectCompilerDiagnosticV1> {

@@ -9955,3 +9955,38 @@ test('binary operands with invalid record fields preserve Legacy diagnostics wit
 		}
 	});
 });
+
+test('binary expression and explicit return spans include the left operand after edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binary-return', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const header = '// 🍃\r\nfn id(n: Int) -> Int => n\r\npub fn main() -> Bool';
+		for (const expression of ['id(1) == 2', 'id(1) + 2', '(id(1) + 2) * 3', '((id(1) + 2))', 'id(1) + 2 * id(3)', 'id(1) == 2']) {
+			for (const block of [false, true]) {
+				const prefix = header + (block ? ' {\r\n return ' : ' => ');
+				const text = prefix + expression + (block ? '\r\n}' : '') + '\r\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, expression);
+				assert.equal(legacy.accepted, expression.includes('=='), expression);
+				assert.equal(fresh.accepted, legacy.accepted, expression);
+				assert.deepEqual(projectCompilerResultToKernelOutput(checked).diagnostics, legacy.diagnostics, expression);
+				if (!legacy.accepted) {
+					assert.deepEqual(legacy.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]),
+						[...(block ? [['L2043', header.indexOf('Bool'), header.length - 1]] : []),
+							['L2043', prefix.length, prefix.length + expression.length - 1]]);
+					assert.deepEqual(checked.emittedModules, []);
+				}
+			}
+		}
+	});
+});
