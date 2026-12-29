@@ -84,6 +84,40 @@ function compilerReturning(module: GeneratedCompiler, result: unknown) {
 	};
 }
 
+test('project documentation diagnostics keep UTF-16 comment ranges and the declaring source', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const dep = 'src/value.virune';
+		const main = 'import { value } from "./value.virune"\npub fn main() -> Int => value()\n';
+		const value = 'pub fn value() -> Int => 42\n';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [entry, helper, codes] of [
+			['/// import 🌎\n' + main, value, ['L0012']],
+			[main, '// 🌱\n  //! late 🌎\n  //! second\n' + value, ['L0011']],
+			[main, '//! first\n\n//! second 🌱\n' + value, ['L0013']],
+			[main, '/// A🌎\n\n/// B\n' + value, ['L0013']],
+			[main, '/// A🌎\n\n/// B\n// detached\n' + value, ['L0010', 'L0010']],
+			[main, value + '/// missing 🌱\n', ['L0010']],
+			[main, value.trimEnd() + ' /// inline 🌱\n', ['L0010']],
+			[main, 'fn f() -> Int {\n /// local\n return 42\n}\n' + value, ['L0012']],
+			['/// import 🌱\n' + main, '// plain\n//! late\n' + value + '/// end\n', ['L0012', 'L0011', 'L0010']],
+			[main, '//! 🌎\n/// 🌱\n\n' + value, []],
+		] as const) {
+			const sources = [
+				{ path: dep, text: helper.replaceAll('\n', '\r\n') },
+				{ path: entryPath, text: entry.replaceAll('\n', '\r\n') },
+			];
+			const request = { ...input, entryPath, sources };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, helper);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, helper);
+			assert.equal(actual.accepted, stable.accepted);
+			assert.deepEqual(actual.emittedModules, stable.accepted ? stable.emittedModules : []);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -376,6 +410,74 @@ test('Pure Core MVP modules emit canonical exports in project order', async () =
 		assert.equal(result.emittedModules.length, 2);
 		assert.match(result.emittedModules[0]?.code ?? '', /export function helper/u);
 		assert.match(result.emittedModules[1]?.code ?? '', /export function main/u);
+	});
+});
+
+test('unsafe module and extern placement is checked at each unsafe keyword before lowering', async () => {
+	await withGeneratedCompiler(async (compiler, input) => {
+		const directive = 'unsafe module\n';
+		const external = 'unsafe extern js "./ffi.js" {}\n';
+		const body = 'pub fn main() -> Int => 42\n';
+		for (const [entryPath, source, expected] of [
+			['main.virune', directive, ['L4009']],
+			['src/main.virune', directive + body, ['L4009']],
+			['src/main.virune', external + body, ['L4007', 'L4008']],
+			['src/main.virune', directive + external, ['L4009', 'L4008']],
+			['src/main.virune', directive + external + external.replace('ffi.js', 'other.js'), ['L4009', 'L4008', 'L4008']],
+			['src/main.virune', 'unsafe    module\n  unsafe   extern js "example" {\n fn load() -> Int = "load"\n}\n', ['L4009', 'L4008']],
+			['ffi/main.virune', external, ['L4007']],
+			['ffi/nested/main.virune', external, ['L4007']],
+			['ffi-extra/main.virune', external, ['L4007', 'L4008']],
+			['src/ffi/main.virune', external, ['L4007', 'L4008']],
+			['ffi/main.virune', body, []],
+			['src/main.virune', body, []],
+		] as const) {
+			const text = ('// 🌱\n' + source).replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), expected, entryPath + text);
+			for (const { span } of stable.diagnostics) {
+				assert.equal(text.slice(span.start.offset, span.end.offset + 1), 'unsafe', entryPath + text);
+			}
+			const raw = compileWithProjectCompilerBoundary(compiler, request);
+			for (const { span } of raw.diagnostics) {
+				assert.equal(text.slice(span.start.offset, span.end.offset), 'unsafe', entryPath + text);
+			}
+			const actual = projectCompilerResultToKernelOutput(raw);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, entryPath + text);
+			assert.equal(actual.accepted, expected.length === 0, text);
+			if (!actual.accepted) assert.deepEqual(actual.emittedModules, [], text);
+		}
+		// Valid placement must not be rejected by this check. General extern
+		// lowering is a separate capability of the project compiler.
+		const entryPath = 'ffi/nested/main.virune';
+		for (const text of [directive + body, directive + external + body, external.slice('unsafe '.length) + body]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			assert.equal((await compileWithLegacyKernel(request)).accepted, true, text);
+			const actual = compileWithProjectCompilerBoundary(compiler, request);
+			assert.deepEqual(actual.diagnostics.filter(d => ['L4007', 'L4008', 'L4009'].includes(d.code)), [], text);
+		}
+	});
+});
+
+test('unsafe placement diagnostics follow the declaring module and retain independent errors', async () => {
+	await withGeneratedCompiler(async (compiler, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'src/service.virune';
+		const sources = [
+			{ path: helper, text: '// 🌿\nunsafe module\nunsafe extern js "ffi" {}\npub fn answer() -> Int => 42\n' },
+			{ path: entryPath, text: 'import { answer } from "./service.virune"\nunsafe extern js "another" {}\npub fn main() -> Int => answer()\n' },
+		];
+		const request = { ...input, entryPath, sources };
+		const stable = await compileWithLegacyKernel(request);
+		assert.deepEqual(stable.diagnostics.map(d => [d.sourcePath, d.code]), [
+			[entryPath, 'L4007'], [entryPath, 'L4008'], [helper, 'L4009'], [helper, 'L4008'],
+		]);
+		for (const order of [sources, [...sources].reverse()]) {
+			const actual = await createSelfhostProjectKernel(compiler).compile({ ...request, sources: order });
+			assert.deepEqual(actual.diagnostics, stable.diagnostics);
+			assert.deepEqual(actual.emittedModules, []);
+		}
 	});
 });
 
@@ -8967,6 +9069,178 @@ test('match mismatch diagnostics preserve standalone mode and optional result jo
 			for (const result of [fresh, standalone]) {
 				assert.equal(result.accepted, true, text);
 				assert.deepEqual(result.diagnostics, legacy.diagnostics, text);
+			}
+		}
+	});
+});
+
+test('Debug.format checks every component of a structural type against its declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of [
+			'(Int, Item)', '(Item, String)', '(Int, (Item, Bool))', 'List<(Int, Item)>',
+			'Result<Int, Item>', 'Result<Item, Int>', 'Validation<Int, Item>', 'Set<Item>',
+			'Map<Item, String>', 'Map<String, Item>', 'List<Result<Int, Item>>', 'Option<Item>',
+		]) {
+			for (const traits of ['derives Debug', '']) {
+				const text = [
+					'// 🌱',
+					`record Item ${traits} { name: String }`,
+					`fn show(x: ${type}) -> String => Debug.format(x)`,
+					'pub fn main() -> Int => 42',
+					'',
+				].join('\r\n');
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const actual = await compiler.compile(request);
+				assert.equal(stable.accepted, traits !== '', text);
+				assert.equal(actual.accepted, stable.accepted, text);
+				assert.deepEqual(actual.diagnostics.map(d => d.code), traits ? [] : ['L2063'], text);
+				assert.deepEqual(actual.diagnostics.map(d => d.span), stable.diagnostics.map(d => d.span), text);
+				if (!traits) assert.deepEqual(actual.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Debug.format rejects non-debuggable values in project and standalone calls', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of [
+			'Unknown', 'List<Unknown>', 'fn(Int) -> Int', 'Result<Int, fn(Int) -> String>',
+			'JsError', 'JsonError', 'MutableBytes', 'Stream<Int>', 'List<Stream<Int>>',
+			'List<Int>', 'Bytes', 'ByteOrder', 'Int64', 'Duration', 'Result<Int, String>',
+		]) {
+			const text = `fn show(x: ${type}) -> String => Debug.format(x)\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			for (const result of [await compiler.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				if (stable.accepted) continue;
+				assert.deepEqual(result.diagnostics.map(d => d.code), ['L2063'], text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Debug.format reports argument count and trait errors on the source call', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [argument, codes] of [
+			['', ['L2013']],
+			['1, x', ['L2013']],
+			['x, x', ['L2013', 'L2063']],
+			['x, missing', ['L2013', 'L2063', 'L1010']],
+			['missing, other', ['L2013', 'L1010', 'L1010']],
+			['Debug.format(x), x', ['L2013', 'L2063']],
+			['x', ['L2063']],
+		] as const) {
+			const text = `// 📌\r\nenum Mode { High, Low }\r\nfn show(x: Result<Int, Mode>) -> String => Debug.format(${argument})\r\npub fn main() -> Int => 1\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
+test('Debug.format preserves Never through inference without admitting unchecked values', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const body of [
+			'=> Debug.format(panic("stop"))',
+			'=> Debug.format((1, panic("stop")))',
+			'=> Debug.format(if true then panic("stop") else panic("other"))',
+			'{\n let value = panic("stop")\n return Debug.format(value)\n}',
+			'=> Debug.format(Some(panic("stop")))',
+			'=> Debug.format([panic("stop")])',
+			'=> Debug.format([panic("stop"), 1])',
+			'=> Debug.format([1, panic("stop")])',
+		]) {
+			const text = 'pub fn main() -> String ' + body + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic?.message, 'stop', text);
+			}
+		}
+		for (const [operand, code] of [
+			['panic(1)', 'L2043'],
+			['panic(missing)', 'L1010'],
+			['(panic("stop"), missing)', 'L1010'],
+			['(panic("stop"), helper)', 'L2063'],
+		] as const) {
+			const text = 'fn helper() -> Int => 1\npub fn main() -> String => Debug.format(' + operand + ')\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.diagnostics.map(d => d.code), [code], text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Debug.format uses the runtime binding even when JSON is a local name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, expected] of [
+			['Debug.format(["a", "🌱"])', '["a","🌱"]'],
+			['Debug.format("hi")', '"hi"'],
+			['Debug.format(Unit)', 'undefined'],
+			['String.length(Debug.format(Unit))', 9],
+		] as const) {
+			const text = [
+				`pub fn main() -> ${typeof expected === 'number' ? 'Int' : 'String'} {`,
+				' let JSON = 3',
+				' let debugValue = 4',
+				` return ${expression}`,
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			for (const result of [stable, actual, standalone]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, text);
+				assert.equal(execution.returnValue, expected, text);
+			}
+			assert.match(actual.emittedModules[0]?.code ?? '', /\bdebugValue\(/u);
+			assert.match(standalone.emittedModules[0]?.code ?? '', /\$runtime\.debugValue\(/u);
+		}
+	});
+});
+
+test('Debug.format returns a String when a record toJSON returns Unit', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [parameter, callableType] of [['', 'fn() -> Unit'], ['key: String', 'fn(String) -> Unit']]) {
+			const text = [
+				'record D derives Debug { toJSON: ' + callableType + ' }',
+				'fn value(' + parameter + ') -> Unit => Unit',
+				'pub fn main() -> Int => String.length(Debug.format(D { toJSON: value }))',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			for (const result of [await compileWithLegacyKernel(request), await compiler.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, text);
+				assert.equal(execution.returnValue, 15, text);
 			}
 		}
 	});
