@@ -85,3 +85,59 @@ test('a missing declaration, a different slot or a failed check cannot yield a n
 	assert.throws(() => facts('fn f() -> Int => unknownName\n'), /checked module/);
 	assert.throws(() => callEffects({}), /checked module/);
 });
+
+function passing(declarations, call) {
+	return facts(`${declarations}
+fn pass(x: A) -> Unit {
+	return Unit
+}
+fn focus(x: A) -> Unit uses Console {
+	${call}
+	return Unit
+}
+`);
+}
+
+for (const call of ['pass(x)', 'x |> pass', 'x |> pass()']) {
+	test('transparent callable aliases preserve argument evidence for ' + call, () => {
+		for (const declarations of [
+			'pub type A = B\npub type B = fn() -> Unit uses Console',
+			'pub type B = fn() -> Unit uses Console\npub type A = B',
+			'pub type A = B\npub type B = C\npub type C = fn() -> Unit uses Console',
+		]) {
+			const base = passing(declarations, '');
+			const head = passing(declarations, call);
+			const result = noNewCallEffects(base, head, 'focus');
+			assert.equal(result.decision, 'added');
+			assert.deepEqual(result.witnesses.map(s => [s.role, s.effect]), [['argument', 'Console']]);
+			assert.deepEqual(head.functions.get('focus').unknown, []);
+		}
+	});
+}
+
+test('cycles and missing alias targets prevent negative decisions on either side', () => {
+	for (const [declarations, reason] of [
+		['pub type A = B\npub type B = A', 'cyclic-alias'],
+		['pub type A = Stream<Int>', 'missing-alias-target'],
+	]) {
+		const base = passing(declarations, '');
+		const head = passing(declarations, 'pass(x)');
+		const row = head.functions.get('focus');
+		assert.deepEqual(row.sites, []);
+		assert.deepEqual(row.unknown.map(gap => gap.reason), [reason]);
+		assert.equal(noNewCallEffects(base, head, 'focus').decision, 'unknown');
+		assert.equal(noNewCallEffects(head, base, 'focus').decision, 'unknown');
+	}
+});
+
+test('stop at scalars, nominal types, fields and container elements', () => {
+	for (const declarations of [
+		'pub type A = B\npub type B = Int',
+		'pub newtype A = fn() -> Unit uses Console',
+		'pub record A {\n\tcallback: fn() -> Unit uses Console\n}',
+		'pub type A = List<fn() -> Unit uses Console>',
+	]) {
+		const result = noNewCallEffects(passing(declarations, ''), passing(declarations, 'pass(x)'), 'focus');
+		assert.equal(result.decision, 'no-new-call-type-effect');
+	}
+});

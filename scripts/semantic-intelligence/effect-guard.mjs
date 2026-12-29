@@ -14,7 +14,17 @@ function inspect(fn, hir, pipelineTypes) {
 	const gap = (node, reason) => unknown.push({ ...anchor(node), reason });
 
 	function observe(node, role) {
-		const type = arena.get(hir.nodeTypes.get(node.id) ?? pipelineTypes.get(node.id));
+		let type = arena.get(hir.nodeTypes.get(node.id) ?? pipelineTypes.get(node.id));
+		// The checker may leave a transparent alias in the arena, depending
+		// on declaration order. Follow only the checked target, never a
+		// newtype's representation, a field or a container's arguments.
+		const aliases = new Set();
+		while (type.kind === 'named' && type.declarationKind === 'alias') {
+			if (aliases.has(type)) return gap(node, 'cyclic-alias');
+			aliases.add(type);
+			if (type.underlying === undefined) return gap(node, 'missing-alias-target');
+			type = arena.get(type.underlying);
+		}
 		if (type.kind === 'foreign') return gap(node, 'foreign-' + role);
 		if (type.kind === 'primitive' && type.name === 'InvalidType') return gap(node, 'missing-' + role + '-type');
 		if (type.kind !== 'function') {
