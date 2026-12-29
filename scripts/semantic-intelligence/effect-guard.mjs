@@ -3,7 +3,7 @@
 import { lowerToHir } from '../../packages/compiler/dist/src/hir/lower.js';
 import { walkAst } from '../../packages/language-server/dist/src/analysis/ast.js';
 
-function inspect(fn, hir) {
+function inspect(fn, hir, pipelineTypes) {
 	const { arena, symbols } = hir.semantic;
 	const signature = arena.get(symbols.get(fn.symbolId)?.typeId);
 	if (signature.kind !== 'function') throw new Error('Missing checked signature');
@@ -14,14 +14,13 @@ function inspect(fn, hir) {
 	const gap = (node, reason) => unknown.push({ ...anchor(node), reason });
 
 	function observe(node, role) {
-		const type = arena.get(hir.nodeTypes.get(node.id));
+		const type = arena.get(hir.nodeTypes.get(node.id) ?? pipelineTypes.get(node.id));
 		if (type.kind === 'foreign') return gap(node, 'foreign-' + role);
 		if (type.kind === 'primitive' && type.name === 'InvalidType') return gap(node, 'missing-' + role + '-type');
 		if (type.kind !== 'function') {
 			if (role === 'callee') gap(node, 'untyped-callee');
 			return;
 		}
-		if (symbols.get(hir.symbolReferences.get(node.id))?.kind === 'extern') gap(node, 'external-boundary');
 		for (const effect of new Set(type.effects)) {
 			if (effect === '*') gap(node, 'open-' + role);
 			else sites.push({ ...anchor(node), role, effect });
@@ -30,6 +29,10 @@ function inspect(fn, hir) {
 
 	walkAst(fn.body, node => {
 		if (nested.has(node)) return;
+		// Keep lexical external references visible even through local aliases.
+		if (node.kind === 'IdentifierExpression' && symbols.get(hir.symbolReferences.get(node.id))?.kind === 'extern') {
+			gap(node, 'external-boundary');
+		}
 		if (node.kind === 'LambdaExpression') {
 			// The lambda value can itself be an argument. Calls inside it
 			// have a different enclosing function.
@@ -52,11 +55,20 @@ export function callEffects(module) {
 		throw new Error('Expected a checked module without errors');
 	}
 	const hir = lowerToHir(module.ast, module.semantic);
+	// For x |> f(...), HIR retains the right call's ID but the checker
+	// recorded the result type on the original pipeline. An outer call can
+	// consume that result as an argument. Reuse only this checked type.
+	const pipelineTypes = new Map();
+	walkAst(module.ast, node => {
+		if (node.kind === 'PipelineExpression' && node.right.kind === 'CallExpression') {
+			pipelineTypes.set(node.right.id, node.inferredTypeId);
+		}
+	});
 	const functions = new Map();
 	for (const fn of hir.module.declarations) {
 		if (fn.kind !== 'FunctionDeclaration') continue;
 		if (functions.has(fn.name)) throw new Error('Ambiguous function');
-		functions.set(fn.name, inspect(fn, hir));
+		functions.set(fn.name, inspect(fn, hir, pipelineTypes));
 	}
 	return { path: module.source.path, functions };
 }

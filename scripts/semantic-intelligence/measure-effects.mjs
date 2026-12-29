@@ -1,4 +1,6 @@
 // Run from the built repository root. Check inputs without emitting code.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { compileSource } from '@virune/compiler/experimental';
@@ -83,6 +85,7 @@ async function observe([path, expected]) {
 // expectation. Compare direct, parenthesized and bare pipeline syntax.
 async function probe() {
 	const text = await read('conformance/effects/open-effect-set-ok.virune');
+	assert.ok(text.includes('apply(log)') && text.includes('fn main() -> Unit uses Console'));
 	const rows = [];
 	for (const declared of [true, false]) {
 		for (const call of ['apply(log)', 'log |> apply()', 'log |> apply']) {
@@ -95,8 +98,30 @@ async function probe() {
 	return rows;
 }
 
+// Negative control from #699. Read only these pinned source blobs. The change
+// removed explicit Unit returns without adding any effects.
+function historicalControl() {
+	const parent = '24b70b525c2670b5e6bb2a7b352c71d8bd174995';
+	const commit = 'c34bfe3cb92065369dde85ff6724d27c3db0c1e1';
+	return ['examples/hello.virune', 'examples/resources.virune'].map(path => {
+		function load(revision) {
+			const bytes = execFileSync('git', ['cat-file', 'blob', revision + ':' + path], {
+				stdio: ['ignore', 'pipe', 'pipe'],
+			});
+			return callEffects(check(new TextDecoder('utf8', { fatal: true, ignoreBOM: true }).decode(bytes), path));
+		}
+		const base = load(parent);
+		const head = load(commit);
+		const names = new Set([...base.functions.keys(), ...head.functions.keys()]);
+		return { path, results: [...names].map(name => ({ name, ...noNewCallEffects(base, head, name) })) };
+	});
+}
+
+const args = process.argv.slice(2);
+if (args.length > 1 || (args.length && args[0] !== '--history')) throw new Error('Expected only optional --history');
 const rows = changes.map(trial);
 process.stdout.write(JSON.stringify({
 	scores: Object.fromEntries(['declaration', 'callee', 'both'].map(key => [key, score(rows, key)])),
 	rows, examples: await Promise.all(examples.map(observe)), callbackForms: await probe(),
+	...(args.length ? { history: historicalControl() } : {}),
 }, null, 2) + '\n');
