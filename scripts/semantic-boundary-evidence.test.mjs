@@ -104,6 +104,20 @@ test('an unresolved extern span is retained as uncertainty even with equal coord
 	assert.deepEqual(evidence.unknownCalls.map(x => x.reason), ['unresolved-extern-contract']);
 });
 
+test('checked builtin labels preserve unresolved calls, callback gaps and non-builtin record fields', async () => {
+	const source = 'pub record Ops { get: fn(Int) -> Int }\n'
+		+ 'pub fn read(ops: Ops, xs: List<Int>, f: fn(Int) -> Int) -> Result<Int, String> {\n'
+		+ ' let ys = List.map(xs, f)\n return Ok(ops.get(List.length(ys)) + List.length(xs))\n}\n';
+	const result = observe(await check(source), key);
+	assert.equal(result.callCoverage, 'partial');
+	const { labels, byUnknownCall } = result.checkedBuiltins;
+	assert.deepEqual(labels.map(x => x.name), ['List.length', 'List.map', 'Ok']);
+	assert.deepEqual(result.unknownCalls.map(site => source.slice(site.start, site.end)),
+		['List.map', 'Ok', 'ops.get', 'List.length', 'List.length']);
+	assert.deepEqual(byUnknownCall, [1, 2, null, 0, 0]);
+	assert.deepEqual(result.facts, []);
+});
+
 test('require fresh successful checks, compatible profiles and an observed public root', async () => {
 	const valid = await check(direct);
 	const invalid = await check('pub fn read() -> Int => false\n');

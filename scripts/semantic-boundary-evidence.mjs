@@ -22,6 +22,17 @@ function siteKey({ caller, start, end }) {
 	return JSON.stringify([caller, start, end]);
 }
 
+// A checked builtin name explains a gap. It does not resolve callbacks or
+// runtime behavior. Preserve every unknown site, including unlabeled ones.
+function builtinLabels(unknownCalls, bySite) {
+	const labels = [...new Set(bySite.values())].sort();
+	const indices = new Map(labels.map((label, i) => [label, i]));
+	return {
+		labels: labels.map(label => JSON.parse(label)),
+		byUnknownCall: unknownCalls.map(site => indices.get(bySite.get(site)) ?? null),
+	};
+}
+
 function externs(ast) {
 	const result = new Map();
 	for (const declaration of ast.declarations) {
@@ -56,6 +67,7 @@ export function observeExperimentalBoundaryRoutes(project, root) {
 	if (pending.size !== calls.unknown.length) throw new Error('Ambiguous call anchor');
 	const facts = [];
 	const sources = [];
+	const builtinBySite = new Map();
 	let publicRoot = false;
 	for (const { source, ast, semantic } of project.modules) {
 		const path = relative(project.root, source.path).split(sep).join('/');
@@ -73,20 +85,29 @@ export function observeExperimentalBoundaryRoutes(project, root) {
 					facts.push({ kind: 'discard', caller, hops, ...range(node.expression) });
 					return;
 				}
-				if (node.kind !== 'IdentifierExpression') return;
+				const field = node.kind === 'FieldExpression';
+				const identifier = field ? node.target : node;
+				if (identifier.kind !== 'IdentifierExpression') return;
 				// Join an actual call site in this caller to the checked local
 				// binding. An extern mentioned as a value is not a direct call.
 				const site = { caller, hops, ...range(node) };
 				const key = siteKey(site);
 				const pendingCall = pending.get(key);
 				if (!pendingCall) return;
-				const symbol = semantic.symbols.get(node.symbolId);
-				if (pendingCall.reason === 'builtin' && symbol?.kind === 'builtin' && symbol.name === 'panic') {
-					facts.push({ kind: 'panic', ...site });
-					pending.delete(key);
+				const symbol = semantic.symbols.get(identifier.symbolId);
+				if (pendingCall.reason === (field ? 'FieldExpression' : 'builtin') && symbol?.kind === 'builtin') {
+					const type = semantic.arena.get(node.inferredTypeId);
+					if (type.kind !== 'function') return;
+					if (!field && symbol.name === 'panic') {
+						facts.push({ kind: 'panic', ...site });
+						pending.delete(key);
+					} else {
+						const name = field ? symbol.name + '.' + node.field : symbol.name;
+						builtinBySite.set(pendingCall, JSON.stringify({ name, effects: [...type.effects].sort() }));
+					}
 					return;
 				}
-				if (pendingCall.reason !== 'extern' || symbol?.kind !== 'extern') return;
+				if (field || pendingCall.reason !== 'extern' || symbol?.kind !== 'extern') return;
 				const binding = external.get(symbol.id);
 				const type = semantic.arena.get(symbol.typeId);
 				if (!binding || symbol.span !== binding.fn.span || type.kind !== 'function' || type.effects.includes('*')) {
@@ -117,6 +138,7 @@ export function observeExperimentalBoundaryRoutes(project, root) {
 		callCoverage: unknownCalls.length ? 'partial' : 'modeled',
 		facts: facts.sort(order), unknownCalls,
 		witnesses: witnesses(root, reached, [...facts, ...unknownCalls]),
+		checkedBuiltins: builtinLabels(unknownCalls, builtinBySite),
 	};
 }
 
