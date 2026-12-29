@@ -1186,6 +1186,31 @@ test('field lookup respects local declarations with no fields across edits', asy
 	});
 });
 
+test('project record keys preserve data property names locally and across an import', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const declarations = 'pub record Entry { class: Int, __proto__: Int, constructor: Int }\n'
+			+ 'pub fn make() -> Entry => Entry { class: 20, __proto__: 21, constructor: 1 }\n';
+		const read = 'pub fn main() -> Int {\n let item = make()\n return item.class + item.__proto__ + item.constructor\n}\n';
+		for (const sources of [
+			[{ path: entryPath, text: declarations + read }],
+			[{ path: 'src/model.virune', text: declarations }, { path: entryPath, text: 'import { make } from "./model.virune"\n' + read }],
+		]) {
+			const request = { ...input, entryPath, sources };
+			const legacy = await compileWithLegacyKernel(request);
+			const generated = await kernel.compile(request);
+			for (const result of [legacy, generated]) {
+				assert.deepEqual(result.diagnostics, []);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null);
+				assert.equal(execution.returnValue, 42);
+			}
+			assert.deepEqual(generated.emittedModules, legacy.emittedModules);
+		}
+	});
+});
+
 test('project resolves primitive local record fields and emits stable nominal records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const path = 'src/main.virune';

@@ -445,7 +445,7 @@ fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
 	if expression.kind == "projectField" {
 		let target = expressionAt(context.expressions, id)
 		let base = if target.kind == "local" || target.kind == "projectField" then receiver else "(" + receiver + ")"
-		return base + "." + safeName(expression.text)
+		return base + "." + expression.text
 	}
 	return "(" + receiver + ")." + expression.text
 }
@@ -482,8 +482,13 @@ fn emitList(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"
 }
 
+// A noncomputed __proto__ definition is a prototype setter in JavaScript object literals.
+fn dataPropertyName(name: String) -> String {
+	return if name == "__proto__" then "[" + Debug.format(name) + "]" else name
+}
+
 fn emitRecordField(expression: MvpHirExpression, context: EmitContext) -> String {
-	return expression.text + ": " + emitExpression(childAt(expression, 0), context)
+	return dataPropertyName(expression.text) + ": " + emitExpression(childAt(expression, 0), context)
 }
 
 fn emitRecord(expression: MvpHirExpression, context: EmitContext) -> String {
@@ -495,7 +500,7 @@ fn emitProjectRecord(expression: MvpHirExpression, context: EmitContext) -> Stri
 	for id in expression.children {
 		let field = expressionAt(context.expressions, id)
 		let value = emitExpression(childAt(field, 0), context)
-		fields = List.append(fields, safeName(field.text) + ": " + value)
+		fields = List.append(fields, dataPropertyName(field.text) + ": " + value)
 	}
 	return "makeRecord({ " + String.join(fields, ", ") + " }, " + expression.text + ")"
 }

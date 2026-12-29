@@ -3,7 +3,7 @@ import type { SemanticModel } from '../checker/checker.js';
 import type { NativeCallableBoundaryDescriptor, NativeCallablePrimitiveKind } from '../interop/types.js';
 import type { HirModule } from '../hir/lower.js';
 import type { SourceFile, SymbolId, TypeId } from '../source.js';
-import { escapeTemplate, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
+import { dataPropertyName, escapeTemplate, identifierName, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE, runtimeImportLines } from './runtime-imports.js';
 import { SourceWriter } from './writer.js';
 
@@ -457,8 +457,12 @@ export class JavaScriptEmitter {
 			case 'PipelineExpression': return panicEmitter('PipelineExpression should be lowered before emission');
 			case 'TryExpression': return `propagate(${this.expression(expression.operand, contextName)})`;
 			case 'AwaitExpression': return `(await ${this.expression(expression.operand, contextName)})`;
-			case 'RecordExpression': { const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId); const typeId = type?.kind === 'named' ? type.definitionId : expression.name; return `makeRecord({ ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} }, ${javascriptStringLiteral(typeId)})`; }
-			case 'RecordUpdateExpression': return `updateRecord(${this.expression(expression.base, contextName)}, { ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} })`;
+			case 'RecordExpression': {
+				const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId);
+				const typeId = type?.kind === 'named' ? type.definitionId : expression.name;
+				return `makeRecord({ ${this.recordEntries(expression.entries, contextName)} }, ${javascriptStringLiteral(typeId)})`;
+			}
+			case 'RecordUpdateExpression': return `updateRecord(${this.expression(expression.base, contextName)}, { ${this.recordEntries(expression.entries, contextName)} })`;
 			case 'ContextualAggregateExpression': return this.contextualAggregate(expression, contextName);
 			case 'ListExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
 			case 'TupleExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
@@ -814,6 +818,10 @@ export class JavaScriptEmitter {
 		}
 	}
 
+	private recordEntries(entries: readonly A.RecordEntryNode[], contextName: string): string {
+		return entries.map(entry => `${dataPropertyName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ');
+	}
+
 	private field(expression: A.FieldExpression, contextName: string): string {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const key = `${expression.target.name}.${expression.field}`;
@@ -847,7 +855,11 @@ export class JavaScriptEmitter {
 			const type = symbol === undefined ? undefined : this.#semantic.arena.get(symbol.typeId);
 			if (symbol?.kind === 'type' && type?.kind === 'named' && type.declarationKind === 'newtype' && expression.field === 'create') return '(value => value)';
 		}
-		return `${this.expression(expression.target, contextName)}.${safeName(expression.field)}`;
+		const target = expression.target.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.target.inferredTypeId);
+		const property = target?.kind === 'named' && target.fields?.has(expression.field)
+			? identifierName(expression.field)
+			: safeName(expression.field);
+		return `${this.expression(expression.target, contextName)}.${property}`;
 	}
 
 	private binary(expression: A.BinaryExpression, contextName: string): string {
@@ -887,7 +899,7 @@ export class JavaScriptEmitter {
 			}
 			case 'RecordPattern': {
 				const conditions: string[] = []; const bindings: string[] = [];
-				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
+				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${identifierName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
 			case 'RangePattern': return { condition: `Number.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
@@ -915,7 +927,7 @@ export class JavaScriptEmitter {
 
 	private parallelExpression(expression: A.ParallelExpression, contextName: string): string {
 		const helper = expression.tryMode ? 'parallelTry' : 'parallel';
-		const entries = expression.entries.map(entry => `${safeName(entry.name)}: async ($child) => ${this.expression(entry.value, '$child')}`).join(', ');
+		const entries = expression.entries.map(entry => `${dataPropertyName(entry.name)}: async ($child) => ${this.expression(entry.value, '$child')}`).join(', ');
 		return `${helper}(${contextName}, { ${entries} })`;
 	}
 
