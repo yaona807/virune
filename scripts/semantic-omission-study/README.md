@@ -77,6 +77,14 @@ Offline additive accounting on 69 matched PRs. Charge both endpoint checks, ever
 
 The middle budget rounds up the sum of process medians from three pilots. Stop when the next attempt cannot finish in budget. At 26 s, C misses 4 of 32 possible and E misses 17. Another 37 PRs have no failing file. If all supplemental observations already exist, while charging both entry checks, every order finds all 32 even at 26 s. Single-pass timings describe this implementation and machine. They do not estimate an integrated implementation or human effort.
 
+## Reproduction checks
+
+Reversing the combined task order in a fresh build at a different path, with `Pacific/Kiritimati` and `C.utf8` instead of `UTC` and `C`, reproduced 553/553 observation files (6,140,219 bytes) and the three derived JSON files byte for byte. Total CPU was 2733.94 and 2946.64 seconds. The replay overlapped other validation work. Replaying its measured costs at 26 seconds gave 29 hits for C and 17 for E. The 52-second comparison was unchanged.
+
+The first omission of every twelfth reserved PR starting from the first was also checked on disk, using the default compiler file host and a separate Git materializer. All six agreed on the reached paths and ordered errors (code, path, line and column). As a separate post-scoring sensitivity, both endpoints and both omissions in each of #228, #232 and #259 agreed on these measures when using the landed parent and commit. Those 12 input hashes all differed from the PR measurements. Equal outcomes do not make stale evidence reusable.
+
+A separate validation on `4cdc05043639c6fdad9fc11db93e6dd9a032e578` used the default compiler host with each verified tree on disk. All 142 entry endpoints and 187 omissions agreed on reached paths and ordered error coordinates. This checks label sensitivity across a compiler revision and file host. The model ID changed. It does not establish artifact equivalence across versions.
+
 ## Secondary experiment with one AI reviewer
 
 The same session assistant designed the experiment and completed one timed, masked pass. No independent reviewer or human participated. The arm is visible. Earlier familiarity, correlated tasks, source truncation and assignment imbalance limit inference. This study cannot measure discovery of unrelated behavioral defects.
