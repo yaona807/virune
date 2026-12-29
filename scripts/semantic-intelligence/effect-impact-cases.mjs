@@ -94,3 +94,29 @@ export const mvpChanges = {
 		'src/frontend-parser-model.virune#parserPosition',
 	],
 };
+
+// Additional application, chosen after the small fixture results. Read
+// directly from the four modules before evaluating them. Last node showcase
+// before #438 (1da989b177939886aa666a53d1357b58f9224716). The Console case
+// omits the already covered main. Do not pool this with the initial sample.
+const main = 'src/main.virune#main';
+const workflow = 'src/workflow.virune#';
+const directory = [workflow + 'loadDirectory'];
+const loads = [workflow + 'loadPrimary', workflow + 'loadSecondary'];
+const domain = 'src/domain.virune#';
+export const showcaseChanges = {
+	sha256: '0e6579615850454b8c63210b779dab7c36748e1804799b0f6945d246583cf436',
+	main,
+	network: {
+		[domain + 'createUser']: [[domain + 'createUserFromInt'], loads, directory, [main]],
+		[domain + 'createUserFromInt']: [loads, directory, [main]],
+		[domain + 'displayUser']: [loads, directory, [main]],
+		[domain + 'findUser']: [],
+		['src/collections.virune#summarizeDirectory']: [[main]],
+		[workflow + 'cleanupLoad']: [directory, [main]],
+		[workflow + 'loadPrimary']: [directory, [main]],
+		[workflow + 'loadSecondary']: [directory, [main]],
+		[workflow + 'loadDirectory']: [[main]],
+		[main]: [],
+	},
+};
