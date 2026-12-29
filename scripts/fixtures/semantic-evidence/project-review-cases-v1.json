@@ -1,0 +1,135 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "pr-1088-lexer-position-boundaries",
+      "baseCommit": "3c64a00afac6986165cf61cd6e40c3569ce3a1f0",
+      "headCommit": "5aed1793ce3e85d1a21ef0f4f39851fdb1fe0f9d",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "6389490b42cdcabe1c9a5cbf95f9b0808f045185ea4c3e1ed2aa480db4a60151",
+        "head": "2bf8d1c367e2300868106b249b4d7532a1b1aa8d0b7d16aeb0394a4a69a6ddfe"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "Scanner calls were counted from the PR diff before the experiment. Checker 12 deleted fallback calls and per-caller unresolved counts were independently checked after the first observation; these are retained regression observations, not pre-registered discovery results. No nominal record ABI or behavior claim.",
+      "expected": {
+        "observedDirectTargetChanges": [
+          {
+            "caller": "src/frontend-model.virune#advanceNewLine",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#frontendPosition"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#lexAdvance",
+            "removed": [],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#lexTokenAt",
+            "removed": [
+              "src/frontend-model.virune#token"
+            ],
+            "added": [
+              "src/frontend-model.virune#endToken"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanBasedNumber",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanDecimalNumber",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "removed": [
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#endToken",
+              "src/frontend-model.virune#frontendPosition",
+              "src/frontend-model.virune#positionAt"
+            ]
+          },
+          {
+            "caller": "src/frontend-model.virune#scanString",
+            "removed": [
+              "src/frontend-model.virune#lexAdvance",
+              "src/frontend-model.virune#position"
+            ],
+            "added": [
+              "src/frontend-model.virune#positionAt"
+            ]
+          }
+        ],
+        "experimentalObservedDirectCallSiteCountChanges": [
+          {
+            "caller": "src/checker.virune#namedFieldType",
+            "target": "src/model.virune#typeFromName",
+            "before": 1030,
+            "after": 1018
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 7,
+            "after": 8
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#lexAdvance",
+            "before": 6,
+            "after": 4
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#token",
+            "before": 8,
+            "after": 7
+          }
+        ],
+        "experimentalUnresolvedCallSiteCountChanges": [
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "kind": "FieldExpression",
+            "before": 17,
+            "after": 18
+          }
+        ],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
+    }
+  ]
+}

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
+import { measureProjectReviewCase, scoreProjectReviewObservations } from './measure-project-semantic-review-case.mjs';
 
 async function project(context, helperText, mainText, typesText) {
 	const root = await mkdtemp(join(tmpdir(), 'virune-project-review-'));
@@ -321,4 +322,28 @@ fn added(callback: fn (Int) -> Int) -> Int => callback(1)
 	]);
 	assert.deepEqual(result.added, ['src/main.virune#added']);
 	assert.deepEqual(result.removed, ['src/main.virune#removed']);
+});
+
+test('project corpus observations distinguish matched, mismatched and missing facts', () => {
+	assert.throws(() => scoreProjectReviewObservations({}, {}), /At least one recorded observation/);
+	const checks = scoreProjectReviewObservations({ equal: [], wrong: [1], missing: [] }, { equal: [], wrong: [2] });
+	assert.deepEqual(checks, [
+		{ fact: 'equal', expected: [], observed: [], matches: true },
+		{ fact: 'wrong', expected: [1], observed: [2], matches: false },
+		{ fact: 'missing', expected: [], observed: null, matches: false },
+	]);
+});
+
+test('unmatched project identity is rejected rather than scored', async t => {
+	const root = await mkdtemp(join(tmpdir(), 'project-case-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	await writeFile(join(root, 'virune.json'), '{}');
+	await assert.rejects(measureProjectReviewCase('not-a-case', root, root), /Unknown or duplicate project review case/);
+	await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /Project manifests differ/);
+	// Pinned case manifest bytes, not the working project's current settings.
+	const manifest = '{\n\t"languageVersion": "1.0",\n\t"platform": "node",\n\t"sourceDir": "src",\n\t"outDir": "dist",\n\t"entry": "src/main.virune",\n\t"target": "es2022",\n\t"sourceMap": true,\n\t"sourcesContent": true,\n\t"test": {\n\t\t"include": ["**/*.spec.virune"]\n\t}\n}\n';
+	await writeFile(join(root, 'virune.json'), manifest);
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'src', 'main.virune'), 'pub fn main() -> Int => 0\n');
+	await assert.rejects(measureProjectReviewCase('pr-1088-lexer-position-boundaries', root, root), /Checked source closure differs/);
 });
