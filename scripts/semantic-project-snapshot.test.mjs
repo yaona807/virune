@@ -46,6 +46,19 @@ test('bind checked local public functions, source inventory and explicit exclusi
 	assert.equal(JSON.stringify(a).includes('virune-evidence-input'), false);
 });
 
+test('a line before an attribute moves the declaration but a line after it changes the sentinel', async () => {
+	const text = '@jsExport\npub fn keep(n: Int) -> Int => n\n';
+	const a = await first(text);
+	const before = await first('\n' + text);
+	const inside = await first(text.replace('\n', '\n\n'));
+	assert.equal(a.implementationSha256, digest(text));
+	assert.equal(a.implementationSha256, before.implementationSha256);
+	assert.notEqual(a.implementationSha256, inside.implementationSha256);
+	assert.equal(before.dimensions.publicAbi.sourceEvidence[0].startOffset, 1);
+	assert.equal(inside.dimensions.publicAbi.sourceEvidence[0].startOffset, 0);
+	assert.equal(signature(a), signature(inside));
+});
+
 test('preserve async and unused binders independently of spelling and body', async () => {
 	const plain = 'pub fn probe(item: Int) -> Int => 1\n';
 	const a = await first(plain);
