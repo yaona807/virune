@@ -378,3 +378,49 @@ component Page() uses JavaScript {
 		assert.equal(moduleOutput(restored.result, root), moduleOutput(first.result, root));
 	});
 });
+
+test('incremental repetition hosts distinguish editor strings that encode to the same UTF-8 bytes', async () => {
+	const root = resolve('virtual-repetition-host-editor');
+	const main = join(root, 'src/main.virune');
+	const locator = join(root, 'src/locator.virune');
+	const sources = new Map([
+		[join(root, 'virune.json'), config],
+		[main, `import "./locator.virune"
+component Page() uses JavaScript {
+	return view {
+		for item in [1, 2] by item {
+			span() {
+				{ item }
+			}
+		}
+	}
+}
+`],
+	]);
+	const host = { async readFile(path: string) {
+		const text = sources.get(path);
+		if (text === undefined) throw new Error('Missing virtual source ' + path);
+		return text;
+	} };
+	const options = { write: false, host, jsInteropProvider: jsxValidationProvider };
+	for (const field of ['export', 'module']) {
+		const cache = new ProjectBuildCache();
+		let previous: string | undefined;
+		for (const value of ['\uFFFD', '\uD83C', '\uDFB2', '\uDFB2', '🎲', '\uFFFD']) {
+			const name = field === 'export' ? value : 'render';
+			const specifier = field === 'module' ? `./repetition-${value}.js` : './repetition-host.js';
+			sources.set(locator, `@repetitionHost("${name}", 1)\nextern js "${specifier}" {}\n`);
+			const warm = await buildProject(root, { ...options, incrementalCache: cache });
+			const fresh = await buildProject(root, options);
+			assert.deepEqual(errors(fresh), []);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			const code = moduleOutput(fresh, root);
+			assert.ok(code?.includes(`$viruneRepetitionHostModule[${JSON.stringify(name)}](`));
+			assert.ok(code?.includes(`from ${JSON.stringify(specifier)};`));
+			assert.deepEqual(warm.modules.map(module => module.output), fresh.modules.map(module => module.output));
+			assert.equal(warm.stats.reusedParsedModules, previous === undefined ? 0 : previous === value ? 2 : 1);
+			assert.equal(warm.stats.reusedCheckedModules, previous === value ? 2 : 0);
+			previous = value;
+		}
+	}
+});

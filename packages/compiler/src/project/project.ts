@@ -427,7 +427,9 @@ function contentHash(value: string): string {
 
 function fingerprintRepetitionHostResolution(resolution: RepetitionHostLocatorResolution): string {
 	if (resolution.status === 'none') return contentHash('none');
-	const locatorKey = (locator: RepetitionHostLocator) => `${locator.declarationFile}\u0000${locator.module}\u0000${locator.exportName}\u0000${locator.protocolVersion}`;
+	// Escape lone surrogates before UTF-8 hashing. Encoding fields together
+	// also keeps embedded separators distinct from the locator boundaries.
+	const locatorKey = (locator: RepetitionHostLocator) => JSON.stringify([locator.declarationFile, locator.module, locator.exportName, locator.protocolVersion]);
 	if (resolution.status === 'ready') return contentHash(`ready\u0000${locatorKey(resolution.locator)}`);
 	return contentHash(`ambiguous\u0000${resolution.locators.map(locatorKey).sort().join('\u0001')}`);
 }
