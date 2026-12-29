@@ -3364,6 +3364,7 @@ test('string lowering resolves interpolation paths and preserves escaped text an
 			['before\r{name}\r\nafter', 'before\r世界\r\nafter'],
 			['\\n "{name}"\t\n`{name}`', '\\n "世界"\t\n`世界`'],
 			['{{literal}} {name} {{name}}', '{literal} 世界 {name}'],
+			['{{"inner":{{"value":"{{name}}"}}}}', '{"inner":{"value":"{name}"}}'],
 			['{{{name}}} {{name} {name}}', '{{name}} {name} {name}'],
 			['${{name}} + ${name}', '${name} + $世界'],
 			['</script>\u2028🌱{name}\u2029', '</script>\u2028🌱世界\u2029'],
@@ -8251,7 +8252,8 @@ test('decoding JSON keeps nested member order and does not overwrite the parsed 
 			'record Envelope derives Json { items: List<Item>, flag: Int? }',
 			'@jsExport',
 			'pub fn main() -> Result<String, List<JsonError>> {',
-			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
+			// Escape braces in the Virune literal so adjacent object closers survive interpolation.
+			'	let raw = Json.parse(' + JSON.stringify(json.replaceAll('{', '{{').replaceAll('}', '}}')) + ')?',
 			'	let first = Json.decode<Envelope>(raw)?',
 			'	let second = Json.decode<Envelope>(raw)?',
 			'	let a = Json.encode<Envelope>(first)?',
