@@ -320,19 +320,30 @@ export class JavaScriptEmitter {
 			if (declaration.unsafe) {
 				const body = trailingOptional === 0 ? `{ return ${directCall}; }` : `{ ${argumentSetup} return ${spreadCall}; }`;
 				this.#writer.line(`${fn.async ? 'async ' : ''}function ${name}(${args.join(', ')}) ${body}`);
-			} else if (fn.async) {
-				const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined;
+				continue;
+			}
+			const descriptor = this.safeExternResultDescriptor(fn);
+			if (fn.async) {
 				const operation = trailingOptional === 0 ? `() => ${directCall}` : `() => { ${argumentSetup} return ${spreadCall}; }`;
-				this.#writer.line(`async function ${name}(${args.join(', ')}) { return safeCallAsync(${operation}, $value => $viruneValidateSafeFfiValue($value, ${this.safeFfiBoundary(this.typeDescriptor(success))}, '$')); }`);
+				this.#writer.line(`async function ${name}(${args.join(', ')}) { return safeCallAsync(${operation}, $value => $viruneValidateSafeFfiValue($value, ${descriptor}, '$')); }`);
 			} else {
-				const success = fn.returnType.name === 'Result' ? fn.returnType.arguments[0] : undefined;
-				const descriptor = this.safeFfiBoundary(this.typeDescriptor(success));
 				const directValidated = `$viruneValidateSafeFfiValue(${directCall}, ${descriptor}, '$')`;
 				const spreadValidated = `$viruneValidateSafeFfiValue(${spreadCall}, ${descriptor}, '$')`;
 				const operation = trailingOptional === 0 ? `() => ${directValidated}` : `() => { ${argumentSetup} return ${spreadValidated}; }`;
 				this.#writer.line(`function ${name}(${args.join(', ')}) { return safeCall(${operation}); }`);
 			}
 		}
+	}
+
+	private safeExternResultDescriptor(fn: A.ExternFunctionNode): string {
+		// The declared spelling can be a local or imported alias. Use the same
+		// resolved Result that the checker validated at the Safe boundary.
+		const id = fn.returnType.resolvedTypeId;
+		if (id === undefined) return panicEmitter(`Safe extern ${fn.name} has no checked return type`);
+		const declared = this.#semantic.arena.get(id);
+		const result = declared.kind === 'future' ? this.#semantic.arena.get(declared.value) : declared;
+		if (result.kind !== 'result') return panicEmitter(`Safe extern ${fn.name} has no checked Result payload`);
+		return this.safeFfiBoundary(this.typeDescriptorFromTypeId(result.value));
 	}
 
 	private externIndex(target: A.ExternDeclaration): number {
