@@ -7,6 +7,9 @@ import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/sr
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+// compileSource uses the single Virune 1.0 language profile. The workspace
+// package release has its own version and remains covered by the lock digest.
+const languageVersion = '1.0';
 const demoProfile = 'single-file-public-function-demo';
 const profiles = {
 	[demoProfile]: { sourcePath: 'example.virune', functionName: 'read' },
@@ -124,7 +127,7 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 
 export function snapshotDemoSource(source, identity, profile = demoProfile) {
 	const { sourcePath, functionName } = resolveProfile(profile);
-	if (identity.projectManifestSha256 !== profileDigest(profile, sourcePath)) {
+	if (identity.languageVersion !== languageVersion || identity.projectManifestSha256 !== profileDigest(profile, sourcePath)) {
 		throw new Error('Experimental identity does not match the selected single-file profile.');
 	}
 	const compiled = compileSource({ id: 1, path: sourcePath, text: source }, { emit: false, platform: 'neutral' });
@@ -187,8 +190,10 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 export function buildDemoIdentity(profile = demoProfile) {
 	const { sourcePath } = resolveProfile(profile);
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
+	const release = JSON.parse(lockfile)?.version;
+	if (typeof release !== 'string' || !release.trim()) throw new Error('Missing workspace package version.');
 	return {
-		languageVersion: JSON.parse(lockfile).version,
+		languageVersion,
 		analyzerSha256: sha256(JSON.stringify([compiledJsTreeSha256(root, 'packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
 		projectManifestSha256: profileDigest(profile, sourcePath),
 		stdlibSha256: compiledJsTreeSha256(root, 'packages/stdlib/dist'),
