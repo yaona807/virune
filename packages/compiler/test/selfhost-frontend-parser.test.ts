@@ -423,6 +423,80 @@ test('frontend parser rejects unsupported and late documentation groups determin
 	}
 });
 
+test('documentation binds to the owning member without spilling into the next declaration', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const text = [
+			'//!', '//! 🌍 Module', '//!', '//! More', '//!',
+			'///', '///  A record', '///', 'record R {',
+			'  /// Field', '  /// Second line', '  x: Int', '}',
+			'enum State {', '  /// Variant', '  Ready', '}',
+			'extern js "example" {', '  /// Binding', '  fn read() -> Result<Int, String> = "read"', '}',
+			'fn other() -> Int => 1',
+			'/// Entry', '', '@jsExport', 'pub fn main() -> Int => 42', '',
+		].join('\r\n');
+		const parsed = parse(loaded.module, text);
+		assert.deepEqual(parsed.diagnostics, []);
+		assert.deepEqual(parsed.nodes[parsed.root]?.documentation, ['🌍 Module', '', 'More']);
+		const expected = [
+			['RecordDeclaration', 'R', [' A record']],
+			['RecordField', 'x', ['Field', 'Second line']],
+			['EnumVariant', 'Ready', ['Variant']],
+			['ExternFunction', 'read', ['Binding']],
+			['FunctionDeclaration', 'other', []],
+			['FunctionDeclaration', 'main', ['Entry']],
+		] as const;
+		for (const [kind, name, docs] of expected) {
+			assert.deepEqual(parsed.nodes.find(n => n.kind === kind && n.text === name)?.documentation, docs, name);
+		}
+		assert.equal(parsed.nodes.filter(n => n.documentation.length > 0).length, 6);
+		assert.deepEqual(parse(loaded.module, text), parsed);
+		// Span multiple node buffers so a member ID cannot be mistaken for
+		// its index in one buffer.
+		const fields = Array.from({ length: 129 }, (_, i) => `/// Member ${i}\nx${i}: Int`);
+		const large = parse(loaded.module, `record Large {\n${fields.join('\n')}\n}\nfn next() -> Int => 0\n`);
+		assert.deepEqual(large.diagnostics, []);
+		assert.deepEqual(large.nodes.filter(n => n.kind === 'RecordField').map(n => n.documentation),
+			fields.map((_, i) => [`Member ${i}`]));
+		assert.deepEqual(large.nodes.find(n => n.text === 'next')?.documentation, []);
+		assert.ok(large.nodes.every((node, index) => node.id === index && node.children.every(id => id >= 0 && id < index)));
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('documentation group diagnostics point at comments and preserve subsequent declarations', async () => {
+	const loaded = await loadFrontendParser();
+	try {
+		const tail = 'pub fn main() -> Int => 42\n';
+		const invalid = [
+			['// ordinary\n//! module\n', 'L0011', '//! module'],
+			['//// ordinary\n//! late\n//! second\n', 'L0011', '//! late\n//! second'],
+			['//! first\n\n//! second\n', 'L0013', '//! second'],
+			['/// first\n\n/// second\n', 'L0013', '/// first'],
+			['/// before\n// separated\n', 'L0010', '/// before'],
+			['fn f() -> Int => 1 /// inline\n', 'L0010', '/// inline'],
+			['/// first\nfn f() -> Int => 1 /// inline\n', 'L0010', '/// first\nfn f() -> Int => 1 /// inline'],
+			['fn f() -> Int => 1 //! inline\n', 'L0011', '//! inline'],
+			['fn f(\n /// param\n n: Int\n) -> Int => n\n', 'L0012', '/// param'],
+			['fn f() -> Int {\n /// local\n let x = 1\n return x\n}\n', 'L0012', '/// local'],
+			['record R {\n /// old\n\n /// current\n x: Int\n}\n', 'L0013', '/// old'],
+		] as const;
+		for (const [prefix, code, comment] of invalid) {
+			const source = prefix + tail;
+			const result = parse(loaded.module, source);
+			assert.equal(result.accepted, false, source);
+			assert.deepEqual(result.diagnostics.map(d => d.code), [code], source);
+			const { start, end } = result.diagnostics[0]!.span;
+			assert.equal(source.slice(start.offset, end.offset), comment, source);
+			assert.deepEqual(result.nodes.find(n => n.kind === 'FunctionDeclaration' && n.text === 'main')?.documentation,
+				code === 'L0013' && prefix.startsWith('///') ? ['second'] : [], source);
+		}
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser terminates safely for bounded malformed-input regression cases', async () => {
 	const loaded = await loadFrontendParser();
 	try {

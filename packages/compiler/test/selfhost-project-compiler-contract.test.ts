@@ -84,6 +84,40 @@ function compilerReturning(module: GeneratedCompiler, result: unknown) {
 	};
 }
 
+test('project documentation diagnostics keep UTF-16 comment ranges and the declaring source', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const dep = 'src/value.virune';
+		const main = 'import { value } from "./value.virune"\npub fn main() -> Int => value()\n';
+		const value = 'pub fn value() -> Int => 42\n';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [entry, helper, codes] of [
+			['/// import 🌎\n' + main, value, ['L0012']],
+			[main, '// 🌱\n  //! late 🌎\n  //! second\n' + value, ['L0011']],
+			[main, '//! first\n\n//! second 🌱\n' + value, ['L0013']],
+			[main, '/// A🌎\n\n/// B\n' + value, ['L0013']],
+			[main, '/// A🌎\n\n/// B\n// detached\n' + value, ['L0010', 'L0010']],
+			[main, value + '/// missing 🌱\n', ['L0010']],
+			[main, value.trimEnd() + ' /// inline 🌱\n', ['L0010']],
+			[main, 'fn f() -> Int {\n /// local\n return 42\n}\n' + value, ['L0012']],
+			['/// import 🌱\n' + main, '// plain\n//! late\n' + value + '/// end\n', ['L0012', 'L0011', 'L0010']],
+			[main, '//! 🌎\n/// 🌱\n\n' + value, []],
+		] as const) {
+			const sources = [
+				{ path: dep, text: helper.replaceAll('\n', '\r\n') },
+				{ path: entryPath, text: entry.replaceAll('\n', '\r\n') },
+			];
+			const request = { ...input, entryPath, sources };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, helper);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, helper);
+			assert.equal(actual.accepted, stable.accepted);
+			assert.deepEqual(actual.emittedModules, stable.accepted ? stable.emittedModules : []);
+		}
+	});
+});
+
 test('project kernel call arity diagnostics match Legacy through nested calls', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
