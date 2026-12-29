@@ -73,6 +73,9 @@ interface CachedProjectModule {
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
+// Keep the exact text that was hashed, independently of the public cache entry.
+// A caller can replace an entry or mutate a source object between builds.
+const parsedDigests = new WeakMap<ParsedModule, { readonly text: string; readonly hash: string }>();
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -258,9 +261,10 @@ export async function buildProject(
 		let text: string;
 		try { text = await host.readFile(normalized); }
 		catch (error) { projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); visiting.delete(normalized); return; }
-		const sourceHash = contentHash(text);
-		sourceHashes.set(normalized, sourceHash);
 		const cached = cache?.get(normalized);
+		const prior = cached === undefined ? undefined : parsedDigests.get(cached.parsed);
+		const sourceHash = prior !== undefined && prior.text === text ? prior.hash : contentHash(text);
+		sourceHashes.set(normalized, sourceHash);
 		let parsed: ParsedModule;
 		// ProjectHost can supply an editor buffer with an unpaired surrogate.
 		// Encoding it for the digest replaces it with U+FFFD. Compare the
@@ -277,6 +281,7 @@ export async function buildProject(
 			}
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
+			if (cache !== undefined) parsedDigests.set(parsed, { text, hash: sourceHash });
 			mutableStats.parsedModules++;
 		}
 		parsedByPath.set(normalized, parsed);
