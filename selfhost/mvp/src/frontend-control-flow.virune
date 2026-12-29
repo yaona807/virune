@@ -61,7 +61,7 @@ record ControlFlowFunctionBuildResult {
 	diagnostics: List<SemanticFlowDiagnostic>
 }
 
-record FlowAnalysis {
+pub record FlowAnalysis {
 	terminates: Bool
 	unreachable: List<Int>
 }
@@ -199,36 +199,54 @@ fn optionalStringEquals(value: String?, expected: String) -> Bool {
 	}
 }
 
-fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
-	let node = nodeAt(nodes, nodeId)
-	if node.kind == "return" || node.kind == "break" || node.kind == "continue" {
+// Both the validated flow arena and the project frontend reduce a statement
+// to the same two facts. Node IDs stay in the caller's arena.
+pub fn statementFlow(terminates: Bool) -> FlowAnalysis {
+	return FlowAnalysis {
+		terminates: terminates,
+		unreachable: [],
+	}
+}
+
+pub fn appendStatementFlow(block: FlowAnalysis, id: Int, child: FlowAnalysis) -> FlowAnalysis {
+	if block.terminates {
 		return FlowAnalysis {
 			terminates: true,
-			unreachable: [],
+			unreachable: List.append(block.unreachable, id),
 		}
 	}
-	if node.kind == "expression" || node.kind == "discard" {
-		return FlowAnalysis {
-			terminates: optionalStringEquals(node.expressionType, "Never"),
-			unreachable: [],
-		}
+	if List.isEmpty(block.unreachable) {
+		return child
 	}
+	return FlowAnalysis {
+		terminates: child.terminates,
+		unreachable: appendInts(block.unreachable, child.unreachable),
+	}
+}
+
+pub fn branchFlow(consequent: FlowAnalysis, alternate: FlowAnalysis) -> FlowAnalysis {
+	return FlowAnalysis {
+		terminates: consequent.terminates && alternate.terminates,
+		unreachable: appendInts(consequent.unreachable, alternate.unreachable),
+	}
+}
+
+pub fn loopFlow(alwaysRuns: Bool, body: FlowAnalysis) -> FlowAnalysis {
+	return FlowAnalysis {
+		terminates: alwaysRuns && body.terminates,
+		unreachable: body.unreachable,
+	}
+}
+
+fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
+	let node = nodeAt(nodes, nodeId)
 	if node.kind == "block" {
-		let mut terminated = false
-		let mut unreachable: List<Int> = []
+		let mut flow = statementFlow(false)
 		for childId in node.children {
-			if terminated {
-				unreachable = List.append(unreachable, childId)
-			} else {
-				let result = analyzeNode(childId, nodes)
-				unreachable = appendInts(unreachable, result.unreachable)
-				terminated = result.terminates
-			}
+			let child = if flow.terminates then flow else analyzeNode(childId, nodes)
+			flow = appendStatementFlow(flow, childId, child)
 		}
-		return FlowAnalysis {
-			terminates: terminated,
-			unreachable: unreachable,
-		}
+		return flow
 	}
 	if node.kind == "if" {
 		let thenId = match List.get(node.children, 0) {
@@ -236,48 +254,21 @@ fn analyzeNode(nodeId: Int, nodes: List<SemanticFlowNode>) -> FlowAnalysis {
 			None => -1
 		}
 		let thenResult = analyzeNode(thenId, nodes)
-		if List.length(node.children) < 2 {
-			return FlowAnalysis {
-				terminates: false,
-				unreachable: thenResult.unreachable,
-			}
+		let elseResult = match List.get(node.children, 1) {
+			Some(value) => analyzeNode(value, nodes)
+			None => statementFlow(false)
 		}
-		let elseId = match List.get(node.children, 1) {
-			Some(value) => value
-			None => -1
-		}
-		let elseResult = analyzeNode(elseId, nodes)
-		return FlowAnalysis {
-			terminates: thenResult.terminates && elseResult.terminates,
-			unreachable: appendInts(thenResult.unreachable, elseResult.unreachable),
-		}
+		return branchFlow(thenResult, elseResult)
 	}
-	if node.kind == "while" {
+	if node.kind == "while" || node.kind == "for" {
 		let bodyId = match List.get(node.children, 0) {
 			Some(value) => value
 			None => -1
 		}
-		let bodyResult = analyzeNode(bodyId, nodes)
-		return FlowAnalysis {
-			terminates: optionalStringEquals(node.condition, "true") && bodyResult.terminates,
-			unreachable: bodyResult.unreachable,
-		}
+		return loopFlow(node.kind == "while" && optionalStringEquals(node.condition, "true"), analyzeNode(bodyId, nodes))
 	}
-	if node.kind == "for" {
-		let bodyId = match List.get(node.children, 0) {
-			Some(value) => value
-			None => -1
-		}
-		let bodyResult = analyzeNode(bodyId, nodes)
-		return FlowAnalysis {
-			terminates: false,
-			unreachable: bodyResult.unreachable,
-		}
-	}
-	return FlowAnalysis {
-		terminates: false,
-		unreachable: [],
-	}
+	let never = (node.kind == "expression" || node.kind == "discard") && optionalStringEquals(node.expressionType, "Never")
+	return statementFlow(node.kind == "return" || node.kind == "break" || node.kind == "continue" || never)
 }
 
 fn duplicateFunction(values: List<SemanticFlowFunction>, name: String) -> Bool {

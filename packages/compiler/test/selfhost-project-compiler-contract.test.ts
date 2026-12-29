@@ -1181,6 +1181,145 @@ test('block return mismatches retain both declaration and value diagnostics from
 	});
 });
 
+test('project blocks match Legacy termination, missing returns and unreachable statement locations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [result, body, codes] of [
+			['Int', '', ['L3001']],
+			['Unit', 'discard n', []],
+			['Int', 'if n > 0 {\n return n\n }', ['L3001']],
+			['Int', 'if n > 0 {\n return 1\n } else {\n return 2\n }', []],
+			['Int', 'if n > 0 {\n return 1\n } else if n == 0 {\n return 2\n } else {\n return 3\n }\n return n', ['L3006']],
+			['Int', 'while (true) {\n return n\n }', []],
+			['Int', 'while n > 0 {\n continue\n discard n\n }', ['L3001', 'L3006']],
+			['Int', 'while true {\n break\n }\n return 0', ['L3006']],
+			['Int', 'for item in [1] {\n return n\n discard item\n }', ['L3001', 'L3006']],
+			['Int', 'return n\n if n > 0 {\n return n\n discard 1\n }', ['L3006']],
+			['Int', 'return n\n let a: Int = 1\n discard a\n return n', ['L3006', 'L3006', 'L3006']],
+			['Int', 'let mut x = 0\n return n\n x = (1 + 2)', ['L3006']],
+			['Unit', 'break // end 🍏\n discard n', ['L2095', 'L3006']],
+			['Unit', 'continue\n\n discard n', ['L2096', 'L3006']],
+			['Int', 'return // end 🌱', ['L2043', 'L2043']],
+			['Int', 'return (false)', ['L2043', 'L2043']],
+			['Int', 'return if n > 0 then false else true', ['L2043', 'L2043']],
+			['Int', 'return n\n return', ['L2043', 'L2043', 'L3006']],
+			['Int', 'panic("error")', []],
+			['Int', 'discard (panic("error"))\n return 1', ['L3006']],
+			['Int', 'discard panic()', ['L2013']],
+			['Int', 'discard match n { 0 => panic("a"), _ => panic("b") }', []],
+		] as const) {
+			for (const newline of ['\n', '\r\n']) {
+				const text = ('// 🌱\nfn read(n: Int) -> ' + result + ' {\n ' + body + '\n}\npub fn main() -> Int => 42\n').replaceAll('\n', newline);
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(request);
+				assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+				const raw = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(raw.accepted, legacy.accepted, text);
+				assert.deepEqual(projectCompilerResultToKernelOutput(raw).diagnostics, legacy.diagnostics, text);
+				assert.deepEqual(stageKernelOutput(raw).diagnostics, legacy.diagnostics, text);
+				if (!legacy.accepted) assert.deepEqual(raw.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Never is resolved through local bindings and call results without widening invariant type arguments', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [declaration, codes] of [
+			['fn f(end: fn(Int) -> Never) -> Int {\n discard end(1)\n}', []],
+			['fn f(end: fn() -> Int) -> Int {\n discard end()\n}', ['L3001']],
+			['fn f(ends: List<fn() -> Never>) -> Int {\n for stop in ends {\n let end = stop\n end()\n discard missing\n }\n return 1\n}', ['L1010', 'L3006']],
+			['fn f(ends: List<List<fn() -> Never>>) -> Int {\n for items in ends {\n for stop in items {\n stop()\n discard 1\n }\n }\n discard missing\n return 1\n}', ['L3006', 'L1010']],
+			['fn f() -> Int {\n for stop in [panic] {\n discard stop(1)\n discard 1\n }\n return 1\n}', ['L2043', 'L3006']],
+			['fn f(ends: List<fn() -> Int>) -> Int {\n for stop in ends {\n discard stop()\n discard missing\n }\n return 1\n}', ['L1010']],
+			['fn f(end: fn() -> Never) -> fn() -> Int => end', []],
+			['fn f() -> fn(String) -> String => panic', []],
+			['fn f(x: Int) -> Never => x', ['L2043']],
+			['fn f(x: List<Never>) -> List<Int> => x', ['L2043']],
+			['fn f(x: Result<Never, String>) -> Result<Int, String> => x', ['L2043']],
+			['fn f(x: (Never, Int)) -> (String, Int) => x', ['L2043']],
+			['fn f() -> Int {\n let end = panic\n discard end("bad")\n discard missing\n}', ['L1010', 'L3006']],
+			['fn f() -> Int {\n let end = panic\n discard end()\n return 2\n}', ['L2013', 'L3006']],
+			['fn f() -> Int {\n let end = panic\n end("bad")\n}', []],
+			['fn f() -> Int {\n let x = panic("bad")\n discard x\n return 0\n}', ['L3006']],
+			['fn f(n: Int) -> Int {\n discard if n > 0 then panic("yes") else n\n}', ['L3001']],
+			['fn f(n: Int) -> Int {\n discard if n > 0 then panic("yes") else panic("no")\n}', []],
+		] as const) {
+			const text = declaration + '\npub fn main() -> Int => 0\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, declaration);
+			const project = await kernel.compile(request);
+			assert.equal(project.accepted, legacy.accepted, declaration);
+			assert.deepEqual(project.diagnostics, legacy.diagnostics, declaration);
+			if (!project.accepted) assert.deepEqual(project.emittedModules, [], declaration);
+		}
+		const text = 'pub fn main() -> Int {\n let stop = panic\n return stop("halt")\n}\n';
+		const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const legacy = await executeKernelOutputWithNode(request, await compileWithLegacyKernel(request));
+		const project = await executeKernelOutputWithNode(request, await kernel.compile(request));
+		assert.ok(legacy.panic);
+		assert.deepEqual(project.panic, legacy.panic);
+	});
+});
+
+test('reachability follows imported return types through body edits, repeated rejection and repair', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const open = (deltaReply: boolean) => createCheckedProjectSession(
+			createFrontendParseSession('project-flow', api.parseFrontendContract, () => {}),
+			deltaReply ? api.compileProjectCheckedV4 : api.compileProjectCheckedV3,
+			{ reuseLoweringParses: true, reuseModuleBodies: true, deltaReply, reuseUnchangedResult: false },
+		);
+		const full = open(false);
+		const delta = open(true);
+		const entryPath = 'src/main.virune';
+		const text = [
+			'// 🌱',
+			'import { stop as end } from "./provider.virune"',
+			'fn read() -> Int {',
+			' discard end()',
+			'}',
+			'pub fn main() -> Int => 42',
+			'',
+		].join('\r\n');
+		for (const [signature, parsed, checked, accepted] of [
+			['Never => panic("bad")', 0, 0, true],
+			['Never => panic("stop")', 1, 1, true],
+			['Int => 2', 1, 0, false],
+			['Int => 2', 2, 2, false],
+			['Int => 3', 1, 1, false],
+			['Never => panic("bad")', 1, 0, true],
+			['Never => panic("bad")', 2, 2, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: 'src/provider.virune', text: 'pub fn stop() -> ' + signature + '\n' },
+				{ path: entryPath, text },
+			] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(legacy.accepted, accepted, signature);
+			assert.equal(fresh.accepted, accepted, signature);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), accepted ? [] : ['L3001']);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, legacy.diagnostics);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+			for (const session of [full, delta]) {
+				const current = session.compile(request);
+				assert.deepEqual({ ...current, stats: fresh.stats }, fresh, signature);
+				assert.equal(current.stats.reusedParsedModules, parsed, signature);
+				assert.equal(current.stats.reusedCheckedModules, checked, signature);
+			}
+		}
+	});
+});
+
+
 test('project checks declared record fields independently of imports and declaration order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -9926,6 +10065,41 @@ test('binary operands with invalid record fields preserve Legacy diagnostics wit
 			assert.ok(legacy.diagnostics.length >= 2, expression);
 			assert.deepEqual(projectCompilerResultToKernelOutput(actual).diagnostics, legacy.diagnostics, expression);
 			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
+test('binary expression and explicit return spans include the left operand after edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binary-return', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const header = '// 🍃\r\nfn id(n: Int) -> Int => n\r\npub fn main() -> Bool';
+		for (const expression of ['id(1) == 2', 'id(1) + 2', '(id(1) + 2) * 3', '((id(1) + 2))', 'id(1) + 2 * id(3)', 'id(1) == 2']) {
+			for (const block of [false, true]) {
+				const prefix = header + (block ? ' {\r\n return ' : ' => ');
+				const text = prefix + expression + (block ? '\r\n}' : '') + '\r\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const legacy = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const checked = session.compile(request);
+				assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, expression);
+				assert.equal(legacy.accepted, expression.includes('=='), expression);
+				assert.equal(fresh.accepted, legacy.accepted, expression);
+				assert.deepEqual(projectCompilerResultToKernelOutput(checked).diagnostics, legacy.diagnostics, expression);
+				if (!legacy.accepted) {
+					assert.deepEqual(legacy.diagnostics.map(d => [d.code, d.span.start.offset, d.span.end.offset]),
+						[...(block ? [['L2043', header.indexOf('Bool'), header.length - 1]] : []),
+							['L2043', prefix.length, prefix.length + expression.length - 1]]);
+					assert.deepEqual(checked.emittedModules, []);
+				}
+			}
 		}
 	});
 });

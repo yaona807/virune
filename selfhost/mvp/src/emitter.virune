@@ -663,6 +663,9 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return binding + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
 	}
 	if expression.kind == "function" {
+		if expression.text == "panic" {
+			return if context.projectRuntimeVariants then "panic" else "((message) => { throw new Error(message); })"
+		}
 		if isUrlMember(expression.text) {
 			return "$" + expression.text
 		}
