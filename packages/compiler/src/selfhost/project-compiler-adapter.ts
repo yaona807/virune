@@ -56,7 +56,7 @@ export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosti
 	const { span } = diagnostic;
 	// Legacy CST spans include the last token offset but keep the column
 	// exclusive. Preserve the raw project's half-open ranges until this boundary.
-	const tokenRange = diagnostic.code === 'L2013'
+	const tokenRange = diagnostic.code === 'L2013' || diagnostic.code === 'L2018' || diagnostic.code === 'L2019'
 		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
 	const unsafeKeyword = diagnostic.code === 'L4007' || diagnostic.code === 'L4008' || diagnostic.code === 'L4009';
 	const endOffset = diagnostic.sourcePath !== null && (tokenRange || unsafeKeyword) && span.end.offset > span.start.offset

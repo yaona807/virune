@@ -774,7 +774,7 @@ fn parseStatement(cursor: Cursor, statements: List<MvpStatement>, expressions: E
 	}
 	let call = parseExpression(cursor, expressions)?
 	let callee = expressionAt(call.expressions, call.expressionId, start.span)?
-	if callee.kind != "call" && callee.kind != "invoke" {
+	if callee.kind != "call" && callee.kind != "invoke" && callee.kind != "pipeline" {
 		return Err(parseError("Expected a statement or a function call", start))
 	}
 	return Ok(addStatement(consumeLineEnd(call.cursor)?, statements, call.expressions, MvpStatement.CallStatement(call.expressionId, span(start.span.start, callee.span.end))))
@@ -784,7 +784,7 @@ fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena:
 	let left = expressionAt(arena, leftId, operator.span)?
 	let rightValue = expressionAt(right.expressions, right.expressionId, operator.span)?
 	return Ok(addExpression(right.cursor, right.expressions, MvpExpression {
-		kind: "binary",
+		kind: if operator.text == "|>" then "pipeline" else "binary",
 		text: operator.text,
 		literalType: None,
 		children: [leftId, right.expressionId],
@@ -793,7 +793,17 @@ fn appendBinary(operator: MvpToken, leftId: Int, right: ParsedExpression, arena:
 }
 
 fn parseExpression(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
-	return parseOr(cursor, expressions)
+	let mut left = parseOr(cursor, expressions)?
+	while true {
+		let operatorCursor = skipNewLines(left.cursor)
+		let operator = tokenAt(operatorCursor)
+		if operator.text != "|>" {
+			break
+		}
+		let right = parseOr(skipNewLines(advance(operatorCursor)), left.expressions)?
+		left = appendBinary(operator, left.expressionId, right, left.expressions)?
+	}
+	return Ok(left)
 }
 
 fn parseOr(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
