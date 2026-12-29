@@ -191,7 +191,9 @@ export function buildDemoIdentity(profile = demoProfile) {
 	const { sourcePath } = resolveProfile(profile);
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
 	const release = JSON.parse(lockfile)?.version;
-	if (typeof release !== 'string' || !release.trim()) throw new Error('Missing workspace package version.');
+	if (typeof release !== 'string' || !release.trim() || release.includes('\0')) {
+		throw new Error('Invalid workspace package version.');
+	}
 	return {
 		languageVersion,
 		analyzerSha256: sha256(JSON.stringify([compiledJsTreeSha256(root, 'packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
