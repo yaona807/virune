@@ -9002,6 +9002,39 @@ test('match coverage keeps valid nested constructor patterns executable', async 
 	});
 });
 
+test('match coverage keeps independent pattern diagnostics after a type error or shadowed binding', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, arms, codes] of [
+			['Int', 'true => 1', ['L3005', 'L2043']],
+			['Int', 'true => 1, false => 2, _ => 0', ['L2043', 'L2043']],
+			['Int', 'true => 1, true => 2, _ => 0', ['L2043', 'L2043', 'L3002']],
+			['Int', 'v => 1', ['L1011']],
+			['Int', 'panic => 1', ['L1011']],
+			['Int?', 'Some(v) => 1', ['L3004', 'L1011']],
+			['Int?', 'Some(false) => missing, None => 0', ['L2043', 'L1010']],
+			['(Int, Bool)', '(false, 1) => 1, _ => 0', ['L2043', 'L2043']],
+			['(Int, Bool)', '(n, n) => 1, _ => 0', ['L1011']],
+			['Int', '(n, _) => n, _ => 0', ['L2111', 'L1010']],
+			['Int?', 'Some((1, 2)) => 1', ['L3004', 'L2111']],
+			['(Int, Bool, Int)', '(1, true) => 1', ['L2112']],
+			['(Int, Bool)', '(1, 2, 3) => 1', ['L2112', 'L2043', 'L2043']],
+			['Int?', 'Some(1, 2) => 1, None => 0', ['L2032', 'L2043']],
+			['(Int, Bool)', '(_, true) => 1, ((1, 2), true) => 2', ['L3002', 'L2111']],
+		] as const) {
+			const text = '// 🌱\r\npub fn classify(v: ' + type + ') -> Int => match v { ' + arms + ' }\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), codes, text);
+			const actual = await project.compile(request);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
 test('match coverage retains independent statement and result errors', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

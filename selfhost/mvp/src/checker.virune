@@ -5186,25 +5186,57 @@ record CoveragePattern {
 	diagnostics: List<MvpDiagnostic>
 }
 
+fn tuplePatternArity(expected: Int, actual: Int, location: MvpSpan) -> MvpDiagnostic {
+	return errorDiagnostic("L2112", "Tuple pattern expects " + Debug.format(expected) + " items, received " + Debug.format(actual), location)
+}
+
+fn isTuplePattern(pattern: MvpHirExpression) -> Bool {
+	return pattern.kind == "patternTuple" || pattern.kind == "patternTupleArity"
+}
+
 // A binding and a wildcard match the same values. Literal tokens retain
 // their quotes and escapes, including when nested in a constructor.
 fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression>, declarations: List<MvpNominalDeclaration>, cases: MatchCases) -> CoveragePattern {
+	if pattern.kind == "patternShadow" {
+		return CoveragePattern {
+			key: "*",
+			diagnostics: [errorDiagnostic("L1011", "Pattern name " + pattern.text + " shadows an existing name", pattern.span)],
+		}
+	}
+	if pattern.kind == "patternMismatch" {
+		let literal = checkedChild(expressions, pattern, 0)
+		return CoveragePattern {
+			key: literal.text,
+			diagnostics: [typeMismatch(literal.valueType, pattern.valueType, pattern.span)],
+		}
+	}
+	if pattern.kind == "patternInvalidTuple" {
+		return CoveragePattern {
+			key: "*",
+			diagnostics: [errorDiagnostic("L2111", "Tuple pattern does not match " + diagnosticTypeName(pattern.valueType), checkedChild(expressions, pattern, 0).span)],
+		}
+	}
 	if pattern.kind == "patternLiteral" {
 		return CoveragePattern {
 			key: pattern.text,
 			diagnostics: [],
 		}
 	}
-	if pattern.kind != "patternVariant" && pattern.kind != "patternTuple" {
+	if pattern.kind != "patternVariant" && !isTuplePattern(pattern) {
 		return CoveragePattern {
 			key: "*",
 			diagnostics: [],
 		}
 	}
 	let mut diagnostics: List<MvpDiagnostic> = []
+	let mut arity = List.length(pattern.children)
+	if pattern.kind == "patternTupleArity" {
+		arity = List.length(tupleElementTypes(pattern.valueType))
+		diagnostics = List.append(diagnostics, tuplePatternArity(arity, List.length(pattern.children), checkedChild(expressions, pattern, 0).span))
+	}
 	let builtin = pattern.valueType != MvpType.ErrorType && standardConstructorName(pattern.text) != ""
 	if pattern.kind == "patternVariant" && (cases.known || builtin) {
-		let mut arity = -1
+		arity = -1
 		for variant in cases.variants {
 			if variant.name == pattern.text {
 				arity = variant.arity
@@ -5226,12 +5258,15 @@ fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression
 	let mut index = 0
 	while index < List.length(pattern.children) {
 		let child = checkedChild(expressions, pattern, index)
+		if index >= arity && child.kind == "patternLiteral" {
+			diagnostics = List.append(diagnostics, errorDiagnostic("L2043", diagnosticTypeName(child.valueType) + " cannot be used as <invalid>", child.span))
+		}
 		let checked = coveragePattern(child, expressions, declarations, matchCases(child.valueType, declarations))
 		keys = List.append(keys, checked.key)
 		diagnostics = List.concat(diagnostics, checked.diagnostics)
 		index = index + 1
 	}
-	let tag = if pattern.kind == "patternTuple" then "" else pattern.text
+	let tag = if isTuplePattern(pattern) then "" else pattern.text
 	return CoveragePattern {
 		key: tag + "(" + String.join(keys, ",") + ")",
 		diagnostics: diagnostics,
@@ -5247,15 +5282,15 @@ fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, exp
 	let mut covered: List<String> = []
 	let mut wildcard = false
 	for pattern in patterns {
-		if pattern.kind == "patternWildcard" || pattern.kind == "patternBinding" {
+		let checked = coveragePattern(pattern, expressions, declarations, cases)
+		diagnostics = List.concat(diagnostics, checked.diagnostics)
+		if checked.key == "*" {
 			wildcard = true
 			continue
 		}
-		let checked = coveragePattern(pattern, expressions, declarations, cases)
-		diagnostics = List.concat(diagnostics, checked.diagnostics)
 		if hasPatternKey(seen, checked.key) {
 			// Stable tuple pattern diagnostics point to the first element.
-			let at = if pattern.kind == "patternTuple" then checkedChild(expressions, pattern, 0).span else pattern.span
+			let at = if isTuplePattern(pattern) then checkedChild(expressions, pattern, 0).span else pattern.span
 			diagnostics = List.append(diagnostics, errorDiagnostic("L3002", "Unreachable duplicate pattern " + checked.key, at))
 		}
 		seen = List.append(seen, checked.key)
@@ -5826,8 +5861,14 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 }
 
 fn checkedPatternNode(node: MvpExpression, valueType: MvpType, childIds: List<Int>, bindings: List<Binding>, expressions: List<MvpHirExpression>) -> CheckedPattern {
+	return checkedPatternKind(node.kind, node, valueType, childIds, bindings, expressions)
+}
+
+// Retain the pattern shape on recoverable project errors. The coverage
+// walk reports these before any HIR is published, even on a failed arm.
+fn checkedPatternKind(kind: String, node: MvpExpression, valueType: MvpType, childIds: List<Int>, bindings: List<Binding>, expressions: List<MvpHirExpression>) -> CheckedPattern {
 	let checked = addHir(expressions, MvpHirExpression {
-		kind: node.kind,
+		kind: kind,
 		text: node.text,
 		valueType: valueType,
 		children: childIds,
@@ -5924,19 +5965,31 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 	}
 	if node.kind == "patternLiteral" {
 		let patternType = literalType(node)?
+		let literal = checkedPatternNode(node, patternType, [], context.bindings, expressions)
 		if !typesCompatible(patternType, targetType) {
+			if context.projectDiagnostics {
+				return Ok(checkedPatternKind("patternMismatch", node, targetType, [literal.expressionId], context.bindings, literal.expressions))
+			}
 			return Err(typeMismatch(patternType, targetType, node.span))
 		}
-		return Ok(checkedPatternNode(node, patternType, [], context.bindings, expressions))
+		return Ok(literal)
 	}
 	if node.kind == "patternBinding" {
-		if isGlobalBuiltinValueName(node.text) {
-			return Err(errorDiagnostic("L1011", "Pattern name " + node.text + " shadows an existing name", node.span))
-		}
-		if match findBinding(context.bindings, node.text) {
+		let builtin = isGlobalBuiltinValueName(node.text)
+		let declared = match findDeclaredSignature(context.signatures, node.text) {
 			Some(_) => true
 			None => false
-		} {
+		}
+		if builtin || declared || (match findBinding(context.bindings, node.text) {
+			Some(_) => true
+			None => false
+		}) {
+			if context.projectDiagnostics {
+				return Ok(checkedPatternKind("patternShadow", node, targetType, [], context.bindings, expressions))
+			}
+			if builtin || declared {
+				return Err(errorDiagnostic("L1011", "Pattern name " + node.text + " shadows an existing name", node.span))
+			}
 			return Err(errorDiagnostic("L1007", "Pattern binding " + node.text + " shadows an existing name", node.span))
 		}
 		let bindings = List.append(context.bindings, Binding {
@@ -5949,19 +6002,29 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 	if node.kind == "patternTuple" {
 		let types = tupleElementTypes(targetType)
 		if List.isEmpty(types) {
+			if context.projectDiagnostics {
+				// Preserve both the outer tuple and the location of its first
+				// item without introducing any bindings on the wrong target.
+				let first = sourceExpressionAt(context, childAt(node, 0)?)?
+				let site = checkedPatternKind("patternLocation", first, MvpType.ErrorType, [], context.bindings, expressions)
+				return Ok(checkedPatternKind("patternInvalidTuple", node, targetType, [site.expressionId], context.bindings, site.expressions))
+			}
 			return Err(errorDiagnostic("L2111", "Tuple pattern does not match " + diagnosticTypeName(targetType), node.span))
 		}
 		let expected = List.length(types)
 		let actual = List.length(node.children)
-		if expected != actual {
-			return Err(errorDiagnostic("L2112", "Tuple pattern expects " + Debug.format(expected) + " items, received " + Debug.format(actual), node.span))
+		if expected != actual && !context.projectDiagnostics {
+			return Err(tuplePatternArity(expected, actual, node.span))
 		}
 		let mut children: List<Int> = []
 		let mut bindings = context.bindings
 		let mut arena = expressions
 		let mut index = 0
 		for child in node.children {
-			let element = expectedAt(types, index, node.span)?
+			let element = match List.get(types, index) {
+				Some(value) => value
+				None => MvpType.ErrorType
+			}
 			let checked = checkPattern(child, element, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				isAsync: context.isAsync,
@@ -5980,7 +6043,8 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			arena = checked.expressions
 			index = index + 1
 		}
-		return Ok(checkedPatternNode(node, targetType, children, bindings, arena))
+		let kind = if expected == actual then node.kind else "patternTupleArity"
+		return Ok(checkedPatternKind(kind, node, targetType, children, bindings, arena))
 	}
 	if node.kind == "patternVariant" {
 		// The Stable checker exposes these opaque values, not source enum
