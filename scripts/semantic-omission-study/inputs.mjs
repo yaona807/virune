@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,6 +26,29 @@ export function directory(pair, side) {
 	return join(stage, String(pair.pr), side);
 }
 
+// Require a private, immutable staging tree. Bind the type, size and
+// bounded read to one descriptor, refusing a link in the final component.
+export function readRegular(file, left) {
+	const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = constants;
+	assert(O_NOFOLLOW && O_NONBLOCK, 'This study requires no-follow and nonblocking opens');
+	const fd = openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	try {
+		const st = fstatSync(fd);
+		assert(st.isFile() && st.nlink === 1 && st.size <= left);
+		const buffer = Buffer.alloc(st.size + 1);
+		let length = 0;
+		while (length < buffer.length) {
+			const count = readSync(fd, buffer, length, buffer.length - length, null);
+			if (!count) break;
+			length += count;
+		}
+		assert.equal(length, st.size);
+		return buffer.subarray(0, length);
+	} finally {
+		closeSync(fd);
+	}
+}
+
 export function readState(pair, side) {
 	const dir = directory(pair, side);
 	for (const path of [join(root, '.test-tmp'), stage, join(stage, String(pair.pr)), dir, join(dir, 'src')]) {
@@ -37,12 +60,8 @@ export function readState(pair, side) {
 	const files = new Map();
 	let left = pair[side].bytes;
 	for (const path of ['virune.json', ...paths.sort()]) {
-		const file = join(dir, path);
-		const st = lstatSync(file);
-		assert(st.isFile() && st.nlink === 1 && st.size <= left);
-		const bytes = readFileSync(file);
-		assert.equal(bytes.length, st.size);
-		left -= st.size;
+		const bytes = readRegular(join(dir, path), left);
+		left -= bytes.length;
 		files.set(path, new TextDecoder('utf-8', { ignoreBOM: true, fatal: true }).decode(bytes));
 	}
 	verify(files, pair[side]);

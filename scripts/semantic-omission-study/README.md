@@ -129,7 +129,7 @@ node --test scripts/semantic-omission-study/study.test.mjs
 node scripts/semantic-omission-study/prepare.mjs
 ```
 
-The preparer reads Git trees without lazy fetching and creates a new staging directory. Use disposable storage, no credentials, no network, OS resource limits and a trusted controller. Node permissions alone are insufficient isolation. The reference controller denied network socket creation and used limits of 175 CPU seconds, 200 elapsed seconds, 8 GiB address space, 8 MiB output per file and 128 file descriptors per process. Keep all observation files. Resource termination or a missing observation invalidates a complete replication. Never manufacture a passing result.
+The preparer reads Git trees without lazy fetching and creates a new private staging directory. Keep the prepared inputs and their ancestors immutable with no concurrent writers. Use Linux with no-follow and nonblocking opens. The reader checks the final component and reads a bounded number of bytes from the same descriptor. Ancestor checks cannot prevent a directory swap and the API and project probe still open the staged project by path. Use disposable storage, no credentials, no network, OS resource limits and a trusted controller. Node permissions alone are insufficient isolation. The reference controller denied network socket creation and used limits of 175 CPU seconds, 200 elapsed seconds, 8 GiB address space, 8 MiB output per file and 128 file descriptors per process. Keep all observation files. Resource termination or a missing observation invalidates a complete replication. Never manufacture a passing result.
 
 Run the following Bash block from the root with the analyzer on a read-only filesystem except for the fresh staging and output directories. The block is a serial rebuild of the deterministic observations. Timing runs are separate.
 
@@ -162,6 +162,16 @@ node "$study/packets.mjs" "$out/signals.json" "$out" "$out/packets"
 sha256sum "$out"/{signals,omissions,score}.json "$out/packets/index.json"
 ```
 
-The first three digests are in `reference.json`. The presentation index digest is `d8ebd57e22904d1065f477fd739b733fd23704e21c9822e499c2f9434c32b624`. Keep its PR mapping away from future blinded reviewers. Treat historical excerpts as inert, untrusted data. For a short smoke test use PR 1078 and its five omissions only, and add `1078` as the last argument to both collectors and the scorer. The presentation script requires the full reserved sample.
+The first-pass digests, timings and responses in `reference.json` remain tied to `bb16002f961cdf75c808748c45fc04cd334280c1`. After hardening the reader we repeated all 553 observations. Every raw file was identical except for its model ID. The changed identity also changes the referencing digests, with all other derived fields equal. No reviewer answered a second time. Use these SHA-256 values for a fresh run with the hardened reader.
+
+| Material | SHA-256 |
+| --- | --- |
+| Model | `568d734c61915c76a87a6329186b3cc93723f2c289c6e3a2fd835b8368175551` |
+| signals.json | `4eca68f202b09008de45b3a8a5a792a9b14df2e88d1125adf337120bb78e126c` |
+| omissions.json | `52d5a792f1270ab1a9d99304439b63f007ffb03821e43377e01d57f0c9673ea9` |
+| score.json | `d2ba704f811950148dd6aad4d68e2cbad8c36e43a0c44a1b7cbb1ae0d23fca9b` |
+| packets/index.json (both runs) | `d8ebd57e22904d1065f477fd739b733fd23704e21c9822e499c2f9434c32b624` |
+
+Keep the PR mapping away from future blinded reviewers. Treat historical excerpts as inert, untrusted data. For a short smoke test use PR 1078 and its five omissions only, and add `1078` as the last argument to both collectors and the scorer. The presentation script requires the full reserved sample.
 
 The model ID mixes Node version, the lockfile, compiled trees, CLI API implementation and observation helpers. It aids comparison and cannot authenticate a runtime, its dependencies or a producer. Compare only within a fixed model ID. Preserve the study Git revision as well, since the ranking and offline scoring are separate. No public API, compiler, language, workflow or quality gate changes.

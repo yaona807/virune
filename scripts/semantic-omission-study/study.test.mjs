@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digest, omit, pairs } from './inputs.mjs';
+import { constants, linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { digest, omit, pairs, readRegular } from './inputs.mjs';
 import { check } from './check.mjs';
 import { assignments, excerpt } from './packets.mjs';
 import { changedApi, lexical, linked } from './signals.mjs';
@@ -26,6 +29,22 @@ const next = new Map([
 	[c, 'pub fn extra() -> Int => 3\n'],
 ]);
 const pair = { pr: 42, old: { inputs: digest(old) }, new: { inputs: digest(next) }, edits: [[a, 3], [b, 3], [c, 8]] };
+
+test('staged file reads enforce byte limits and refuse directories, symlinks and hard links',
+	{ skip: !constants.O_NOFOLLOW || !constants.O_NONBLOCK }, t => {
+		const dir = mkdtempSync(join(tmpdir(), 'virune-omission-'));
+		t.after(() => rmSync(dir, { recursive: true }));
+		const name = join(dir, 'sample');
+		const link = join(dir, 'link');
+		writeFileSync(name, 'abc', { flag: 'wx' });
+		assert.deepEqual(readRegular(name, 3), Buffer.from('abc'));
+		assert.throws(() => readRegular(name, 2));
+		assert.throws(() => readRegular(dir, 8192));
+		symlinkSync(name, link);
+		assert.throws(() => readRegular(link, 3));
+		linkSync(name, join(dir, 'second'));
+		assert.throws(() => readRegular(name, 3));
+	});
 
 test('the fixed screen preserves all assignments, including the unavailable base', () => {
 	const reserved = pairs.filter(item => item.group === 'reserved');
