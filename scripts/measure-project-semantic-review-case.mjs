@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compareExperimentalProjectReview } from './probe-project-semantic-review.mjs';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
+import { createLocalProjectReader } from './semantic-local-project-reader.mjs';
 
 const corpusUrl = new URL('./fixtures/semantic-evidence/project-review-cases-v1.json', import.meta.url);
 const probeUrl = new URL('./probe-project-semantic-review.mjs', import.meta.url);
@@ -23,6 +24,7 @@ function localBuildIdentity() {
 		stdlibJsTreeSha256: compiledJsTreeSha256(root, 'packages/stdlib/dist'),
 		runnerSha256: sha256(readFileSync(new URL(import.meta.url))),
 		identityHelperSha256: sha256(readFileSync(identityHelperUrl)),
+		projectReaderSha256: sha256(readFileSync(new URL('./semantic-local-project-reader.mjs', import.meta.url))),
 	};
 }
 
@@ -44,9 +46,11 @@ export async function measureProjectReviewCase(caseId, baseDir, headDir, { inclu
 	const cases = corpus.cases.filter(item => item.id === caseId);
 	assert.equal(cases.length, 1, 'Unknown or duplicate project review case');
 	const entry = cases[0];
+	const readBase = await createLocalProjectReader(baseDir);
+	const readHead = await createLocalProjectReader(headDir);
 	const manifests = {
-		base: sha256(readFileSync(resolve(baseDir, 'virune.json'))),
-		head: sha256(readFileSync(resolve(headDir, 'virune.json'))),
+		base: sha256(await readBase(resolve(baseDir, 'virune.json'))),
+		head: sha256(await readHead(resolve(headDir, 'virune.json'))),
 	};
 	assert.deepEqual(manifests, entry.manifestSha256, 'Project manifests differ from the recorded case');
 	const buildIdentity = includeLocalBuildIdentity === true ? localBuildIdentity() : undefined;

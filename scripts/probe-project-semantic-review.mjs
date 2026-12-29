@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
 import { lex } from '../packages/compiler/dist/src/syntax/tokens.js';
 import { parse } from '../packages/compiler/dist/src/syntax/parser.js';
+import { createLocalProjectReader } from './semantic-local-project-reader.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const anchor = span => [span.fileId, span.start.offset, span.end.offset].join(':');
@@ -42,7 +43,8 @@ function visitCalls(body, visit) {
 }
 
 async function sample(dir) {
-	const project = await buildProject(dir, { write: false });
+	const read = await createLocalProjectReader(dir);
+	const project = await buildProject(dir, { write: false, host: { readFile: async path => (await read(path)).toString('utf8') } });
 	const errors = project.diagnostics.filter(diagnostic => diagnostic.severity === 'error');
 	if (errors.length > 0) throw new Error(`Invalid project (${errors.length} errors): ${errors[0].code}: ${errors[0].message}`);
 	const facts = new Map();
