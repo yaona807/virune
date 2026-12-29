@@ -264,7 +264,10 @@ export async function buildProject(
 		// ProjectHost can supply an editor buffer with an unpaired surrogate.
 		// Encoding it for the digest replaces it with U+FFFD. Compare the
 		// original text before reusing the parse or any facts derived from it.
-		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text) {
+		// An AST construction exception can be transient even for identical
+		// text. Retry it without discarding ordinary lexer or parser diagnostics.
+		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
+			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
 			unchangedDiagnosticSources.add(parsed.source.id);
@@ -469,7 +472,9 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 			if (entry.visibility === 'public' && entry.originPath !== path) {
 				let types = reexportTypes.get(entry);
 				if (types === undefined) {
-					const closure = collectTypeClosure(entry.originModule, referencedTypeNames(entry.declaration));
+					const roots = new Set<string>();
+					addSignatureTypeRoots(roots, entry.declaration);
+					const closure = collectTypeClosure(entry.originModule, roots);
 					types = contentHash(JSON.stringify([...closure].map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))])));
 					reexportTypes.set(entry, types);
 				}

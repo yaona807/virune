@@ -90,3 +90,56 @@ test('fingerprinting a long private alias chain does not consume a stack frame p
 	assert.deepEqual(result.diagnostics, []);
 	assert.ok(result.modules[0]?.output);
 });
+
+test('a rejected re-export still invalidates consumers of the first type declaration', async () => {
+	for (const typeOnly of ['', 'type ']) {
+		for (const depth of [1, 2]) {
+			const root = resolve('virtual-reexport-private-cache');
+			const provider = join(root, 'src/provider.virune');
+			const entry = join(root, 'src/main.virune');
+			const files = new Map([
+				[join(root, 'virune.json'), JSON.stringify({
+					languageVersion: '1.0', platform: 'node', target: 'es2022',
+					entry: 'src/main.virune', sourceDir: 'src', outDir: 'dist',
+					sourceMap: true, sourcesContent: true,
+				})],
+				[entry, 'import type { Key as M } from "./bar' + depth + '.virune"\n'
+					+ 'fn encode(a: M) -> Result<String, List<JsonError>> => Json.encode<M>(a)\n'
+					+ 'fn same(a: M, b: M) -> Bool => a == b\n'],
+			]);
+			for (let i = 1; i <= depth; i++) {
+				files.set(join(root, 'src/bar' + i + '.virune'),
+					'pub import ' + typeOnly + '{ Key } from "./' + (i === 1 ? 'provider' : 'bar' + (i - 1)) + '.virune"\n');
+			}
+			const host: ProjectHost = { async readFile(path) {
+				const text = files.get(resolve(path));
+				if (text === undefined) throw Object.assign(new Error(path), { code: 'ENOENT' });
+				return text;
+			} };
+			const builder = new IncrementalProjectBuilder();
+			const options = { write: false, host };
+			const products = (result: ProjectBuildResult) => result.modules.map(m => [m.source.path, m.outputPath, m.output, m.diagnostics]);
+			let intCode: string | undefined;
+			for (const representation of ['Int', 'Bool', 'Bool', 'List<Int, String>', 'Int']) {
+				files.set(provider, 'type Key = ' + representation + '\npub newtype Key = Int\n');
+				const warm = await builder.build(root, options);
+				const fresh = await buildProject(root, options);
+				assert.ok(fresh.diagnostics.some(d => d.code === 'L1001'));
+				assert.deepEqual(warm.diagnostics, fresh.diagnostics, representation);
+				assert.deepEqual(products(warm), products(fresh), representation);
+				const caller = warm.modules.find(m => m.source.path === entry);
+				assert.ok(caller);
+				const code = caller.output?.code;
+				if (representation === 'List<Int, String>') {
+					assert.deepEqual(caller.diagnostics.map(d => d.code), ['L2041', 'L2048', 'L2049']);
+					assert.equal(code, undefined);
+					continue;
+				}
+				assert.ok(code);
+				if (intCode === undefined) intCode = code;
+				if (representation === 'Bool') assert.notEqual(code, intCode);
+				else assert.equal(code, intCode);
+			}
+		}
+	}
+});
