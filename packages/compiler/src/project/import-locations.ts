@@ -2,11 +2,43 @@ import type * as A from '../ast/nodes.js';
 import { Scope, type SymbolInfo } from '../binder/symbols.js';
 import type { SemanticModel } from '../checker/checker.js';
 import type { FileId, SourceFile } from '../source.js';
-import type { BuiltModule } from './project.js';
+import type { BuiltModule, ParsedModule } from './project.js';
+
+// Rechecking a reused parse produces a new annotated tree. A parameter
+// binding can move when a dependency adds a variant, even with identical
+// provider text. Give each checked tree an identity without retaining it.
+interface CheckedOrigin { readonly source: SourceFile; }
+const checkedOrigins = new WeakMap<A.ModuleNode, CheckedOrigin>();
+
+export class ImportOrigins {
+	readonly sources = new Map<FileId, CheckedOrigin>();
+	readonly #checked = new Map<A.Declaration, A.Declaration>();
+
+	record(parsed: ParsedModule, built: BuiltModule): void {
+		const ast = built.ast;
+		if (!ast || !parsed.ast) return;
+		let origin = checkedOrigins.get(ast);
+		if (!origin) {
+			origin = { source: built.source };
+			checkedOrigins.set(ast, origin);
+		}
+		this.sources.set(built.source.id, origin);
+		if (ast === parsed.ast) return;
+		// Interfaces refer to the parse. syntaxForRecheck preserves
+		// declaration order, node IDs and kinds.
+		for (const [i, declaration] of parsed.ast.declarations.entries()) {
+			this.#checked.set(declaration, ast.declarations[i]!);
+		}
+	}
+
+	current<T extends A.Declaration>(declaration: T): T {
+		return (this.#checked.get(declaration) ?? declaration) as T;
+	}
+}
 
 interface ImportedSignatures {
 	readonly declarations: readonly A.Declaration[];
-	readonly sources: ReadonlyMap<FileId, SourceFile>;
+	readonly sources: ReadonlyMap<FileId, CheckedOrigin>;
 }
 
 const signatures = new WeakMap<SemanticModel, ImportedSignatures>();
@@ -14,10 +46,14 @@ const signatures = new WeakMap<SemanticModel, ImportedSignatures>();
 // An interface hash deliberately ignores trivia, documentation and body spans.
 // Remember the exact sources of the imported clones, including origins behind
 // re-exports. A failed build can have advanced just some of the cache entries.
-export function rememberImports(semantic: SemanticModel, declarations: readonly A.Declaration[], sources: ReadonlyMap<FileId, SourceFile>): void {
+export function rememberImports(semantic: SemanticModel, declarations: readonly A.Declaration[], sources: ReadonlyMap<FileId, CheckedOrigin>): void {
 	// Even a module without imports needs evidence that it was checked here.
-	const origins = new Map<FileId, SourceFile>();
-	for (const { span: { fileId } } of declarations) origins.set(fileId, sources.get(fileId)!);
+	const origins = new Map<FileId, CheckedOrigin>();
+	for (const { span: { fileId } } of declarations) {
+		const origin = sources.get(fileId);
+		if (!origin) return;
+		origins.set(fileId, origin);
+	}
 	signatures.set(semantic, { declarations, sources: origins });
 }
 
@@ -29,7 +65,7 @@ function currentDeclarations(previous: ImportedSignatures, moved: ReadonlySet<Fi
 	// when the same import subset still owns the exact same synthetic IDs.
 	const affected = all.filter(d => moved.has(d.span.fileId));
 	if (affected.length > 0 && affected.length < all.length) {
-		const paths = new Set([...moved].map(id => previous.sources.get(id)!.path));
+		const paths = new Set([...moved].map(id => previous.sources.get(id)!.source.path));
 		const replacements = clone(affected[0]!.id, paths);
 		if (replacements?.length === affected.length && replacements.every((d, i) =>
 			d.id === affected[i]!.id && d.span.fileId === affected[i]!.span.fileId)) {
@@ -45,7 +81,7 @@ function currentDeclarations(previous: ImportedSignatures, moved: ReadonlySet<Fi
 // Refresh only the synthetic declarations visible through the importer's symbol
 // table. Reuse its arena and checked type IDs. Never edit a previous snapshot.
 export function refreshImports(
-	built: BuiltModule, sources: ReadonlyMap<FileId, SourceFile>, unchanged: ReadonlySet<FileId>,
+	built: BuiltModule, sources: ReadonlyMap<FileId, CheckedOrigin>, unchanged: ReadonlySet<FileId>,
 	clone: CloneImports,
 ): BuiltModule | undefined {
 	const semantic = built.semantic;
@@ -53,11 +89,12 @@ export function refreshImports(
 	const previous = signatures.get(semantic);
 	if (previous === undefined) return undefined;
 	let moved: Set<FileId> | undefined;
-	for (const [id, source] of previous.sources) {
-		if (sources.get(id) === source) continue;
+	for (const [id, origin] of previous.sources) {
+		const current = sources.get(id);
+		if (current === origin) continue;
 		// A supposedly unchanged file from a different revision means this
 		// importer did not observe the last update. Re-check from scratch.
-		if (unchanged.has(id) || !sources.has(id)) return undefined;
+		if (!current || (unchanged.has(id) && current.source !== origin.source)) return undefined;
 		(moved ??= new Set()).add(id);
 	}
 	if (!moved) return built;

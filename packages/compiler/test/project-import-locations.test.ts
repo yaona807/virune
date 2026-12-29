@@ -3,6 +3,46 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { buildProject, ProjectBuildCache, projectRuntimeModuleClosure, type ProjectBuildResult, type ProjectHost } from '../src/project/project.js';
 
+test('a reused parse can have a newly checked signature after a transitive dependency edit', async () => {
+	const root = resolve('virtual-checked-imports');
+	const model = join(root, 'src/model.virune');
+	const provider = join(root, 'src/provider.virune');
+	const entry = join(root, 'src/main.virune');
+	const files = new Map([
+		[provider, 'import { Color } from "./model.virune"\npub fn value(n: Int) -> Int => n\n'],
+		[entry, 'import { value } from "./provider.virune"\nfn main() -> Int => value(5)\n'],
+	]);
+	const host: ProjectHost = { async readFile(path) {
+		const text = files.get(path);
+		if (text === undefined) throw Object.assign(new Error(path), { code: 'ENOENT' });
+		return text;
+	} };
+	const options = { write: false, host, incrementalCache: new ProjectBuildCache() };
+	const client = (r: ProjectBuildResult) => r.modules.find(m => m.source.path === entry)!;
+	const imported = (r: ProjectBuildResult) => client(r).semantic!.globalScope.lookup('value')!;
+	const first = 'pub enum Color { Red, Blue }\n';
+	files.set(model, first);
+	const initial = await buildProject(root, options);
+	assert.deepEqual(initial.diagnostics, []);
+	const original = structuredClone(imported(initial));
+	for (const text of [first.replace('Blue', 'Blue, Green'), 'pub enum Color {', first, first]) {
+		files.set(model, text);
+		const warm = await buildProject(root, options);
+		const fresh = await buildProject(root, { host, write: false });
+		assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+		// The provider can have a different number of synthetic imports
+		// during recovery. Compare parameter bindings in the current tree.
+		const binding = (r: ProjectBuildResult) => {
+			const d = imported(r).declaration;
+			assert.ok(d?.kind === 'FunctionDeclaration' && 'parameters' in d);
+			return d.parameters.map(parameter => parameter.symbolId);
+		};
+		assert.deepEqual(binding(warm), binding(fresh));
+		assert.equal(client(warm).semantic!.arena, client(initial).semantic!.arena);
+		assert.deepEqual(imported(initial), original);
+	}
+});
+
 for (const via of ['provider', 'bridge']) {
 	test(`reused symbols follow declarations in the current source through ${via}`, async () => {
 		const root = resolve('virtual-import-locations');

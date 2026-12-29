@@ -6,7 +6,6 @@ import type * as A from '../ast/nodes.js';
 import { checkModule, type SemanticModel } from '../checker/checker.js';
 import { emitJavaScript, type EmitResult } from '../codegen/emitter.js';
 import { DiagnosticBag, type Diagnostic } from '../diagnostics/diagnostic.js';
-import { refreshImports, rememberImports } from './import-locations.js';
 import { lowerToHir } from '../hir/lower.js';
 import { validateFrontendComponentEmissionBoundary } from '../interop/frontend-component-emission.js';
 import { validateFrontendJsxUsage } from '../interop/jsx-view-validation.js';
@@ -19,6 +18,7 @@ import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { ImportOrigins, refreshImports, rememberImports } from './import-locations.js';
 import { syntaxForRecheck } from './recheck-ast.js';
 
 export interface ViruneConfig {
@@ -242,7 +242,7 @@ export async function buildProject(
 	const interfaceHashes = new Map<string, string>();
 	// A reused parse proves exact source identity, including trivia and positions.
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
-	const importSources = cache === undefined ? undefined : new Map<FileId, SourceFile>();
+	const origins = cache === undefined ? undefined : new ImportOrigins();
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
 	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
@@ -282,7 +282,6 @@ export async function buildProject(
 			mutableStats.parsedModules++;
 		}
 		parsedByPath.set(normalized, parsed);
-		importSources?.set(parsed.source.id, parsed.source);
 		if (parsed.ast !== undefined) {
 			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
 			validateSignatureVisibility(parsed.ast, projectDiagnostics);
@@ -331,12 +330,12 @@ export async function buildProject(
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		let cached = cache?.get(path);
 		let reusable = cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
-			&& runtimeDependencies.has(cached.built)
+			&& cached.built.source === parsed.source && runtimeDependencies.has(cached.built)
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources));
-		if (reusable && cached !== undefined && importSources !== undefined) {
+		if (reusable && cached !== undefined && origins !== undefined) {
 			const hasImportDiagnostics = cached.importDiagnostics.length > 0;
-			const current = refreshImports(cached.built, importSources, unchangedDiagnosticSources, (initialId, paths) => {
+			const current = refreshImports(cached.built, origins.sources, unchangedDiagnosticSources, (initialId, paths) => {
 				if (parsed.ast === undefined || hasImportDiagnostics) return undefined;
 				const diagnostics = new DiagnosticBag();
 				const ast = parsed.ast;
@@ -344,7 +343,7 @@ export async function buildProject(
 					const dependency = resolvedImports.get(item);
 					return dependency !== undefined && paths.has(dependency);
 				}) };
-				const model = buildImportModel(root, path, module, resolvedImports, moduleInterfaces, internalSignatures, diagnostics, initialId);
+				const model = buildImportModel(root, path, module, resolvedImports, moduleInterfaces, internalSignatures, diagnostics, initialId, origins);
 				return diagnostics.items.length === 0 ? model.importedDeclarations : undefined;
 			});
 			if (current === undefined) reusable = false;
@@ -355,6 +354,7 @@ export async function buildProject(
 			}
 		}
 		if (reusable && cached !== undefined) {
+			origins?.record(parsed, cached.built);
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
@@ -371,7 +371,7 @@ export async function buildProject(
 			built = parsed;
 		} else {
 			const ast = cached?.parsed === parsed ? syntaxForRecheck(parsed.ast) : parsed.ast;
-			const importModel = buildImportModel(root, path, ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
+			const importModel = buildImportModel(root, path, ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId, origins);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
@@ -414,7 +414,7 @@ export async function buildProject(
 					...(repetitionHostValidation === undefined ? {} : { repetitionHost: repetitionHostValidation }),
 				});
 			}
-			if (importSources !== undefined) rememberImports(semantic, importedDeclarations, importSources);
+			if (origins !== undefined) rememberImports(semantic, importedDeclarations, origins.sources);
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
 			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
@@ -436,6 +436,7 @@ export async function buildProject(
 			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
+		origins?.record(parsed, built);
 		builtByPath.set(path, built);
 		if (cache !== undefined) repetitionSites.set(parsed, identityRepetitions);
 		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
@@ -799,7 +800,9 @@ function buildImportModel(
 	resolveSignature: InternalSignatureResolver,
 	diagnostics: DiagnosticBag,
 	initialId: number,
+	origins?: ImportOrigins,
 ): ImportModel {
+	const current = <T extends A.Declaration>(item: T): T => origins?.current(item) ?? item;
 	let nextId = initialId;
 	const next = (): number => nextId--;
 	const signatureOnly = new Set<number>();
@@ -882,7 +885,7 @@ function buildImportModel(
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
-				const clone = cloneTypeSignature(declaration, rename.get(name)!, definitionId, cloneReferencesFor(declaration), next);
+				const clone = cloneTypeSignature(current(declaration), rename.get(name)!, definitionId, cloneReferencesFor(declaration), next);
 				signatureOnly.add(clone.id);
 				if (!explicitAliases.has(name)) signatureDependencyNodeIds.add(clone.id);
 				if (!valueTypes.has(name)) typeOnlyNodeIds.add(clone.id);
@@ -890,7 +893,7 @@ function buildImportModel(
 			}
 
 			for (const valueImport of valueImports) {
-				const clone = cloneValueSignature(valueImport.declaration, valueImport.localName, cloneReferencesFor(valueImport.declaration), next);
+				const clone = cloneValueSignature(current(valueImport.declaration), valueImport.localName, cloneReferencesFor(valueImport.declaration), next);
 				signatureOnly.add(clone.id);
 				if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
@@ -916,13 +919,13 @@ function buildImportModel(
 				const emittedKey = `${id}:${localName}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
 				emittedTypeDefinitions.add(emittedKey);
-				const clone = cloneTypeSignature(type.declaration, localName, id, cloneResolvedReference(type.references), next);
+				const clone = cloneTypeSignature(current(type.declaration), localName, id, cloneResolvedReference(type.references), next);
 				signatureOnly.add(clone.id);
 				signatureDependencyNodeIds.add(clone.id);
 				typeOnlyNodeIds.add(clone.id);
 				importedDeclarations.push(clone);
 			}
-			const clone = cloneValueSignature(exported.declaration, item.local, cloneResolvedReference(resolved.references), next);
+			const clone = cloneValueSignature(current(exported.declaration), item.local, cloneResolvedReference(resolved.references), next);
 			signatureOnly.add(clone.id);
 			if (importDeclaration.typeOnly) typeOnlyNodeIds.add(clone.id);
 			importedDeclarations.push(clone);
