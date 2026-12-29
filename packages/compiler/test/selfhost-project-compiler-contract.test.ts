@@ -8904,6 +8904,83 @@ test('match mismatch diagnostics preserve standalone mode and optional result jo
 	});
 });
 
+test('Debug.format checks every component of a structural type against its declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of [
+			'(Int, Item)', '(Item, String)', '(Int, (Item, Bool))', 'List<(Int, Item)>',
+			'Result<Int, Item>', 'Result<Item, Int>', 'Validation<Int, Item>', 'Set<Item>',
+			'Map<Item, String>', 'Map<String, Item>', 'List<Result<Int, Item>>', 'Option<Item>',
+		]) {
+			for (const traits of ['derives Debug', '']) {
+				const text = [
+					'// 🌱',
+					`record Item ${traits} { name: String }`,
+					`fn show(x: ${type}) -> String => Debug.format(x)`,
+					'pub fn main() -> Int => 42',
+					'',
+				].join('\r\n');
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const actual = await compiler.compile(request);
+				assert.equal(stable.accepted, traits !== '', text);
+				assert.equal(actual.accepted, stable.accepted, text);
+				assert.deepEqual(actual.diagnostics.map(d => d.code), traits ? [] : ['L2063'], text);
+				assert.deepEqual(actual.diagnostics.map(d => d.span), stable.diagnostics.map(d => d.span), text);
+				if (!traits) assert.deepEqual(actual.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Debug.format rejects non-debuggable values in project and standalone calls', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const type of [
+			'Unknown', 'List<Unknown>', 'fn(Int) -> Int', 'Result<Int, fn(Int) -> String>',
+			'JsError', 'JsonError', 'MutableBytes', 'Stream<Int>', 'List<Stream<Int>>',
+			'List<Int>', 'Bytes', 'ByteOrder', 'Int64', 'Duration', 'Result<Int, String>',
+		]) {
+			const text = `fn show(x: ${type}) -> String => Debug.format(x)\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			for (const result of [await compiler.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, stable.accepted, text);
+				if (stable.accepted) continue;
+				assert.deepEqual(result.diagnostics.map(d => d.code), ['L2063'], text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('Debug.format reports argument count and trait errors on the source call', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [argument, codes] of [
+			['', ['L2013']],
+			['1, x', ['L2013']],
+			['x, x', ['L2013', 'L2063']],
+			['x, missing', ['L2013', 'L2063', 'L1010']],
+			['missing, other', ['L2013', 'L1010', 'L1010']],
+			['Debug.format(x), x', ['L2013', 'L2063']],
+			['x', ['L2063']],
+		] as const) {
+			const text = `// 📌\r\nenum Mode { High, Low }\r\nfn show(x: Result<Int, Mode>) -> String => Debug.format(${argument})\r\npub fn main() -> Int => 1\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
 test('local Debug and enum coverage follow declaration edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
