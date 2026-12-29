@@ -1,15 +1,22 @@
 import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { buildDemoIdentity, snapshotDemoSource } from './demo-semantic-evidence.mjs';
+import { renderReview, safeLogText } from './render-semantic-evidence.mjs';
 
 const SOURCE_BYTES_LIMIT = 64 * 1024;
-const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file> [--coverage-summary]';
+const USAGE = 'Usage: node scripts/compare-semantic-evidence.mjs --base <file> --head <file> [--coverage-summary] [--format json|text|sarif]';
 
 function parseArguments(args) {
 	const paths = {};
 	let includeCoverageSummary = false;
+	let format;
 	for (let index = 0; index < args.length;) {
 		const option = args[index++];
+		if (option === '--format' && format === undefined) {
+			format = args[index++];
+			if (!['json', 'text', 'sarif'].includes(format)) throw new Error(USAGE);
+			continue;
+		}
 		if (option === '--coverage-summary' && !includeCoverageSummary) {
 			includeCoverageSummary = true;
 			continue;
@@ -22,7 +29,7 @@ function parseArguments(args) {
 		paths[option] = path;
 	}
 	if (paths['--base'] === undefined || paths['--head'] === undefined) throw new Error(USAGE);
-	return { basePath: paths['--base'], headPath: paths['--head'], includeCoverageSummary };
+	return { basePath: paths['--base'], headPath: paths['--head'], includeCoverageSummary, format: format ?? 'json' };
 }
 
 function readSource(path) {
@@ -52,7 +59,8 @@ function readSource(path) {
 
 function buildSnapshot(path, label, identity) {
 	try {
-		return snapshotDemoSource(readSource(path), identity);
+		const source = readSource(path);
+		return { source, snapshot: snapshotDemoSource(source, identity) };
 	} catch (error) {
 		throw new Error(`${label}: ${error.message}`);
 	}
@@ -109,11 +117,11 @@ function compare(before, after, includeCoverageSummary) {
 }
 
 function run(args) {
-	const { basePath, headPath, includeCoverageSummary } = parseArguments(args);
+	const { basePath, headPath, includeCoverageSummary, format } = parseArguments(args);
 	const identity = buildDemoIdentity();
-	const base = buildSnapshot(basePath, 'Base', identity);
-	const head = buildSnapshot(headPath, 'Head', identity);
-	return {
+	const { source: baseText, snapshot: base } = buildSnapshot(basePath, 'Base', identity);
+	const { source: headText, snapshot: head } = buildSnapshot(headPath, 'Head', identity);
+	const report = {
 		schemaVersion: 1,
 		experimental: true,
 		reporterSha256: createHash('sha256').update(readFileSync(new URL(import.meta.url))).digest('hex'),
@@ -123,11 +131,12 @@ function run(args) {
 		base,
 		head,
 	};
+	return renderReview(report, { base: baseText, head: headText }, format);
 }
 
 try {
-	process.stdout.write(`${JSON.stringify(run(process.argv.slice(2)), null, 2)}\n`);
+	process.stdout.write(run(process.argv.slice(2)) + '\n');
 } catch (error) {
-	process.stderr.write(`${error.message}\n`);
+	process.stderr.write(safeLogText(JSON.stringify(error.message).slice(1, -1)) + '\n');
 	process.exitCode = 1;
 }
