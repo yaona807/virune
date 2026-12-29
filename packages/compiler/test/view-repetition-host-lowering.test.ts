@@ -314,6 +314,9 @@ component Page() uses JavaScript {
 		assert.deepEqual(errors(first), []);
 		const firstCode = moduleOutput(first, root);
 		assert.ok(firstCode?.includes('$viruneRepetitionHostModule["renderFirst"]('));
+		const main = join(root, 'src/main.virune');
+		const sites = cache.get(main)?.identityRepetitions;
+		assert.equal(sites?.length, 1);
 
 		await writeFile(locator, '@repetitionHost("renderSecond", 1)\nextern js "./repetition-host.js" {}\n', 'utf8');
 		const second = await buildProject(root, { write: false, incrementalCache: cache, jsInteropProvider: jsxValidationProvider });
@@ -321,5 +324,57 @@ component Page() uses JavaScript {
 		const secondCode = moduleOutput(second, root);
 		assert.ok(secondCode?.includes('$viruneRepetitionHostModule["renderSecond"]('));
 		assert.ok(!secondCode?.includes('["renderFirst"]('));
+		assert.equal(cache.get(main)?.identityRepetitions, sites);
+		assert.equal(second.stats.reusedParsedModules, 1);
+		assert.equal(second.stats.reusedEmittedModules, 0);
+	});
+});
+
+test('incremental repetition sites follow the current parse through edits, rejection and invalidation', async () => {
+	await withProject(async root => {
+		const main = join(root, 'src/main.virune');
+		const locator = join(root, 'src/locator.virune');
+		const present = '@repetitionHost("render", 1)\nextern js "./repetition-host.js" {}\n';
+		const repeated = `import "./locator.virune"
+component Page() uses JavaScript {
+	return view {
+		for item in [1, 2] by item {
+			span() {
+				{ item }
+			}
+		}
+	}
+}
+`;
+		const plain = 'import "./locator.virune"\npub fn value() -> Int => 1\n';
+		const cache = new ProjectBuildCache();
+		const options = { write: false, jsInteropProvider: jsxValidationProvider };
+		async function revision(source: string, host: string, count: number) {
+			await writeFile(main, source);
+			await writeFile(locator, host);
+			const result = await buildProject(root, { ...options, incrementalCache: cache });
+			const fresh = await buildProject(root, options);
+			assert.deepEqual(result.diagnostics, fresh.diagnostics);
+			assert.deepEqual(result.modules.map(m => m.output), fresh.modules.map(m => m.output));
+			const sites = cache.get(main)?.identityRepetitions;
+			assert.equal(sites?.length, count);
+			return { sites, result };
+		}
+
+		const first = await revision(plain, present, 0);
+		const changed = await revision(repeated, present, 1);
+		assert.ok(moduleOutput(changed.result, root)?.includes('$viruneRepetitionHostModule'));
+		const missing = await revision(repeated, '', 1);
+		assert.equal(missing.sites, changed.sites);
+		assert.ok(errors(missing.result).some(item => item.code === 'L2135'));
+		const shifted = await revision('// 🎲\r\n' + repeated, '', 1);
+		assert.notEqual(shifted.sites, changed.sites);
+		const repaired = await revision(repeated, present, 1);
+		assert.deepEqual(errors(repaired.result), []);
+		cache.invalidate(main);
+		const invalidated = await revision(repeated, present, 1);
+		assert.notEqual(invalidated.sites, repaired.sites);
+		const restored = await revision(plain, present, 0);
+		assert.equal(moduleOutput(restored.result, root), moduleOutput(first.result, root));
 	});
 });

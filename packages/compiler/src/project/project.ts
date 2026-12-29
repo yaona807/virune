@@ -64,6 +64,7 @@ export interface ProjectBuildResult {
 interface CachedProjectModule {
 	readonly sourceHash: string;
 	readonly parsed: ParsedModule;
+	readonly identityRepetitions: readonly A.ViewRepetition[];
 	readonly interfaceHash: string;
 	readonly buildFingerprint: string;
 	readonly importDiagnostics: readonly Diagnostic[];
@@ -301,7 +302,11 @@ export async function buildProject(
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
-		const identityRepetitions = parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast);
+		const cached = cache?.get(path);
+		// Repetition sites belong to the parse. The project-wide Host locator
+		// and its fingerprint still come from the current build.
+		const sites = cached?.parsed === parsed ? cached.identityRepetitions : undefined;
+		const identityRepetitions = sites ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
 		// Package exports can swap the owners of two imports without changing the
 		// set of dependencies. Preserve declaration order and unresolved positions.
 		const dependencies = parsed.ast?.imports.map(declaration => {
@@ -310,7 +315,6 @@ export async function buildProject(
 		});
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
-		const cached = cache?.get(path);
 		if (cached?.buildFingerprint === buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
@@ -394,7 +398,10 @@ export async function buildProject(
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
-		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
+		cache?.set(path, {
+			sourceHash: sourceHashes.get(path)!, parsed, identityRepetitions,
+			interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built,
+		});
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
