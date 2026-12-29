@@ -11,7 +11,8 @@ const maxFiles = 1024;
 const maxReads = 4096;
 
 function validate(path) {
-	if (typeof path !== 'string' || !path.isWellFormed() || path.normalize() !== path
+	if (typeof path !== 'string' || path.length > 1024 || path.split('/').length > 64
+		|| !path.isWellFormed() || path.normalize() !== path
 		|| Buffer.byteLength(path) > 1024 || /[\\:<>"|?*\u0000-\u001f\u007f]/u.test(path)
 		|| path.split('/').some(part => !part || /[ .]$/u.test(part)
 			|| /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu.test(part))) {
@@ -29,9 +30,10 @@ function capture(entries) {
 	for (const [path, bytes] of entries) {
 		validate(path);
 		if (files.has(path)) throw new Error('Duplicate input');
-		if (!(bytes instanceof Uint8Array) || files.size >= maxFiles || (remaining -= bytes.byteLength) < 0) {
+		if (!(bytes instanceof Uint8Array) || files.size >= maxFiles || bytes.byteLength > remaining) {
 			throw new Error('Expected bounded project file bytes');
 		}
+		remaining -= bytes.byteLength;
 		let prefix = '';
 		for (const part of path.split('/')) {
 			prefix += part;
@@ -56,24 +58,39 @@ function local(root, path) {
 // separate portable inventory. Only serialize the latter, never the project.
 export async function checkExperimentalEntryInputs(entries) {
 	const files = capture(entries);
-	const root = resolve('virune-evidence-input');
+	// A synthetic path namespace. Resolving a file must never consult cwd
+	// contents or make the checkout directory part of a type identity.
+	const root = resolve(sep, 'virune-evidence-input');
 	const reads = new Map();
 	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	let remaining = maxBytes;
 	let requests = maxReads;
-	const project = await buildProject(root, { write: false, host: { async readFile(path) {
+	let failure;
+	function read(path) {
 		const key = local(root, path);
 		const bytes = files.get(key);
-		if (--requests < 0 || (remaining -= bytes?.length ?? 0) < 0) throw new Error('Input read budget exceeded');
+		if (--requests < 0 || (bytes?.length ?? 0) > remaining) throw new Error('Input read budget exceeded');
 		if (bytes === undefined) {
 			if (key !== manifest) throw new Error('Unavailable project input');
 			reads.set(key, null);
 			throw Object.assign(new Error('Default configuration'), { code: 'ENOENT' });
 		}
+		remaining -= bytes.length;
 		const text = decoder.decode(bytes);
 		if (!reads.has(key)) reads.set(key, digest(bytes));
 		return text;
+	}
+	const project = await buildProject(root, { write: false, host: { async readFile(path) {
+		try {
+			return read(path);
+		} catch (error) {
+			// Package resolution may translate read failures into a generic
+			// unresolved import. Preserve the first host failure separately.
+			if (error.code !== 'ENOENT') failure ??= error;
+			throw error;
+		}
 	} } });
+	if (failure) throw failure;
 	const error = project.diagnostics.find(d => d.severity === 'error');
 	if (error) throw new Error('Cannot record invalid project (' + error.code + ')');
 	const { platform, target, languageVersion, entry, sourceDir, outDir } = project.config;
