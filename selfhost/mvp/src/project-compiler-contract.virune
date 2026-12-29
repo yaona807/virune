@@ -3959,7 +3959,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			// MVP offsets count code points. Keep the project end exclusive until
 			// the kernel adapter converts it to the Legacy inclusive offset.
 			let tokenRange = value.code == "L2013" || value.code == "L1010" && String.startsWith(value.message, "Unknown name ")
-			if tokenRange || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" || value.code == "L2012" && value.message == "Value of type Unknown is not callable" {
+			let patternRange = value.code == "L1011" || value.code == "L2074"
+			if tokenRange || patternRange || value.code == "L2046" || value.code == "L2109" || value.code == "L2110" || value.code == "L2012" && value.message == "Value of type Unknown is not callable" {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, !tokenRange)
@@ -5867,6 +5868,25 @@ fn moduleAnnotationDiagnostics(projectModule: ProjectLinkModulePayload, arities:
 	return diagnostics
 }
 
+// Collect names that can disappear during lowering once per module.
+// Local functions and lexical bindings are checked with the typed pattern,
+// so an invalid list target cannot introduce bindings or shadow a function.
+fn patternDeclarationNames(nodes: List<FrontendAstNode>) -> List<String> {
+	let mut names: List<String> = []
+	for node in nodes {
+		let value = node.kind == "EnumVariant" || node.kind == "ExternFunction" || node.kind == "ComponentDeclaration" || node.kind == "TopLevelValueDeclaration"
+		if value || dataTypeDeclaration(node.kind) {
+			names = List.append(names, node.text)
+		}
+		if node.kind == "ImportItem" {
+			let imported = providerBindingName(node.text)
+			let local = if imported == node.text then imported else String.slice(node.text, String.length(imported) + String.length(" as "), None)
+			names = List.append(names, local)
+		}
+	}
+	return names
+}
+
 fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> List<String> {
 	let mut names: List<String> = []
 	for binding in records {
@@ -5883,6 +5903,7 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 		return diagnostics
 	}
 	let nodes = projectModule.parse.nodes
+	let patternNames = patternDeclarationNames(nodes)
 	for node in nodes {
 		let mut name = node.text
 		let mut code = ""
@@ -5916,14 +5937,19 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 			code = if node.kind == "LetStatement" then "L1007" else "L1008"
 			label = if node.kind == "LetStatement" then "Local name " else "Loop variable "
 		}
-		if node.kind == "IdentifierPattern" {
-			// Both source parsers use an uppercase leading identifier for
-			// a variant reference, not a new binding.
+		if (node.kind == "IdentifierPattern" || node.kind == "RestPattern") && name != "_" && hasFieldName(patternNames, name) {
+			// Uppercase identifiers refer to variants except after an ellipsis.
 			let first = String.slice(name, 0, Some(1))
-			if first < "A" || first > "Z" {
-				code = "L1011"
-				label = "Pattern name "
+			if node.kind == "IdentifierPattern" && first >= "A" && first <= "Z" {
+				continue
 			}
+			// RestPattern includes the ellipsis and any intervening trivia.
+			let end = node.span.end
+			let width = String.length(name)
+			let start = parserPosition(end.offset - width, end.line, end.column - width)
+			let span = parserSpan(legacyDiagnosticPosition(projectModule.source, start, false), legacyDiagnosticPosition(projectModule.source, end, true))
+			let issue = parserDiagnostic("L1011", "Pattern name " + name + " shadows an existing name", span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, issue))
 		}
 		if node.kind == "LambdaParameter" {
 			code = "L1012"

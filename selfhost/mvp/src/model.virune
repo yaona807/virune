@@ -1149,6 +1149,12 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			tokens = List.append(tokens, lexerToken(MvpTokenKind.Number, text, start, lexerPosition(index, line, column)))
 			continue
 		}
+		if value == "." && charAtOrEmpty(chars, index + 1) == "." && charAtOrEmpty(chars, index + 2) == "." {
+			index = index + 3
+			column = column + 3
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.Symbol, "...", start, lexerPosition(index, line, column)))
+			continue
+		}
 		if value == "\"" {
 			let mut text = "\""
 			let mut escaped = false

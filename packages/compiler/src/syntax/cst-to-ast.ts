@@ -332,7 +332,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const spread = firstToken(ctx, 'Spread');
 		const restToken = spread === undefined ? undefined : Object.values(ctx).flat().filter(isToken).filter(token => token.startOffset > spread.startOffset).sort((a, b) => a.startOffset - b.startOffset)[0];
 		const rest = restToken === undefined ? undefined : restToken.tokenType.name === 'Underscore' ? { id: this.id(), kind: 'WildcardPattern' as const, span: tokenSpan(this.#fileId, restToken) } : { id: this.id(), kind: 'BindingPattern' as const, span: tokenSpan(this.#fileId, restToken), name: restToken.image };
-		return { id: this.id(), kind: 'ListPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes<A.Pattern>(nodes(ctx, 'pattern')), ...(rest === undefined ? {} : { rest }) };
+		return { id: this.id(), kind: 'ListPattern', span: contextSpan(this.#fileId, ctx), items: this.visitNodes<A.Pattern>(nodes(ctx, 'pattern')), ...(rest === undefined ? {} : { rest }) };
 	}
 	public tuplePattern(ctx: Ctx): A.TuplePattern { return { id: this.id(), kind: 'TuplePattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes(nodes(ctx, 'pattern')) }; }
 	public variantPattern(ctx: Ctx): A.VariantPattern { return { id: this.id(), kind: 'VariantPattern', span: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'pattern')) }; }
