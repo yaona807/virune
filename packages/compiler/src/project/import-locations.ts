@@ -15,7 +15,7 @@ const signatures = new WeakMap<SemanticModel, ImportedSignatures>();
 // Remember the exact sources of the imported clones, including origins behind
 // re-exports. A failed build can have advanced just some of the cache entries.
 export function rememberImports(semantic: SemanticModel, declarations: readonly A.Declaration[], sources: ReadonlyMap<FileId, SourceFile>): void {
-	if (declarations.length === 0) return;
+	// Even a module without imports needs evidence that it was checked here.
 	const origins = new Map<FileId, SourceFile>();
 	for (const { span: { fileId } } of declarations) origins.set(fileId, sources.get(fileId)!);
 	signatures.set(semantic, { declarations, sources: origins });
@@ -51,13 +51,13 @@ export function refreshImports(
 	const semantic = built.semantic;
 	if (semantic === undefined) return built;
 	const previous = signatures.get(semantic);
-	if (previous === undefined) return built;
+	if (previous === undefined) return undefined;
 	let moved: Set<FileId> | undefined;
 	for (const [id, source] of previous.sources) {
 		if (sources.get(id) === source) continue;
 		// A supposedly unchanged file from a different revision means this
 		// importer did not observe the last update. Re-check from scratch.
-		if (unchanged.has(id)) return undefined;
+		if (unchanged.has(id) || !sources.has(id)) return undefined;
 		(moved ??= new Set()).add(id);
 	}
 	if (!moved) return built;
@@ -76,6 +76,7 @@ export function refreshImports(
 		declaration.symbolId = symbol.id;
 		symbols.set(symbol.id, { ...symbol, span: declaration.span, declaration });
 		if (old.kind === 'EnumDeclaration' && declaration.kind === 'EnumDeclaration') {
+			if (old.variants.length !== declaration.variants.length) return undefined;
 			for (const [i, variant] of declaration.variants.entries()) {
 				const prior: A.EnumVariantNode | undefined = old.variants[i];
 				if (prior?.name !== variant.name) return undefined;
@@ -126,7 +127,10 @@ function copyResolvedTypes(old: A.Declaration, declaration: A.Declaration): bool
 	if (before.length !== after.length) return false;
 	for (const [i, reference] of after.entries()) {
 		const original = before[i]!;
-		if (reference.id !== original.id || reference.name !== original.name) return false;
+		if (reference.id !== original.id || reference.name !== original.name
+			|| reference.optional !== original.optional || reference.arguments.length !== original.arguments.length
+			|| reference.functionType?.async !== original.functionType?.async
+			|| reference.functionType?.parameters.length !== original.functionType?.parameters.length) return false;
 		if (original.resolvedTypeId !== undefined) reference.resolvedTypeId = original.resolvedTypeId;
 	}
 	return true;

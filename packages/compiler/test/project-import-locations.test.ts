@@ -64,5 +64,22 @@ for (const via of ['provider', 'bridge']) {
 				projectRuntimeModuleClosure(fresh, [entry]).map(m => m.source.path));
 			assert.equal(client(await buildProject(root, options)), client(result));
 		}
+
+		// A build outside this cache cannot attest to its imported snapshots.
+		// A shallow copy also loses the private runtime dependency information.
+		for (const copy of [false, true]) {
+			const saved = cache.get(entry)!;
+			const detached = copy ? { ...saved.built } : client(await buildProject(root, { host, write: false }));
+			cache.set(entry, { ...saved, built: detached });
+			files.set(provider, copy ? declaration : prefix + declaration);
+			const repaired = await buildProject(root, options);
+			const fresh = await buildProject(root, { host, write: false });
+			assert.notEqual(client(repaired).semantic, detached.semantic);
+			assert.deepEqual(repaired.diagnostics, fresh.diagnostics);
+			assert.deepEqual(imported(repaired).map(s => s.span), imported(fresh).map(s => s.span));
+			assert.deepEqual(projectRuntimeModuleClosure(repaired, [entry]).map(m => m.source.path),
+				projectRuntimeModuleClosure(fresh, [entry]).map(m => m.source.path));
+			assert.deepEqual(imported(initial), original);
+		}
 	});
 }

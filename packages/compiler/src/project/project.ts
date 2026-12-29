@@ -331,6 +331,7 @@ export async function buildProject(
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		let cached = cache?.get(path);
 		let reusable = cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
+			&& runtimeDependencies.has(cached.built)
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources));
 		if (reusable && cached !== undefined && importSources !== undefined) {
