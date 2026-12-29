@@ -51,7 +51,6 @@ export class JavaScriptEmitter {
 	#contextName = '$ctx';
 	#temporary = 0;
 	#currentAsync = false;
-	readonly #deferStacks: string[] = [];
 
 	public constructor(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}) {
 		this.#semantic = hir.semantic;
@@ -237,7 +236,7 @@ export class JavaScriptEmitter {
 			this.#writer.line('try {');
 			this.#writer.indent(() => {
 				if (declaration.expressionBody) this.#writer.line(`return ${this.expression(declaration.body as A.Expression)};`);
-				else this.emitBlock(declaration.body as A.BlockStatement);
+				else this.emitCallableBody(declaration.body as A.BlockStatement);
 			});
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
@@ -269,7 +268,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
 			this.#writer.line('try {');
-			this.#writer.indent(() => this.emitBlock(declaration.body));
+			this.#writer.indent(() => this.emitCallableBody(declaration.body));
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
 				this.#writer.line('if (isPropagation($error)) return $error.value;');
@@ -349,23 +348,20 @@ export class JavaScriptEmitter {
 		const previousAsync = this.#currentAsync; this.#currentAsync = declaration.async;
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
-			this.emitBlock(declaration.body);
+			this.emitCallableBody(declaration.body);
 		});
 		this.#currentAsync = previousAsync;
 		this.#writer.line('});');
 	}
 
-	private emitBlock(block: A.BlockStatement): void {
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) { for (const statement of block.statements) this.emitStatement(statement); return; }
+	private emitCallableBody(block: A.BlockStatement): void {
+		if (!registersDefer(block)) return this.emitBlock(block);
 		const stack = `$defers${this.#temporary++}`;
 		const primary = `$primary${this.#temporary++}`;
 		this.#writer.line(`const ${stack} = [];`);
 		this.#writer.line(`let ${primary};`);
 		this.#writer.line('try {');
-		this.#deferStacks.push(stack);
-		this.#writer.indent(() => { for (const statement of block.statements) this.emitStatement(statement); });
-		this.#deferStacks.pop();
+		this.#writer.indent(() => this.emitBlock(block, stack));
 		this.#writer.line('} catch ($error) {');
 		this.#writer.indent(() => { this.#writer.line(`${primary} = $error;`); this.#writer.line('throw $error;'); });
 		this.#writer.line('} finally {');
@@ -373,17 +369,21 @@ export class JavaScriptEmitter {
 		this.#writer.line('}');
 	}
 
-	private emitStatement(statement: A.Statement): void {
+	private emitBlock(block: A.BlockStatement, deferStack?: string): void {
+		for (const statement of block.statements) this.emitStatement(statement, deferStack);
+	}
+
+	private emitStatement(statement: A.Statement, deferStack?: string): void {
 		this.#writer.mark(statement.span);
 		switch (statement.kind) {
 			case 'LetStatement': this.#writer.line(`${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value)};`); break;
 			case 'ReturnStatement': this.#writer.line(statement.value === undefined ? 'return undefined;' : `return ${this.expression(statement.value)};`); break;
-			case 'IfStatement': this.emitIf(statement); break;
+			case 'IfStatement': this.emitIf(statement, deferStack); break;
 			case 'ForStatement': {
 				this.#writer.line(`for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable)}) {`);
-				this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+				this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			}
-			case 'WhileStatement': this.#writer.line(`while (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+			case 'WhileStatement': this.#writer.line(`while (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			case 'AssignmentStatement':
 				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
 				this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`);
@@ -396,7 +396,11 @@ export class JavaScriptEmitter {
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				this.#writer.line(`${this.expression(statement.target)}[${this.expression(statement.index)}] = ${this.expression(statement.value)};`);
 				break;
-			case 'DeferStatement': { const stack = this.#deferStacks.at(-1); if (stack === undefined) throw new Error('defer emitted outside deferred block'); this.#writer.line(`${stack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`); break; }
+			case 'DeferStatement': {
+				if (deferStack === undefined) throw new Error('defer emitted outside a callable cleanup scope');
+				this.#writer.line(`${deferStack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`);
+				break;
+			}
 			case 'BreakStatement': this.#writer.line('break;'); break;
 			case 'ContinueStatement': this.#writer.line('continue;'); break;
 			case 'DiscardStatement': this.#writer.line(`void ${this.expression(statement.expression)};`); break;
@@ -404,11 +408,11 @@ export class JavaScriptEmitter {
 		}
 	}
 
-	private emitIf(statement: A.IfStatement): void {
-		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock));
+	private emitIf(statement: A.IfStatement, deferStack?: string): void {
+		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock, deferStack));
 		if (statement.elseBranch === undefined) this.#writer.line('}');
-		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement)); this.#writer.line('}'); }
-		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement)); this.#writer.line('}'); }
+		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement, deferStack)); this.#writer.line('}'); }
+		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement, deferStack)); this.#writer.line('}'); }
 	}
 
 	private expression(expression: A.Expression, contextName = this.#contextName): string {
@@ -634,21 +638,24 @@ export class JavaScriptEmitter {
 		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
 		if (expression.expressionBody) lines.push(`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`);
-		else lines.push(...this.inlineBlock(expression.body as A.BlockStatement, contextName, expression.async, 2));
+		else lines.push(...this.inlineCallableBody(expression.body as A.BlockStatement, contextName, expression.async, 2));
 		lines.push('\t} catch ($error) {', '\t\tif (isPropagation($error)) return $error.value;', '\t\tthrow $error;', '\t}', '}');
 		return `(${lines.join('\n')})`;
 	}
 
-	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineCallableBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+		if (!registersDefer(block)) return this.inlineBlock(block, contextName, async, indent);
 		const prefix = '\t'.repeat(indent);
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) return block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent));
 		const stack = `$lambdaDefers${this.#temporary++}`;
 		const primary = `$lambdaPrimary${this.#temporary++}`;
 		const lines = [`${prefix}const ${stack} = [];`, `${prefix}let ${primary};`, `${prefix}try {`];
-		for (const statement of block.statements) lines.push(...this.inlineStatement(statement, contextName, async, indent + 1, stack));
+		lines.push(...this.inlineBlock(block, contextName, async, indent + 1, stack));
 		lines.push(`${prefix}} catch ($error) {`, `${prefix}\t${primary} = $error;`, `${prefix}\tthrow $error;`, `${prefix}} finally {`, `${prefix}\t${async ? 'await runDefersAsync' : 'runDefers'}(${stack}, ${primary});`, `${prefix}}`);
 		return lines;
+	}
+
+	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
+		return block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent, deferStack));
 	}
 
 	private inlineStatement(statement: A.Statement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
@@ -673,18 +680,18 @@ export class JavaScriptEmitter {
 				if (deferStack === undefined) throw new Error('defer emitted without an inline defer stack');
 				return [`${prefix}${deferStack}.push(${async ? 'async ' : ''}() => ${this.expression(statement.expression, contextName)});`];
 			}
-			case 'WhileStatement': return [`${prefix}while (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent);
+			case 'WhileStatement': return [`${prefix}while (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent, deferStack);
 		}
 	}
 
-	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
 		const prefix = '\t'.repeat(indent);
-		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1)];
+		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1, deferStack)];
 		if (statement.elseBranch === undefined) return [...lines, `${prefix}}`];
-		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
-		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
+		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
+		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
 	}
 
 	private literal(expression: A.LiteralExpression): string {
@@ -997,6 +1004,19 @@ export class JavaScriptEmitter {
 	private exportPrefix(attributes: readonly A.AttributeNode[]): string { return attributes.some(item => item.name === 'jsExport') ? 'export ' : ''; }
 }
 
+
+// Only statement blocks inherit the enclosing cleanup stack. Expressions
+// can contain lambdas, each with its own registrations and exit paths.
+function registersDefer(node: A.BlockStatement | A.Statement): boolean {
+	switch (node.kind) {
+		case 'DeferStatement': return true;
+		case 'BlockStatement': return node.statements.some(registersDefer);
+		case 'ForStatement':
+		case 'WhileStatement': return registersDefer(node.body);
+		case 'IfStatement': return registersDefer(node.thenBlock) || (node.elseBranch !== undefined && registersDefer(node.elseBranch));
+		default: return false;
+	}
+}
 
 export function emitJavaScript(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}): EmitResult {
 	return new JavaScriptEmitter(hir, source, outputFile, options).emit(hir.module);

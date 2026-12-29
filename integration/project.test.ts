@@ -193,6 +193,131 @@ test('defer executes in LIFO order on early return', async () => {
 	assert.deepEqual(events, ['second', 'first']);
 });
 
+test('nested defer registrations survive loop exits and stay in their enclosing callable', async () => {
+	const root = await project({ 'main.virune': `
+pub fn loop() -> Unit uses Console {
+	for word in ["one", "two", "three"] {
+		defer Console.print(word)
+		if word == "one" {
+			continue
+		}
+		break
+	}
+	Console.print("after")
+}
+
+pub fn branches() -> Unit uses Console {
+	let mut n = 0
+	while n < 2 {
+		if n < 0 {
+			defer Console.print("never")
+		} else if n == 0 {
+			defer Console.print("first")
+		} else {
+			defer Console.print("second")
+		}
+		n = n + 1
+	}
+	Console.print("after")
+}
+
+pub fn nested() -> Unit uses Console {
+	defer Console.print("outside")
+	let act = fn() -> Unit uses Console {
+		defer Console.print("first")
+		for word in ["one", "two"] {
+			if word == "one" {
+				defer Console.print(word)
+			} else {
+				defer Console.print(word)
+				Console.print("inside")
+				return Unit
+			}
+		}
+	}
+	act()
+	Console.print("returned")
+}
+
+async fn close(word: String) -> Unit uses Console {
+	Console.print(word)
+}
+
+pub async fn asynchronous() -> Unit uses Console, Task {
+	let act = async fn() -> Unit uses Console, Task {
+		for word in ["one", "two"] {
+			defer await close(word)
+		}
+		Console.print("inside")
+	}
+	await act()
+	Console.print("returned")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<string, () => void | Promise<void>>;
+	for (const [name, expected] of [
+		['loop', ['after', 'two', 'one']],
+		['branches', ['after', 'second', 'first']],
+		['nested', ['inside', 'two', 'one', 'first', 'returned', 'outside']],
+		['asynchronous', ['inside', 'two', 'one', 'returned']],
+	] as const) {
+		const events: string[] = [];
+		const original = console.log;
+		console.log = value => { events.push(String(value)); };
+		try { await module[name]!(); } finally { console.log = original; }
+		assert.deepEqual(events, expected, name);
+	}
+});
+
+test('defer unwinds all reached registrations when propagation leaves a loop', async () => {
+	const root = await project({ 'main.virune': `
+pub fn run() -> Int? uses Console {
+	defer Console.print("first")
+	for word in ["one", "two", "three"] {
+		defer Console.print(word)
+		if word == "two" {
+			let missing: Int? = None
+			let n = missing?
+			Console.print("unreachable")
+		}
+		Console.print("body")
+	}
+	return Some(42)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): unknown };
+	const events: string[] = [];
+	const original = console.log;
+	console.log = value => { events.push(String(value)); };
+	try { assert.deepEqual(module.run(), { $tag: 'None', $values: [] }); } finally { console.log = original; }
+	assert.deepEqual(events, ['body', 'two', 'one', 'first']);
+});
+
+test('defer preserves the primary panic and the full cleanup order across nested blocks', async () => {
+	const root = await project({ 'main.virune': `
+pub fn fail() -> Unit {
+	defer panic("outer")
+	if true {
+		defer panic("inner")
+	}
+	panic("primary")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { fail(): void };
+	assert.throws(module.fail, (error: unknown) => {
+		assert.ok(error instanceof ResourceCleanupError);
+		assert.match(String(error.primary), /primary/);
+		assert.deepEqual(error.cleanupErrors.map(value => (value as Error).message), ['inner', 'outer']);
+		return true;
+	});
+});
+
 test('Node standard library builtins compile, import selectively, and execute', async () => {
 	const root = await project({ 'main.virune': '@jsExport\npub fn joinPath(parts: List<String>) -> String {\n\treturn Path.join(parts)\n}\n\n@jsExport\npub async fn read(path: String) -> Result<String, JsError> uses File {\n\treturn await File.readText(path)\n}\n' });
 	const input = join(root, 'sample.txt');
