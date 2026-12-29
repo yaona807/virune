@@ -71,6 +71,44 @@ test('an unimported public addition stays outside the declared entry closure', a
 	assert.match(result.scope, /A missing path is not proof of no impact/u);
 });
 
+test('project evidence rejects malformed UTF-8 rather than hashing replacement text', async t => {
+	// Two invalid encodings and the valid replacement character would all
+	// decode to the same string with Buffer.toString('utf8').
+	const entry = 'pub fn main() -> String => "�"\n';
+	const valid = await project(t, helper(1), entry);
+	const invalidHead = await project(t, helper(1), Buffer.concat([
+		Buffer.from('pub fn main() -> String => "'), Buffer.from([0xff]), Buffer.from('"\n'),
+	]));
+	const invalidBase = await project(t, helper(1), Buffer.concat([
+		Buffer.from('pub fn main() -> String => "'), Buffer.from([0xfe]), Buffer.from('"\n'),
+	]));
+	const options = { includeCheckedSourceClosure: true, includeProjectConfiguration: true };
+	const result = await compareExperimentalProjectReview(valid, valid, options);
+	assert.equal(result.experimentalCheckedSourceClosure.base[0][1], createHash('sha256').update(entry).digest('hex'));
+	assert.equal(result.sourceSha256.base, result.sourceSha256.head);
+	await assert.rejects(compareExperimentalProjectReview(valid, invalidHead, options), /Invalid project.*valid UTF-8/);
+	await assert.rejects(compareExperimentalProjectReview(invalidBase, valid, options), /Invalid project.*valid UTF-8/);
+	await assert.rejects(compareExperimentalProjectReview(invalidBase, invalidHead), /Invalid project.*valid UTF-8/);
+	assert.throws(() => execFileSync(process.execPath, [
+		'scripts/probe-project-semantic-review.mjs', valid, invalidHead, '--checked-source-closure',
+	], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }), error =>
+		error.status !== 0 && error.stdout === '' && /valid UTF-8/.test(error.stderr));
+});
+
+test('invalid UTF-8 in an imported source or project manifest produces no report', async t => {
+	const entry = 'import { label } from "./helper.virune"\npub fn main() -> String => label()\n';
+	const base = await project(t, 'pub fn label() -> String => "日本語"\n', entry);
+	const head = await project(t, Buffer.concat([
+		Buffer.from('pub fn label() -> String => "'), Buffer.from([0xc3]), Buffer.from('"\n'),
+	]), entry);
+	await assert.rejects(compareExperimentalProjectReview(base, head), /Invalid project.*valid UTF-8/);
+	await writeFile(join(head, 'src', 'helper.virune'), 'pub fn label() -> String => "日本語"\n');
+	await writeFile(join(head, 'virune.json'), Buffer.concat([
+		Buffer.from('{"languageVersion":"1.0","extra":"'), Buffer.from([0xff]), Buffer.from('"}'),
+	]));
+	await assert.rejects(compareExperimentalProjectReview(base, head, { includeProjectConfiguration: true }), /Invalid project.*valid UTF-8/);
+});
+
 test('type-only import removal contracts checked scope without changing function coverage', async t => {
 	const entry = 'pub fn main() -> Int => 0\n';
 	const types = 'pub record Payload { value: Int }\n';
