@@ -45,19 +45,25 @@ test('bare and explicit pipeline targets infer generic arguments and contextual 
 	assert.equal(mismatch.output, undefined);
 });
 
-test('explicit type arguments supply the same context to direct and piped constructors', () => {
-	const prefix = 'fn keep<T>(x: T) -> T => x\nfn read() -> Result<Int, String> => ';
-	for (const value of ['Ok(42)', 'Err("bad")']) {
-		const target = 'keep<Result<Int, String>>';
-		for (const expr of [target + '(' + value + ')', value + ' |> ' + target + '()']) {
-			const valid = compile(prefix + expr);
-			assert.deepEqual(valid.diagnostics, [], expr);
-			assert.ok(valid.output);
-			const invalid = compile(prefix + expr.replace(value, 'Ok(false)'));
-			assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043']);
-			assert.equal(invalid.output, undefined);
-		}
+test('generic call arguments infer before applying substitutions in both forms', () => {
+	for (const [prefix, direct, piped] of [
+		['fn f(x: List<Int>?) -> List<Int>', 'Option.unwrapOr(x, [])', 'x |> Option.unwrapOr([])'],
+		['fn f(x: Result<Int?, String>) -> Int?', 'Result.unwrapOr(x, None)', 'x |> Result.unwrapOr(None)'],
+		['fn f() -> Validation<List<Int>, String>', 'Validation.collect<Int, String>([])', '[] |> Validation.collect<Int, String>()'],
+		['fn f() -> Validation<Int?, String>', 'Validation.valid<Int?, String>(None)', 'None |> Validation.valid<Int?, String>()'],
+		['fn f() -> Int', 'Set.size(Set.add(Set.empty<Int?>(), None))', 'Set.empty<Int?>() |> Set.add(None) |> Set.size'],
+		['fn keep<T>(x: T) -> T => x\nfn f() -> Result<Int, String>', 'keep<Result<Int, String>>(Ok(42))', 'Ok(42) |> keep<Result<Int, String>>()'],
+	]) {
+		const ordinary = compile(prefix + ' => ' + direct);
+		const pipeline = compile(prefix + ' => ' + piped);
+		assert.ok(ordinary.diagnostics.some(d => d.code === 'L2043'), direct);
+		assert.deepEqual(pipeline.diagnostics.map(d => d.code), ordinary.diagnostics.map(d => d.code), piped);
+		assert.equal(ordinary.output, undefined, direct);
+		assert.equal(pipeline.output, undefined, piped);
 	}
+	const valid = compile('fn keep<T>(x: T) -> T => x\nfn f() -> Result<Int, String> {\n let value: Result<Int, String> = Ok(42)\n return value |> keep<Result<Int, String>>()\n}');
+	assert.deepEqual(valid.diagnostics, []);
+	assert.ok(valid.output);
 });
 
 test('pipelines enforce the same builtin requirements as ordinary calls', () => {

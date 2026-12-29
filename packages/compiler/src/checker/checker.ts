@@ -1879,8 +1879,7 @@ export class TypeChecker {
 		}
 		expression.arguments.forEach((argument, index) => {
 			const parameter = calleeType.parameters[index] ?? this.arena.error;
-			const context = this.substitute(parameter, substitutions);
-			const argumentType = this.checkExpression(argument, scope, context);
+			const argumentType = this.checkExpression(argument, scope, parameter);
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
