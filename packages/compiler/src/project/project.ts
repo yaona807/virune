@@ -263,7 +263,8 @@ export async function buildProject(
 		catch (error) { projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); visiting.delete(normalized); return; }
 		const cached = cache?.get(normalized);
 		const prior = cached === undefined ? undefined : parsedDigests.get(cached.parsed);
-		const sourceHash = prior !== undefined && prior.text === text ? prior.hash : contentHash(text);
+		const sameText = prior !== undefined && prior.text === text;
+		const sourceHash = sameText ? prior.hash : contentHash(text);
 		sourceHashes.set(normalized, sourceHash);
 		let parsed: ParsedModule;
 		// ProjectHost can supply an editor buffer with an unpaired surrogate.
@@ -271,7 +272,7 @@ export async function buildProject(
 		// original text before reusing the parse or any facts derived from it.
 		// An AST construction exception can be transient even for identical
 		// text. Retry it without discarding ordinary lexer or parser diagnostics.
-		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
+		if (sameText && cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === prior.text
 			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
