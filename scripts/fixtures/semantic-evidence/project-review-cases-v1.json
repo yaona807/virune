@@ -130,6 +130,48 @@
         "declaredPublicEffectsChanged": [],
         "publicFunctionMembershipChanged": []
       }
+    },
+    {
+      "id": "pr-1068-lexer-horizontal-runs",
+      "baseCommit": "5e2b692d59f0517d5c28ce13aaf7665e50b3b286",
+      "headCommit": "9af2ffb4eabf8e0f5484d0c71bb7edea5f1bddb2",
+      "projectPath": "selfhost/mvp",
+      "sourceSha256": {
+        "base": "0cca12412bc92a5aa16e1c8411c51199e1822473f3cd5ac7550283922865d3fc",
+        "head": "e54cc0ada4d2aed3f3f0e121ab3e9f304e63b9c3a1fb05674fbffd316d8016d5"
+      },
+      "manifestSha256": {
+        "base": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b",
+        "head": "a374902b031e2dffa0166b33245c6011aa03dc45975e0ab41a05b2f327def00b"
+      },
+      "groundTruth": "The scanner source diff changes only scanComment and scanFrontend. The three direct call-site count changes and absence of observed target-set changes were manually checked in the original experiment. Before this corpus run, unchanged per-caller unresolved counts and checked public function observations were fixed as expectations; this is a regression control, not evidence of runtime equivalence.",
+      "expected": {
+        "observedDirectTargetChanges": [],
+        "experimentalObservedDirectCallSiteCountChanges": [
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 4,
+            "after": 2
+          },
+          {
+            "caller": "src/frontend-model.virune#scanComment",
+            "target": "src/frontend-model.virune#lexAdvance",
+            "before": 3,
+            "after": 1
+          },
+          {
+            "caller": "src/frontend-model.virune#scanFrontend",
+            "target": "src/frontend-model.virune#characterOrEmpty",
+            "before": 8,
+            "after": 7
+          }
+        ],
+        "experimentalUnresolvedCallSiteCountChanges": [],
+        "checkedPublicSignatureChanged": [],
+        "declaredPublicEffectsChanged": [],
+        "publicFunctionMembershipChanged": []
+      }
     }
   ]
 }
