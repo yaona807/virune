@@ -119,3 +119,43 @@ export const sampleTargets = [
 	['main.virune#Row', ['main.virune#other']],
 	['main.virune#Empty', ['main.virune#empty']],
 ];
+
+// Five earlier, held-out revisions for the checked-constructor comparison.
+// Prepared after seeing the empty-record and lambda misses on the sample.
+export const heldOut = [
+	{
+		pr: 747, owner: 'src/project-compiler-contract.virune#ProjectLoweringSummary', field: 'reusedCheckedModules',
+		base: '9e268098c7d9db37650162738bd5d8fd1d7aba5c', head: '4ca406f629d80f6450bcd2c7addcd5c31a461069',
+		sha256: 'c6087bc446843ff464aa997937ece189376bee36600ccef7e3f54009ca3e41bf',
+		before: [contract + 'rejectedLowering', contract + 'lowerProjectSources'],
+	},
+	{
+		pr: 743, owner: 'src/project-compiler-contract.virune#ProjectParseSummary', field: 'counts',
+		base: '5cd51cf75a57208b42b60406847ed01bc7554b49', head: '68f5581e69a98dff12a3b5dbde1f7d117bcdb3f7',
+		sha256: '13191d7010128d511fa0162970eafa9c8a8e338ec4840a95e8d8425c0a791f51',
+		before: [contract + 'parseProjectSources'],
+		after: [contract + 'parseProjectSources', contract + 'compileProjectFrontendJson'],
+	},
+	{
+		pr: 275, owner: 'src/model.virune#MvpModule', field: 'imports',
+		base: 'd9a53296793b1c71f995e6c003794da61e17322a', head: '686b3b91f2560f763266be22627271fa56c04c2a',
+		sha256: 'ffed8ea33c1c75eee567b09967db1335df3a7ce6417c1fa94fdf4f876a5a7b1e',
+		before: ['src/checker.virune#checkMvpJson', parser + 'parseModule'],
+		after: ['src/checker.virune#checkMvpEncoded', parser + 'parseModule', contract + 'parseMvpProjectSources',
+			contract + 'importedSignatures', contract + 'functionImportLine'],
+	},
+	{
+		pr: 250, owner: 'src/checker.virune#Binding', field: 'mutable',
+		base: '795157f23a809c45473b6472fae3faac819a097a', head: '96b9c862749031070d16b1a1aa76fcc55c0e4b38',
+		sha256: '12656c45d1be3dcfcf011272db680f04f9765d3eef219c0237bfe502a488e58a',
+		before: ['src/checker.virune#checkLet', 'src/checker.virune#parameterBindings'],
+		after: ['src/checker.virune#checkLet', 'src/checker.virune#checkAssignment', 'src/checker.virune#parameterBindings'],
+	},
+	{
+		pr: 206, owner: 'src/project-compiler-contract.virune#ProjectCompilerDiagnosticV1', field: 'sourcePath',
+		base: 'b963a108ae975a58a9893a3fcc4e5c7950be73cf', head: '487c3df5891108772671393492c4b36312a818dc',
+		sha256: '8f829ce0a4a17f2aa21174d65249fce15598ec0397598626ae9486c3c10491b8',
+		before: [contract + 'diagnostic'],
+		after: [contract + 'diagnostic', contract + 'sourceDiagnostic'],
+	},
+];
