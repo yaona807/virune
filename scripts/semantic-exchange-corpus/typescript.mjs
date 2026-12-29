@@ -1,94 +1,157 @@
-// Use only the repository TypeScript installation and the generated sources.
-// No tsconfig discovery, ambient packages, project plugins or JS execution.
+// Isolated external modules with relative imports, no global declarations.
+// Use the repository's tsc executable. No TypeScript Compiler API dependency.
 import assert from 'node:assert/strict';
-import { dirname, relative, resolve, sep } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
-import { digest } from './sources.mjs';
+import { digest, materialize, selectedFiles } from './sources.mjs';
 
-const lib = dirname(fileURLToPath(import.meta.resolve('typescript')));
-const fromLib = path => dirname(resolve(path)) === lib && /^lib\.[a-z0-9.]+\.d\.ts$/u.test(relative(lib, path));
-const options = {
-  strict: true, skipLibCheck: false, types: [], lib: ['lib.es5.d.ts'],
-  module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
-  target: ts.ScriptTarget.ES2022, declaration: true, emitDeclarationOnly: true,
-  noEmitOnError: true, incremental: false, newLine: ts.NewLineKind.LineFeed,
-};
+const installation = fileURLToPath(new URL('../../node_modules/typescript', import.meta.url));
+const lib = join(installation, 'lib');
+const probe = [
+  'import { supply, receive } from "./main"',
+  'declare const supplied: ReturnType<typeof supply>',
+  'const received: Parameters<typeof receive>[0] = supplied',
+  '',
+].join('\n');
 
-// Both endpoints are concrete, non-overloaded functions in these fixtures.
-function assignment(program, root, layout) {
-  function find(source, name) {
-    const file = program.getSourceFile(resolve(root, 'src', (layout === 'local' ? 'main' : source) + '.ts'));
-    return file.statements.find(s => ts.isFunctionDeclaration(s) && s.name?.text === name);
-  }
-  const supply = find('supplier', 'supply');
-  const parameter = find('receiver', 'receive')?.parameters[0];
-  if (!supply || !parameter) return 'unpaired';
-  const checker = program.getTypeChecker();
-  const source = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(supply));
-  return checker.isTypeAssignableTo(source, checker.getTypeAtLocation(parameter)) ? 'compatible' : 'incompatible';
+export function cliIdentity() {
+  const read = name => readFileSync(join(installation, name));
+  return {
+    version: JSON.parse(read('package.json')).version,
+    files: ['bin/tsc', 'lib/tsc.js', 'lib/_tsc.js'].map(name => [name, digest(read(name))]),
+    probe: digest(probe),
+  };
 }
 
-export function checkTypeScript(root, files, layout, client) {
-  assert.notEqual(layout, 'modules');
-  const key = path => relative(root, path).split(sep).join('/');
-  const reads = new Map();
-  const declarations = new Map();
-  const separate = layout === 'public' && client;
-  const entry = separate ? 'src/client.ts' : 'src/main.ts';
-  const surface = layout === 'local' ? 'src/main.d.ts' : 'src/receiver.d.ts';
-  function readFile(path) {
-    const id = key(path);
-    if (Object.hasOwn(files, id)) {
-      reads.set(id, digest(files[id]));
-      return files[id];
-    }
-    if (!fromLib(path)) return undefined;
-    const text = ts.sys.readFile(path);
-    if (text !== undefined) reads.set('tslib/' + relative(lib, path), digest(text));
-    return text;
-  }
-  const host = {
-    getSourceFile(path, language) {
-      const text = readFile(path);
-      return text === undefined ? undefined : ts.createSourceFile(path, text, language);
-    },
-    getDefaultLibFileName: config => ts.getDefaultLibFilePath(config),
-    getCurrentDirectory: () => root,
-    getCanonicalFileName: path => path,
-    useCaseSensitiveFileNames: () => true,
-    getNewLine: () => '\n',
-    fileExists: path => Object.hasOwn(files, key(path)) || (fromLib(path) && ts.sys.fileExists(path)),
-    readFile,
-    directoryExists: path => [root, resolve(root, 'src'), lib].includes(resolve(path)),
-    writeFile(path, text) {
-      assert.match(key(path), /^src\/[A-Za-z0-9-]+\.d\.ts$/u);
-      declarations.set(key(path), text);
-    },
+function compile(dir, entries, emit) {
+  const compilerOptions = {
+    strict: true, skipLibCheck: false, types: [], lib: ['es5'], libReplacement: false,
+    module: 'esnext', moduleResolution: 'bundler', target: 'es2022', incremental: false,
+    rootDir: '.', outDir: 'decl', newLine: 'lf', listFiles: true,
+    ...(emit ? { declaration: true, emitDeclarationOnly: true } : { noEmit: true }),
   };
-  const program = ts.createProgram([resolve(root, entry)], options, host);
-  const diagnostics = ts.getPreEmitDiagnostics(program).map(d => {
-    const start = d.file?.getLineAndCharacterOfPosition(d.start ?? 0);
-    return {
-      code: 'TS' + d.code, level: ts.DiagnosticCategory[d.category].toLowerCase(),
-      file: d.file ? key(d.file.fileName) : null,
-      line: start ? start.line + 1 : null, column: start ? start.character + 1 : null,
-    };
+  writeFileSync(join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions, files: entries }));
+  const result = spawnSync(process.execPath, [
+    '--permission', '--no-addons', '--max-old-space-size=512',
+    '--allow-fs-read=' + installation, '--allow-fs-read=' + dir,
+    ...(emit ? ['--allow-fs-write=' + join(dir, 'decl')] : []),
+    join(installation, 'bin/tsc'), '--project', 'tsconfig.json', '--pretty', 'false', '--locale', 'en',
+  ], {
+    cwd: dir, env: { NODE_DISABLE_COMPILE_CACHE: '1' }, encoding: 'utf8',
+    timeout: 30000, killSignal: 'SIGKILL', maxBuffer: 4 * 1024 * 1024,
   });
-  if (!diagnostics.some(d => d.level === 'error')) {
-    assert.ok(reads.has(entry));
-    assert.equal(reads.has('src/client.ts'), separate);
-    if (!client) {
-      const out = program.emit(undefined, host.writeFile, undefined, true);
-      assert.ok(!out.emitSkipped && !out.diagnostics.length && declarations.has(surface));
+  assert.ok(!result.error && !result.stderr && [0, 1, 2].includes(result.status), 'tsc failed');
+  return result;
+}
+
+function analyze(cases, layout, pass) {
+  const dir = mkdtempSync(join(tmpdir(), 'virune-exchange-'));
+  const client = pass === 'client';
+  const emit = pass === 'producer';
+  const separate = client && layout === 'public';
+  const entry = pass === 'assignment' ? 'src/assignment.ts' : separate ? 'src/client.ts' : 'src/main.ts';
+  try {
+    const projects = new Map();
+    const entries = [];
+    if (emit) mkdirSync(join(dir, 'decl'));
+    for (const [key, subject] of cases) {
+      const prefix = 'p' + projects.size;
+      const files = selectedFiles(subject.sources, layout === 'local', client);
+      if (pass === 'assignment') files[entry] = probe;
+      mkdirSync(join(dir, prefix, 'src'), { recursive: true });
+      for (const [path, text] of Object.entries(files)) {
+        assert.match(path, /^src\/[A-Za-z0-9-]+\.ts$/u);
+        writeFileSync(join(dir, prefix, path), text, { flag: 'wx' });
+      }
+      projects.set(prefix, { key, files, reads: new Map(), diagnostics: [], report: {} });
+      entries.push(prefix + '/' + entry);
+    }
+
+    const { stdout, status } = compile(dir, entries, emit);
+    const libraries = new Map();
+    let errors = 0;
+    for (const line of stdout.trimEnd().split(/\r?\n/u)) {
+      if (errors && /^\s/u.test(line)) continue; // indented diagnostic details
+      const diagnostic = /^(.+)\((\d+),(\d+)\): error (TS\d+):/u.exec(line);
+      const path = resolve(dir, diagnostic ? diagnostic[1] : line);
+      const library = relative(lib, path);
+      if (!diagnostic && /^lib\.[a-z0-9.]+\.d\.ts$/u.test(library)) {
+        libraries.set('tslib/' + library, digest(readFileSync(path)));
+        continue;
+      }
+      const [prefix, ...parts] = relative(dir, path).split(sep);
+      const file = parts.join('/');
+      const project = projects.get(prefix);
+      assert.ok(project && Object.hasOwn(project.files, file), 'Unexpected tsc diagnostic or source');
+      if (diagnostic) {
+        errors++;
+        project.diagnostics.push({ code: diagnostic[4], level: 'error', file,
+          line: Number(diagnostic[2]), column: Number(diagnostic[3]) });
+      } else project.reads.set(file, digest(project.files[file]));
+    }
+    assert.equal(status === 0, errors === 0);
+    assert.ok(libraries.has('tslib/lib.es5.d.ts'));
+    const results = new Map();
+    for (const [prefix, project] of projects) {
+      const { key, reads, diagnostics, report } = project;
+      assert.ok(reads.has(entry));
+      assert.equal(reads.has('src/client.ts'), separate);
+      if (emit && diagnostics.length === 0) {
+        const surface = layout === 'local' ? 'src/main.d.ts' : 'src/receiver.d.ts';
+        report.declarations = [...reads.keys()].sort().map(source => {
+          const name = source.slice(0, -3) + '.d.ts';
+          const bytes = readFileSync(join(dir, 'decl', prefix, name));
+          if (name === surface) report.receiver = bytes.toString('utf8');
+          return [name, digest(bytes), bytes.length];
+        });
+        assert.ok(report.receiver);
+      }
+      for (const [path, hash] of libraries) reads.set(path, hash);
+      results.set(key, project);
+    }
+    return results;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Three independent programs. The assignment probe sees only the producers.
+export function checkTypeScript(layout, ids, variants) {
+  assert.ok(['public', 'local'].includes(layout));
+  const key = (...parts) => JSON.stringify(parts);
+  const cases = new Map();
+  for (const id of ids) {
+    for (const variant of variants) {
+      assert.notEqual(variant, 'virune');
+      const pair = materialize(id, variant, layout);
+      for (const side of ['base', 'head']) cases.set(key(id, variant, side), { sources: pair[side] });
     }
   }
-  const report = {};
-  if (declarations.size) {
-    report.declarations = [...declarations.keys()].sort().map(k =>
-      [k, digest(declarations.get(k)), Buffer.byteLength(declarations.get(k))]);
-    report.receiver = declarations.get(surface);
-    report.assignment = assignment(program, root, layout);
+  const producers = analyze(cases, layout, 'producer');
+  const clients = analyze(cases, layout, 'client');
+  const assignments = analyze(cases, layout, 'assignment');
+  for (const [id, result] of producers) {
+    if (result.diagnostics.length) continue;
+    const { diagnostics } = assignments.get(id);
+    if (!diagnostics.length) result.report.assignment = 'compatible';
+    else {
+      assert.equal(diagnostics.length, 1);
+      const [{ file, line, code }] = diagnostics;
+      assert.equal(file, 'src/assignment.ts');
+      if (line === 1 && code === 'TS2305') result.report.assignment = 'unpaired';
+      else {
+        // Incompatible types, or multiple / single missing properties.
+        assert.ok(line === 3 && ['TS2322', 'TS2739', 'TS2741'].includes(code), 'Unexpected assignment diagnostic');
+        result.report.assignment = 'incompatible';
+      }
+    }
   }
-  return { diagnostics, reads, report };
+  return (id, variant, side, client, files) => {
+    const project = (client ? clients : producers).get(key(id, variant, side));
+    assert.deepEqual(project.files, files);
+    return project;
+  };
 }

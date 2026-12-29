@@ -1,28 +1,27 @@
 import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
-import { digest, materialize } from './sources.mjs';
+import { digest, materialize, selectedFiles } from './sources.mjs';
 import { checkVirune, compareVirune } from './virune.mjs';
 import { checkTypeScript } from './typescript.mjs';
 
 const viruneMethods = ['line', 'display', 'suppliedDelta', 'receivedDelta', 'displayJoin', 'originJoin'];
 
-export async function observe(id, variant, layout) {
+export async function observe(id, variant, layout, batch) {
   const virune = variant === 'virune';
   const local = layout === 'local';
   const modules = layout === 'modules';
   assert.ok(!modules || virune);
   const sources = materialize(id, variant, layout);
-  const check = virune ? checkVirune : checkTypeScript;
+  const compiled = virune ? null : (batch ?? checkTypeScript(layout, [id], [variant]));
   const clientName = virune ? 'src/client.virune' : 'src/client.ts';
   const mainName = virune ? 'src/main.virune' : 'src/main.ts';
   const sizes = {}, projects = {};
   async function build(side, client) {
-    const files = { ...sources[side] };
-    if (!client) sizes[side] = Object.values(files).reduce((sum, text) => sum + Buffer.byteLength(text), 0);
-    if (local && client) files[mainName] += files[clientName];
-    if (!client || local) delete files[clientName];
-    // Virtual paths only. Neither compiler reads this directory.
-    const result = await check(resolve('virtual-exchange', id, side), files, layout, client);
+    const files = selectedFiles(sources[side], local, client);
+    if (!client) sizes[side] = Object.values(sources[side]).reduce((sum, text) => sum + Buffer.byteLength(text), 0);
+    const result = virune
+      ? await checkVirune(resolve('virtual-exchange', id, side), files, layout, client)
+      : compiled(id, variant, side, client, files);
     if (!client && virune) projects[side] = result.project;
     const reads = [...result.reads.keys()].sort().map(k => [k, result.reads.get(k)]);
     const diagnostics = result.diagnostics;

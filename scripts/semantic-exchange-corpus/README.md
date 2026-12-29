@@ -2,6 +2,8 @@
 
 This opt-in corpus asks two questions about a public supplier, a receiver and a fixed one-line forwarding client. Every pair is synthetic and AI-authored. Use a trusted, built Virune checkout with its lockfile and Node 24. The experiment reads only fixed inputs and the analyzer installation. It does not run either program or produce executable output.
 
+The TypeScript arm needs child process permission and a private temporary directory. It runs the repository's TypeScript 6 command-line compiler three times, once each for the producers, clients and assignment probes. Each case and side has its own external modules with relative imports inside one directory. Do not add global declarations or cross-case references. Only the producer run writes declarations, and only valid producer results count. The other two passes use `noEmit`. The `reads` field for TypeScript records the participating files reported by `--listFiles`, including standard library inputs. It cannot attest every file-open operation. Unrecognized compiler output aborts the run.
+
 ```sh
 node --test scripts/semantic-exchange-corpus/measure.test.mjs
 node scripts/semantic-exchange-corpus/measure.mjs public reserved
@@ -37,6 +39,6 @@ Every run includes a local analyzer inventory, source digests, read sets, diagno
 - `originJoin` compares both selected endpoints within each version. It requires a matching base and removes only the outer role from the positions. `displayJoin` uses checked slot displays instead and declines if the base displays do not match.
 - `declaration` compares the emitted receiver declaration file, or the combined file for `local`. TypeScript runs in strict mode with ES5 standard types. The structural variant uses ordinary records. The brand adds a unique symbol per record. The witness also consumes and returns each generic argument in that property.
 - `client` additionally sees the actual forwarding code. Different inputs mean that its cost and answers are a separate control.
-- `assignment` is a post-hoc control using the existing compiler's assignment relation on those two positions without the client. Virune type IDs from different arenas cannot be paired this way.
+- `assignment` is a post-hoc control on the two positions without the client. TypeScript assigns a declared `ReturnType<typeof supply>` value to `Parameters<typeof receive>[0]` in a separate module. Virune uses the existing checker's assignment relation and declines to pair type IDs from different arenas.
 
 TP, TN, FP and FN count answered binary questions. Include `noAnswerOn-yes` in the positive denominator for recall. Count both no-answer bins when computing unknown rates. Labels outside the binary question have their own transition counts. One source pair appearing under several methods, questions or layouts is still one pair. No method measures human performance, guarantees runtime compatibility or decides a merge.

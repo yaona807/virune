@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { checkTypeScript, cliIdentity } from './typescript.mjs';
 import { compiledJsTreeSha256 } from '../semantic-compiled-identity.mjs';
 import { digest, ids, variants } from './sources.mjs';
 import { observe } from './observe.mjs';
@@ -20,7 +20,7 @@ function identity() {
     'observe.mjs', 'measure.mjs'];
   return {
     node: process.version, compiler: compiledJsTreeSha256(root, 'packages/compiler/dist/src'),
-    typescript: ts.version, typescriptJs: digest(readFileSync(new URL(import.meta.resolve('typescript')))),
+    typescript: cliIdentity(),
     scripts: scripts.map(name => [name, hash(name)]), lock: hash('../../package-lock.json'),
     subjects: hash('cases.json'), expectations: hash('expectations.json'),
   };
@@ -54,9 +54,12 @@ export async function measure(layout, group, filter) {
   const available = layout === 'modules' ? ['virune'] : variants;
   assert.ok(filter === undefined || available.includes(filter));
   const selected = ids.filter(id => id.startsWith(group === 'pilot' ? 'P' : 'S'));
+  const chosen = filter ? [filter] : available;
+  const ts = chosen.filter(variant => variant !== 'virune');
+  const batch = ts.length ? checkTypeScript(layout, selected, ts) : null;
   const rows = [];
   for (const id of selected) {
-    for (const variant of filter ? [filter] : available) rows.push(await observe(id, variant, layout));
+    for (const variant of chosen) rows.push(await observe(id, variant, layout, batch));
   }
   const totals = { mismatch: score(rows, 'mismatch') };
   if (layout !== 'modules') totals.rejected = score(rows, 'rejected');

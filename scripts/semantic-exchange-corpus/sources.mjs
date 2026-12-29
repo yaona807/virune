@@ -129,3 +129,11 @@ export function materialize(id, variant, layout) {
   assert.equal(base[client], head[client]);
   return { base, head };
 }
+
+export function selectedFiles(sources, local, client) {
+  const files = { ...sources };
+  const ext = Object.hasOwn(files, 'src/main.ts') ? 'ts' : 'virune';
+  if (client && local) files['src/main.' + ext] += files['src/client.' + ext];
+  if (!client || local) delete files['src/client.' + ext];
+  return files;
+}

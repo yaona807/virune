@@ -100,3 +100,24 @@ test('argument compatibility misses a required extra parameter on an otherwise v
     assert.ok(!row.producers.head.reads.some(([name]) => name.startsWith('src/client.')));
   }
 });
+
+test('the tsc batch keeps valid, invalid and unpaired cases separate', async () => {
+  const report = await measure('local', 'reserved', 'witness');
+  const find = id => report.rows.find(r => r.id === id);
+  assert.equal(report.count, 40);
+  assert.deepEqual(find('S01'), await observe('S01', 'witness', 'local'));
+  assert.equal(find('S01').observations.assignment, 'yes');
+  assert.equal(find('S26').observations.assignment, 'no');
+  assert.equal(find('S26').observations.client, 'yes');
+  assert.equal(find('S30').producers.head.assignment, 'unpaired');
+  assert.equal(find('S31').observations.assignment, 'unavailable');
+  assert.equal(find('S31').producers.head.declarations, undefined);
+  assert.deepEqual(report.totals.rejected['witness.client'], { TP: 26, TN: 13, 'unavailableAs-unavailable': 1 });
+  for (const row of report.rows) {
+    for (const side of ['base', 'head']) {
+      assert.ok(row.producers[side].reads.every(([path]) => /^(src|tslib)\//u.test(path)));
+      assert.ok(row.producers[side].reads.some(([path]) => path === 'tslib/lib.es5.d.ts'));
+      assert.ok(!row.client[side].reads.some(([path]) => path === 'src/assignment.ts'));
+    }
+  }
+});
