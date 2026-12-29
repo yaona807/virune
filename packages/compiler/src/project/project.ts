@@ -71,6 +71,7 @@ interface CachedProjectModule {
 }
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
+const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -236,6 +237,7 @@ export async function buildProject(
 	const entry = resolve(root, config.entry);
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
+	const interfaceHashes = new Map<string, string>();
 	// A reused parse proves exact source identity, including trivia and positions.
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
@@ -259,10 +261,16 @@ export async function buildProject(
 		sourceHashes.set(normalized, sourceHash);
 		const cached = cache?.get(normalized);
 		let parsed: ParsedModule;
-		if (cached?.sourceHash === sourceHash) {
+		// ProjectHost can supply an editor buffer with an unpaired surrogate.
+		// Encoding it for the digest replaces it with U+FFFD. Compare the
+		// original text before reusing the parse or any facts derived from it.
+		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
 			unchangedDiagnosticSources.add(parsed.source.id);
+			if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
+				interfaceHashes.set(normalized, cached.interfaceHash);
+			}
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
 			mutableStats.parsedModules++;
@@ -291,9 +299,11 @@ export async function buildProject(
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
-	const interfaceHashes = new Map<string, string>();
 	const reexportTypes = new WeakMap<ExportEntry, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
+	for (const path of order) {
+		if (interfaceHashes.has(path)) continue;
+		interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
+	}
 	const configFingerprint = contentHash(JSON.stringify({ root, config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -301,7 +311,9 @@ export async function buildProject(
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
-		const identityRepetitions = parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast);
+		// Repetition sites belong to the parse. The project-wide Host locator
+		// and its fingerprint still come from the current build.
+		const identityRepetitions = repetitionSites.get(parsed) ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
 		// Package exports can swap the owners of two imports without changing the
 		// set of dependencies. Preserve declaration order and unresolved positions.
 		const dependencies = parsed.ast?.imports.map(declaration => {
@@ -311,7 +323,7 @@ export async function buildProject(
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		const cached = cache?.get(path);
-		if (cached?.buildFingerprint === buildFingerprint
+		if (cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
 			builtByPath.set(path, cached.built);
@@ -394,6 +406,7 @@ export async function buildProject(
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
+		if (cache !== undefined) repetitionSites.set(parsed, identityRepetitions);
 		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
@@ -414,7 +427,9 @@ function contentHash(value: string): string {
 
 function fingerprintRepetitionHostResolution(resolution: RepetitionHostLocatorResolution): string {
 	if (resolution.status === 'none') return contentHash('none');
-	const locatorKey = (locator: RepetitionHostLocator) => `${locator.declarationFile}\u0000${locator.module}\u0000${locator.exportName}\u0000${locator.protocolVersion}`;
+	// Escape lone surrogates before UTF-8 hashing. Encoding fields together
+	// also keeps embedded separators distinct from the locator boundaries.
+	const locatorKey = (locator: RepetitionHostLocator) => JSON.stringify([locator.declarationFile, locator.module, locator.exportName, locator.protocolVersion]);
 	if (resolution.status === 'ready') return contentHash(`ready\u0000${locatorKey(resolution.locator)}`);
 	return contentHash(`ambiguous\u0000${resolution.locators.map(locatorKey).sort().join('\u0001')}`);
 }
@@ -435,6 +450,14 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	const absoluteTarget = resolve(dirname(locator.declarationFile), locator.module);
 	const rebased = relative(dirname(containingFile), absoluteTarget).replaceAll('\\', '/');
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
+}
+
+function hasLocalInterface(module: A.ModuleNode): boolean {
+	// The hash below follows provider declarations for re-exports and
+	// internal function signatures. Inspect the syntax, since a missing
+	// provider can make a re-export disappear from the resolved table.
+	return !module.imports.some(item => item.public)
+		&& !module.declarations.some(item => item.kind === 'FunctionDeclaration' && item.internal === true);
 }
 
 function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver, reexportTypes: WeakMap<ExportEntry, string>): string {

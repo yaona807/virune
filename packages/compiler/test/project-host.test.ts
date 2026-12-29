@@ -140,6 +140,54 @@ test('an unchanged dependency reuses a check only if the checker actually ran', 
 	}
 });
 
+test('incremental reuse distinguishes editor buffers that encode to the same UTF-8 bytes', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const files = new Map<string, string>();
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		let previous: string | undefined;
+		for (const value of ['\uFFFD', '\uD83C', '🎲', '\uDFB2', '\uFFFD', '\uFFFD']) {
+			const text = `pub fn value() -> String => "${value}"\n`;
+			files.set(entry, text);
+			const warm = await builder.build(root, { write: false, host });
+			const fresh = await buildProject(root, { write: false, host });
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.ok(fresh.modules[0]?.output);
+			assert.equal(warm.modules[0]?.source.text, text);
+			assert.deepEqual(warm.modules[0]?.output, fresh.modules[0].output);
+			assert.equal(warm.stats.reusedParsedModules, Number(value === previous));
+			assert.equal(warm.stats.reusedEmittedModules, Number(value === previous));
+			previous = value;
+		}
+	});
+});
+
+test('an unchanged re-export tracks a missing, restored or changed provider export', async () => {
+	await withProject(async root => {
+		const provider = join(root, 'src/provider.virune');
+		const files = new Map([
+			[join(root, 'src/main.virune'), 'import { value } from "./api.virune"\npub fn main() -> Int => value()\n'],
+			[join(root, 'src/api.virune'), 'pub import { value } from "./provider.virune"\n'],
+		]);
+		const host = overlayHost(files);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const valid = 'pub fn value() -> Int => 1\n';
+		const hidden = 'fn value() -> Int => 1\n';
+		for (const text of [hidden, valid, 'pub fn value() -> String => "one"\n', hidden, valid]) {
+			files.set(provider, text);
+			const warm = await builder.build(root, { write: false, host });
+			const fresh = await buildProject(root, { write: false, host });
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.modules.map(m => m.output), fresh.modules.map(m => m.output));
+			assert.equal(warm.diagnostics.some(d => d.severity === 'error'), text !== valid);
+			assert.equal(warm.stats.checkedModules, 3);
+		}
+	});
+});
+
 test('cached imported diagnostics follow provider source positions through re-exports', async () => {
 	const root = resolve('virtual-legacy-diagnostic-position-reuse');
 	const a = join(root, 'src/a.virune');
