@@ -79,6 +79,8 @@ export function expectResult<T, E>(value: Result<T, E>, message: string): T {
 }
 
 export function debugValue(value: unknown): string {
+	// JSON.stringify returns JavaScript undefined for a top-level Unit.
+	if (value === Unit) return 'undefined';
 	if (typeof value === 'string') return JSON.stringify(value);
 	if (typeof value === 'bigint') return `${value}n`;
 	try {

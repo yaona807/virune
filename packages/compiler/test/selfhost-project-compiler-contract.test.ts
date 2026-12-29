@@ -8981,6 +8981,40 @@ test('Debug.format reports argument count and trait errors on the source call', 
 	});
 });
 
+test('Debug.format uses the runtime binding even when JSON is a local name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [expression, expected] of [
+			['Debug.format(["a", "🌱"])', '["a","🌱"]'],
+			['Debug.format("hi")', '"hi"'],
+			['Debug.format(Unit)', 'undefined'],
+			['String.length(Debug.format(Unit))', 9],
+		] as const) {
+			const text = [
+				`pub fn main() -> ${typeof expected === 'number' ? 'Int' : 'String'} {`,
+				' let JSON = 3',
+				' let debugValue = 4',
+				` return ${expression}`,
+				'}',
+				'',
+			].join('\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			for (const result of [stable, actual, standalone]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				assert.equal(execution.panic, null, text);
+				assert.equal(execution.returnValue, expected, text);
+			}
+			assert.match(actual.emittedModules[0]?.code ?? '', /\bdebugValue\(/u);
+			assert.match(standalone.emittedModules[0]?.code ?? '', /\$runtime\.debugValue\(/u);
+		}
+	});
+});
+
 test('local Debug and enum coverage follow declaration edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {

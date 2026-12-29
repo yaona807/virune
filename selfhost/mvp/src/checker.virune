@@ -4641,7 +4641,13 @@ fn checkDebugFormatCall(node: MvpExpression, context: CheckContext, expressions:
 		return Err(errorDiagnostic("L2013", "Expected 1 arguments, received " + Debug.format(List.length(node.children)), node.span))
 	}
 	let checked = checkDebugOperand(node, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checked.expressionId], checked.expressions))
+	return Ok(addHir(checked.expressions, MvpHirExpression {
+		kind: "runtimeCall",
+		text: "debugValue",
+		valueType: MvpType.StringType,
+		children: [checked.expressionId],
+		span: node.span,
+	}, MvpType.StringType))
 }
 
 fn checkDebugOperand(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
