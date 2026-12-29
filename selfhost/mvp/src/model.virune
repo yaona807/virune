@@ -301,6 +301,12 @@ pub fn makeTupleType(elements: List<MvpType>) -> MvpType {
 	return MvpType.TupleType("$Tuple<" + String.join(names, ",") + ">")
 }
 
+// Internal spelling for a lexically bound type variable. A source name
+// cannot contain "$", so a record named T remains distinct from fn f<T>.
+pub fn typeParameterIdentity(name: String) -> String {
+	return "$TypeParameter$" + name
+}
+
 pub fn typeName(value: MvpType) -> String {
 	return match value {
 		BoolType => "Bool"
@@ -442,7 +448,7 @@ pub fn decomposeMvpTypeSpelling(value: String) -> MvpTypeSpelling {
 		}
 	}
 	// Provider keys are supplied by the linker, not parsed as source names.
-	if String.startsWith(text, "$ProjectRecord$") {
+	if String.startsWith(text, "$ProjectRecord$") && !String.contains(text, "<") {
 		return MvpTypeSpelling {
 			kind: "named",
 			name: text,
