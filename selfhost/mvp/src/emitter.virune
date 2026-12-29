@@ -653,7 +653,8 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return expression.text
 	}
 	if expression.kind == "unit" {
-		return "undefined"
+		// The Unit value must not read a user binding named undefined.
+		return "(void 0)"
 	}
 	if expression.kind == "runtimeFunction" || expression.kind == "runtimeCall" {
 		let binding = if context.projectRuntimeVariants then expression.text else "$runtime." + expression.text

@@ -63,6 +63,28 @@ test('on/off-style APIs receive the same generated shim for repeated projection'
 	assert.equal(module.registerThenRemove(), true);
 });
 
+test('a void bridge evaluates its call once and yields Unit under undefined shadowing', async () => {
+	const { root } = await buildRuntimeFixture(
+		[
+			'import js { touch } from "./library.js"',
+			'fn expected() -> Unit => Unit',
+			'@jsExport',
+			'pub fn run() -> Bool uses JavaScript {',
+			'\tlet undefined = 42',
+			'\tlet result: Unit = touch()',
+			'\treturn result == expected()',
+			'}',
+			'',
+		].join('\n'),
+		'export declare function touch(): void;\n',
+		'export let calls = 0;\nexport function touch() { calls += 1; return 17; }\n',
+	);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): boolean };
+	const library = await import(pathToFileURL(join(root, 'dist/library.js')).href) as { calls: number };
+	assert.equal(module.run(), true);
+	assert.equal(library.calls, 1);
+});
+
 test('callable helper is unaffected by user-shadowable JavaScript intrinsic names', async () => {
 	const { root } = await buildRuntimeFixture(
 		`import js { invoke } from "./library.js"\n\nfn Symbol() -> Unit {\n\treturn Unit\n}\n\nfn Object() -> Unit {\n\treturn Unit\n}\n\nfn TypeError() -> Unit {\n\treturn Unit\n}\n\nfn callback(value: String) -> String {\n\treturn value\n}\n\n@jsExport\npub fn run() -> String uses JavaScript {\n\treturn invoke(callback)\n}\n`,
