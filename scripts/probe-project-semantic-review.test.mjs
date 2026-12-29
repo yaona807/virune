@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -433,6 +434,23 @@ test('local project reads reject lexical and physical root escapes before readin
 		await symlink(caseSibling, join(root, 'case-link'), process.platform === 'win32' ? 'junction' : 'dir');
 		await assert.rejects(read(join(root, 'case-link', 'outside.virune')), /resolves outside the local root/);
 	}
+});
+
+test('project reader rejects a POSIX FIFO without waiting for a writer', { skip: process.platform === 'win32' }, async t => {
+	const root = await mkdtemp(join(tmpdir(), 'project-read-fifo-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const fifo = join(root, 'source.virune');
+	execFileSync('mkfifo', [fifo]);
+	// Run in a bounded subprocess so a blocking-open regression fails instead
+	// of leaving the test worker waiting forever on the FIFO.
+	const readerUrl = new URL('./semantic-local-project-reader.mjs', import.meta.url).href;
+	execFileSync(process.execPath, ['--input-type=module', '-e', `
+		import assert from 'node:assert/strict';
+		import { createLocalProjectReader } from ${JSON.stringify(readerUrl)};
+		const [root, fifo] = process.argv.slice(1);
+		const read = await createLocalProjectReader(root);
+		await assert.rejects(read(fifo), /not a regular file/);
+	`, root, fifo], { timeout: 5000 });
 });
 
 test('a source directory link outside the checked project produces no report', async t => {
