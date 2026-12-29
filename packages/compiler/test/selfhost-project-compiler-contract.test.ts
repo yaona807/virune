@@ -6509,7 +6509,9 @@ test('separate import bindings of one record share the declared type and depende
 			if (previewCode !== null) assert.equal(cold.diagnostics[0]?.code, previewCode);
 			if (stableCode === null) {
 				assert.equal(stable.accepted, true);
-				assert.equal((await executeKernelOutputWithNode(fixture, stable)).panic?.name, 'SyntaxError');
+				const run = await executeKernelOutputWithNode(fixture, stable);
+				assert.equal(run.panic, null);
+				assert.equal(run.returnValue, 42);
 			} else {
 				assert.equal(stable.accepted, false);
 				assert.ok(stable.diagnostics.some(diagnostic => diagnostic.code === stableCode));

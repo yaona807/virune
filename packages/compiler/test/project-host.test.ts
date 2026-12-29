@@ -641,3 +641,59 @@ test('repeated private type imports do not relax alias and public export conflic
 		}
 	});
 });
+
+test('repeated type imports bind one runtime value across clauses and forwarding paths', async () => {
+	const parent = resolve('.cache');
+	await mkdir(parent, { recursive: true });
+	for (const [first, second, target] of [
+		['', '', './model.virune'],
+		['', '', './nested/../model.virune'],
+		['', '', './bridge.virune'],
+		['pub ', '', './bridge.virune'],
+		['', 'pub ', './bridge.virune'],
+	] as const) {
+		await withProject(async root => {
+			await writeFile(join(root, 'src/model.virune'), 'pub record Packet { value: Int }\n');
+			await writeFile(join(root, 'src/bridge.virune'), 'pub import { Packet } from "./model.virune"\n');
+			await writeFile(join(root, 'src/main.virune'),
+				first + 'import { Packet as Local } from "./model.virune"\n'
+				+ second + 'import { Packet as Local } from "' + target + '"\n'
+				+ '@jsExport\npub fn run() -> Int => Local { value: 42 }.value\n');
+			const result = await buildProject(root, { write: true });
+			assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+			const actual = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+			if (target === './bridge.virune' && !second) {
+				const source = await readFile(join(root, 'dist/main.js'), 'utf8');
+				assert.match(source, /import ["']\.\/bridge\.js["'];/);
+			}
+			assert.equal(actual.run(), 42);
+			if (first || second) {
+				const provider = await import(pathToFileURL(join(root, 'dist/model.js')).href);
+				assert.ok(provider.Packet);
+				assert.equal(actual.Local, provider.Packet);
+			} else assert.equal('Local' in actual, false);
+		}, parent);
+	}
+});
+
+test('repeated enum imports keep other items, including a forwarded runtime export', async () => {
+	const parent = resolve('.cache');
+	await mkdir(parent, { recursive: true });
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), 'pub enum Mode { Read, Write }\n');
+		await writeFile(join(root, 'src/bridge.virune'),
+			'pub import { Mode as Forward } from "./model.virune"\n'
+			+ 'pub fn answer() -> Int => 42\n');
+		await writeFile(join(root, 'src/main.virune'),
+			'pub import { Mode as Local } from "./model.virune"\n'
+			+ 'import { Forward as Local, answer } from "./bridge.virune"\n'
+			+ '@jsExport\npub fn run() -> Int => answer()\n');
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+		const actual = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		const provider = await import(pathToFileURL(join(root, 'dist/model.js')).href);
+		assert.equal(actual.run(), 42);
+		assert.ok(provider.Mode);
+		assert.equal(actual.Local, provider.Mode);
+	}, parent);
+});
