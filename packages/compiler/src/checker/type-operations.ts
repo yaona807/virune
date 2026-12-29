@@ -203,7 +203,18 @@ export class TypeOperations {
 		if (type.kind === 'result') return this.#arena.result(this.substitute(type.value, substitutions), this.substitute(type.error, substitutions));
 		if (type.kind === 'future') return this.#arena.future(this.substitute(type.value, substitutions));
 		if (type.kind === 'function') return this.#arena.function(type.parameters.map(item => this.substitute(item, substitutions)), this.substitute(type.result, substitutions), type.typeParameters, type.async, type.effects);
-		if (type.kind === 'named' && (type.arguments.some(item => this.containsTypeVariable(item)) || type.fields !== undefined || type.variants !== undefined)) return this.#arena.namedInstance(type, type.arguments.map(item => this.substitute(item, substitutions)), { ...(type.fields === undefined ? {} : { fields: new Map([...type.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])) }), ...(type.variants === undefined ? {} : { variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))])) }), ...(type.underlying === undefined ? {} : { underlying: this.substitute(type.underlying, substitutions) }) });
-		return typeId;
+		// Only open arguments can be specialized in the current scope. Closed
+		// members belong to their own declaration and may lead back to it.
+		if (type.kind !== 'named' || !type.arguments.some(item => this.containsTypeVariable(item))) return typeId;
+		const args = type.arguments.map(item => this.substitute(item, substitutions));
+		return this.#arena.namedInstance(type, args, {
+			...(type.fields === undefined ? {} : {
+				fields: new Map([...type.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])),
+			}),
+			...(type.variants === undefined ? {} : {
+				variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))])),
+			}),
+			...(type.underlying === undefined ? {} : { underlying: this.substitute(type.underlying, substitutions) }),
+		});
 	}
 }

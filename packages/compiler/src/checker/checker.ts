@@ -24,6 +24,7 @@ import { TypeArena, type Type } from '../types/types.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
+import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
 import { TypeOperations } from './type-operations.js';
 
 interface FunctionContext {
@@ -269,7 +270,7 @@ export class TypeChecker {
 			else if (declaration.kind === 'NewtypeDeclaration') declarationKind = 'newtype';
 			else if (declaration.kind === 'TypeAliasDeclaration') declarationKind = 'alias';
 			if (declarationKind === undefined) continue;
-			const typeDeclaration = declaration as A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
+			const typeDeclaration = declaration as TypeDeclaration;
 			if (this.#namedTypes.has(typeDeclaration.name)) {
 				const span = typeDeclaration.kind === 'RecordDeclaration' ? recordDeclarationSpanOf(typeDeclaration) : typeDeclaration.span;
 				this.diagnostics.error('L1001', `Duplicate type name ${typeDeclaration.name}`, span);
@@ -298,7 +299,18 @@ export class TypeChecker {
 	}
 
 	private finalizeTypes(): void {
-		for (const [name, declaration] of this.#recordDeclarations) {
+		const declarations = new Map<string, TypeDeclaration>([
+			...this.#recordDeclarations, ...this.#newtypeDeclarations,
+			...this.#typeAliasDeclarations, ...this.#enumDeclarations,
+		]);
+		for (const declaration of typesInDependencyOrder(declarations, this.#signatureTypeBindings)) {
+			this.finalizeType(declaration);
+		}
+	}
+
+	private finalizeType(declaration: TypeDeclaration): void {
+		const typeId = this.#namedTypes.get(declaration.name)!;
+		if (declaration.kind === 'RecordDeclaration') {
 			const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 			const fields = new Map<string, TypeId>();
 			for (const field of declaration.fields) {
@@ -307,19 +319,16 @@ export class TypeChecker {
 				if (this.containsOpenEffect(fieldType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in record fields', field.span);
 				fields.set(field.name, fieldType);
 			}
-			this.arena.setNamedDetails(this.#namedTypes.get(name)!, { fields, derives: new Set(declaration.derives), mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
-		}
-		for (const [name, declaration] of this.#newtypeDeclarations) {
+			this.arena.setNamedDetails(typeId, { fields, derives: new Set(declaration.derives), mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
+		} else if (declaration.kind === 'NewtypeDeclaration') {
 			const underlying = this.resolveTypeReference(declaration.underlying, new Map());
 			if (this.containsOpenEffect(underlying)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in newtypes', declaration.span);
-			this.arena.setNamedDetails(this.#namedTypes.get(name)!, { underlying, mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
-		}
-		for (const [name, declaration] of this.#typeAliasDeclarations) {
+			this.arena.setNamedDetails(typeId, { underlying, mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
+		} else if (declaration.kind === 'TypeAliasDeclaration') {
 			const underlying = this.resolveTypeReference(declaration.target, new Map());
 			if (this.containsOpenEffect(underlying)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in type aliases', declaration.span);
-			this.arena.setNamedDetails(this.#namedTypes.get(name)!, { underlying });
-		}
-		for (const [name, declaration] of this.#enumDeclarations) {
+			this.arena.setNamedDetails(typeId, { underlying });
+		} else if (declaration.kind === 'EnumDeclaration') {
 			const typeParameters = new Map(declaration.typeParameters.map(item => [item.name, this.arena.variable(item.name)]));
 			const variants = new Map<string, readonly TypeId[]>();
 			for (const variant of declaration.variants) {
@@ -328,7 +337,7 @@ export class TypeChecker {
 				if (values.some(value => this.containsOpenEffect(value))) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be stored in enum payloads', variant.span);
 				variants.set(variant.name, values);
 			}
-			this.arena.setNamedDetails(this.#namedTypes.get(name)!, { variants, derives: new Set(declaration.derives), mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
+			this.arena.setNamedDetails(typeId, { variants, derives: new Set(declaration.derives), mustUse: declaration.attributes.some(attribute => attribute.name === 'mustUse') });
 		}
 	}
 
