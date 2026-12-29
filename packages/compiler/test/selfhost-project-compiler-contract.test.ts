@@ -917,6 +917,82 @@ test('project rejects unknown declaration attributes and invalid JS export targe
 	});
 });
 
+test('declaration attributes enforce uniqueness per declaration and retain the exact @ range', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const fn = 'pub fn echo(x: Int) -> Int => x';
+		const record = 'record Data derives Json { id: Int }';
+		for (const [source, codes] of [
+			['@jsExport\n@jsExport\n' + fn, ['L2051']],
+			['@json(strict)\n@json(strict)\n' + record, ['L2051']],
+			['@mustUse\n@mustUse\n' + record, ['L2051']],
+			['@custom("🌿") @custom\n' + fn, ['L2059', 'L2051', 'L2059']],
+			['@custom\n@mustUse\n@custom\n' + fn, ['L2059', 'L2090', 'L2051', 'L2059']],
+			['@jsExport(1)\nfn local() -> Int => 1', ['L2053', 'L2055']],
+			['@json(strict)\nrecord Data { id: Int }', ['L2058']],
+			['@json("strict")\n' + record, ['L2057']],
+			['@mustUse(1)\n' + record, ['L2091']],
+			['@json((strict))\n' + record, []],
+			['@jsExport\n' + fn + '\n@jsExport\npub fn next() -> Int => 42', []],
+			['@mustUse\n@json(strict)\n' + record, []],
+		] as const) {
+			const text = ('// 🔎\n' + source + '\n').replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, text);
+			const raw = compileWithProjectCompilerBoundary(module, request);
+			for (const { span } of raw.diagnostics) {
+				assert.equal(text.slice(span.start.offset, span.end.offset), '@', text);
+			}
+			const actual = projectCompilerResultToKernelOutput(raw);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.equal(actual.accepted, codes.length === 0, text);
+			if (!actual.accepted) assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
+test('repetition Host attribute validation rejects invalid targets, shapes and versions before lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const host = '@repetitionHost("render", 1)\n';
+		const external = 'extern js "./host.js" {}';
+		for (const [source, codes] of [
+			[host + 'pub fn read() -> Int => 42', ['L2130']],
+			[host + 'record Data { id: Int }', ['L2130']],
+			[host + host + external, ['L2051']],
+			['@unknown\n@repetitionHost(("render"), (0x0_1))\n' + external, ['L2059']],
+			['@unknown\n@repetitionHost("render", 0b0_1)\n' + external, ['L2059']],
+			['@repetitionHost("render")\n' + external, ['L2131']],
+			['@repetitionHost(name, 1)\n' + external, ['L2131']],
+			['@repetitionHost("render", 1n)\n' + external, ['L2131']],
+			['@repetitionHost("render", 1.0)\n' + external, ['L2131']],
+			['@repetitionHost("render", 1e0)\n' + external, ['L2131']],
+			['@repetitionHost("render", 1 + 0)\n' + external, ['L2131']],
+			['@repetitionHost("render", 2)\n' + external, ['L2132']],
+			['@repetitionHost("render", 0xE)\n' + external, ['L2132']],
+			['@repetitionHost("render", 0b1_0)\n' + external, ['L2132']],
+		] as const) {
+			const text = '// 🌱\n' + source + '\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), codes, text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+		}
+		const path = 'ffi/main.virune';
+		const text = 'unsafe module\n' + host + 'unsafe ' + external + '\n';
+		const request = { ...input, entryPath: path, sources: [{ path, text }] };
+		const stable = await compileWithLegacyKernel(request);
+		assert.deepEqual(stable.diagnostics.map(d => d.code), ['L2133']);
+		const actual = await createSelfhostProjectKernel(module).compile(request);
+		assert.deepEqual(actual.diagnostics, stable.diagnostics);
+		assert.deepEqual(actual.emittedModules, []);
+	});
+});
+
 test('project rejects incomplete or invalid fields on locally declared record literals', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

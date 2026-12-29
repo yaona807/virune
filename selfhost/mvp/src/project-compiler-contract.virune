@@ -10,7 +10,7 @@ import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisi
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { validMustUseTarget } from "./frontend-must-use.virune"
-import { attributeArgumentCount, hasDeclarationAttribute } from "./frontend-parser-model.virune"
+import { attributeArguments, hasDeclarationAttribute } from "./frontend-parser-model.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinSourceTypeArity, builtinSourceReferenceArity, builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
@@ -4516,10 +4516,12 @@ fn rejectedFrontendBuild(request: ProjectCompilerRequestV1) -> Result<String, Li
 	}, 0, 0)
 }
 
-fn attributeSourceDiagnostic(path: String, attribute: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
-	let start = attribute.span.start
+fn attributeSourceDiagnostic(projectModule: ProjectLinkModulePayload, attribute: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
+	// The project boundary uses half-open UTF-16 ranges. The Stable
+	// diagnostic adapter converts the end offset of the single @ token.
+	let start = legacyDiagnosticPosition(projectModule.source, attribute.span.start, false)
 	let end = parserPosition(start.offset + 1, start.line, start.column + 1)
-	return sourceDiagnostic(path, parserDiagnostic(code, message, parserSpan(start, end)))
+	return sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, parserSpan(start, end)))
 }
 
 fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
@@ -4560,17 +4562,54 @@ fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 	return diagnostics
 }
 
-fn strictJsonArgument(nodes: List<FrontendAstNode>, attribute: FrontendAstNode) -> Bool {
-	for id in attribute.children {
-		let argumentsNode = projectAstNodeAt(nodes, id)
-		if argumentsNode.kind == "CallArguments" && List.length(argumentsNode.children) == 1 {
-			for argumentId in argumentsNode.children {
-				let argument = projectAstNodeAt(nodes, argumentId)
-				return argument.kind == "IdentifierExpression" && argument.text == "strict"
-			}
+// The Stable AST elides grouping parentheses, but preserves tuples.
+fn attributeArgument(nodes: List<FrontendAstNode>, ids: List<Int>, index: Int) -> FrontendAstNode? {
+	let mut value = List.get(nodes, List.get(ids, index)?)?
+	while value.kind == "ParenthesizedExpression" && List.length(value.children) == 1 {
+		let child = List.get(value.children, 0)?
+		if child >= value.id {
+			return None
+		}
+		value = List.get(nodes, child)?
+	}
+	return Some(value)
+}
+
+fn strictJsonArgument(nodes: List<FrontendAstNode>, ids: List<Int>) -> Bool {
+	return List.length(ids) == 1 && (match attributeArgument(nodes, ids, 0) {
+		Some(value) => value.kind == "IdentifierExpression" && value.text == "strict"
+		None => false
+	})
+}
+
+// The frontend preserves the validated literal token in the expression.
+// Keep a malformed argument distinct from a well-typed unsupported version.
+fn repetitionHostVersion(nodes: List<FrontendAstNode>, ids: List<Int>) -> Bool? {
+	if List.length(ids) != 2 {
+		return None
+	}
+	let exportName = attributeArgument(nodes, ids, 0)?
+	let version = attributeArgument(nodes, ids, 1)?
+	if exportName.kind != "LiteralExpression" || !String.startsWith(exportName.text, "\"") || version.kind != "LiteralExpression" {
+		return None
+	}
+	let text = version.text
+	let first = String.slice(text, 0, Some(1))
+	let last = String.length(text) - 1
+	let suffix = String.slice(text, last, None)
+	let based = String.startsWith(text, "0x") || String.startsWith(text, "0b")
+	let floating = !based && (String.contains(text, ".") || String.contains(text, "e") || String.contains(text, "E"))
+	if first < "0" || first > "9" || suffix == "n" || floating {
+		return None
+	}
+	// One has the same digits in every supported base. Compare exactly
+	// without converting a potentially oversized version to a machine Int.
+	for digit in String.codePoints(String.slice(text, if based then 2 else 0, Some(last))) {
+		if digit != "0" && digit != "_" {
+			return Some(false)
 		}
 	}
-	return false
+	return Some(suffix == "1")
 }
 
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
@@ -4581,11 +4620,15 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 		let declaration = projectAstNodeAt(nodes, declarationId)
 		let mut publicFunction = false
 		let mut genericFunction = false
+		let mut unsafeExtern = false
 		let mut attributes: List<FrontendAstNode> = []
 		for childId in declaration.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "FunctionModifiers" {
 				publicFunction = child.text == "public" || child.text == "public async"
+			}
+			if child.kind == "ExternModifiers" && child.text == "unsafe" {
+				unsafeExtern = true
 			}
 			if child.kind == "TypeParameters" {
 				genericFunction = !List.isEmpty(child.children)
@@ -4594,62 +4637,66 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 				attributes = List.append(attributes, child)
 			}
 		}
-		let mut seenMustUse = false
+		let mut seen: List<String> = []
 		for attribute in attributes {
+			if hasFieldName(seen, attribute.text) {
+				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2051", "Duplicate attribute @" + attribute.text))
+			}
+			seen = List.append(seen, attribute.text)
+			let ids = attributeArguments(attribute, projectModule.parse)
 			if attribute.text == "mustUse" {
-				if seenMustUse {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2051", "Duplicate attribute @mustUse")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
-				}
-				seenMustUse = true
 				if !validMustUseTarget(declaration.kind) {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2090", "@mustUse can be used only on record, enum, or newtype declarations")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2090", "@mustUse can be used only on record, enum, or newtype declarations"))
 				}
-				if attributeArgumentCount(attribute, projectModule.parse) > 0 {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2091", "@mustUse does not accept arguments")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+				if List.isNotEmpty(ids) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2091", "@mustUse does not accept arguments"))
+				}
+				continue
+			}
+			if attribute.text == "repetitionHost" {
+				if declaration.kind != "ExternDeclaration" {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2130", "@repetitionHost can be used only on extern js declarations"))
+					continue
+				}
+				diagnostics = match repetitionHostVersion(nodes, ids) {
+					None => List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2131", "@repetitionHost requires exactly a String literal export name and Int literal protocol version"))
+					Some(supported) => if supported then diagnostics else List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2132", "@repetitionHost currently supports only protocol version 1"))
+				}
+				if unsafeExtern {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2133", "@repetitionHost cannot target unsafe extern js declarations"))
 				}
 				continue
 			}
 			if attribute.text == "json" {
 				if declaration.kind != "RecordDeclaration" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2056", "@json can be used only on records"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2056", "@json can be used only on records"))
 					continue
 				}
-				if !strictJsonArgument(nodes, attribute) {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2057", "@json currently accepts only the strict argument"))
+				if !strictJsonArgument(nodes, ids) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2057", "@json currently accepts only the strict argument"))
 				}
 				let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
 				if !hasFieldName(traits, "Json") {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2058", "@json(strict) requires derives Json"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2058", "@json(strict) requires derives Json"))
 				}
 				continue
 			}
 			if attribute.text == "jsExport" {
 				if declaration.kind != "FunctionDeclaration" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2052", "@jsExport can be used only on functions"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2052", "@jsExport can be used only on functions"))
 				} else {
 					if !publicFunction {
-						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2053", "@jsExport function must be public"))
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2053", "@jsExport function must be public"))
 					}
 					if genericFunction {
-						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2054", "@jsExport does not support generic functions"))
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2054", "@jsExport does not support generic functions"))
 					}
-					for argumentId in attribute.children {
-						let hasArguments = match List.get(nodes, argumentId) {
-							Some(value) => value.kind == "CallArguments" && !List.isEmpty(value.children)
-							None => false
-						}
-						if hasArguments {
-							diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2055", "@jsExport does not accept arguments"))
-						}
+					if List.isNotEmpty(ids) {
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2055", "@jsExport does not accept arguments"))
 					}
 				}
 			} else {
-				if attribute.text != "repetitionHost" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
-				}
+				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2059", "Unknown attribute @" + attribute.text))
 			}
 		}
 	}
