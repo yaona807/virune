@@ -5775,6 +5775,12 @@ fn missingEqualityComponent(name: String, fields: List<MvpLocalRecordField>) -> 
 	if builtinSourceTypeArity(shape.name) >= 0 {
 		return !builtinSupportsEquality(shape.name)
 	}
+	// Decomposition strips whitespace inside applications. Use the local
+	// declaration and the same canonical form as a decoded specialization.
+	// Provider identities are opaque named leaves.
+	if shape.kind == "generic" {
+		return scopedRecordLacksEquality(shape.name, fields) || scopedRecordLacksEquality(typeName(typeFromName(name)), fields)
+	}
 	return scopedRecordLacksEquality(name, fields)
 }
 
@@ -5796,7 +5802,11 @@ fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
 fn equalityDiagnosticName(text: String, fields: List<MvpLocalRecordField>) -> String {
 	let shape = decomposeMvpTypeSpelling(text)
 	if shape.kind == "named" || shape.kind == "invalid" {
-		return traitDiagnosticName(MvpType.NamedType(text), fields)
+		let visible = traitDiagnosticName(MvpType.NamedType(text), fields)
+		if String.startsWith(text, "$ProjectRecord$") && !String.startsWith(visible, "$ProjectRecord$") && String.contains(visible, "<") {
+			return equalityDiagnosticName(visible, fields)
+		}
+		return visible
 	}
 	let mut names: List<String> = []
 	for part in shape.components {
@@ -6944,7 +6954,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		}
 		let mut found = false
 		for field in localRecordFields {
-			if field.recordName == node.text {
+			if field.recordName == node.text && field.typeReference != "" {
 				found = true
 				break
 			}

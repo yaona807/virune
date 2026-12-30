@@ -3407,9 +3407,10 @@ fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLin
 			if declaration.kind != "RecordDeclaration" || declaration.text != recordConstructorName(binding.name) {
 				continue
 			}
+			let application = binding.localName != "" && String.contains(binding.name, "<") && List.isNotEmpty(declarationTypeParameterNames(nodes, declaration))
 			for childId in declaration.children {
 				let child = projectAstNodeAt(nodes, childId)
-				if child.kind == "RecordBody" && (traitsOnly || List.isEmpty(child.children)) {
+				if child.kind == "RecordBody" && (traitsOnly || application || List.isEmpty(child.children)) {
 					let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
 					let properties = ProjectRecordTraits {
 						declaresEq: hasFieldName(traits, "Eq"),
@@ -3422,7 +3423,7 @@ fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLin
 						recordName: binding.key,
 						visibleName: binding.localName,
 						fieldName: "",
-						typeReference: binding.localName,
+						typeReference: if List.isEmpty(child.children) then binding.localName else "",
 						identityLiteral: "",
 						declaresEq: properties.declaresEq,
 						declaresMustUse: properties.declaresMustUse,
@@ -5057,6 +5058,11 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 		})
 		let identity = if emitIdentity || hasAlias then recordIdentityLiteral(projectModule.path, declaration.text)? else ""
 		if generic {
+			// The trait belongs to the declaration regardless of which
+			// specializations have a representable field layout.
+			if uniqueNames {
+				fields = List.append(fields, fieldlessDeclaration(declaration.text, "", properties))
+			}
 			let closed: List<MvpLocalRecordField> = match body {
 				Some(bodyId) => instantiatedRecordFields(nodes, declaration, bodyId, identity, properties, if declaration.text == imported then applicationNodes else nodes, if declaration.text == imported then spelling else declaration.text)
 				None => []

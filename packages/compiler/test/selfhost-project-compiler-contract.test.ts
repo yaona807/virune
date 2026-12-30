@@ -6722,6 +6722,42 @@ test('structural equality checks all builtin and callable operands before emissi
 	});
 });
 
+test('equality preserves nominal witnesses for wrapped multi-parameter records', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [local, name] of [[true, 'Pair'], [false, 'Duo']] as const) {
+			for (const wrapper of [
+				'List<T<Int, String>>',
+				'Option<T<Int,String>>',
+				'Set<T<Bool, Int>>',
+				'Map<Int, T<List<Int>, String>>',
+				'Result<T<Int?, String?>, Int>',
+				'(T<(Int, String), Bool>, String)',
+				'List<T<Map<Int, String>, Int>>',
+			]) {
+				const type = wrapper.replace('T<', name + '<');
+				for (const valid of [false, true]) {
+					const declaration = 'pub record Pair<A, B> ' + (valid ? 'derives Eq { fixed: Int }' : '{ left: A, right: B }') + '\n';
+					const text = (local ? declaration : 'import { Pair as Duo } from "./pair.virune"\n')
+						+ 'fn same(a: ' + type + ', b: ' + type + ') -> Bool => a == b\npub fn main() -> Int => 42\n';
+					const sources = [{ path: entryPath, text }];
+					if (!local) sources.push({ path: 'src/pair.virune', text: declaration });
+					const request = { ...input, entryPath, sources };
+					const stable = await compileWithLegacyKernel(request);
+					const result = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, request));
+					assert.equal(stable.accepted, valid, type);
+					assert.equal(result.accepted, valid, type);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, type);
+					if (!valid) {
+						assert.deepEqual(result.diagnostics.map(d => d.code), ['L2049']);
+						assert.deepEqual(result.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
 test('record equality depends on the declaration even without lowered field types', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
