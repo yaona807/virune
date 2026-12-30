@@ -396,7 +396,6 @@ function canonicalTextSet(values: readonly string[], path: string): readonly str
 function normalizedSourcePath(value: string, path: string): string {
 	const text = nonEmptyText(value, path).replaceAll('\\', '/').normalize('NFC');
 	if (text.startsWith('/') || /^[A-Za-z]:\//u.test(text)) throw new SemanticSnapshotError(path, 'absolute paths are not allowed');
-	if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(text)) throw new SemanticSnapshotError(path, 'URI-scheme source paths are not allowed');
 	const parts: string[] = [];
 	for (const segment of text.split('/')) {
 		if (segment.length === 0 || segment === '.') continue;
@@ -404,7 +403,11 @@ function normalizedSourcePath(value: string, path: string): string {
 		parts.push(segment);
 	}
 	if (parts.length === 0) throw new SemanticSnapshotError(path, 'path must identify a source');
-	return parts.join('/');
+	// Removing dot segments can expose a scheme or leave only whitespace.
+	// Check the spelling that will be serialized and read back.
+	const normalized = nonEmptyText(parts.join('/'), path);
+	if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(normalized)) throw new SemanticSnapshotError(path, 'URI-scheme source paths are not allowed');
+	return normalized;
 }
 
 function nullableSha256(value: string | null, path: string): string | null {

@@ -108,6 +108,35 @@ test('legacy compiler preserves carriage returns in string interpolation', async
 	}
 });
 
+test('nested OR patterns preserve outer tags, lengths and sibling conditions', async () => {
+	const text = `record Pair { left: Int, right: Int }
+
+pub fn main() -> List<Bool> {
+	let error: Result<Int, Int> = Err(2)
+	let absent: Int? = None
+	let empty: List<Int?> = []
+	return [
+		match error { Ok(1 | 2) => true, _ => false },
+		match absent { Some(1 | _) => true, _ => false },
+		match (1, 0) { (1 | 2, 3) => true, _ => false },
+		match (0, 2) { (3, 1 | 2) => true, _ => false },
+		match Pair { left: 1, right: 0 } { Pair { left: 1 | 2, right: 3 } => true, _ => false },
+		match [2, 0] { [1 | 2] => true, _ => false },
+		match empty { [Some(0) | Some(1)] => true, _ => false },
+		match error { Err(1 | 2) => true, _ => false },
+		match (1, 3) { (1 | 2, 3) => true, _ => false },
+		match [2] { [1 | 2] => true, _ => false },
+	]
+}
+`;
+	const request = { ...input(), sources: [{ path: 'src/main.virune', text }] };
+	const compiled = await compileWithLegacyKernel(request);
+	assert.equal(compiled.accepted, true, JSON.stringify(compiled.diagnostics));
+	const runtime = await executeKernelOutputWithNode(request, compiled);
+	assert.equal(runtime.panic, null);
+	assert.deepEqual(runtime.returnValue, [false, false, false, false, false, false, false, true, true, true]);
+});
+
 test('canonical ordering and source-map key order do not create differences', async () => {
 	const left = { name: 'left', async compile() { return output(); } } satisfies DifferentialKernelV1;
 	const right = {
