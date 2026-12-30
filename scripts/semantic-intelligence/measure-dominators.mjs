@@ -1,4 +1,8 @@
-// Run after npm run build, from the repository root at the labeled revision.
+// Run from the repository root after building, with the trusted source copy:
+//   pinned=$(mktemp -d)
+//   git archive 29dedd14df687527320117ac804283fe2226580f selfhost/mvp | tar -x -C "$pinned"
+//   node scripts/semantic-intelligence/measure-dominators.mjs "$pinned/selfhost/mvp"
+// The hand-read line labels do not describe the moving checkout.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { relative, resolve, sep } from 'node:path';
@@ -7,7 +11,9 @@ import { checkLocalProject, indexCalls, queryCalls } from './call-query.mjs';
 import { requiredCalls } from './call-dominators.mjs';
 import { hashes, questions } from './dominator-cases.mjs';
 
-const project = await checkLocalProject(resolve('selfhost/mvp'));
+const args = process.argv.slice(2);
+if (args.length !== 1) throw new Error('Expected the pinned selfhost/mvp directory from 29dedd14df687527320117ac804283fe2226580f');
+const project = await checkLocalProject(resolve(args[0]));
 const index = indexCalls(project);
 const sources = new Map(project.modules.map(({ source }) =>
   [relative(project.root, source.path).split(sep).join('/'), source.text]));

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { indexCalls } from './call-query.mjs';
 import { requiredCalls } from './call-dominators.mjs';
 import { checkFixture } from './measure-calls.mjs';
@@ -126,5 +128,16 @@ test('all 4096 four-function digraphs agree with deletion, also with parallel ca
         for (const { caller, callee, start } of r.sites) assert.equal(caller + callee, links[start]);
       }
     }
+  }
+});
+
+
+test('dominator measurement requires one explicit pinned source directory', () => {
+  const script = fileURLToPath(new URL('./measure-dominators.mjs', import.meta.url));
+  for (const args of [[], ['pinned', 'extra']]) {
+    const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /Expected the pinned selfhost\/mvp directory/u);
   }
 });
