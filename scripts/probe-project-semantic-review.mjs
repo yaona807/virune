@@ -11,7 +11,7 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const anchor = span => [span.fileId, span.start.offset, span.end.offset].join(':');
 const sorted = values => [...values].sort();
 
-function declarationsWithSource(module) {
+export function declarationsWithSource(module) {
 	const lexed = lex(module.source.text);
 	assert.equal(lexed.errors.length, 0, 'Cannot bind declaration ranges in invalid source');
 	const parsed = parse(lexed.tokens);
@@ -29,7 +29,9 @@ function declarationsWithSource(module) {
 		assert.ok(range.startOffset <= functionRange.startOffset && range.endOffset >= functionRange.endOffset);
 		// The checked node can point only at its parameters. The enclosing CST
 		// declaration includes the body and attributes without changing source maps.
-		return [{ checked, declarationText: module.source.text.slice(range.startOffset, range.endOffset + 1) }];
+		const startOffset = range.startOffset;
+		const endOffset = range.endOffset + 1;
+		return [{ checked, startOffset, endOffset, declarationText: module.source.text.slice(startOffset, endOffset) }];
 	});
 }
 
