@@ -286,6 +286,38 @@ test('project linker distinguishes a shared descendant from an edge that closes 
 			['SHP2105', 'src/shared.virune', './a.virune'],
 			['SHP2104', 'src/shared.virune', './missing.virune'],
 		]);
+
+		// Every edge in a component needs a diagnostic, including chords.
+		// The one-way edges into other components must stay out of that set.
+		const components = [
+			linkedModule('main', ['a']),
+			linkedModule('a', ['b', 'c']),
+			linkedModule('b', ['c']),
+			linkedModule('c', ['a', 'leaf']),
+			linkedModule('leaf', []),
+			linkedModule('x', ['y', 'leaf']),
+			linkedModule('y', ['x', 'y']),
+		];
+		const disconnected = link(loaded, entry.path, components);
+		assert.deepEqual(disconnected, link(loaded, entry.path, [...components].reverse()));
+		assert.deepEqual(disconnected.reachableModules, [
+			'src/a.virune', 'src/b.virune', 'src/c.virune', 'src/leaf.virune', 'src/main.virune',
+		]);
+		assert.deepEqual(disconnected.unreachableModules, ['src/x.virune', 'src/y.virune']);
+		assert.deepEqual(disconnected.diagnostics.map(({ code, modulePath, specifier }) => [code, modulePath, specifier]), [
+			['SHP2105', 'src/a.virune', './b.virune'],
+			['SHP2105', 'src/a.virune', './c.virune'],
+			['SHP2105', 'src/b.virune', './c.virune'],
+			['SHP2105', 'src/c.virune', './a.virune'],
+			['SHP2105', 'src/x.virune', './y.virune'],
+			['SHP2105', 'src/y.virune', './x.virune'],
+			['SHP2103', 'src/y.virune', './y.virune'],
+		]);
+		const missing = link(loaded, 'src/missing.virune', components);
+		assert.deepEqual(missing.reachableModules, []);
+		assert.deepEqual(missing.unreachableModules, components.map(item => item.path).sort());
+		assert.equal(missing.diagnostics[0]?.code, 'SHP2101');
+		assert.deepEqual(missing.diagnostics.slice(1), disconnected.diagnostics);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

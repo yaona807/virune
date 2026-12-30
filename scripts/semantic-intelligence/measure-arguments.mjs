@@ -1,5 +1,10 @@
 // From the built repository root. Read checked sources only. Report the
 // detached module separately from the normal project entry closure.
+// The hand labels describe the source at 666d3ac9cb701151508c4c947169fad7380b4a30.
+// Extract only the trusted source projects:
+//   pinned=$(mktemp -d)
+//   git archive 666d3ac9cb701151508c4c947169fad7380b4a30 examples/user-directory selfhost/kernel selfhost/mvp | tar -x -C "$pinned"
+//   node scripts/semantic-intelligence/measure-arguments.mjs "$pinned"
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { relative, resolve, sep } from 'node:path';
@@ -69,15 +74,20 @@ function measure(project, labels = {}, example) {
 	};
 }
 
+const args = process.argv.slice(2);
+if (args.length !== 1) {
+	throw new Error('Expected the pinned source root from 666d3ac9cb701151508c4c947169fad7380b4a30');
+}
+const root = resolve(args[0]);
 const authored = await checkFixture(files);
 const report = { authored: measure(authored, expected, 'main.virune#distinct') };
 const synthetic = projectReturns(authored);
 report.authored.controls = unsupported.map(id => ({ id, ...synthetic.get(id) }));
 
 for (const directory of ['examples/user-directory', 'selfhost/kernel']) {
-	report[directory] = measure(await checkLocalProject(directory));
+	report[directory] = measure(await checkLocalProject(resolve(root, directory)));
 }
-const directory = 'selfhost/mvp';
+const directory = resolve(root, 'selfhost/mvp');
 const project = await checkLocalProject(directory);
 const labels = {};
 for (const [name, { sha256, cases }] of Object.entries(real)) {
@@ -86,7 +96,7 @@ for (const [name, { sha256, cases }] of Object.entries(real)) {
 	if (module) assert.equal(hash(module.source.text), sha256, 'Use the labeled revision');
 	for (const [fn, data] of Object.entries(cases)) labels[file + '#' + fn] = data;
 }
-report[directory] = measure(project, labels, 'src/frontend-semantic.virune#builtinArity');
+report['selfhost/mvp'] = measure(project, labels, 'src/frontend-semantic.virune#builtinArity');
 
 // Two expected functions are outside the default entry closure. Keep the
 // misses above. Check the pinned, import-free source independently as well.

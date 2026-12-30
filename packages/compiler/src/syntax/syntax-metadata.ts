@@ -1,4 +1,4 @@
-import type { FunctionDeclaration, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
+import type { ExternDeclaration, FunctionDeclaration, ModuleNode, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
 import type { SourceSpan } from '../source.js';
 
 // Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
@@ -10,6 +10,18 @@ export function setRecordDeclarationSpan(node: RecordDeclaration, span: SourceSp
 
 export function recordDeclarationSpanOf(node: RecordDeclaration): SourceSpan {
 	return recordDeclarationSpans.get(node) ?? node.span;
+}
+
+// Placement is checked on the parsed module. Keep the keyword separate
+// from declaration spans consumed by source maps and other diagnostics.
+const unsafeModifierSpans = new WeakMap<ModuleNode | ExternDeclaration, SourceSpan>();
+
+export function setUnsafeModifierSpan(node: ModuleNode | ExternDeclaration, span: SourceSpan): void {
+	unsafeModifierSpans.set(node, span);
+}
+
+export function unsafeModifierSpanOf(node: ModuleNode | ExternDeclaration): SourceSpan {
+	return unsafeModifierSpans.get(node) ?? node.span;
 }
 
 // Keep the legacy field/type-argument anchor on the AST. Unlike a WeakMap, the

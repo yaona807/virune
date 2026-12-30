@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { evaluatePureFunction } from '../../packages/compiler/dist/src/reference/evaluator.js';
 import { expected, files, unsupported } from './argument-cases.mjs';
 import { checkFixture } from './measure-calls.mjs';
@@ -134,5 +136,15 @@ test('81 compositions match independent slot arithmetic and all 729 one-hot eval
 			const values = names.map((_, j) => Number(i === j));
 			assert.equal(evaluatePureFunction(project.modules[0].ast, name, values), Number(i === actual));
 		}
+	}
+});
+
+test('argument measurement requires exactly one explicit pinned source root', () => {
+	const script = fileURLToPath(new URL('./measure-arguments.mjs', import.meta.url));
+	for (const args of [[], ['one', 'two']]) {
+		const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+		assert.equal(result.status, 1, result.stderr);
+		assert.match(result.stderr, /Expected the pinned source root from 666d3ac/u);
+		assert.equal(result.stdout, '');
 	}
 });
