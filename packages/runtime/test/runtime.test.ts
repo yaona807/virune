@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listFind, listGet, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
+import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listAll, listAny, listFilter, listFind, listFlatMap, listFold, listGet, listMap, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
 
 test('Int checks safe arithmetic', () => {
 	assert.equal(intAdd(1, 2), 3);
@@ -12,12 +12,73 @@ test('List access returns Option', () => {
 	assert.equal(listGet([1], 2).$tag, 'None');
 });
 
+test('List callbacks receive only the values in their Virune signatures', () => {
+	const input = Object.freeze([1, 2, 3]);
+	const calls: number[][] = [];
+	const matches = (...args: number[]) => {
+		calls.push(args);
+		return args[0] === 2;
+	};
+	assert.deepEqual(listFilter(input, matches), [2]);
+	assert.deepEqual(calls.splice(0), [[1], [2], [3]]);
+	assert.equal(listAny(input, matches), true);
+	assert.deepEqual(calls.splice(0), [[1], [2]]);
+	assert.equal(listAll(input, matches), false);
+	assert.deepEqual(calls.splice(0), [[1]]);
+	assert.deepEqual(listFind(input, matches), Some(2));
+	assert.deepEqual(calls.splice(0), [[1], [2]]);
+	assert.deepEqual(listFlatMap(input, (...args) => args), [1, 2, 3]);
+	assert.equal(listFold(input, 0, (total, n, scale = 2) => total + n * scale), 12);
+});
+
+test('List.map does not supply array indices as an optional radix', () => {
+	assert.deepEqual(listMap(['11', '12', '13', '14'], Number.parseInt), [11, 12, 13, 14]);
+});
+
+test('List.map and List.flatMap visit present indices once and retain the initial range', () => {
+	const input = [1, 2, 3];
+	delete input[1];
+	const indices: number[] = [];
+	const mapped = listMap(input, value => {
+		indices.push(value);
+		if (value === 1) input.push(4);
+		return value * 2;
+	});
+	assert.deepEqual(indices, [1, 3]);
+	assert.equal(mapped.length, 3);
+	assert.equal(1 in mapped, false);
+	assert.equal(mapped[0], 2);
+	assert.equal(mapped[2], 6);
+
+	const nested = [1, 2, 3];
+	delete nested[1];
+	const flatInput = [2, 4, 6];
+	delete flatInput[1];
+	assert.deepEqual(listFlatMap(flatInput, value => {
+		if (value === 2) flatInput.push(5);
+		return value === 2 ? nested : [value];
+	}), [1, 3, 6]);
+});
+
 test('List.find distinguishes a matching Unit from no match', () => {
 	const units = [undefined, undefined] as const;
 	assert.deepEqual(listFind(units, () => true), Some(undefined));
 	assert.deepEqual(listFind(units, () => false), None);
 	assert.deepEqual(listFind([], () => assert.fail('empty list')), None);
 	assert.deepEqual(listFind([None], () => true), Some(None));
+});
+
+test('List.find keeps its initial range and the value seen by the predicate', () => {
+	const values = [1, 2];
+	const result = listFind(values, value => {
+		if (value === 1) values.push(3);
+		return value === 3;
+	});
+	assert.equal(result, None);
+	assert.deepEqual(listFind(values, value => {
+		values[0] = 4;
+		return value === 1;
+	}), Some(1));
 });
 
 test('List.find calls its predicate in order and stops at the first match', () => {

@@ -270,6 +270,38 @@ test('sync functions propagate the caller task context to futures they create', 
 	assert.match(js, /load\(\$ctx\)/u);
 });
 
+test('a List.map callback can create a Future without the array index becoming its task context', async () => {
+	const root = await project({
+		'main.virune': `
+async fn identity(n: Int) -> Int => n
+
+async fn load(n: Int) -> Int {
+	let result = await parallel {
+		value: identity(n),
+	}
+	return result.value
+}
+
+fn work(n: Int) {
+	return load(n)
+}
+
+pub async fn run() -> Int {
+	let jobs = List.map([42], work)
+	let first = match List.first(jobs) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): Promise<number> };
+	assert.equal(await api.run(), 42);
+});
+
 test('public function signatures retain transitive nominal types without explicit imports', async () => {
 	const root = await project({
 		'domain.virune': 'pub record User {\n\tname: String\n}\n\npub fn userName(user: User) -> String {\n\treturn user.name\n}\n',
