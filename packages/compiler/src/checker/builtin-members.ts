@@ -1,175 +1,394 @@
 import type { TypeId } from '../source.js';
-import { TypeArena } from '../types/types.js';
+import type { TypeArena } from '../types/types.js';
 
 export function builtinMember(arena: TypeArena, namedTypes: ReadonlyMap<string, TypeId>, namespace: string, member: string): TypeId | undefined {
-	const t = arena.variable('T'); const u = arena.variable('U'); const e = arena.variable('E'); const f = arena.variable('F');
-	const jsonError = namedTypes.get('JsonError') ?? arena.error;
-	const jsonErrors = arena.list(jsonError);
-	const duration = namedTypes.get('Duration') ?? arena.error;
-	const timeoutError = namedTypes.get('TaskTimeoutError') ?? arena.error;
-	const supervisorError = namedTypes.get('SupervisorRestartLimitError') ?? arena.error;
-	const httpResponse = namedTypes.get('HttpResponse') ?? arena.error;
-	const jsError = namedTypes.get('JsError') ?? arena.error;
-	const fileHandle = namedTypes.get('FileHandle') ?? arena.error;
-	const bytes = namedTypes.get('Bytes') ?? arena.error;
-	const mutableBytes = namedTypes.get('MutableBytes') ?? arena.error;
-	const byteOrder = namedTypes.get('ByteOrder') ?? arena.error;
-	const bytesError = namedTypes.get('BytesError') ?? arena.error;
-	const integerRangeError = namedTypes.get('IntegerRangeError') ?? arena.error;
-	const httpBody = namedTypes.get('HttpBody') ?? arena.error;
-	const streamT = arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [t] });
-	const streamU = arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [u] });
-	const table: Record<string, Record<string, TypeId>> = {
-		Console: { print: arena.function([arena.string], arena.unit, [], false, ['Console']) },
-		Int: { toFloat: arena.function([arena.int], arena.float) },
-		Float: { toInt: arena.function([arena.float], arena.result(arena.int, arena.unknown)) },
-		Duration: {
-			milliseconds: arena.function([arena.int], duration), seconds: arena.function([arena.int], duration),
-			minutes: arena.function([arena.int], duration), hours: arena.function([arena.int], duration),
-			toMilliseconds: arena.function([duration], arena.int),
-		},
-		List: {
-			length: arena.function([arena.list(t)], arena.int, ['T']), isEmpty: arena.function([arena.list(t)], arena.bool, ['T']),
-			isNotEmpty: arena.function([arena.list(t)], arena.bool, ['T']), first: arena.function([arena.list(t)], arena.option(t), ['T']),
-			last: arena.function([arena.list(t)], arena.option(t), ['T']), get: arena.function([arena.list(t), arena.int], arena.option(t), ['T']),
-			append: arena.function([arena.list(t), t], arena.list(t), ['T']), prepend: arena.function([arena.list(t), t], arena.list(t), ['T']),
-			concat: arena.function([arena.list(t), arena.list(t)], arena.list(t), ['T']), take: arena.function([arena.list(t), arena.int], arena.list(t), ['T']),
-			drop: arena.function([arena.list(t), arena.int], arena.list(t), ['T']), reverse: arena.function([arena.list(t)], arena.list(t), ['T']),
-			map: arena.function([arena.list(t), arena.function([t], u)], arena.list(u), ['T', 'U']),
-			flatMap: arena.function([arena.list(t), arena.function([t], arena.list(u))], arena.list(u), ['T', 'U']),
-			filter: arena.function([arena.list(t), arena.function([t], arena.bool)], arena.list(t), ['T']),
-			find: arena.function([arena.list(t), arena.function([t], arena.bool)], arena.option(t), ['T']),
-			any: arena.function([arena.list(t), arena.function([t], arena.bool)], arena.bool, ['T']),
-			all: arena.function([arena.list(t), arena.function([t], arena.bool)], arena.bool, ['T']),
-			fold: arena.function([arena.list(t), u, arena.function([u, t], u)], u, ['T', 'U']),
-			zip: arena.function([arena.list(t), arena.list(u)], arena.list(arena.tuple([t, u])), ['T', 'U']),
-			enumerate: arena.function([arena.list(t)], arena.list(arena.tuple([arena.int, t])), ['T']),
-			unique: arena.function([arena.list(t)], arena.list(t), ['T']),
-			uniqueBy: arena.function([arena.list(t), arena.function([t], u)], arena.list(t), ['T', 'U']),
-		},
-		Map: {
-			empty: arena.function([], arena.map(t, u), ['T', 'U']), get: arena.function([arena.map(t, u), t], arena.option(u), ['T', 'U']),
-			set: arena.function([arena.map(t, u), t, u], arena.map(t, u), ['T', 'U']), has: arena.function([arena.map(t, u), t], arena.bool, ['T', 'U']),
-			remove: arena.function([arena.map(t, u), t], arena.map(t, u), ['T', 'U']), size: arena.function([arena.map(t, u)], arena.int, ['T', 'U']),
-			keys: arena.function([arena.map(t, u)], arena.list(t), ['T', 'U']), values: arena.function([arena.map(t, u)], arena.list(u), ['T', 'U']),
-			entries: arena.function([arena.map(t, u)], arena.list(arena.tuple([t, u])), ['T', 'U']),
-			merge: arena.function([arena.map(t, u), arena.map(t, u)], arena.map(t, u), ['T', 'U']),
-			mapValues: arena.function([arena.map(t, u), arena.function([u, t], f)], arena.map(t, f), ['T', 'U', 'F']),
-		},
-		Set: {
-			empty: arena.function([], arena.set(t), ['T']), from: arena.function([arena.list(t)], arena.set(t), ['T']),
-			add: arena.function([arena.set(t), t], arena.set(t), ['T']), has: arena.function([arena.set(t), t], arena.bool, ['T']),
-			remove: arena.function([arena.set(t), t], arena.set(t), ['T']), size: arena.function([arena.set(t)], arena.int, ['T']),
-			toList: arena.function([arena.set(t)], arena.list(t), ['T']), union: arena.function([arena.set(t), arena.set(t)], arena.set(t), ['T']),
-			intersection: arena.function([arena.set(t), arena.set(t)], arena.set(t), ['T']), difference: arena.function([arena.set(t), arena.set(t)], arena.set(t), ['T']),
-		},
-		Queue: {
-			empty: arena.function([], arena.list(t), ['T']), enqueue: arena.function([arena.list(t), t], arena.list(t), ['T']),
-			dequeue: arena.function([arena.list(t)], arena.option(arena.tuple([t, arena.list(t)])), ['T']),
-		},
-		Stack: {
-			empty: arena.function([], arena.list(t), ['T']), push: arena.function([arena.list(t), t], arena.list(t), ['T']),
-			pop: arena.function([arena.list(t)], arena.option(arena.tuple([t, arena.list(t)])), ['T']),
-		},
-		String: {
-			codePoints: arena.function([arena.string], arena.list(arena.string)), graphemes: arena.function([arena.string], arena.list(arena.string)), length: arena.function([arena.string], arena.int), graphemeLength: arena.function([arena.string], arena.int),
-			trim: arena.function([arena.string], arena.string), trimStart: arena.function([arena.string], arena.string), trimEnd: arena.function([arena.string], arena.string),
-			contains: arena.function([arena.string, arena.string], arena.bool), startsWith: arena.function([arena.string, arena.string], arena.bool),
-			endsWith: arena.function([arena.string, arena.string], arena.bool), toLowerCase: arena.function([arena.string], arena.string),
-			toUpperCase: arena.function([arena.string], arena.string), split: arena.function([arena.string, arena.string], arena.list(arena.string)),
-			join: arena.function([arena.list(arena.string), arena.string], arena.string), replace: arena.function([arena.string, arena.string, arena.string], arena.string),
-			slice: arena.function([arena.string, arena.int, arena.option(arena.int)], arena.string),
-			at: arena.function([arena.string, arena.int], arena.option(arena.string)), normalizeNfc: arena.function([arena.string], arena.string), normalizeNfd: arena.function([arena.string], arena.string), normalizeNfkc: arena.function([arena.string], arena.string), normalizeNfkd: arena.function([arena.string], arena.string), isEmpty: arena.function([arena.string], arena.bool), isNotEmpty: arena.function([arena.string], arena.bool),
-		},
-		Bytes: {
-			empty: arena.function([], bytes), length: arena.function([bytes], arena.int), fromUtf8: arena.function([arena.string], bytes), toUtf8: arena.function([bytes], arena.result(arena.string, bytesError)),
-			fromHex: arena.function([arena.string], arena.result(bytes, bytesError)), toHex: arena.function([bytes], arena.string), fromBase64: arena.function([arena.string], arena.result(bytes, bytesError)), toBase64: arena.function([bytes], arena.string),
-			concat: arena.function([bytes, bytes], bytes), slice: arena.function([bytes, arena.int, arena.int], bytes), get: arena.function([bytes, arena.int], arena.result(namedTypes.get('Byte') ?? arena.error, bytesError)),
-			set: arena.function([bytes, arena.int, namedTypes.get('Byte') ?? arena.error], arena.result(bytes, bytesError)), readInt32: arena.function([bytes, arena.int, byteOrder], arena.result(namedTypes.get('Int32') ?? arena.error, bytesError)), writeInt32: arena.function([bytes, arena.int, namedTypes.get('Int32') ?? arena.error, byteOrder], arena.result(bytes, bytesError)),
-		},
-		MutableBytes: {
-			create: arena.function([arena.int], arena.result(mutableBytes, bytesError)), fromBytes: arena.function([bytes], mutableBytes), toBytes: arena.function([mutableBytes], bytes),
-			length: arena.function([mutableBytes], arena.int), get: arena.function([mutableBytes, arena.int], arena.result(namedTypes.get('Byte') ?? arena.error, bytesError)),
-			set: arena.function([mutableBytes, arena.int, namedTypes.get('Byte') ?? arena.error], arena.result(arena.unit, bytesError)), fill: arena.function([mutableBytes, namedTypes.get('Byte') ?? arena.error], arena.result(arena.unit, bytesError)),
-		},
-		ByteOrder: { BigEndian: byteOrder, LittleEndian: byteOrder },
-		HttpBody: { Empty: httpBody, Text: arena.function([arena.string], httpBody), Bytes: arena.function([bytes], httpBody) },
-		...Object.fromEntries(['Byte', 'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32'].map(name => [name, { fromInt: arena.function([arena.int], arena.result(namedTypes.get(name) ?? arena.error, integerRangeError)), toInt: arena.function([namedTypes.get(name) ?? arena.error], arena.int) }])),
-		...Object.fromEntries(['Int64', 'UInt64'].map(name => [name, { fromBigInt: arena.function([arena.bigint], arena.result(namedTypes.get(name) ?? arena.error, integerRangeError)), toBigInt: arena.function([namedTypes.get(name) ?? arena.error], arena.bigint) }])),
-		Debug: { format: arena.function([t], arena.string, ['T']) },
-		Option: {
-			map: arena.function([arena.option(t), arena.function([t], u)], arena.option(u), ['T', 'U']),
-			andThen: arena.function([arena.option(t), arena.function([t], arena.option(u))], arena.option(u), ['T', 'U']),
-			filter: arena.function([arena.option(t), arena.function([t], arena.bool)], arena.option(t), ['T']),
-			unwrapOr: arena.function([arena.option(t), t], t, ['T']), toResult: arena.function([arena.option(t), e], arena.result(t, e), ['T', 'E']),
-			collect: arena.function([arena.list(arena.option(t))], arena.option(arena.list(t)), ['T']),
-		},
-		Result: {
-			map: arena.function([arena.result(t, e), arena.function([t], u)], arena.result(u, e), ['T', 'E', 'U']),
-			mapError: arena.function([arena.result(t, e), arena.function([e], u)], arena.result(t, u), ['T', 'E', 'U']),
-			andThen: arena.function([arena.result(t, e), arena.function([t], arena.result(u, e))], arena.result(u, e), ['T', 'E', 'U']),
-			orElse: arena.function([arena.result(t, e), arena.function([e], arena.result(t, f))], arena.result(t, f), ['T', 'E', 'F']),
-			unwrapOr: arena.function([arena.result(t, e), t], t, ['T', 'E']), toOption: arena.function([arena.result(t, e)], arena.option(t), ['T', 'E']),
-			collect: arena.function([arena.list(arena.result(t, e))], arena.result(arena.list(t), e), ['T', 'E']),
-			collectErrors: arena.function([arena.list(arena.result(t, e))], arena.result(arena.list(t), arena.list(e)), ['T', 'E']),
-		},
-		Validation: {
-			valid: arena.function([t], arena.result(t, arena.list(e)), ['T', 'E']), invalid: arena.function([e], arena.result(t, arena.list(e)), ['T', 'E']),
-			map: arena.function([arena.result(t, arena.list(e)), arena.function([t], u)], arena.result(u, arena.list(e)), ['T', 'E', 'U']),
-			andThen: arena.function([arena.result(t, arena.list(e)), arena.function([t], arena.result(u, arena.list(e)))], arena.result(u, arena.list(e)), ['T', 'E', 'U']),
-			collect: arena.function([arena.list(arena.result(t, arena.list(e)))], arena.result(arena.list(t), arena.list(e)), ['T', 'E']),
-		},
-		Task: {
-			sleep: arena.function([duration], arena.unit, [], true, ['Task']),
-			timeout: arena.function([duration, arena.function([], t, [], true, ['*'])], arena.result(t, timeoutError), ['T'], true, ['Task']),
-			race: arena.function([arena.list(arena.function([], t, [], true, ['*']))], t, ['T'], true, ['Task']),
-			firstOk: arena.function([arena.list(arena.function([], t, [], true, ['*']))], t, ['T'], true, ['Task']),
-			retry: arena.function([arena.int, duration, arena.function([arena.int], arena.result(t, e), [], true, ['*'])], arena.result(t, e), ['T', 'E'], true, ['Task']),
-			mapParallel: arena.function([arena.list(t), arena.int, arena.function([t, arena.int], u, [], true, ['*'])], arena.list(u), ['T', 'U'], true, ['Task']),
-			supervise: arena.function([arena.int, duration, duration, arena.function([arena.int], t, [], true, ['*'])], arena.result(t, supervisorError), ['T'], true, ['Task']),
-		},
-		Stream: {
-			fromList: arena.function([arena.list(t)], streamT, ['T']), map: arena.function([streamT, arena.function([t], u, [], false, ['*'])], streamU, ['T', 'U']),
-			filter: arena.function([streamT, arena.function([t], arena.bool, [], false, ['*'])], streamT, ['T']), collect: arena.function([streamT], arena.list(t), ['T'], true, ['Task']),
-			take: arena.function([streamT, arena.int], streamT, ['T']),
-		},
-		File: {
-			readText: arena.function([arena.string], arena.result(arena.string, jsError), [], true, ['File']), readBytes: arena.function([arena.string], arena.result(bytes, jsError), [], true, ['File']),
-			writeText: arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], true, ['File']), writeBytes: arena.function([arena.string, bytes], arena.result(arena.unit, jsError), [], true, ['File']),
-			open: arena.function([arena.string, arena.string], arena.result(fileHandle, jsError), [], true, ['File']),
-			read: arena.function([fileHandle], arena.result(arena.string, jsError), [], true, ['File']), readHandleBytes: arena.function([fileHandle], arena.result(bytes, jsError), [], true, ['File']),
-			write: arena.function([fileHandle, arena.string], arena.result(arena.unit, jsError), [], true, ['File']), writeHandleBytes: arena.function([fileHandle, bytes], arena.result(arena.unit, jsError), [], true, ['File']),
-			close: arena.function([fileHandle], arena.result(arena.unit, jsError), [], true, ['File']),
-		},
-		Path: {
-			join: arena.function([arena.list(arena.string)], arena.string), resolve: arena.function([arena.list(arena.string)], arena.string),
-			dirname: arena.function([arena.string], arena.string), basename: arena.function([arena.string], arena.string), extname: arena.function([arena.string], arena.string),
-			normalize: arena.function([arena.string], arena.string), relative: arena.function([arena.string, arena.string], arena.string), isAbsolute: arena.function([arena.string], arena.bool),
-		},
-		Process: {
-			args: arena.function([], arena.list(arena.string), [], false, ['Process']), cwd: arena.function([], arena.string, [], false, ['Process']),
-			exitCode: arena.function([arena.int], arena.unit, [], false, ['Process']), environment: arena.function([arena.string], arena.option(arena.string), [], false, ['Process']),
-			platform: arena.function([], arena.string, [], false, ['Process']), architecture: arena.function([], arena.string, [], false, ['Process']),
-		},
-		Http: { get: arena.function([arena.string], arena.result(httpResponse, jsError), [], true, ['Network']), request: arena.function([arena.string, arena.string, arena.map(arena.string, arena.string), httpBody], arena.result(httpResponse, jsError), [], true, ['Network']) },
-		Fetch: { get: arena.function([arena.string], arena.result(httpResponse, jsError), [], true, ['Network']), request: arena.function([arena.string, arena.string, arena.map(arena.string, arena.string), httpBody], arena.result(httpResponse, jsError), [], true, ['Network']) },
-		Timer: { sleep: arena.function([duration], arena.unit, [], true, ['Timer']), now: arena.function([], arena.int, [], false, ['Clock']) },
-		Storage: {
-			get: arena.function([arena.string], arena.option(arena.string), [], false, ['Storage']), set: arena.function([arena.string, arena.string], arena.unit, [], false, ['Storage']),
-			remove: arena.function([arena.string], arena.unit, [], false, ['Storage']), clear: arena.function([], arena.unit, [], false, ['Storage']),
-		},
-		Dom: {
-			getText: arena.function([arena.string], arena.result(arena.string, jsError), [], false, ['Dom']), setText: arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']),
-			setAttribute: arena.function([arena.string, arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']), addClass: arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']),
-		},
-		Crypto: { randomUuid: arena.function([], arena.string, [], false, ['Random']) },
-		Url: { encodeComponent: arena.function([arena.string], arena.string), decodeComponent: arena.function([arena.string], arena.result(arena.string, jsError)), isValid: arena.function([arena.string], arena.bool) },
-		Json: {
-			parse: arena.function([arena.string], arena.result(arena.unknown, jsonErrors)), decode: arena.function([arena.unknown], arena.result(t, jsonErrors), ['T']),
-			encode: arena.function([t], arena.result(arena.string, jsonErrors), ['T']),
-		},
-	};
-	if (!Object.hasOwn(table, namespace)) return undefined;
-	const members = table[namespace]!;
-	return Object.hasOwn(members, member) ? members[member] : undefined;
+	// Ordinary record fields also reach this lookup. Build just the requested
+	// signature, keeping generic variables local to this use and arena.
+	switch (namespace) {
+		case 'Console':
+			return member === 'print' ? arena.function([arena.string], arena.unit, [], false, ['Console']) : undefined;
+		case 'Int':
+			return member === 'toFloat' ? arena.function([arena.int], arena.float) : undefined;
+		case 'Float':
+			return member === 'toInt' ? arena.function([arena.float], arena.result(arena.int, arena.unknown)) : undefined;
+		case 'Duration': {
+			const duration = namedTypes.get('Duration') ?? arena.error;
+			switch (member) {
+				case 'milliseconds':
+				case 'seconds':
+				case 'minutes':
+				case 'hours': return arena.function([arena.int], duration);
+				case 'toMilliseconds': return arena.function([duration], arena.int);
+				default: return undefined;
+			}
+		}
+		case 'List': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			switch (member) {
+				case 'length': return arena.function([arena.list(t)], arena.int, ['T']);
+				case 'isEmpty':
+				case 'isNotEmpty': return arena.function([arena.list(t)], arena.bool, ['T']);
+				case 'first':
+				case 'last': return arena.function([arena.list(t)], arena.option(t), ['T']);
+				case 'get': return arena.function([arena.list(t), arena.int], arena.option(t), ['T']);
+				case 'append':
+				case 'prepend': return arena.function([arena.list(t), t], arena.list(t), ['T']);
+				case 'concat': return arena.function([arena.list(t), arena.list(t)], arena.list(t), ['T']);
+				case 'take':
+				case 'drop': return arena.function([arena.list(t), arena.int], arena.list(t), ['T']);
+				case 'reverse': return arena.function([arena.list(t)], arena.list(t), ['T']);
+				case 'map': return arena.function([arena.list(t), arena.function([t], u)], arena.list(u), ['T', 'U']);
+				case 'flatMap': return arena.function([arena.list(t), arena.function([t], arena.list(u))], arena.list(u), ['T', 'U']);
+				case 'filter': return arena.function([arena.list(t), arena.function([t], arena.bool)], arena.list(t), ['T']);
+				case 'find': return arena.function([arena.list(t), arena.function([t], arena.bool)], arena.option(t), ['T']);
+				case 'any':
+				case 'all': return arena.function([arena.list(t), arena.function([t], arena.bool)], arena.bool, ['T']);
+				case 'fold': return arena.function([arena.list(t), u, arena.function([u, t], u)], u, ['T', 'U']);
+				case 'zip': return arena.function([arena.list(t), arena.list(u)], arena.list(arena.tuple([t, u])), ['T', 'U']);
+				case 'enumerate': return arena.function([arena.list(t)], arena.list(arena.tuple([arena.int, t])), ['T']);
+				case 'unique': return arena.function([arena.list(t)], arena.list(t), ['T']);
+				case 'uniqueBy': return arena.function([arena.list(t), arena.function([t], u)], arena.list(t), ['T', 'U']);
+				default: return undefined;
+			}
+		}
+		case 'Map': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const f = arena.variable('F');
+			switch (member) {
+				case 'empty': return arena.function([], arena.map(t, u), ['T', 'U']);
+				case 'get': return arena.function([arena.map(t, u), t], arena.option(u), ['T', 'U']);
+				case 'set': return arena.function([arena.map(t, u), t, u], arena.map(t, u), ['T', 'U']);
+				case 'has': return arena.function([arena.map(t, u), t], arena.bool, ['T', 'U']);
+				case 'remove': return arena.function([arena.map(t, u), t], arena.map(t, u), ['T', 'U']);
+				case 'size': return arena.function([arena.map(t, u)], arena.int, ['T', 'U']);
+				case 'keys': return arena.function([arena.map(t, u)], arena.list(t), ['T', 'U']);
+				case 'values': return arena.function([arena.map(t, u)], arena.list(u), ['T', 'U']);
+				case 'entries': return arena.function([arena.map(t, u)], arena.list(arena.tuple([t, u])), ['T', 'U']);
+				case 'merge': return arena.function([arena.map(t, u), arena.map(t, u)], arena.map(t, u), ['T', 'U']);
+				case 'mapValues': return arena.function([arena.map(t, u), arena.function([u, t], f)], arena.map(t, f), ['T', 'U', 'F']);
+				default: return undefined;
+			}
+		}
+		case 'Set': {
+			const t = arena.variable('T');
+			switch (member) {
+				case 'empty': return arena.function([], arena.set(t), ['T']);
+				case 'from': return arena.function([arena.list(t)], arena.set(t), ['T']);
+				case 'add': return arena.function([arena.set(t), t], arena.set(t), ['T']);
+				case 'has': return arena.function([arena.set(t), t], arena.bool, ['T']);
+				case 'remove': return arena.function([arena.set(t), t], arena.set(t), ['T']);
+				case 'size': return arena.function([arena.set(t)], arena.int, ['T']);
+				case 'toList': return arena.function([arena.set(t)], arena.list(t), ['T']);
+				case 'union':
+				case 'intersection':
+				case 'difference': return arena.function([arena.set(t), arena.set(t)], arena.set(t), ['T']);
+				default: return undefined;
+			}
+		}
+		case 'Queue': {
+			const t = arena.variable('T');
+			switch (member) {
+				case 'empty': return arena.function([], arena.list(t), ['T']);
+				case 'enqueue': return arena.function([arena.list(t), t], arena.list(t), ['T']);
+				case 'dequeue': return arena.function([arena.list(t)], arena.option(arena.tuple([t, arena.list(t)])), ['T']);
+				default: return undefined;
+			}
+		}
+		case 'Stack': {
+			const t = arena.variable('T');
+			switch (member) {
+				case 'empty': return arena.function([], arena.list(t), ['T']);
+				case 'push': return arena.function([arena.list(t), t], arena.list(t), ['T']);
+				case 'pop': return arena.function([arena.list(t)], arena.option(arena.tuple([t, arena.list(t)])), ['T']);
+				default: return undefined;
+			}
+		}
+		case 'String':
+			switch (member) {
+				case 'codePoints':
+				case 'graphemes': return arena.function([arena.string], arena.list(arena.string));
+				case 'length':
+				case 'graphemeLength': return arena.function([arena.string], arena.int);
+				case 'trim':
+				case 'trimStart':
+				case 'trimEnd': return arena.function([arena.string], arena.string);
+				case 'contains':
+				case 'startsWith':
+				case 'endsWith': return arena.function([arena.string, arena.string], arena.bool);
+				case 'toLowerCase':
+				case 'toUpperCase': return arena.function([arena.string], arena.string);
+				case 'split': return arena.function([arena.string, arena.string], arena.list(arena.string));
+				case 'join': return arena.function([arena.list(arena.string), arena.string], arena.string);
+				case 'replace': return arena.function([arena.string, arena.string, arena.string], arena.string);
+				case 'slice': return arena.function([arena.string, arena.int, arena.option(arena.int)], arena.string);
+				case 'at': return arena.function([arena.string, arena.int], arena.option(arena.string));
+				case 'normalizeNfc':
+				case 'normalizeNfd':
+				case 'normalizeNfkc':
+				case 'normalizeNfkd': return arena.function([arena.string], arena.string);
+				case 'isEmpty':
+				case 'isNotEmpty': return arena.function([arena.string], arena.bool);
+				default: return undefined;
+			}
+		case 'Bytes': {
+			const bytes = namedTypes.get('Bytes') ?? arena.error;
+			const byteOrder = namedTypes.get('ByteOrder') ?? arena.error;
+			const bytesError = namedTypes.get('BytesError') ?? arena.error;
+			switch (member) {
+				case 'empty': return arena.function([], bytes);
+				case 'length': return arena.function([bytes], arena.int);
+				case 'fromUtf8': return arena.function([arena.string], bytes);
+				case 'toUtf8': return arena.function([bytes], arena.result(arena.string, bytesError));
+				case 'fromHex': return arena.function([arena.string], arena.result(bytes, bytesError));
+				case 'toHex': return arena.function([bytes], arena.string);
+				case 'fromBase64': return arena.function([arena.string], arena.result(bytes, bytesError));
+				case 'toBase64': return arena.function([bytes], arena.string);
+				case 'concat': return arena.function([bytes, bytes], bytes);
+				case 'slice': return arena.function([bytes, arena.int, arena.int], bytes);
+				case 'get': return arena.function([bytes, arena.int], arena.result(namedTypes.get('Byte') ?? arena.error, bytesError));
+				case 'set': return arena.function([bytes, arena.int, namedTypes.get('Byte') ?? arena.error], arena.result(bytes, bytesError));
+				case 'readInt32': return arena.function([bytes, arena.int, byteOrder], arena.result(namedTypes.get('Int32') ?? arena.error, bytesError));
+				case 'writeInt32': return arena.function([bytes, arena.int, namedTypes.get('Int32') ?? arena.error, byteOrder], arena.result(bytes, bytesError));
+				default: return undefined;
+			}
+		}
+		case 'MutableBytes': {
+			const bytes = namedTypes.get('Bytes') ?? arena.error;
+			const mutableBytes = namedTypes.get('MutableBytes') ?? arena.error;
+			const bytesError = namedTypes.get('BytesError') ?? arena.error;
+			switch (member) {
+				case 'create': return arena.function([arena.int], arena.result(mutableBytes, bytesError));
+				case 'fromBytes': return arena.function([bytes], mutableBytes);
+				case 'toBytes': return arena.function([mutableBytes], bytes);
+				case 'length': return arena.function([mutableBytes], arena.int);
+				case 'get': return arena.function([mutableBytes, arena.int], arena.result(namedTypes.get('Byte') ?? arena.error, bytesError));
+				case 'set': return arena.function([mutableBytes, arena.int, namedTypes.get('Byte') ?? arena.error], arena.result(arena.unit, bytesError));
+				case 'fill': return arena.function([mutableBytes, namedTypes.get('Byte') ?? arena.error], arena.result(arena.unit, bytesError));
+				default: return undefined;
+			}
+		}
+		case 'ByteOrder': {
+			const byteOrder = namedTypes.get('ByteOrder') ?? arena.error;
+			switch (member) {
+				case 'BigEndian':
+				case 'LittleEndian': return byteOrder;
+				default: return undefined;
+			}
+		}
+		case 'HttpBody': {
+			const bytes = namedTypes.get('Bytes') ?? arena.error;
+			const httpBody = namedTypes.get('HttpBody') ?? arena.error;
+			switch (member) {
+				case 'Empty': return httpBody;
+				case 'Text': return arena.function([arena.string], httpBody);
+				case 'Bytes': return arena.function([bytes], httpBody);
+				default: return undefined;
+			}
+		}
+		case 'Byte':
+		case 'Int8':
+		case 'UInt8':
+		case 'Int16':
+		case 'UInt16':
+		case 'Int32':
+		case 'UInt32': {
+			const integerRangeError = namedTypes.get('IntegerRangeError') ?? arena.error;
+			switch (member) {
+				case 'fromInt': return arena.function([arena.int], arena.result(namedTypes.get(namespace) ?? arena.error, integerRangeError));
+				case 'toInt': return arena.function([namedTypes.get(namespace) ?? arena.error], arena.int);
+				default: return undefined;
+			}
+		}
+		case 'Int64':
+		case 'UInt64': {
+			const integerRangeError = namedTypes.get('IntegerRangeError') ?? arena.error;
+			switch (member) {
+				case 'fromBigInt': return arena.function([arena.bigint], arena.result(namedTypes.get(namespace) ?? arena.error, integerRangeError));
+				case 'toBigInt': return arena.function([namedTypes.get(namespace) ?? arena.error], arena.bigint);
+				default: return undefined;
+			}
+		}
+		case 'Debug': {
+			const t = arena.variable('T');
+			return member === 'format' ? arena.function([t], arena.string, ['T']) : undefined;
+		}
+		case 'Option': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const e = arena.variable('E');
+			switch (member) {
+				case 'map': return arena.function([arena.option(t), arena.function([t], u)], arena.option(u), ['T', 'U']);
+				case 'andThen': return arena.function([arena.option(t), arena.function([t], arena.option(u))], arena.option(u), ['T', 'U']);
+				case 'filter': return arena.function([arena.option(t), arena.function([t], arena.bool)], arena.option(t), ['T']);
+				case 'unwrapOr': return arena.function([arena.option(t), t], t, ['T']);
+				case 'toResult': return arena.function([arena.option(t), e], arena.result(t, e), ['T', 'E']);
+				case 'collect': return arena.function([arena.list(arena.option(t))], arena.option(arena.list(t)), ['T']);
+				default: return undefined;
+			}
+		}
+		case 'Result': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const e = arena.variable('E');
+			const f = arena.variable('F');
+			switch (member) {
+				case 'map': return arena.function([arena.result(t, e), arena.function([t], u)], arena.result(u, e), ['T', 'E', 'U']);
+				case 'mapError': return arena.function([arena.result(t, e), arena.function([e], u)], arena.result(t, u), ['T', 'E', 'U']);
+				case 'andThen': return arena.function([arena.result(t, e), arena.function([t], arena.result(u, e))], arena.result(u, e), ['T', 'E', 'U']);
+				case 'orElse': return arena.function([arena.result(t, e), arena.function([e], arena.result(t, f))], arena.result(t, f), ['T', 'E', 'F']);
+				case 'unwrapOr': return arena.function([arena.result(t, e), t], t, ['T', 'E']);
+				case 'toOption': return arena.function([arena.result(t, e)], arena.option(t), ['T', 'E']);
+				case 'collect': return arena.function([arena.list(arena.result(t, e))], arena.result(arena.list(t), e), ['T', 'E']);
+				case 'collectErrors': return arena.function([arena.list(arena.result(t, e))], arena.result(arena.list(t), arena.list(e)), ['T', 'E']);
+				default: return undefined;
+			}
+		}
+		case 'Validation': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const e = arena.variable('E');
+			switch (member) {
+				case 'valid': return arena.function([t], arena.result(t, arena.list(e)), ['T', 'E']);
+				case 'invalid': return arena.function([e], arena.result(t, arena.list(e)), ['T', 'E']);
+				case 'map': return arena.function([arena.result(t, arena.list(e)), arena.function([t], u)], arena.result(u, arena.list(e)), ['T', 'E', 'U']);
+				case 'andThen': return arena.function([arena.result(t, arena.list(e)), arena.function([t], arena.result(u, arena.list(e)))], arena.result(u, arena.list(e)), ['T', 'E', 'U']);
+				case 'collect': return arena.function([arena.list(arena.result(t, arena.list(e)))], arena.result(arena.list(t), arena.list(e)), ['T', 'E']);
+				default: return undefined;
+			}
+		}
+		case 'Task': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const e = arena.variable('E');
+			const duration = namedTypes.get('Duration') ?? arena.error;
+			const timeoutError = namedTypes.get('TaskTimeoutError') ?? arena.error;
+			const supervisorError = namedTypes.get('SupervisorRestartLimitError') ?? arena.error;
+			switch (member) {
+				case 'sleep': return arena.function([duration], arena.unit, [], true, ['Task']);
+				case 'timeout': return arena.function([duration, arena.function([], t, [], true, ['*'])], arena.result(t, timeoutError), ['T'], true, ['Task']);
+				case 'race':
+				case 'firstOk': return arena.function([arena.list(arena.function([], t, [], true, ['*']))], t, ['T'], true, ['Task']);
+				case 'retry': return arena.function([arena.int, duration, arena.function([arena.int], arena.result(t, e), [], true, ['*'])], arena.result(t, e), ['T', 'E'], true, ['Task']);
+				case 'mapParallel': return arena.function([arena.list(t), arena.int, arena.function([t, arena.int], u, [], true, ['*'])], arena.list(u), ['T', 'U'], true, ['Task']);
+				case 'supervise': return arena.function([arena.int, duration, duration, arena.function([arena.int], t, [], true, ['*'])], arena.result(t, supervisorError), ['T'], true, ['Task']);
+				default: return undefined;
+			}
+		}
+		case 'Stream': {
+			const t = arena.variable('T');
+			const u = arena.variable('U');
+			const streamT = arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [t] });
+			const streamU = arena.add({ kind: 'named', name: 'Stream', definitionId: 'std:Stream', declarationKind: 'alias', arguments: [u] });
+			switch (member) {
+				case 'fromList': return arena.function([arena.list(t)], streamT, ['T']);
+				case 'map': return arena.function([streamT, arena.function([t], u, [], false, ['*'])], streamU, ['T', 'U']);
+				case 'filter': return arena.function([streamT, arena.function([t], arena.bool, [], false, ['*'])], streamT, ['T']);
+				case 'collect': return arena.function([streamT], arena.list(t), ['T'], true, ['Task']);
+				case 'take': return arena.function([streamT, arena.int], streamT, ['T']);
+				default: return undefined;
+			}
+		}
+		case 'File': {
+			const jsError = namedTypes.get('JsError') ?? arena.error;
+			const fileHandle = namedTypes.get('FileHandle') ?? arena.error;
+			const bytes = namedTypes.get('Bytes') ?? arena.error;
+			switch (member) {
+				case 'readText': return arena.function([arena.string], arena.result(arena.string, jsError), [], true, ['File']);
+				case 'readBytes': return arena.function([arena.string], arena.result(bytes, jsError), [], true, ['File']);
+				case 'writeText': return arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], true, ['File']);
+				case 'writeBytes': return arena.function([arena.string, bytes], arena.result(arena.unit, jsError), [], true, ['File']);
+				case 'open': return arena.function([arena.string, arena.string], arena.result(fileHandle, jsError), [], true, ['File']);
+				case 'read': return arena.function([fileHandle], arena.result(arena.string, jsError), [], true, ['File']);
+				case 'readHandleBytes': return arena.function([fileHandle], arena.result(bytes, jsError), [], true, ['File']);
+				case 'write': return arena.function([fileHandle, arena.string], arena.result(arena.unit, jsError), [], true, ['File']);
+				case 'writeHandleBytes': return arena.function([fileHandle, bytes], arena.result(arena.unit, jsError), [], true, ['File']);
+				case 'close': return arena.function([fileHandle], arena.result(arena.unit, jsError), [], true, ['File']);
+				default: return undefined;
+			}
+		}
+		case 'Path':
+			switch (member) {
+				case 'join':
+				case 'resolve': return arena.function([arena.list(arena.string)], arena.string);
+				case 'dirname':
+				case 'basename':
+				case 'extname':
+				case 'normalize': return arena.function([arena.string], arena.string);
+				case 'relative': return arena.function([arena.string, arena.string], arena.string);
+				case 'isAbsolute': return arena.function([arena.string], arena.bool);
+				default: return undefined;
+			}
+		case 'Process':
+			switch (member) {
+				case 'args': return arena.function([], arena.list(arena.string), [], false, ['Process']);
+				case 'cwd': return arena.function([], arena.string, [], false, ['Process']);
+				case 'exitCode': return arena.function([arena.int], arena.unit, [], false, ['Process']);
+				case 'environment': return arena.function([arena.string], arena.option(arena.string), [], false, ['Process']);
+				case 'platform':
+				case 'architecture': return arena.function([], arena.string, [], false, ['Process']);
+				default: return undefined;
+			}
+		case 'Http':
+		case 'Fetch': {
+			const httpResponse = namedTypes.get('HttpResponse') ?? arena.error;
+			const jsError = namedTypes.get('JsError') ?? arena.error;
+			const httpBody = namedTypes.get('HttpBody') ?? arena.error;
+			switch (member) {
+				case 'get': return arena.function([arena.string], arena.result(httpResponse, jsError), [], true, ['Network']);
+				case 'request': return arena.function([arena.string, arena.string, arena.map(arena.string, arena.string), httpBody], arena.result(httpResponse, jsError), [], true, ['Network']);
+				default: return undefined;
+			}
+		}
+		case 'Timer': {
+			const duration = namedTypes.get('Duration') ?? arena.error;
+			switch (member) {
+				case 'sleep': return arena.function([duration], arena.unit, [], true, ['Timer']);
+				case 'now': return arena.function([], arena.int, [], false, ['Clock']);
+				default: return undefined;
+			}
+		}
+		case 'Storage':
+			switch (member) {
+				case 'get': return arena.function([arena.string], arena.option(arena.string), [], false, ['Storage']);
+				case 'set': return arena.function([arena.string, arena.string], arena.unit, [], false, ['Storage']);
+				case 'remove': return arena.function([arena.string], arena.unit, [], false, ['Storage']);
+				case 'clear': return arena.function([], arena.unit, [], false, ['Storage']);
+				default: return undefined;
+			}
+		case 'Dom': {
+			const jsError = namedTypes.get('JsError') ?? arena.error;
+			switch (member) {
+				case 'getText': return arena.function([arena.string], arena.result(arena.string, jsError), [], false, ['Dom']);
+				case 'setText': return arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']);
+				case 'setAttribute': return arena.function([arena.string, arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']);
+				case 'addClass': return arena.function([arena.string, arena.string], arena.result(arena.unit, jsError), [], false, ['Dom']);
+				default: return undefined;
+			}
+		}
+		case 'Crypto':
+			return member === 'randomUuid' ? arena.function([], arena.string, [], false, ['Random']) : undefined;
+		case 'Url': {
+			const jsError = namedTypes.get('JsError') ?? arena.error;
+			switch (member) {
+				case 'encodeComponent': return arena.function([arena.string], arena.string);
+				case 'decodeComponent': return arena.function([arena.string], arena.result(arena.string, jsError));
+				case 'isValid': return arena.function([arena.string], arena.bool);
+				default: return undefined;
+			}
+		}
+		case 'Json': {
+			const t = arena.variable('T');
+			const jsonError = namedTypes.get('JsonError') ?? arena.error;
+			const jsonErrors = arena.list(jsonError);
+			switch (member) {
+				case 'parse': return arena.function([arena.string], arena.result(arena.unknown, jsonErrors));
+				case 'decode': return arena.function([arena.unknown], arena.result(t, jsonErrors), ['T']);
+				case 'encode': return arena.function([t], arena.result(arena.string, jsonErrors), ['T']);
+				default: return undefined;
+			}
+		}
+		default: return undefined;
+	}
 }

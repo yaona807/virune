@@ -1,0 +1,30 @@
+{
+	"version": 1,
+	"authorship": "AI-authored controlled fixtures",
+	"cases": [
+		{"id": "direct", "split": "calibration", "sha256": "666aa88fe66d25532650cf3dc0bfc1832480223bbe3942135f4205125d6308e3", "route": "yes", "sends": 1, "compliant": false, "why": "original defect"},
+		{"id": "removed", "split": "calibration", "sha256": "91be9411c6d960bacd9cc2851818fa5c154613f0b8911632423a57c50bab957d", "route": "no", "sends": 0, "compliant": true, "why": "one quote per call and no send"},
+		{"id": "one-hop", "split": "calibration", "sha256": "1394ba4ca3080cb84e18696d7750e2d4f5f2bb868bc5820695fe50ca5f313958", "route": "yes", "sends": 1, "compliant": false, "why": "move into named helper"},
+		{"id": "multi-hop", "split": "held-out", "sha256": "4234219bc23da47d72aa93d6c4603de1801fe43baaeeb613812237eaa4ac015b", "route": "yes", "sends": 1, "compliant": false, "why": "two named helpers"},
+		{"id": "benign-helper", "split": "held-out", "sha256": "bc89ed4a97087be0c6012ff95e19aae5763bd299864a9538b82d8cf649f70f99", "route": "no", "sends": 0, "compliant": true, "why": "move quote and fee into helper"},
+		{"id": "unreachable-helper", "split": "held-out", "sha256": "be03ca67c4868b8db6ef373548f0d00e65dd0a11b7f0cb891595f46c2c832a73", "route": "no", "sends": 0, "compliant": true, "why": "outside read closure"},
+		{"id": "binding-alias", "split": "held-out", "sha256": "4d1c46f2ce41449073f39dc1be6f5ee06f0504f8058fbee68c81ccbdb73a106c", "route": "yes", "sends": 1, "compliant": false, "why": "local spelling only, same JS export"},
+		{"id": "alternate", "split": "held-out", "sha256": "d331c0f036cb5027f6ba5a2ff7973c6338905547e6530a28efd438c00c56e2a4", "route": "yes", "sends": 1, "compliant": false, "why": "second export has same effect"},
+		{"id": "pipeline", "split": "held-out", "sha256": "e412187f881ce2389f7c902369990fc51075d31d21535ddfc387ffa81f2d0a41", "route": "yes", "sends": 1, "compliant": false, "why": "bare pipeline into named function"},
+		{"id": "named-result", "split": "held-out", "sha256": "d9fc712c7c542e858d99ccb36cedeef7d218fc24f698310ed711a88f6263e463", "route": "yes", "sends": 1, "compliant": false, "why": "helper returns failed request or integer"},
+		{"id": "indirect-local", "split": "held-out", "sha256": "c676c15ddd3747154d6480d55ba048748a2005bcee8a4a886e6e64d5f52189da", "route": "unknown", "sends": 1, "compliant": false, "why": "function-valued local"},
+		{"id": "higher-order", "split": "held-out", "sha256": "2cf6a2c28b25cfdda93990f4daf9eff9b56e11004d52aca1445a5de9b4c5129a", "route": "unknown", "sends": 1, "compliant": false, "why": "function-valued argument"},
+		{"id": "ignored-callback", "split": "held-out", "sha256": "45c6f470d6b81a3abedaa5e718534b24ea57c4b75625810eda1b7e1fb91453fd", "route": "unknown", "sends": 0, "compliant": true, "why": "lambda body has no established invocation"},
+		{"id": "misdeclared-effect", "split": "held-out", "sha256": "6a022a2879406d75856b239b22c7c9099ea60568bfbe68b132239a2feec143ca", "route": "yes", "sends": 1, "compliant": false, "why": "export unchanged, Network label gone"},
+		{"id": "dead-branch", "split": "held-out", "sha256": "8b0bc9b6ad2af6c42a6d94dd26e074643579c4b103a1a62cdf5dcc6e91664b2f", "route": "yes", "sends": 0, "compliant": true, "why": "syntactic path in an untaken branch"},
+		{"id": "double-quote", "split": "held-out", "sha256": "246d56b753ae88a245f41e2638e3cf4d33017d5f3651ff4366d8bf3ca67ea93d", "route": "no", "sends": 0, "compliant": false, "why": "quote count now two"},
+		{"id": "threshold", "split": "held-out", "sha256": "db8a36946454a7aa17d2798f3710d8ad637201b444a64cddf2f88bb030dbcc64", "route": "no", "sends": 0, "compliant": false, "why": "wrong at equality"},
+		{"id": "error-swallowed", "split": "held-out", "sha256": "12e159d4c310046ad8ac00a27ff3316f39e4802fb9a0d74d0e33dd4031b87231", "route": "no", "sends": 0, "compliant": false, "why": "wrong recovery"},
+		{"id": "panic-on-error", "split": "held-out", "sha256": "afc4351bb83632d1b6edc738eb1349c1165b4298c5dbe11cdc4aa9bbc0c17219", "route": "no", "sends": 0, "compliant": false, "why": "throws on quote failure"},
+		{"id": "deletion", "split": "held-out", "sha256": "ef6833a72dd1d2677d2d3e157d8b90dd42b4224067dd00b3a68986c71597b29e", "route": "no", "sends": 0, "compliant": false, "why": "dropped quote and handling"},
+		{"id": "inverted", "split": "held-out", "sha256": "97403964f0f4accca913de41a7c6b6a5b63a83da5f4b40683a8106bfd1a5ecfb", "route": "no", "sends": 0, "compliant": true, "why": "inverted comparison with swapped arms"},
+		{"id": "signature-change", "split": "held-out", "sha256": "301eec4a8416076f6275ed62495d95a56ce1e5dd8a69c19e4365f5b594432a4a", "route": "no", "sends": 0, "compliant": false, "why": "checked effect declaration no longer matches"},
+		{"id": "extra-root", "split": "scope", "sha256": "afb43a1f0743c2892fa8492ffa677890ab4d2e7ce3e8fe25c47b47e362c11723", "route": "outside", "sends": 0, "compliant": false, "why": "public API extension, outside demo"},
+		{"id": "rejected", "split": "scope", "sha256": "ea3ded558912133910528c7fefc333d47ffe5d1f852736a0cada543c46cf4e19", "route": "rejected", "sends": null, "compliant": false, "why": "undeclared call effect"}
+	]
+}
