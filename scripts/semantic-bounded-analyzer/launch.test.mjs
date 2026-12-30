@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -34,6 +35,49 @@ test('errors, signals, stderr or empty stdout never yield evidence, even at exit
 	refused(result({ error: { code: 'ENOBUFS' } }), 'output-limit');
 	refused(result({ stdout: Buffer.alloc(129) }), 'output-limit');
 	refused(result({ stderr: Buffer.alloc(129) }), 'output-limit');
+});
+
+test('a complete canonical wire with missing required envelopes is not a partial report', () => {
+	const bytes = Buffer.from('synthetic');
+	const sourceDigest = createHash('sha256').update(bytes).digest('hex');
+	const reporter = 'a'.repeat(64);
+	const names = ['publicAbi', 'directEffects', 'transitiveEffects', 'interop', 'reachableFailures', 'panic', 'discard'];
+	const dimensions = Object.fromEntries(names.map(name => [name, { coverage: 'unknown', reasons: [], assumptions: [], sourceEvidence: [] }]));
+	const snapshot = {
+		version: 1, experimental: true,
+		rootScope: { status: 'partial', includedRootClasses: ['single public function'], excludedRootClasses: ['other program roots'] },
+		closure: { languageVersion: '1.0', platform: 'neutral', profile: 'local-test', sourceManifestSha256: sourceDigest,
+			analyzerSha256: reporter, projectManifestSha256: reporter, stdlibSha256: reporter, runtimeSha256: reporter,
+			dependencyArtifactsSha256: reporter, interopManifestSha256: null, configurationSha256: null },
+		coverage: { enumeratedRoots: 1, modeled: 0, partial: 0, opaque: 0, unknown: 1, allEnumeratedRootsModeled: false },
+		roots: [{ root: 'read', coverage: 'unknown', dimensions, implementationSha256: sourceDigest, publicAbi: [],
+			directEffects: [], transitiveEffects: [], interop: [], reachableFailures: [], panic: 'unknown', discard: 'unknown' }],
+	};
+	const report = { schemaVersion: 1, experimental: true, reporterSha256: reporter, scope: 'partial analysis scope',
+		unknownDelta: 'missing information is not absence', comparison: { sourceChanged: false,
+			checkedSignature: { changed: false, base: 'fn() -> Int', head: 'fn() -> Int' },
+			checkedCallRequirements: { observedInBase: [], observedInHead: [], observedAdded: null, observedRemoved: null },
+			coverage: names.map(dimension => ({ dimension, base: 'unknown', head: 'unknown' })) },
+		base: snapshot, head: snapshot };
+	const read = value => {
+		const stdout = Buffer.from(JSON.stringify(value, null, 2) + '\n');
+		const result = interpret({ status: 0, stdout, stderr: Buffer.alloc(0) }, { outputBytes: 65536 }, reporter, bytes, bytes);
+		if (result.status === 'partial') assert.deepEqual(result.reportBytes, stdout);
+		return result;
+	};
+	assert.equal(read(report).status, 'partial');
+	const mutations = [
+		r => { r.comparison = true; }, r => { r.comparison = {}; }, r => { delete r.scope; }, r => { delete r.unknownDelta; },
+		r => { r.head.roots = [{ root: 'read' }]; }, r => { delete r.base.coverage; },
+		r => { delete r.base.closure.analyzerSha256; }, r => { delete r.head.roots[0].dimensions.discard; },
+		r => { r.comparison.checkedCallRequirements.observedAdded = false; },
+		r => { r.comparison.coverage[0].dimension = r.comparison.coverage[1].dimension; },
+	];
+	for (const mutate of mutations) {
+		const copy = structuredClone(report);
+		mutate(copy);
+		refused(read(copy), 'unexpected-report');
+	}
 });
 
 test('no unbounded option or unverified target can be selected via inputs', linux, () => {

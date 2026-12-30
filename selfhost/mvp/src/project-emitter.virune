@@ -83,104 +83,170 @@ fn boolText(value: Bool) -> String {
 	return if value then "1" else "0"
 }
 
-fn moduleLessThan(left: ProjectEmitterModule, right: ProjectEmitterModule) -> Bool {
-	if left.sourcePath != right.sourcePath {
-		return left.sourcePath < right.sourcePath
-	}
-	return left.outputPath < right.outputPath
-}
-
-fn insertModule(values: List<ProjectEmitterModule>, value: ProjectEmitterModule) -> List<ProjectEmitterModule> {
-	let mut result: List<ProjectEmitterModule> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && moduleLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
-		}
-		result = List.append(result, current)
-	}
-	if !inserted {
-		result = List.append(result, value)
-	}
-	return result
-}
-
-fn sortModules(values: List<ProjectEmitterModule>) -> List<ProjectEmitterModule> {
-	let mut result: List<ProjectEmitterModule> = []
-	for value in values {
-		result = insertModule(result, value)
-	}
-	return result
-}
-
+// The emitter's metadata keys include delimiters. Their order can differ
+// from the linker's component order, even for prefixes such as a and ab.
 fn dependencyKey(value: ProjectEmitterDependency) -> String {
 	return value.modulePath + "|" + value.sourceKind + "|" + value.specifier + "|" + optionText(value.resolvedPath) + "|" + boolText(value.typeOnly) + "|" + boolText(value.public)
-}
-
-fn dependencyLessThan(left: ProjectEmitterDependency, right: ProjectEmitterDependency) -> Bool {
-	return dependencyKey(left) < dependencyKey(right)
-}
-
-fn insertDependency(values: List<ProjectEmitterDependency>, value: ProjectEmitterDependency) -> List<ProjectEmitterDependency> {
-	let mut result: List<ProjectEmitterDependency> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && dependencyLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
-		}
-		result = List.append(result, current)
-	}
-	if !inserted {
-		result = List.append(result, value)
-	}
-	return result
-}
-
-fn sortDependencies(values: List<ProjectEmitterDependency>) -> List<ProjectEmitterDependency> {
-	let mut result: List<ProjectEmitterDependency> = []
-	for value in values {
-		result = insertDependency(result, value)
-	}
-	return result
 }
 
 fn exportKey(value: ProjectEmitterExport) -> String {
 	return value.modulePath + "|" + value.name + "|" + value.declarationKind
 }
 
-fn exportLessThan(left: ProjectEmitterExport, right: ProjectEmitterExport) -> Bool {
-	return exportKey(left) < exportKey(right)
+record EmitterSortKey {
+	primary: String
+	secondary: String
+	index: Int
 }
 
-fn insertExport(values: List<ProjectEmitterExport>, value: ProjectEmitterExport) -> List<ProjectEmitterExport> {
-	let appendAtEnd = match List.last(values) {
-		Some(last) => !exportLessThan(value, last)
-		None => true
+fn keyBefore(left: EmitterSortKey, right: EmitterSortKey) -> Bool {
+	return if left.primary == right.primary then left.secondary < right.secondary else left.primary < right.primary
+}
+
+fn keyAt(keys: List<EmitterSortKey>, index: Int) -> EmitterSortKey {
+	return match List.get(keys, index) {
+		Some(key) => key
+		None => panic("Invalid emitter sort range")
 	}
-	if appendAtEnd {
-		return List.append(values, value)
+}
+
+// Merge adjacent ranges, retaining the earlier input on ties. In particular,
+// equal metadata keys must survive sorting for duplicate diagnostics.
+fn sortedKeys(keys: List<EmitterSortKey>, start: Int, end: Int) -> List<EmitterSortKey> {
+	if start + 1 == end {
+		return [keyAt(keys, start)]
 	}
-	let mut result: List<ProjectEmitterExport> = []
-	let mut inserted = false
-	for current in values {
-		if !inserted && exportLessThan(value, current) {
-			result = List.append(result, value)
-			inserted = true
+	let middle = start + (end - start) / 2
+	let left = sortedKeys(keys, start, middle)
+	let right = sortedKeys(keys, middle, end)
+	if !keyBefore(keyAt(right, 0), keyAt(left, List.length(left) - 1)) {
+		return List.concat(left, right)
+	}
+	if keyBefore(keyAt(right, List.length(right) - 1), keyAt(left, 0)) {
+		return List.concat(right, left)
+	}
+	let mut result: List<EmitterSortKey> = []
+	let mut index = 0
+	for item in left {
+		while index < List.length(right) {
+			let other = keyAt(right, index)
+			if !keyBefore(other, item) {
+				break
+			}
+			result = List.append(result, other)
+			index = index + 1
 		}
-		result = List.append(result, current)
+		result = List.append(result, item)
 	}
-	if !inserted {
-		result = List.append(result, value)
+	while index < List.length(right) {
+		result = List.append(result, keyAt(right, index))
+		index = index + 1
 	}
 	return result
 }
 
+fn orderedModules(values: List<ProjectEmitterModule>) -> Bool {
+	let mut previousSource = ""
+	let mut previousOutput = ""
+	for item in values {
+		if item.sourcePath < previousSource || item.sourcePath == previousSource && item.outputPath < previousOutput {
+			return false
+		}
+		previousSource = item.sourcePath
+		previousOutput = item.outputPath
+	}
+	return true
+}
+
+fn sortModules(values: List<ProjectEmitterModule>) -> List<ProjectEmitterModule> {
+	if orderedModules(values) {
+		return values
+	}
+	let mut keys: List<EmitterSortKey> = []
+	for item in values {
+		keys = List.append(keys, EmitterSortKey {
+			primary: item.sourcePath,
+			secondary: item.outputPath,
+			index: List.length(keys),
+		})
+	}
+	let mut result: List<ProjectEmitterModule> = []
+	for key in sortedKeys(keys, 0, List.length(keys)) {
+		let item = match List.get(values, key.index) {
+			Some(value) => value
+			None => panic("Invalid emitter module index")
+		}
+		result = List.append(result, item)
+	}
+	return result
+}
+
+fn orderedDependencies(values: List<ProjectEmitterDependency>) -> Bool {
+	let mut previous = ""
+	for item in values {
+		let key = dependencyKey(item)
+		if key < previous {
+			return false
+		}
+		previous = key
+	}
+	return true
+}
+
+fn sortDependencies(values: List<ProjectEmitterDependency>) -> List<ProjectEmitterDependency> {
+	if orderedDependencies(values) {
+		return values
+	}
+	let mut keys: List<EmitterSortKey> = []
+	for item in values {
+		keys = List.append(keys, EmitterSortKey {
+			primary: dependencyKey(item),
+			secondary: "",
+			index: List.length(keys),
+		})
+	}
+	let mut result: List<ProjectEmitterDependency> = []
+	for key in sortedKeys(keys, 0, List.length(keys)) {
+		let item = match List.get(values, key.index) {
+			Some(value) => value
+			None => panic("Invalid emitter dependency index")
+		}
+		result = List.append(result, item)
+	}
+	return result
+}
+
+fn orderedExports(values: List<ProjectEmitterExport>) -> Bool {
+	let mut previous = ""
+	for item in values {
+		let key = exportKey(item)
+		if key < previous {
+			return false
+		}
+		previous = key
+	}
+	return true
+}
+
 fn sortExports(values: List<ProjectEmitterExport>) -> List<ProjectEmitterExport> {
+	if orderedExports(values) {
+		return values
+	}
+	let mut keys: List<EmitterSortKey> = []
+	for item in values {
+		keys = List.append(keys, EmitterSortKey {
+			primary: exportKey(item),
+			secondary: "",
+			index: List.length(keys),
+		})
+	}
 	let mut result: List<ProjectEmitterExport> = []
-	for value in values {
-		result = insertExport(result, value)
+	for key in sortedKeys(keys, 0, List.length(keys)) {
+		let item = match List.get(values, key.index) {
+			Some(value) => value
+			None => panic("Invalid emitter export index")
+		}
+		result = List.append(result, item)
 	}
 	return result
 }
@@ -196,14 +262,15 @@ fn moduleExists(values: List<ProjectEmitterModule>, sourcePath: String) -> Bool 
 
 fn validateMetadata(modules: List<ProjectEmitterModule>, dependencies: List<ProjectEmitterDependency>, exportedSymbols: List<ProjectEmitterExport>) -> List<ProjectEmitterDiagnostic> {
 	let mut diagnostics: List<ProjectEmitterDiagnostic> = []
-	let mut seenDependencies: List<String> = []
+	// Metadata is sorted by these exact, nonempty keys. Every repeat
+	// follows its predecessor, including the third and subsequent copies.
+	let mut previousDependency = ""
 	for dependency in dependencies {
 		let key = dependencyKey(dependency)
-		if containsText(seenDependencies, key) {
+		if previousDependency == key {
 			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4012", "Duplicate emitter dependency metadata " + key, Some(dependency.modulePath), None))
-		} else {
-			seenDependencies = List.append(seenDependencies, key)
 		}
+		previousDependency = key
 		if !moduleExists(modules, dependency.modulePath) {
 			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4009", "Emitter dependency module path is not present in the module set " + dependency.modulePath, Some(dependency.modulePath), None))
 		}
@@ -218,14 +285,13 @@ fn validateMetadata(modules: List<ProjectEmitterModule>, dependencies: List<Proj
 			}
 		}
 	}
-	let mut seenExports: List<String> = []
+	let mut previousExport = ""
 	for exported in exportedSymbols {
 		let key = exportKey(exported)
-		if containsText(seenExports, key) {
+		if previousExport == key {
 			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4013", "Duplicate emitter exported symbol metadata " + key, Some(exported.modulePath), None))
-		} else {
-			seenExports = List.append(seenExports, key)
 		}
+		previousExport = key
 		if !moduleExists(modules, exported.modulePath) {
 			diagnostics = List.append(diagnostics, emitterDiagnostic("SHP4011", "Emitter export module path is not present in the module set " + exported.modulePath, Some(exported.modulePath), None))
 		}
