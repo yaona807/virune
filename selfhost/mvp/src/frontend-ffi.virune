@@ -396,6 +396,44 @@ fn inFfiDirectory(path: String) -> Bool {
 	return path == "ffi" || String.startsWith(path, "ffi/")
 }
 
+// The standalone FFI contract reports policy issues per extern. Project
+// checking can also see a module directive with no extern declarations.
+pub record FfiPlacementIssue {
+	code: String
+	message: String
+	help: String
+}
+
+pub fn unsafeModulePlacement(sourcePath: String) -> List<FfiPlacementIssue> {
+	if inFfiDirectory(sourcePath) {
+		return []
+	}
+	return [FfiPlacementIssue {
+		code: "L4009",
+		message: "unsafe module is allowed only under the source ffi/ directory",
+		help: "Move the module under ffi/ or remove the unsafe module declaration.",
+	}]
+}
+
+pub fn unsafeExternPlacement(sourcePath: String, containingModuleUnsafe: Bool) -> List<FfiPlacementIssue> {
+	let mut issues: List<FfiPlacementIssue> = []
+	if !containingModuleUnsafe {
+		issues = List.append(issues, FfiPlacementIssue {
+			code: "L4007",
+			message: "unsafe extern requires an unsafe module declaration",
+			help: "Mark the containing module unsafe or use a safe extern boundary.",
+		})
+	}
+	if !inFfiDirectory(sourcePath) {
+		issues = List.append(issues, FfiPlacementIssue {
+			code: "L4008",
+			message: "unsafe extern is allowed only under the source ffi/ directory",
+			help: "Move the declaration under ffi/ or remove unsafe.",
+		})
+	}
+	return issues
+}
+
 fn nodeModule(moduleName: String) -> Bool {
 	return String.startsWith(moduleName, "node:")
 }
@@ -419,18 +457,18 @@ fn buildExterns(values: List<FrontendFfiExtern>, typeNodes: List<FrontendFfiType
 	let mut externId = 0
 	let mut functionId = 0
 	for declaration in values {
-		let inFfi = inFfiDirectory(declaration.sourcePath)
 		if nodeModule(declaration.moduleName) && declaration.platform != "node" {
 			diagnostics = List.append(diagnostics, ffiDiagnostic("L4006", "Node.js module " + declaration.moduleName + " is not available for platform " + declaration.platform, "extern", Some(externId), None, Some("Use platform node or select a platform-compatible JavaScript module.")))
 		}
-		if declaration.isUnsafe && !declaration.containingModuleUnsafe {
-			diagnostics = List.append(diagnostics, ffiDiagnostic("L4007", "unsafe extern requires an unsafe module declaration", "extern", Some(externId), None, Some("Mark the containing module unsafe or use a safe extern boundary.")))
+		let mut placement: List<FfiPlacementIssue> = []
+		if declaration.isUnsafe {
+			placement = unsafeExternPlacement(declaration.sourcePath, declaration.containingModuleUnsafe)
 		}
-		if declaration.isUnsafe && !inFfi {
-			diagnostics = List.append(diagnostics, ffiDiagnostic("L4008", "unsafe extern is allowed only under the source ffi/ directory", "extern", Some(externId), None, Some("Move the declaration under ffi/ or remove unsafe.")))
+		if declaration.containingModuleUnsafe {
+			placement = List.concat(placement, unsafeModulePlacement(declaration.sourcePath))
 		}
-		if declaration.containingModuleUnsafe && !inFfi {
-			diagnostics = List.append(diagnostics, ffiDiagnostic("L4009", "unsafe module is allowed only under the source ffi/ directory", "extern", Some(externId), None, Some("Move the module under ffi/ or remove the unsafe module declaration.")))
+		for issue in placement {
+			diagnostics = List.append(diagnostics, ffiDiagnostic(issue.code, issue.message, "extern", Some(externId), None, Some(issue.help)))
 		}
 		for fnValue in declaration.functions {
 			let before = List.length(diagnostics)
