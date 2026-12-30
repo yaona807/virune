@@ -80,15 +80,16 @@ function unsupportedPart(type) {
 
 // Match the checked, lowered callee anchor in this caller. Argument order
 // already includes the compiler's inserted first argument for pipelines.
-function callSummary(hir, node, summaries) {
+function callSummary(hir, node, summaries, field) {
 	const { callee } = node;
 	const start = callee.span.start.offset;
 	const end = callee.span.end.offset + 1;
-	const link = summaries.get(start);
+	const link = summaries.links.get(start);
 	if (!link || link.end !== end || callee.kind !== 'IdentifierExpression' || node.foreignBridge) {
 		throw new Unsupported('unresolved-call', { cause: { start, end } });
 	}
-	const { target, positions, arity } = link;
+	const { target, arity } = link;
+	const positions = field === undefined ? link.positions : link.fields?.get(field)?.positions;
 	if (!positions) throw new Unsupported('unsupported-callee', { cause: { start, end, target } });
 	const { arena } = hir.semantic;
 	const type = arena.get(hir.nodeTypes.get(callee.id));
@@ -97,16 +98,58 @@ function callSummary(hir, node, summaries) {
 		|| type.parameters.length !== node.arguments.length || arity !== node.arguments.length) {
 		throw new Unsupported('unsupported-signature', { cause: { start, end, target } });
 	}
-	return { target, start, end, positions: [...positions] };
+	return { target, start, end, positions: [...positions], ...(field === undefined ? {} : { field }) };
 }
 
-function operands(hir, expression, summaries, calls) {
+// The whole function must already have passed this analysis without a
+// field criterion. Other entries still execute, including overwritten ones.
+// Only their contribution to the normal result can be left out.
+function operands(hir, expression, summaries, calls, projection) {
+	if (projection) {
+		const read = (node, part) => operands(hir, node, summaries, calls, part);
+		const point = (role, node) => {
+			const { line, offset } = node.span.start;
+			if (offset <= 0) throw new Unsupported('missing-field-anchor');
+			projection.values.push({ role, line, offset });
+		};
+		switch (expression.kind) {
+			case 'ConditionalExpression':
+				return read(expression.condition)
+					.union(read(expression.thenExpression, projection))
+					.union(read(expression.elseExpression, projection));
+			case 'RecordExpression':
+			case 'RecordUpdateExpression': {
+				const entry = expression.entries.find(e => e.name === projection.key);
+				if (entry) {
+					point(expression.kind === 'RecordExpression' ? 'init' : 'override', entry.value);
+					return read(entry.value);
+				}
+				if (expression.kind === 'RecordUpdateExpression') {
+					point('carry', expression.base);
+					return read(expression.base, projection);
+				}
+				throw new Unsupported('missing-field');
+			}
+			case 'CallExpression': break; // Select the callee's summary below.
+			default: {
+				// One parameter is the unit of input. Do not silently fall
+				// back to a whole local record when its fields can differ.
+				let root = expression;
+				while (root.kind === 'FieldExpression') root = root.target;
+				if (root.kind !== 'IdentifierExpression'
+					|| hir.semantic.symbols.get(hir.symbolReferences.get(root.id))?.kind !== 'parameter') {
+					throw new Unsupported('unsupported-field-source');
+				}
+				point('parameter', root);
+			}
+		}
+	}
 	const symbols = new Set();
 	const omitted = new Set();
 	const callees = new Set();
 	walkAst(expression, node => {
 		if (summaries && node.kind === 'CallExpression') {
-			const call = callSummary(hir, node, summaries);
+			const call = callSummary(hir, node, summaries, node === expression ? projection?.key : undefined);
 			callees.add(node.callee);
 			if (!omitted.has(node)) {
 				calls.push(call);
@@ -116,8 +159,18 @@ function operands(hir, expression, summaries, calls) {
 			}
 			return;
 		}
-		if (!expressions.has(node.kind)) throw new Unsupported(node.kind);
+		// Explicit type arguments to a checked record are not value reads.
+		if (summaries?.records && node.kind === 'TypeReference') return;
+		const construction = summaries?.records && (node.kind === 'RecordExpression' || node.kind === 'RecordUpdateExpression');
+		if (!expressions.has(node.kind) && !construction) throw new Unsupported(node.kind);
 		const type = hir.semantic.arena.get(hir.nodeTypes.get(node.id));
+		if (construction) {
+			if (type.kind !== 'named' || type.declarationKind !== 'record' || !type.definitionId || !type.fields) {
+				throw new Unsupported('missing-record-type');
+			}
+			const names = new Set(node.entries.map(entry => entry.name));
+			if (names.size !== node.entries.length) throw new Unsupported('duplicate-entry');
+		}
 		if (node.foreignBridge || type.kind === 'foreign') throw new Unsupported('foreign-value');
 		if (type.kind === 'primitive' && type.name === 'InvalidType') throw new Unsupported('missing-type');
 		if (node.kind === 'LiteralExpression' && node.literalKind === 'String' && node.value.includes('{')) {
@@ -158,7 +211,7 @@ function reaching(symbol, statements, site, predecessors) {
 	return definitions;
 }
 
-function dependencies(fn, mir, hir, nodes, summaries) {
+function dependencies(fn, mir, hir, nodes, summaries, projectors) {
 	if (!mir && !(summaries && fn.expressionBody)) throw new Unsupported('no-mir');
 	if (fn.async || fn.effects.length) throw new Unsupported('async-or-effects');
 	const parameters = new Map(fn.parameters.map(p => [p.symbolId, p.name]));
@@ -166,12 +219,16 @@ function dependencies(fn, mir, hir, nodes, summaries) {
 	// The compiler deliberately emits no MIR for expression bodies. With
 	// no local statements there is just one checked HIR result to inspect.
 	if (!mir) {
-		const calls = [];
 		const { id, span: { start: { line, offset } } } = fn.body;
-		const reads = operands(hir, fn.body, summaries, calls);
-		const inputs = [...reads].map(symbol => parameters.get(symbol));
-		if (inputs.includes(undefined)) throw new Unsupported('nonlocal-read');
-		return [{ id, kind: 'return', line, offset, inputs, definitions: [], predicates: [], calls }];
+		function result(projection) {
+			const calls = [];
+			const reads = operands(hir, fn.body, summaries, calls, projection);
+			const inputs = [...reads].map(symbol => parameters.get(symbol));
+			if (inputs.includes(undefined)) throw new Unsupported('nonlocal-read');
+			return { id, kind: 'return', line, offset, inputs, definitions: [], predicates: [], calls };
+		}
+		projectors?.set(id, result);
+		return [result()];
 	}
 	const { successors, predecessors } = graph(mir);
 	const statements = new Map();
@@ -205,15 +262,23 @@ function dependencies(fn, mir, hir, nodes, summaries) {
 	for (const sites of statements.values()) {
 		for (const site of sites) {
 			const { id, kind, line, offset } = site;
-			const inputs = [];
-			const definitions = new Set();
-			for (const symbol of site.reads) {
-				if (parameters.has(symbol)) inputs.push(parameters.get(symbol));
-				else for (const source of reaching(symbol, statements, site, predecessors)) definitions.add(source);
-			}
 			const predicates = control.get(site.block).map(block => mir.blocks[block].terminator.conditionNodeId);
-			facts.push({ id, kind, line, offset, inputs, definitions: [...definitions], predicates,
-				...(summaries ? { calls: site.calls } : {}) });
+			function fact(reads, calls) {
+				const inputs = [];
+				const definitions = new Set();
+				for (const symbol of reads) {
+					if (parameters.has(symbol)) inputs.push(parameters.get(symbol));
+					else for (const source of reaching(symbol, statements, site, predecessors)) definitions.add(source);
+				}
+				return { id, kind, line, offset, inputs, definitions: [...definitions], predicates,
+					...(summaries ? { calls } : {}) };
+			}
+			facts.push(fact(site.reads, site.calls));
+			if (kind === 'return') projectors?.set(id, projection => {
+				const calls = [];
+				const reads = operands(hir, nodes.get(id), summaries, calls, projection);
+				return fact(reads, calls);
+			});
 		}
 	}
 	return facts.sort((a, b) => a.offset - b.offset || a.id - b.id);
@@ -228,6 +293,26 @@ export function returnDependencies(module) {
 // The allArguments option is a comparison on exactly the same supported
 // subset, treating each call as depending on every actual argument.
 export function projectReturns(project, { allArguments = false } = {}) {
+	return summarizeProject(project, allArguments, false);
+}
+
+// Opt in to native records. A summary for the entire value is the
+// comparison and the precondition for every individual field query.
+export function projectRecordReturns(project) {
+	return summarizeProject(project, false, true);
+}
+
+function summarize(local) {
+	const slice = sliceReturns(local);
+	if (slice.status === 'unknown') return slice;
+	const positions = [];
+	local.parameters.forEach((name, i) => {
+		if (slice.parameters.includes(name)) positions.push(i);
+	});
+	return { ...slice, arity: local.parameters.length, positions, ...local.projection };
+}
+
+function summarizeProject(project, allArguments, records) {
 	const index = indexCalls(project);
 	const functions = new Map();
 	for (const module of project.modules) {
@@ -251,19 +336,19 @@ export function projectReturns(project, { allArguments = false } = {}) {
 				? Array.from({ length: arity }, (_, i) => i) : summary.positions;
 			for (const { start, end } of sites) {
 				if (links.has(start)) throw new Error('Ambiguous call anchor');
-				links.set(start, { target, end, positions, arity });
+				links.set(start, { target, end, positions, arity, fields: summary.fields });
 			}
 		}
-		const local = functions.get(id).analyze(links);
-		const slice = sliceReturns(local);
-		if (slice.status === 'unknown') results.set(id, slice);
-		else {
-			const positions = [];
-			local.parameters.forEach((name, i) => {
-				if (slice.parameters.includes(name)) positions.push(i);
-			});
-			results.set(id, { ...slice, arity: local.parameters.length, positions });
+		const fn = functions.get(id);
+		const fields = records && fn.recordFields();
+		const context = { links, records };
+		const local = fn.analyze(context, fields ? new Map() : undefined);
+		const whole = summarize(local);
+		if (fields && whole.status === 'normal-returns') {
+			whole.fields = new Map();
+			for (const name of fields.keys()) whole.fields.set(name, summarize(fn.project(local, name)));
 		}
+		results.set(id, whole);
 		for (const caller of incoming.keys()) {
 			const count = remaining.get(caller) - 1;
 			remaining.set(caller, count);
@@ -278,18 +363,32 @@ export function projectReturns(project, { allArguments = false } = {}) {
 
 // Expand only sites selected for a returned value. Repeated calls keep
 // distinct actual positions while sharing the same callee body.
-export function traceReturn(results, root) {
-	const first = results.get(root);
-	if (!first) throw new Error('Function outside the checked scope');
-	if (first.status === 'unknown') return { root, ...first };
-	const required = new Set([root]);
+export function traceReturn(results, root, field) {
+	if (!results.has(root)) throw new Error('Function outside the checked scope');
+	if (field !== undefined && results.get(root).status !== 'unknown' && !results.get(root).fields) {
+		return { root, field, status: 'unknown', reason: 'no-record-summary' };
+	}
+	function select(id, key) {
+		const whole = results.get(id);
+		if (!whole) throw new Error('Incomplete summary set');
+		if (key === undefined || whole.status === 'unknown') return whole;
+		const part = whole.fields?.get(key);
+		if (!part) throw new Error(id === root ? 'Unknown record field' : 'Incomplete summary set');
+		return part;
+	}
+	const first = select(root, field);
+	if (first.status === 'unknown') return { root, ...first, ...(field === undefined ? {} : { field }) };
+	// Distinct fields can require different slices of the same function.
+	const required = new Map([[first, { id: root, field }]]);
 	const functions = [];
-	for (const id of required) {
-		const result = results.get(id);
+	for (const [result, item] of required) {
 		if (result?.status !== 'normal-returns') throw new Error('Incomplete summary set');
-		functions.push({ id, sites: result.sites });
+		const part = item.field === undefined ? {} : { field: item.field, values: result.values };
+		functions.push({ id: item.id, ...part, sites: result.sites });
 		for (const site of result.sites) {
-			for (const call of site.calls) required.add(call.target);
+			for (const call of site.calls) {
+				required.set(select(call.target, call.field), { id: call.target, field: call.field });
+			}
 		}
 	}
 	return { root, status: first.status, parameters: first.parameters, functions };
@@ -307,16 +406,37 @@ function prepareReturns(module) {
 	const bodies = new Map(hir.mirFunctions.map(mir => [mir.declarationNodeId, mir]));
 	return hir.module.declarations.filter(fn => fn.kind === 'FunctionDeclaration').map(fn => {
 		const { name } = fn;
-		function analyze(summaries) {
+		function attempt(build) {
 			try {
-				const facts = dependencies(fn, bodies.get(fn.id), hir, nodes, summaries);
-				return { name, status: 'normal-returns', parameters: fn.parameters.map(p => p.name), facts };
+				return { name, status: 'normal-returns', parameters: fn.parameters.map(p => p.name), ...build() };
 			} catch (error) {
 				if (!(error instanceof Unsupported)) throw error;
 				return { name, status: 'unknown', reason: error.message, ...(error.cause ? { site: error.cause } : {}) };
 			}
 		}
-		return { name, analyze };
+		function analyze(summaries, projectors) {
+			return attempt(() => ({
+				facts: dependencies(fn, bodies.get(fn.id), hir, nodes, summaries, projectors),
+				...(projectors && { projectors }),
+			}));
+		}
+		// Reuse every non-return fact and the control graph. The private
+		// callbacks live only while processing this function in this check.
+		function project(local, key) {
+			return attempt(() => {
+				const projection = { key, values: [] };
+				const facts = local.facts.map(site => site.kind === 'return' ? local.projectors.get(site.id)(projection) : site);
+				return { facts, projection };
+			});
+		}
+		function recordFields() {
+			const { arena, symbols } = hir.semantic;
+			const signature = arena.get(symbols.get(fn.symbolId)?.typeId);
+			if (signature.kind !== 'function') return;
+			const type = arena.get(signature.result);
+			if (type.kind === 'named' && type.declarationKind === 'record' && type.definitionId) return type.fields;
+		}
+		return { name, analyze, recordFields, project };
 	});
 }
 
