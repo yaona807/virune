@@ -860,18 +860,53 @@ export class JavaScriptEmitter {
 		return `(${left} ${expression.operator} ${right})`;
 	}
 
+	// Nested matches emit their own wrappers, but awaiting one also suspends its parent.
+	// Cache those boundaries so a chain of nested matches is scanned only once.
+	readonly #matchAwaits = new WeakMap<A.MatchExpression, boolean>();
+
+	private containsAwait(expression: A.Expression): boolean {
+		switch (expression.kind) {
+			case 'AwaitExpression': return true;
+			case 'MatchExpression': {
+				const cached = this.#matchAwaits.get(expression);
+				if (cached !== undefined) return cached;
+				const suspends = this.containsAwait(expression.target) || expression.arms.some(arm =>
+					(arm.guard !== undefined && this.containsAwait(arm.guard)) || this.containsAwait(arm.expression));
+				this.#matchAwaits.set(expression, suspends);
+				return suspends;
+			}
+			case 'CallExpression': return this.containsAwait(expression.callee) || expression.arguments.some(arg => this.containsAwait(arg));
+			case 'FieldExpression': return this.containsAwait(expression.target);
+			case 'IndexExpression': return this.containsAwait(expression.target) || this.containsAwait(expression.index);
+			case 'BinaryExpression': case 'PipelineExpression': return this.containsAwait(expression.left) || this.containsAwait(expression.right);
+			case 'UnaryExpression': case 'TryExpression': return this.containsAwait(expression.operand);
+			case 'ConditionalExpression': return this.containsAwait(expression.condition) || this.containsAwait(expression.thenExpression) || this.containsAwait(expression.elseExpression);
+			case 'ListExpression': case 'TupleExpression': return expression.items.some(item => this.containsAwait(item));
+			case 'RecordExpression': case 'RecordUpdateExpression': case 'ContextualAggregateExpression':
+				return (expression.kind === 'RecordUpdateExpression' && this.containsAwait(expression.base))
+					|| expression.entries.some(entry => this.containsAwait(entry.value));
+			// Lambdas and child tasks own their awaits. Views are direct component returns.
+			case 'LambdaExpression': case 'ParallelExpression': case 'ViewExpression':
+			case 'LiteralExpression': case 'IdentifierExpression': case 'WildcardExpression': return false;
+		}
+	}
+
 	private match(expression: A.MatchExpression, contextName: string): string {
 		const temp = `$match${this.#temporary++}`;
-		const lines: string[] = [`(() => {`, `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
+		const suspends = this.containsAwait(expression);
+		const lines = [suspends ? '(await (async () => {' : '(() => {', `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
 		for (const arm of expression.arms) {
 			const pattern = this.pattern(arm.pattern, temp);
 			lines.push(`\tif (${pattern.condition}) {`);
 			for (const binding of pattern.bindings) lines.push(`\t\t${binding}`);
-			if (arm.guard !== undefined) lines.push(`\t\tif (${this.expression(arm.guard, contextName)}) return ${this.expression(arm.expression, contextName)};`);
-			else lines.push(`\t\treturn ${this.expression(arm.expression, contextName)};`);
+			const guard = arm.guard === undefined ? '' : `if (${this.expression(arm.guard, contextName)}) `;
+			const body = this.expression(arm.expression, contextName);
+			// Returning a Future directly from an async wrapper would adopt its promise.
+			const result = suspends ? `{ value: ${body} }` : body;
+			lines.push(`\t\t${guard}return ${result};`);
 			lines.push('\t}');
 		}
-		lines.push(`\treturn panic('Non-exhaustive match reached at runtime');`, '})()');
+		lines.push(`\treturn panic('Non-exhaustive match reached at runtime');`, suspends ? '})()).value' : '})()');
 		return lines.join('\n');
 	}
 
