@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { checkFixture } from './measure-calls.mjs';
 import { indexCalls, queryCalls } from './call-query.mjs';
 import { bypassStatus, callsAvoiding, compareBoundary } from './call-boundary.mjs';
@@ -122,5 +124,16 @@ test('bounded walk enumeration checks all 4096 relations on three active nodes p
 		assert.deepEqual(sites.map(s => s.caller + '>' + s.callee), [...expected].sort(), 'mask ' + mask);
 		assert.equal(witness.length, Number.isFinite(shortest) ? shortest + 1 : 0);
 		for (let i = 1; i < witness.length; i++) assert.ok(expected.has(witness[i - 1] + '>' + witness[i]));
+	}
+});
+
+
+test('boundary measurement requires a pinned project and both or neither history directories', () => {
+	const script = fileURLToPath(new URL('./measure-boundaries.mjs', import.meta.url));
+	for (const args of [[], ['pinned', 'base'], ['pinned', 'base', 'head', 'extra']]) {
+		const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+		assert.notEqual(result.status, 0);
+		assert.equal(result.stdout, '');
+		assert.match(result.stderr, /Expected pinned project directory/u);
 	}
 });

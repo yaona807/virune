@@ -1,5 +1,12 @@
-// Run from the repository root after building. Optional arguments are
-// trusted local copies of selfhost/mvp immediately before and after #910.
+// Run from the repository root after building. Extract the trusted pinned
+// source project (do not execute historical tools):
+//   pinned=$(mktemp -d)
+//   git archive c3e54bd8592befc2fe5464a6c73191dace8fb10c selfhost/mvp | tar -x -C "$pinned"
+//   node scripts/semantic-intelligence/measure-boundaries.mjs "$pinned/selfhost/mvp"
+// For the optional #910 replay, also extract selfhost/mvp from
+// e771d256ae5be40b1c73a394a8c72864e727c4b7 and
+// 835048250f0c3fe3a48a3111e5656c3917e26f0c into separate directories;
+// pass those base and head project paths after the pinned project path.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { relative, resolve, sep } from 'node:path';
@@ -96,13 +103,13 @@ function pooled(rows) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	const args = process.argv.slice(2);
-	if (![0, 2].includes(args.length)) throw new Error('Expected zero arguments or both #910 directories');
-	const current = await load('selfhost/mvp', sources);
+	if (![1, 3].includes(args.length)) throw new Error('Expected pinned project directory, optionally followed by both #910 directories');
+	const current = await load(args[0], sources);
 	const rows = questions.map(rule => measure(current, rule));
 	const report = { totals: pooled(rows), rows };
-	if (args.length) {
-		const base = await load(args[0], history.base);
-		const head = await load(args[1], history.head);
+	if (args.length === 3) {
+		const base = await load(args[1], history.base);
+		const head = await load(args[2], history.head);
 		const { change } = compareBoundary(base.index, head.index, history.before);
 		report.pr910 = { change, base: measure(base, history.before), head: measure(head, history.after) };
 	}
