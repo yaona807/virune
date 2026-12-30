@@ -50,7 +50,7 @@ test('a line before an attribute moves the declaration but a line after it chang
 	const text = '@jsExport\npub fn keep(n: Int) -> Int => n\n';
 	const a = await first(text);
 	const before = await first('\n' + text);
-	const inside = await first(text.replace('\n', '\n\n'));
+	const inside = await first('@jsExport\n\npub fn keep(n: Int) -> Int => n\n');
 	assert.equal(a.implementationSha256, digest(text));
 	assert.equal(a.implementationSha256, before.implementationSha256);
 	assert.notEqual(a.implementationSha256, inside.implementationSha256);
