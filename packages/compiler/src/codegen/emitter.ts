@@ -890,16 +890,18 @@ export class JavaScriptEmitter {
 				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
-			case 'RangePattern': return { condition: `Number.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
+			// Array, Number and globalThis can all be source bindings. Resolve
+			// the constructors from literals, never from a matched value.
+			case 'RangePattern': return { condition: `(0).constructor.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
 			case 'ListPattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
 				const bindings: string[] = [];
 				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
 				if (pattern.rest?.kind === 'BindingPattern') bindings.push(`const ${this.nameOf(pattern.rest.symbolId, pattern.rest.name)} = ${target}.slice(${pattern.items.length});`);
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'TuplePattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
 				const bindings: string[] = [];
 				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
