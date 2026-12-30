@@ -245,12 +245,17 @@ fn validateImports(specifier: String, values: List<ProjectInteropImport>) -> Pro
 		if !validImportKind(value.kind) {
 			diagnostics = List.append(diagnostics, diagnostic("SHP2304", "Unsupported interop import kind " + value.kind, Some(specifier)))
 		}
-		let importedName = optionText(value.importedName)
-		if importRequiresName(value.kind) && String.length(importedName) == 0 {
-			diagnostics = List.append(diagnostics, diagnostic("SHP2305", "Interop import kind " + value.kind + " requires importedName", Some(specifier)))
+		let requiresName = importRequiresName(value.kind)
+		let validName = match value.importedName {
+			Some(name) => requiresName && String.length(name) > 0
+			None => !requiresName
 		}
-		if !importRequiresName(value.kind) && String.length(importedName) > 0 {
-			diagnostics = List.append(diagnostics, diagnostic("SHP2306", "Interop import kind " + value.kind + " cannot contain importedName", Some(specifier)))
+		if !validName {
+			if requiresName {
+				diagnostics = List.append(diagnostics, diagnostic("SHP2305", "Interop import kind " + value.kind + " requires importedName", Some(specifier)))
+			} else {
+				diagnostics = List.append(diagnostics, diagnostic("SHP2306", "Interop import kind " + value.kind + " cannot contain importedName", Some(specifier)))
+			}
 		}
 		let key = importKey(value)
 		if containsText(seen, key) {
@@ -266,11 +271,11 @@ fn validateImports(specifier: String, values: List<ProjectInteropImport>) -> Pro
 }
 
 fn runtimeFormatDiagnostics(specifier: String, value: String?) -> List<ProjectInteropManifestDiagnostic> {
-	let format = optionText(value)
-	if String.length(format) > 0 && !validRuntimeFormat(format) {
-		return [diagnostic("SHP2313", "Unsupported runtime format " + format, Some(specifier))]
+	return match value {
+		Some("") => [diagnostic("SHP2313", "Resolution witness runtimeFormat cannot be empty", Some(specifier))]
+		Some(format) => if validRuntimeFormat(format) then [] else [diagnostic("SHP2313", "Unsupported runtime format " + format, Some(specifier))]
+		None => []
 	}
-	return []
 }
 
 fn validateWitness(specifier: String, platform: String, value: ProjectResolutionWitness) -> ProjectResolutionWitnessValidation {

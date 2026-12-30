@@ -5,6 +5,7 @@
 //! project emitter. The current lowering accepts the established Pure Core MVP
 //! subset. The canonical 31-module source set now passes full-language lowering and deterministic emission.
 import { publicPrefixAt } from "./project-linker.virune"
+import { FfiPlacementIssue, unsafeModulePlacement, unsafeExternPlacement } from "./frontend-ffi.virune"
 import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
@@ -326,15 +327,20 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else projectUnexpectedTokenDiagnostic(source.text, value)
+		} else positionProjectParseDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
 }
 
-fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
+	if value.code == "L0010" || value.code == "L0011" || value.code == "L0012" || value.code == "L0013" {
+		// Documentation groups use half-open ranges in both project kernels.
+		let span = parserSpan(legacyDiagnosticPosition(text, start, false), legacyDiagnosticPosition(text, end, false))
+		return parserDiagnostic(value.code, value.message, span)
+	}
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
 	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
@@ -3975,7 +3981,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2023" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				if value.code == "L2097" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4534,6 +4540,46 @@ fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
 		documentation: [],
 	}
 	}
+}
+
+fn unsafeKeywordDiagnostics(projectModule: ProjectLinkModulePayload, marker: FrontendAstNode, issues: List<FfiPlacementIssue>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	if List.isEmpty(issues) {
+		return diagnostics
+	}
+	// Both the module directive and the extern modifier start at unsafe.
+	// Leave following whitespace and the rest of the directive out of the range.
+	let start = legacyDiagnosticPosition(projectModule.source, marker.span.start, false)
+	let width = String.length("unsafe")
+	let end = parserPosition(start.offset + width, start.line, start.column + width)
+	for issue in issues {
+		let value = parserDiagnostic(issue.code, issue.message, parserSpan(start, end))
+		diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+	}
+	return diagnostics
+}
+
+fn moduleFfiPlacementDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
+	let nodes = projectModule.parse.nodes
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	let mut moduleUnsafe = false
+	for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "UnsafeModule" {
+			moduleUnsafe = true
+			diagnostics = List.concat(diagnostics, unsafeKeywordDiagnostics(projectModule, declaration, unsafeModulePlacement(projectModule.path)))
+		}
+		if declaration.kind == "ExternDeclaration" {
+			for child in declaration.children {
+				let modifier = projectAstNodeAt(nodes, child)
+				if modifier.kind == "ExternModifiers" && modifier.text == "unsafe" {
+					let issues = unsafeExternPlacement(projectModule.path, moduleUnsafe)
+					diagnostics = List.concat(diagnostics, unsafeKeywordDiagnostics(projectModule, modifier, issues))
+				}
+			}
+		}
+	}
+	return diagnostics
 }
 
 fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
@@ -6210,6 +6256,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		for value in functionTypeEffectDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
+		frontendDiagnostics = List.concat(frontendDiagnostics, moduleFfiPlacementDiagnostics(projectModule))
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
