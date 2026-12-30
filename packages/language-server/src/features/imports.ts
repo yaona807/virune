@@ -1,4 +1,4 @@
-import { lex, type BuiltModule, type ImportDeclaration } from '@virune/compiler/experimental';
+import { lex, syntaxStartOf, type BuiltModule, type ImportDeclaration } from '@virune/compiler/experimental';
 import { CodeActionKind, TextEdit, type CodeAction } from 'vscode-languageserver/node';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { filePathToUri, offsetToPosition } from '../analysis/position.js';
@@ -74,9 +74,11 @@ function importLayout(module: BuiltModule) {
 	let headerEnd = ast.documentation === undefined ? undefined : lineEnd(text, ast.documentation.span.end.offset);
 	if (ast.imports.length === 0 && !ast.unsafe) return { blocks, headerEnd };
 
-	// Completion only needs the module preamble, even in a large file.
-	const first = ast.declarations[0]?.span.start.offset;
-	const prefix = first === undefined ? text : text.slice(0, text.lastIndexOf('\n', first - 1) + 1);
+	// Empty declarations can have a zero diagnostic span. Bound lexing by
+	// the actual syntax start, or use the full text if metadata is absent.
+	const first = ast.declarations[0];
+	const boundary = first === undefined ? undefined : syntaxStartOf(first);
+	const prefix = boundary === undefined ? text : text.slice(0, boundary);
 	const { tokens, errors } = lex(prefix);
 	if (errors.length > 0) return undefined;
 	let start: number | undefined;

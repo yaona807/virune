@@ -139,6 +139,26 @@ test('auto import separates unterminated last lines without changing their EOF c
 	insert('//! Docs\r\n' + a, '//! Docs\r\n' + a + '\r\n' + helper);
 });
 
+test('empty declarations do not hide preceding imports or unsafe headers', () => {
+	for (const declaration of ['record Marker {}', 'pub record Other {}', 'enum Empty {}']) {
+		organize([z, b, declaration].join('\n'), [b, z, declaration].join('\n'));
+		insert([a, declaration].join('\n'), [a, helper, declaration].join('\n'));
+		insert(['unsafe module', declaration].join('\r\n'), ['unsafe module', helper, declaration].join('\r\n'));
+	}
+});
+
+test('import edits still work when a cloned module lacks parser metadata', () => {
+	const text = [z, b, 'record Marker {}'].join('\n');
+	const module = structuredClone(parse(text));
+	const edits = organizeImportsAction(module)?.edit?.changes?.[uri];
+	assert.ok(edits);
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	assert.equal(TextDocument.applyEdits(document, edits), [b, z, 'record Marker {}'].join('\n'));
+	const [item] = autoImportItems([autoImport], module, module.source, new Set());
+	assert.ok(item?.additionalTextEdits);
+	assert.equal(TextDocument.applyEdits(document, item.additionalTextEdits), [z, b, helper, 'record Marker {}'].join('\n'));
+});
+
 test('auto import quotes the module specifier as a single string literal', () => {
 	const module = parse(main);
 	const symbol = { ...autoImport, modulePath: join(tmpdir(), 'part"two.virune') };
