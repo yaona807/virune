@@ -55,6 +55,10 @@ export function createSemanticReviewPilotSubmissionTemplate(cohort) {
 
 /** Score manually coded, anonymous responses to one full, exact pilot packet. */
 export function scoreSemanticReviewPilot(submission) {
+	return evaluate(submission);
+}
+
+function evaluate(submission, observe) {
 	exactFields(submission, ['schemaVersion', 'cohort', 'packetSha256', 'keySha256', 'observations']);
 	assert.equal(submission.schemaVersion, schemaVersion);
 	const { packet, packetSha256 } = packetIdentity(submission.cohort);
@@ -96,6 +100,7 @@ export function scoreSemanticReviewPilot(submission) {
 		}
 
 		const condition = task.evidence === undefined ? 'withoutEvidence' : 'withEvidence';
+		observe?.(condition, expected.category, result);
 		const bucket = buckets[condition][expected.category];
 		bucket.observations++;
 		bucket.boundaryComprehension[result.boundaryResponse]++;
@@ -123,13 +128,61 @@ export function scoreSemanticReviewPilot(submission) {
 	};
 }
 
+function timingFor(rows, windowMs) {
+	const matched = rows.filter(row => row.matchesExpectedFinding === true);
+	const hits = matched.filter(row => row.firstFindingMs <= windowMs);
+	const observedMs = hits.reduce((total, row) => total + row.firstFindingMs, 0);
+	const totalWithoutMatchMs = observedMs + (rows.length - hits.length) * windowMs;
+	assert(Number.isSafeInteger(totalWithoutMatchMs), 'Inexact window total');
+	return {
+		opportunities: rows.length,
+		matchedByWindow: hits.length,
+		matchedAfterWindow: matched.length - hits.length,
+		reviewsPastWindow: rows.filter(row => row.elapsedMs > windowMs).length,
+		totalWithoutMatchMs,
+		meanWithoutMatchMs: rows.length ? totalWithoutMatchMs / rows.length : null,
+		meanAmongMatchesByWindowMs: hits.length ? observedMs / hits.length : null,
+	};
+}
+
+/** Use the same prespecified window for both arms. Only the first reported finding was coded. */
+export function scoreSemanticReviewPilotWindow(submission, windowMs) {
+	assert(Number.isSafeInteger(windowMs) && windowMs > 0, 'Expected a positive integer window in ms');
+	const trials = { withEvidence: [], withoutEvidence: [] };
+	const score = evaluate(submission, (arm, category, row) => {
+		if (category !== 'none') trials[arm].push({ category, row });
+	});
+	const timing = Object.fromEntries(Object.entries(trials).map(([arm, entries]) => {
+		const rows = key => entries.filter(item => item.category === key).map(item => item.row);
+		return [arm, {
+			all: timingFor(entries.map(item => item.row), windowMs),
+			modeled: timingFor(rows('modeled'), windowMs),
+			'outside-model': timingFor(rows('outside-model'), windowMs),
+		}];
+	}));
+	return {
+		schemaVersion: 1,
+		claim: 'experimental-semantic-evidence-review-pilot-window',
+		scope: 'First report only. A missing, incorrect or late match contributes the full window, regardless of time worked. Clean cases remain in score only.',
+		windowMs, score, timing,
+	};
+}
+
+function run(args) {
+	const usage = 'Usage: node scripts/score-semantic-review-pilot.mjs --template <1|2|3|4> or [--window-ms <ms>] <coded-submission.json>';
+	const [input, value, path] = args;
+	if (input === '--template') {
+		assert.equal(args.length, 2, usage);
+		return createSemanticReviewPilotSubmissionTemplate(value);
+	}
+	if (input === '--window-ms' && args.length > 1) {
+		assert(args.length === 3 && /^[1-9][0-9]*$/u.test(value) && Number.isSafeInteger(Number(value)), usage);
+		return scoreSemanticReviewPilotWindow(JSON.parse(readFileSync(path, 'utf8')), Number(value));
+	}
+	assert.equal(args.length, 1, usage);
+	return scoreSemanticReviewPilot(JSON.parse(readFileSync(input, 'utf8')));
+}
+
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-	const usage = 'Usage: node scripts/score-semantic-review-pilot.mjs --template <1|2|3|4> or <coded-submission.json>';
-	const [, , input, cohort] = process.argv;
-	const template = input === '--template';
-	assert.equal(process.argv.length, template ? 4 : 3, usage);
-	const result = template
-		? createSemanticReviewPilotSubmissionTemplate(cohort)
-		: scoreSemanticReviewPilot(JSON.parse(readFileSync(input, 'utf8')));
-	console.log(JSON.stringify(result, null, 2));
+	console.log(JSON.stringify(run(process.argv.slice(2)), null, 2));
 }

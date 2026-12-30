@@ -82,9 +82,18 @@ export function debugValue(value: unknown): string {
 	if (typeof value === 'string') return JSON.stringify(value);
 	if (typeof value === 'bigint') return `${value}n`;
 	try {
-		return JSON.stringify(value);
+		const encoded = JSON.stringify(value);
+		// Unit and a record's toJSON may both produce undefined.
+		if (encoded !== undefined) return encoded;
 	} catch {
+		// Non-JSON values retain the existing string fallback.
+	}
+	try {
 		return String(value);
+	} catch {
+		// Virune records may have a null prototype and no primitive
+		// conversion. Debug.format still promises a String.
+		return Object.prototype.toString.call(value);
 	}
 }
 
