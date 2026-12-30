@@ -308,6 +308,41 @@ test('const declarations are compile-time restricted and public constants are ex
 	assert.equal(module.version(), '1.0');
 });
 
+test('module initializers can call imported and local functions before main', async () => {
+	const root = await project({
+		'math.virune': 'pub fn twice(value: Int) -> Int => value * 2\n',
+		'main.virune': 'import { twice } from "./math.virune"\n'
+			+ 'let answer: Int = twice(rootTaskContext(20))\n'
+			+ 'fn rootTaskContext(n: Int) -> Int => n + 1\n'
+			+ 'pub fn main() -> Int => answer\n',
+	});
+	assert.deepEqual(errors(await buildProject(root, true)), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.main(), 42);
+});
+
+test('module initializers provide context to calls inside a deferred synchronous lambda', async () => {
+	const root = await project({
+		'main.virune': 'fn increase(n: Int) -> Int => n + 1\n'
+			+ 'let bump = fn(n: Int) -> Int {\n\treturn increase(n)\n}\n'
+			+ 'pub fn main() -> Int => bump(41)\n',
+	});
+	assert.deepEqual(errors(await buildProject(root, true)), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.main(), 42);
+});
+
+test('module initializers can start a pure future and await it inside an async function', async () => {
+	const root = await project({
+		'main.virune': 'async fn increase(n: Int) -> Int => n + 1\n'
+			+ 'let pending = increase(41)\n'
+			+ 'pub async fn main() -> Int => await pending\n',
+	});
+	assert.deepEqual(errors(await buildProject(root, true)), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(await api.main(), 42);
+});
+
 test('user capabilities are validated and flow through higher-order functions', async () => {
 	const root = await project({
 		'main.virune': 'fn auditLog(message: String) -> Unit uses Console {\n\tConsole.print(message)\n\treturn Unit\n}\n\nfn invoke(action: fn(String) -> Unit uses Console) -> Unit uses Console {\n\taction("event")\n\treturn Unit\n}\n\npub fn run() -> Unit uses Console {\n\tinvoke(auditLog)\n\treturn Unit\n}\n',

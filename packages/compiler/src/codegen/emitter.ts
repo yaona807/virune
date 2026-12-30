@@ -191,7 +191,9 @@ export class JavaScriptEmitter {
 				const name = this.nameOf(declaration.symbolId, declaration.name);
 				const visible = safeName(declaration.name);
 				const alias = prefix !== '' && name !== visible;
-				this.#writer.line(`${alias ? '' : prefix}const ${name} = ${this.expression(declaration.value)};`);
+				// Initializers and synchronous lambdas defined here have no enclosing $ctx.
+				const value = this.expression(declaration.value, 'rootTaskContext()');
+				this.#writer.line(`${alias ? '' : prefix}const ${name} = ${value};`);
 				if (alias) this.#writer.line(`export { ${name} as ${visible} };`);
 				break;
 			}
