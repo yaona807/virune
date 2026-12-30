@@ -9953,6 +9953,87 @@ test('qualified byte and URL results retain complete expression-body diagnostic 
 	});
 });
 
+test('String member calls and function values resolve the same runtime signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [type, expression, expected] of [
+			['Bool', 'String.endsWith("xy🌿", "🌿")', true],
+			['Bool', 'String.endsWith("🌿", "")', true],
+			['Bool', 'String.isEmpty("") && String.isNotEmpty(" ")', true],
+			['String', 'String.trim("  余白  ")', '余白'],
+			['String', 'String.trimStart("  a  ")', 'a  '],
+			['String', 'String.trimEnd("  a  ")', '  a'],
+			['String', 'String.toUpperCase("Straße")', 'STRASSE'],
+			['String', 'String.toLowerCase("İ")', 'i̇'],
+			['List<String>', 'String.split("🔵a🔵", "🔵")', ['', 'a', '']],
+			['String', 'String.join(String.split("a-b-c", "-"), ",")', 'a,b,c'],
+			['String', 'String.replace("aba", "a", "x")', 'xbx'],
+			['String', 'String.replace("ab", "", "-")', '-a-b-'],
+			['String', 'match String.at("a🌿b", 1) { Some(x) => x, None => "missing" }', '🌿'],
+			['String', 'match String.at("🌿", 1) { Some(x) => x, None => "missing" }', 'missing'],
+			['String', 'match String.at("🌿", -1) { Some(x) => x, None => "missing" }', 'missing'],
+		] as const) {
+			const text = `pub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			assert.equal(actual.accepted, true, text);
+			const runtime = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(runtime, await executeKernelOutputWithNode(request, stable), text);
+			assert.deepEqual(runtime.returnValue, expected, text);
+		}
+		for (const text of [
+			'pub fn main() -> Bool {\n let suffix = String.endsWith\n return suffix("abc", "bc")\n}\n',
+			'pub fn main() -> Bool {\n let trim = String.trim\n return trim(" 🌿 ") == "🌿"\n}\n',
+			'pub fn main() -> Bool {\n let size = String.length\n return size("🚀") == 1\n}\n',
+			'pub fn main() -> Bool {\n let stringEndsWith = String.endsWith\n return stringEndsWith("abc", "c")\n}\n',
+			'fn apply(f: fn(String) -> String) -> String => f(" café ")\npub fn main() -> Bool => apply(String.trim) == "café"\n',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			assert.deepEqual(actual.emittedModules, stable.emittedModules, text);
+			assert.equal((await executeKernelOutputWithNode(request, actual)).returnValue, true, text);
+		}
+	});
+});
+
+test('String calls validate argument types and arities before publishing HIR', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [type, expression, code] of [
+			['Bool', 'String.endsWith("abc")', 'L2013'],
+			['Bool', 'String.endsWith("abc", false)', 'L2043'],
+			['String', 'String.replace("x", "y")', 'L2013'],
+			['String', 'String.replace("x", "y", 0)', 'L2043'],
+			['String', 'String.trim(42)', 'L2043'],
+			['String?', 'String.at("text", "0")', 'L2043'],
+			['List<String>', 'String.split("text", 1)', 'L2043'],
+			['Bool', 'String.isEmpty()', 'L2013'],
+			['Int', 'String.length("ab", "cd")', 'L2013'],
+			['Bool', 'String.contains("a")', 'L2013'],
+			['String', 'String.join([])', 'L2013'],
+			['String', 'String.slice("ab", 0)', 'L2013'],
+			['String', 'String.trim<Int>("ab")', 'L2046'],
+		] as const) {
+			const text = `// 🌿\r\npub fn main() -> ${type} => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), [code], text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
 test('Unicode normalization and grapheme boundaries agree with Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

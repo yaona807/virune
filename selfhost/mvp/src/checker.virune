@@ -300,6 +300,41 @@ fn runtimeSignature(binding: String, parameters: List<MvpType>, result: MvpType)
 	})
 }
 
+// Calls, first-class references and recovery all use the same signature.
+// Each binding names an existing export of the text runtime.
+fn stringSignature(name: String) -> Signature? {
+	let text = MvpType.StringType
+	let number = MvpType.IntType
+	let flag = MvpType.BoolType
+	let texts = MvpType.ListType(MvpListElementType.StringElement)
+	return match name {
+		"String.codePoints" => runtimeSignature("stringCodePoints", [text], texts)
+		"String.graphemes" => runtimeSignature("stringGraphemes", [text], texts)
+		"String.length" => runtimeSignature("stringLength", [text], number)
+		"String.graphemeLength" => runtimeSignature("stringGraphemeLength", [text], number)
+		"String.trim" => runtimeSignature("stringTrim", [text], text)
+		"String.trimStart" => runtimeSignature("stringTrimStart", [text], text)
+		"String.trimEnd" => runtimeSignature("stringTrimEnd", [text], text)
+		"String.contains" => runtimeSignature("stringContains", [text, text], flag)
+		"String.startsWith" => runtimeSignature("stringStartsWith", [text, text], flag)
+		"String.endsWith" => runtimeSignature("stringEndsWith", [text, text], flag)
+		"String.toLowerCase" => runtimeSignature("stringToLowerCase", [text], text)
+		"String.toUpperCase" => runtimeSignature("stringToUpperCase", [text], text)
+		"String.split" => runtimeSignature("stringSplit", [text, text], texts)
+		"String.join" => runtimeSignature("stringJoin", [texts, text], text)
+		"String.replace" => runtimeSignature("stringReplace", [text, text, text], text)
+		"String.slice" => runtimeSignature("stringSlice", [text, number, MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)], text)
+		"String.at" => runtimeSignature("stringAt", [text, number], MvpType.OptionalType(MvpOptionalElementType.StringOptionalElement))
+		"String.normalizeNfc" => runtimeSignature("stringNormalizeNfc", [text], text)
+		"String.normalizeNfd" => runtimeSignature("stringNormalizeNfd", [text], text)
+		"String.normalizeNfkc" => runtimeSignature("stringNormalizeNfkc", [text], text)
+		"String.normalizeNfkd" => runtimeSignature("stringNormalizeNfkd", [text], text)
+		"String.isEmpty" => runtimeSignature("stringIsEmpty", [text], flag)
+		"String.isNotEmpty" => runtimeSignature("stringIsNotEmpty", [text], flag)
+		_ => None
+	}
+}
+
 fn byteSignature(name: String) -> Signature? {
 	let bytes = MvpType.NamedType("Bytes")
 	let mutableBytes = MvpType.NamedType("MutableBytes")
@@ -406,6 +441,9 @@ fn fixedIntegerSignature(name: String) -> Signature? {
 
 // Resolve only actual built-in members, never a user-declared name prefix.
 fn builtinQualifiedSignature(name: String) -> Signature? {
+	if String.startsWith(name, "String.") {
+		return stringSignature(name)
+	}
 	if isUrlMember(name) {
 		let result = if name == "Url.decodeComponent" then MvpType.NamedType("Result<String,JsError>") else if name == "Url.isValid" then MvpType.BoolType else MvpType.StringType
 		return runtimeSignature(name, [MvpType.StringType], result)
@@ -4511,80 +4549,6 @@ fn checkListLastCall(node: MvpExpression, context: CheckContext, expressions: Li
 	return Ok(checkedBuiltinCall(node, resultType, [checked.expressionId], checked.expressions))
 }
 
-// The six Unicode operations take one String. Ordinary declared and
-// previously supported builtin calls keep their existing checker paths.
-fn checkUnicodeTextCall(node: MvpExpression, resultType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	let checked = checkArguments(node, [MvpType.StringType], context, expressions)?
-	return Ok(checkedBuiltinCall(node, resultType, checked.expressionIds, checked.expressions))
-}
-
-fn checkStringLengthCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.length expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.IntType, [checked.expressionId], checked.expressions))
-}
-
-fn checkStringCodePointsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 1 {
-		return Err(errorDiagnostic("L2012", "String.codePoints expects 1 argument, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let sourceId = childAt(node, 0)?
-	let checked = checkExpectedExpression(sourceId, MvpType.StringType, context, expressions)?
-	let valueType = MvpType.ListType(MvpListElementType.StringElement)
-	return Ok(checkedBuiltinCall(node, valueType, [checked.expressionId], checked.expressions))
-}
-
-fn checkStringSliceCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 3 {
-		return Err(errorDiagnostic("L2012", "String.slice expects 3 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valueSourceId = childAt(node, 0)?
-	let startSourceId = childAt(node, 1)?
-	let endSourceId = childAt(node, 2)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedStart = checkExpectedExpression(startSourceId, MvpType.IntType, context, checkedValue.expressions)?
-	let endType = MvpType.OptionalType(MvpOptionalElementType.IntOptionalElement)
-	let checkedEnd = checkExpectedExpression(endSourceId, endType, context, checkedStart.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValue.expressionId, checkedStart.expressionId, checkedEnd.expressionId], checkedEnd.expressions))
-}
-
-fn checkStringContainsCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.contains expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valueSourceId = childAt(node, 0)?
-	let searchSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedSearch = checkExpectedExpression(searchSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedSearch.expressionId], checkedSearch.expressions))
-}
-
-fn checkStringStartsWithCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.startsWith expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valueSourceId = childAt(node, 0)?
-	let prefixSourceId = childAt(node, 1)?
-	let checkedValue = checkExpectedExpression(valueSourceId, MvpType.StringType, context, expressions)?
-	let checkedPrefix = checkExpectedExpression(prefixSourceId, MvpType.StringType, context, checkedValue.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.BoolType, [checkedValue.expressionId, checkedPrefix.expressionId], checkedPrefix.expressions))
-}
-
-fn checkStringJoinCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
-	if List.length(node.children) != 2 {
-		return Err(errorDiagnostic("L2012", "String.join expects 2 arguments, received " + Debug.format(List.length(node.children)), node.span))
-	}
-	let valuesSourceId = childAt(node, 0)?
-	let separatorSourceId = childAt(node, 1)?
-	let valuesType = MvpType.ListType(MvpListElementType.StringElement)
-	let checkedValues = checkExpectedExpression(valuesSourceId, valuesType, context, expressions)?
-	let checkedSeparator = checkExpectedExpression(separatorSourceId, MvpType.StringType, context, checkedValues.expressions)?
-	return Ok(checkedBuiltinCall(node, MvpType.StringType, [checkedValues.expressionId, checkedSeparator.expressionId], checkedSeparator.expressions))
-}
-
 fn declarationFor(value: MvpType, declarations: List<MvpNominalDeclaration>) -> MvpNominalDeclaration? {
 	let name = match value {
 		NamedType(text) => namedBaseTypeName(text)
@@ -4866,33 +4830,6 @@ fn checkCall(node: MvpExpression, context: CheckContext, expressions: List<MvpHi
 	}
 	if node.text == "List.last" {
 		return checkListLastCall(node, context, expressions)
-	}
-	if node.text == "String.graphemeLength" {
-		return checkUnicodeTextCall(node, MvpType.IntType, context, expressions)
-	}
-	if node.text == "String.graphemes" {
-		return checkUnicodeTextCall(node, MvpType.ListType(MvpListElementType.StringElement), context, expressions)
-	}
-	if node.text == "String.normalizeNfc" || node.text == "String.normalizeNfd" || node.text == "String.normalizeNfkc" || node.text == "String.normalizeNfkd" {
-		return checkUnicodeTextCall(node, MvpType.StringType, context, expressions)
-	}
-	if node.text == "String.length" {
-		return checkStringLengthCall(node, context, expressions)
-	}
-	if node.text == "String.codePoints" {
-		return checkStringCodePointsCall(node, context, expressions)
-	}
-	if node.text == "String.slice" {
-		return checkStringSliceCall(node, context, expressions)
-	}
-	if node.text == "String.contains" {
-		return checkStringContainsCall(node, context, expressions)
-	}
-	if node.text == "String.startsWith" {
-		return checkStringStartsWithCall(node, context, expressions)
-	}
-	if node.text == "String.join" {
-		return checkStringJoinCall(node, context, expressions)
 	}
 	if node.text == "Debug.format" {
 		return checkDebugFormatCall(node, context, expressions)
