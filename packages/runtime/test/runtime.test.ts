@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listGet, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
+import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listFind, listGet, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
 
 test('Int checks safe arithmetic', () => {
 	assert.equal(intAdd(1, 2), 3);
@@ -10,6 +10,26 @@ test('Int checks safe arithmetic', () => {
 test('List access returns Option', () => {
 	assert.deepEqual(listGet([1], 0), Some(1));
 	assert.equal(listGet([1], 2).$tag, 'None');
+});
+
+test('List.find distinguishes a matching Unit from no match', () => {
+	const units = [undefined, undefined] as const;
+	assert.deepEqual(listFind(units, () => true), Some(undefined));
+	assert.deepEqual(listFind(units, () => false), None);
+	assert.deepEqual(listFind([], () => assert.fail('empty list')), None);
+	assert.deepEqual(listFind([None], () => true), Some(None));
+});
+
+test('List.find calls its predicate in order and stops at the first match', () => {
+	const visited: (number | undefined)[] = [];
+	const values = [1, 2, undefined, 3];
+	const found = listFind(values, value => {
+		visited.push(value);
+		return value === undefined || value === 3;
+	});
+	assert.deepEqual(visited, [1, 2, undefined]);
+	assert.deepEqual(found, Some(undefined));
+	assert.throws(() => listFind(values, () => { throw new Error('stop'); }), /stop/);
 });
 
 test('equality preserves primitive identity before structural comparison', () => {

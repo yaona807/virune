@@ -88,7 +88,11 @@ export const listTake = <T>(values: readonly T[], count: number): readonly T[] =
 export const listDrop = <T>(values: readonly T[], count: number): readonly T[] => values.slice(Math.max(0, count));
 export const listReverse = <T>(values: readonly T[]): readonly T[] => [...values].reverse();
 export const listSort = <T>(values: readonly T[], compare: (left: T, right: T) => number): readonly T[] => [...values].sort(compare);
-export const listFind = <T>(values: readonly T[], predicate: (value: T) => boolean): Option<T> => { const value = values.find(predicate); return value === undefined ? None : Some(value); };
+export const listFind = <T>(values: readonly T[], predicate: (value: T) => boolean): Option<T> => {
+	// Array.find uses undefined for both a missing element and a matching Unit.
+	for (const value of values) if (predicate(value)) return Some(value);
+	return None;
+};
 export const listAny = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.some(predicate);
 export const listAll = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.every(predicate);
 export const listFold = <T, U>(values: readonly T[], initial: U, reducer: (state: U, value: T) => U): U => values.reduce(reducer, initial);
