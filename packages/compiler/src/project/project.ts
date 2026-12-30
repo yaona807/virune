@@ -71,6 +71,11 @@ interface CachedProjectModule {
 	readonly built: BuiltModule;
 }
 
+interface Discovery {
+	readonly order: readonly string[];
+	readonly resolvedImports: ReadonlyMap<A.ImportDeclaration, string>;
+}
+
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 const beginBuild = Symbol('beginBuild');
@@ -107,7 +112,7 @@ export class ProjectBuildCache {
 	#fileIds = new Map<string, number>();
 	#nextFileId = 1;
 	#generation = 0;
-	#baseline: { host: ProjectHost; inputs: string; token: object } | undefined;
+	#baseline: { host: ProjectHost; inputs: string; token: object; discovery: Discovery | undefined } | undefined;
 
 	/** Stage all mutations, including pruning and FileId allocation, until success. */
 	public [beginBuild]() {
@@ -119,12 +124,13 @@ export class ProjectBuildCache {
 		return {
 			cache,
 			baseline: this.#baseline,
-			commit: (host: ProjectHost, inputs: string, token?: object) => {
+			getNormalized: (path: string) => cache.#entries.get(path),
+			commit: (host: ProjectHost, inputs: string, token?: object, discovery?: Discovery) => {
 				if (generation !== this.#generation) return;
 				this.#entries = cache.#entries;
 				this.#fileIds = cache.#fileIds;
 				this.#nextFileId = cache.#nextFileId;
-				this.#baseline = token === undefined ? undefined : { host, inputs, token };
+				this.#baseline = token === undefined ? undefined : { host, inputs, token, discovery };
 			},
 		};
 	}
@@ -154,12 +160,16 @@ export class ProjectBuildCache {
 	}
 
 	public get(path: string): CachedProjectModule | undefined { return this.#entries.get(resolve(path)); }
-	public set(path: string, value: CachedProjectModule): void { this.#entries.set(resolve(path), value); }
+	public set(path: string, value: CachedProjectModule): void {
+		this.#baseline = undefined;
+		this.#entries.set(resolve(path), value);
+	}
 
 	public prune(paths: ReadonlySet<string>): number {
 		let removed = 0;
 		for (const path of this.#entries.keys()) {
 			if (paths.has(path)) continue;
+			this.#baseline = undefined;
 			this.#entries.delete(path);
 			removed++;
 		}
@@ -178,7 +188,7 @@ export interface BuildProjectOptions {
 	 * covering contents, overlays, resolution, readability and host state. Paths must
 	 * be normalized absolute names as seen by readFile, including aliases. */
 	readonly sourceSnapshot?: { readonly token: object; readonly previous?: object; readonly changed: readonly string[] };
-	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number }) => void;
+	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number; dfsVisits: number }) => void;
 	readonly write?: boolean;
 	readonly additionalEntries?: readonly string[];
 	readonly host?: ProjectHost;
@@ -302,18 +312,87 @@ export async function buildProject(
 	// A reused parse proves exact source identity, including trivia and positions.
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
-	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
+	let dfsVisits = 0;
+	let discoveryEligible = true;
+	const reuseParse = (path: string, cached: CachedProjectModule) => {
+		const { parsed } = cached;
+		parsedByPath.set(path, parsed);
+		sourceHashes.set(path, cached.sourceHash);
+		mutableStats.reusedParsedModules++;
+		unchangedDiagnosticSources.add(parsed.source.id);
+		if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
+			interfaceHashes.set(path, cached.interfaceHash);
+		}
+		return parsed;
+	};
+	const prepare = (normalized: string, source: { text: string; hash?: string }) => {
+		const text = source.text;
+		const sourceHash = source.hash ?? contentHash(text);
+		const cached = transaction?.getNormalized(normalized);
+		// ProjectHost can supply an editor buffer with an unpaired surrogate.
+		// Encoding it for the digest replaces it with U+FFFD. Compare the
+		// original text before reusing the parse or any facts derived from it.
+		// An AST construction exception can be transient even for identical
+		// text. Retry it without discarding ordinary lexer or parser diagnostics.
+		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
+			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
+			return reuseParse(normalized, cached);
+		}
+		const parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
+		mutableStats.parsedModules++;
+		sourceHashes.set(normalized, sourceHash);
+		parsedByPath.set(normalized, parsed);
+		return parsed;
+	};
+
+	const validate = (path: string, ast: A.ModuleNode, diagnostics: DiagnosticBag) => {
+		validateModulePolicy(root, config, path, ast, diagnostics);
+		validateSignatureVisibility(ast, diagnostics);
+	};
+	const reuseDiscovery = async (): Promise<Discovery | undefined> => {
+		if (!baseline?.discovery || !cache || !snapshot || snapshot.changed.length > 1) return;
+		const previous = baseline.discovery;
+		const path = snapshot.changed[0];
+		if (path === undefined) return previous;
+		const before = cache.get(path)?.parsed.ast;
+		if (!before || !previous.order.includes(path)) return;
+
+		// Leave the demand read (even a rejection) for DFS on a miss. A prepared
+		// parse is already counted, but diagnostics belong at its DFS position.
+		const demand = readSource(path);
+		pending.set(path, demand);
+		const source = await demand;
+		if ('error' in source) return;
+		const parsed = prepare(path, source);
+		const ast = parsed.ast;
+		if (!ast || parsed.diagnostics.length || ast.imports.length !== before.imports.length) return;
+		if (ast.imports.some((item, index) => item.sourceKind !== before.imports[index]!.sourceKind
+			|| item.source !== before.imports[index]!.source)) return;
+		const diagnostics = new DiagnosticBag();
+		validate(path, ast, diagnostics);
+		if (diagnostics.items.length) return;
+		if (ast === before || !ast.imports.length) return previous;
+		const targets = new Map(previous.resolvedImports);
+		for (const [index, declaration] of ast.imports.entries()) {
+			const old = before.imports[index]!;
+			targets.set(declaration, previous.resolvedImports.get(old)!);
+			targets.delete(old);
+		}
+		return { order: previous.order, resolvedImports: targets };
+	};
+
 	const visiting = new Set<string>();
 	const visited = new Set<string>();
-	const order: string[] = [];
-
+	const dfsOrder: string[] = [];
+	const dfsImports = new Map<A.ImportDeclaration, string>();
 	const visit = async (path: string, fromImport?: A.ImportDeclaration): Promise<void> => {
 		const normalized = resolve(path);
 		if (visiting.has(normalized)) {
 			projectDiagnostics.error('L4002', `Module cycle detected at ${normalized}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); return;
 		}
 		if (visited.has(normalized)) return;
+		dfsVisits++;
 		visiting.add(normalized);
 		const source = await (pending.get(normalized) ?? readSource(normalized));
 		pending.delete(normalized);
@@ -324,35 +403,14 @@ export async function buildProject(
 			visiting.delete(normalized);
 			return;
 		}
-		const text = source.text;
-		const sourceHash = source.hash ?? contentHash(text);
-		sourceHashes.set(normalized, sourceHash);
-		const cached = cache?.get(normalized);
-		let parsed: ParsedModule;
-		// ProjectHost can supply an editor buffer with an unpaired surrogate.
-		// Encoding it for the digest replaces it with U+FFFD. Compare the
-		// original text before reusing the parse or any facts derived from it.
-		// An AST construction exception can be transient even for identical
-		// text. Retry it without discarding ordinary lexer or parser diagnostics.
-		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
-			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
-			parsed = cached.parsed;
-			mutableStats.reusedParsedModules++;
-			unchangedDiagnosticSources.add(parsed.source.id);
-			if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
-				interfaceHashes.set(normalized, cached.interfaceHash);
-			}
-		} else {
-			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
-			mutableStats.parsedModules++;
-		}
-		parsedByPath.set(normalized, parsed);
+		const parsed = parsedByPath.get(normalized) ?? prepare(normalized, source);
+		if (!parsed.ast || parsed.diagnostics.length) discoveryEligible = false;
 		if (parsed.ast !== undefined) {
-			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
-			validateSignatureVisibility(parsed.ast, projectDiagnostics);
+			validate(normalized, parsed.ast, projectDiagnostics);
 			const imports = parsed.ast.imports;
 			let lookahead = 0;
 			for (const [index, declaration] of imports.entries()) {
+				if (declaration.sourceKind !== 'virune' || !declaration.source.startsWith('.')) discoveryEligible = false;
 				if (declaration.sourceKind === 'javascript') continue;
 				if (host.concurrentReads) {
 					lookahead = Math.max(index, lookahead);
@@ -368,13 +426,23 @@ export async function buildProject(
 				const dependency = declaration.source.startsWith('.') ? relativeImport(normalized, declaration.source)
 					: await resolvePackageImport(root, declaration.source, host);
 				if (dependency === undefined) projectDiagnostics.error('L4003', `Cannot resolve import ${declaration.source}`, declaration.span);
-				else { resolvedImports.set(declaration, dependency); await visit(dependency, declaration); }
+				else { dfsImports.set(declaration, dependency); await visit(dependency, declaration); }
 			}
 		}
-		visiting.delete(normalized); visited.add(normalized); order.push(normalized);
+		visiting.delete(normalized); visited.add(normalized); dfsOrder.push(normalized);
 	};
-	if (includeConfigEntry) await visit(entry);
-	for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	const reused = canSkip ? await reuseDiscovery() : undefined;
+	if (reused) {
+		for (const path of reused.order) {
+			if (parsedByPath.has(path)) continue;
+			reuseParse(path, transaction!.getNormalized(path)!);
+		}
+	} else {
+		if (includeConfigEntry) await visit(entry);
+		for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	}
+	const { order, resolvedImports } = reused ?? { order: dfsOrder, resolvedImports: dfsImports };
+	const discovery = discoveryEligible && !projectDiagnostics.items.length ? { order, resolvedImports } : undefined;
 	const discovered = performance.now();
 	const repetitionHostLocator = discoverRepetitionHostLocator(
 		order.flatMap(path => {
@@ -409,7 +477,7 @@ export async function buildProject(
 		});
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
-		const cached = cache?.get(path);
+		const cached = transaction?.getNormalized(path);
 		if (cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
@@ -503,8 +571,8 @@ export async function buildProject(
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
 	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
-		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads });
-	transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token);
+		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits });
+	transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery);
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
 
