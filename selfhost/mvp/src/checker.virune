@@ -5613,7 +5613,8 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 			return Err(typeMismatch(right.valueType, left.valueType, source.span))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + traitDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
+			let display = equalityDiagnosticName(typeName(left.valueType), context.localRecordFields)
+			return Err(errorDiagnostic("L2049", "Type " + display + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
@@ -5745,29 +5746,70 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
+fn builtinSupportsEquality(name: String) -> Bool {
+	return name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Duration" || name == "Byte" || isFixedIntegerNamespace(name) || name == "Bytes" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" || name == "HttpBody"
+}
+
+// Map, Set and Result have named representations in the compact model.
+// Structural equality depends on every component, including the value of a Map.
+// Nominal types instead use the traits witnessed at their declaration.
+fn missingEqualityComponent(name: String, fields: List<MvpLocalRecordField>) -> Bool {
+	let shape = decomposeMvpTypeSpelling(name)
+	if shape.kind == "function" || shape.kind == "invalid" || shape.name == "Stream" || shape.name == "$Future" {
+		return true
+	}
+	let arity = builtinGenericTypeArity(shape.name)
+	if arity >= 0 && List.length(shape.components) != arity {
+		return true
+	}
+	if arity >= 0 || shape.kind == "tuple" || shape.kind == "optional" {
+		for part in shape.components {
+			if missingEqualityComponent(part, fields) {
+				return true
+			}
+		}
+		return false
+	}
+	if builtinSourceTypeArity(shape.name) >= 0 {
+		return !builtinSupportsEquality(shape.name)
+	}
+	return scopedRecordLacksEquality(name, fields)
+}
+
 fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
-	// Both Option<T> and T? must consult the same declaration for Eq.
-	return match listElementType(value) {
-		Some(element) => lacksEquality(element, fields)
-		None => match checkerOptionalElementType(value) {
-		Some(inner) => lacksEquality(inner, fields)
-		None => match value {
+	return match value {
+		BoolType => false
+		IntType => false
+		FloatType => false
+		StringType => false
+		UnitType => false
+		ErrorType => false
 		FutureType(_) => true
-		NamedType(name) => scopedRecordLacksEquality(name, fields)
-		TupleType(shape) => tupleLacksEquality(shape, fields)
-		_ => false
-	}
-	}
+		_ => missingEqualityComponent(typeName(value), fields)
 	}
 }
 
-fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>) -> Bool {
-	for element in tupleElementTypes(MvpType.TupleType(shape)) {
-		if lacksEquality(element, fields) {
-			return true
-		}
+// Render the complete operand only on failure. Resolve display names at the
+// leaves so nested provider keys retain the aliases visible to the caller.
+fn equalityDiagnosticName(text: String, fields: List<MvpLocalRecordField>) -> String {
+	let shape = decomposeMvpTypeSpelling(text)
+	if shape.kind == "named" || shape.kind == "invalid" {
+		return traitDiagnosticName(MvpType.NamedType(text), fields)
 	}
-	return false
+	let mut names: List<String> = []
+	for part in shape.components {
+		let display = equalityDiagnosticName(part, fields)
+		if shape.kind == "function" && List.length(names) + 1 == List.length(shape.components) {
+			return "fn(" + String.join(names, ", ") + ") -> " + display
+		}
+		names = List.append(names, display)
+	}
+	let argumentsText = String.join(names, ", ")
+	if shape.kind == "tuple" {
+		return "(" + argumentsText + ")"
+	}
+	let name = if shape.kind == "optional" then "Option" else shape.name
+	return name + "<" + argumentsText + ">"
 }
 
 fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedPattern, MvpDiagnostic> {
