@@ -127,6 +127,7 @@ test('unscorable labels, random hits, marginal flags, coverage loss and paired t
 		})) };
 	const first = evaluate([pair], [record], labels);
 	assert.equal(first.all.wins, 1);
+	assert.equal(first.meetsScreen, true);
 	assert.equal(first.mixed.prs, 1);
 	assert.equal(first.all.uniformExpectedHitsOnComplete, 1 / 3);
 	assert.equal(first.all.scores.C.meanChecksToFirst, 2);
@@ -137,6 +138,30 @@ test('unscorable labels, random hits, marginal flags, coverage loss and paired t
 	assert.equal(missing.all.unscorable, 1);
 	assert.equal(missing.comparable.prs, 0);
 	assert.equal(missing.all.scores.E.hits, 0);
+	assert.equal(missing.meetsScreen, false);
+	// Even if the selected failure and selected pass are both known, a
+	// missing unrelated label makes the PR incomplete. Do not pass the screen.
+	labels[0].outcomes[1] = trial(b, 1);
+	labels[0].outcomes[0] = trial(a, 0);
+	labels[0].outcomes[2] = null;
+	const partlyLabeled = evaluate([pair], [record], labels);
+	// Here C selects c (unknown), E selects b (failure): not a paired win.
+	assert.equal(partlyLabeled.all.wins, 0);
+	assert.equal(partlyLabeled.comparable.prs, 0);
+	assert.equal(partlyLabeled.meetsScreen, false);
+	const complete = [{ pr: 42, outcomes: [trial(a, 0), trial(b, 1), trial(c, 0)] }];
+	const incomplete = structuredClone(complete);
+	incomplete[0].outcomes[0] = null;
+	const observedSelections = evaluate([pair], [record], incomplete);
+	assert.equal(observedSelections.all.wins, 1);
+	assert.equal(observedSelections.comparable.prs, 0);
+	assert.equal(observedSelections.meetsScreen, false);
+	const another = { ...pair, pr: 43 };
+	const unavailable = { pr: 43, eligible: false, candidates: [] };
+	const unavailableLabels = { pr: 43, outcomes: pair.edits.map(() => null) };
+	assert.equal(evaluate([pair, another], [record, unavailable], [...complete, unavailableLabels]).meetsScreen, false);
+	const declaredAbsent = { ...another, old: { tree: null, inputs: null } };
+	assert.equal(evaluate([pair, declaredAbsent], [record, unavailable], [...complete, unavailableLabels]).meetsScreen, true);
 	assert.equal(pairedTail(3, 0), 0.25);
 	assert.equal(pairedTail(1, 1), 1);
 	assert.equal(pairedTail(0, 0), 1);

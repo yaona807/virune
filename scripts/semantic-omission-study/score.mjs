@@ -96,8 +96,8 @@ function summarize(cases) {
 	const assigned = cases.reduce((n, item) => n + item.assigned, 0);
 	const rows = cases.flatMap(item => item.rows).filter(row => row.failure !== null);
 	const scores = Object.fromEntries(methods.map(key => [key, methodMetrics(cases, key)]));
-	const wins = cases.filter(item => item.ranks.E.hit && !item.ranks.C.hit).length;
-	const losses = cases.filter(item => item.ranks.C.hit && !item.ranks.E.hit).length;
+	const wins = cases.filter(item => item.ranks.E.hit === true && item.ranks.C.hit === false).length;
+	const losses = cases.filter(item => item.ranks.C.hit === true && item.ranks.E.hit === false).length;
 	const complete = cases.filter(item => item.allLabeled);
 	const positivePRs = cases.filter(item => item.positives > 0).length;
 	const newFlags = rows.filter(row => row.C === 0 && row.E > 0);
@@ -123,7 +123,14 @@ export function evaluate(study, signals, omissions) {
 	const all = summarize(cases);
 	const comparable = summarize(paired);
 	const { C, E } = comparable.scores;
-	const meetsScreen = all.wins > all.losses && E.fp <= C.fp && all.scores.E.ranked === all.scores.C.ranked;
+	// A frozen missing-base project is not an observable comparison. Every
+	// other assigned PR needs both complete labels and complete rankings;
+	// missing evidence cannot produce a favorable paired screen.
+	const expected = cases.filter((_, i) => !(study[i].old.tree === null && study[i].old.inputs === null));
+	const completeComparison = expected.length > 0 && paired.length === expected.length
+		&& expected.every(item => paired.includes(item));
+	const meetsScreen = completeComparison && comparable.wins > comparable.losses
+		&& E.fp <= C.fp && all.scores.E.ranked === all.scores.C.ranked;
 	return { all, comparable, mixed: summarize(mixed), meetsScreen, cases };
 }
 

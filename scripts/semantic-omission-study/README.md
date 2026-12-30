@@ -50,6 +50,9 @@ Select **one file per PR**. Success means the selected omission fails. Require m
 - The official API control leads the one-slot comparison but misses 19 individual failures. It promotes an unreached parser in #110. S and E abstain there and in #133. Among 52 PRs with only modifications, A finds 14/14, D 9/14 and E 10/14. Among 19 with an addition, A and D find 18/19, E 9/19.
 - 22 of 23 added files and 34 of 164 modifications fail when omitted. No deletions in the measured set. Both unreached candidates pass. **19 of 131 passing omissions lose reachable modules** (22 module occurrences). In #142 restoring the old entry detaches the new symbol-scope implementation without a diagnostic. The other direction, omitting the new implementation, breaks the import.
 
+**Scoring guard correction after the recorded study:** count a discordance only when both selected outcomes are observed, and require complete labels and rankings on both arms for every assigned comparison other than the frozen missing-base project. An unavailable endpoint, omitted label, or unavailable ranking is not evidence for a positive screen. This correction does not change the recorded reference score digest or the rejection above.
+
+
 ## Cost in this implementation
 
 Linux x64, Node 24.22.3, Git 2.56.1, two fresh processes at a time on a four-CPU allocation. Use wait4 user + system CPU, monotonic elapsed including process startup and peak RSS per process. Each observation includes model and input checks. Time the API and probe as pairs. Totals include 11 unavailable task records for #108. Elapsed sums overlap in real time.
