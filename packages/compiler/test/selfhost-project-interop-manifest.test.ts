@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildProject } from '../src/project/project.js';
+import { KernelContractError, validateKernelInput } from '../src/selfhost/contract.js';
 
 const execFileAsync = promisify(execFile);
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -89,6 +90,53 @@ test('Interop Manifest validation canonicalizes modules, imports, and witness co
 			{ kind: 'side-effect', importedName: null },
 		]);
 		assert.deepEqual(first.modules[1]?.resolutionWitness?.conditions, ['import', 'node']);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
+test('Interop Manifest distinguishes absent names and formats from empty strings at both boundaries', async () => {
+	const loaded = await loadManifestModule();
+	try {
+		for (const [kind, importedName, runtimeFormat, codes] of [
+			['default', null, null, []],
+			['namespace', null, 'commonjs', []],
+			['side-effect', null, 'unknown', []],
+			['named', 'run', 'esm', []],
+			['type-only', 'Options', 'bundler', []],
+			['default', '', null, ['SHP2306']],
+			['namespace', '', 'esm', ['SHP2306']],
+			['side-effect', '', 'builtin', ['SHP2306']],
+			['named', '', null, ['SHP2305']],
+			['type-only', null, 'esm', ['SHP2305']],
+			['named', 'run', '', ['SHP2313']],
+			['default', '', '', ['SHP2306', 'SHP2313']],
+		] as const) {
+			const specifier = 'pkg';
+			const witness = { moduleSpecifier: specifier, conditions: ['node'], platform: 'node', providerVersion: '1' };
+			// A missing kernel property is represented by null for a Virune optional.
+			const metadata = {
+				imports: [importedName === null ? { kind } : { kind, importedName }],
+				resolutionWitness: runtimeFormat === null ? witness : { ...witness, runtimeFormat },
+			};
+			const checkKernel = () => validateKernelInput({
+				contractVersion: '1', languageVersion: '1.0', platform: 'node',
+				entryPath: 'src/main.virune',
+				sources: [{ path: 'src/main.virune', text: 'pub fn main() -> Int => 42\n' }],
+				interopManifest: { version: '1', modules: [{ specifier, metadata }] },
+				emit: { target: 'es2022', sourceMap: false, sourcesContent: true },
+			});
+			if (codes.length === 0) assert.doesNotThrow(checkKernel);
+			else assert.throws(checkKernel, KernelContractError);
+			const item = { specifier, imports: [{ kind, importedName }], resolutionWitness: { ...witness, runtimeFormat } };
+			const result = validate(loaded.module, { version: '1', platform: 'node', modules: [item] });
+			assert.equal(result.accepted, codes.length === 0, JSON.stringify(item));
+			assert.deepEqual(result.diagnostics.map(diagnostic => diagnostic.code), codes);
+			if (runtimeFormat === '') {
+				assert.equal(result.diagnostics.find(d => d.code === 'SHP2313')?.message, 'Resolution witness runtimeFormat cannot be empty');
+			}
+			assert.deepEqual(result.modules, [item]);
+		}
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}

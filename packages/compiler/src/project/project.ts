@@ -14,10 +14,11 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
-import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
+import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { syntaxForRecheck } from './recheck-ast.js';
 
 export interface ViruneConfig {
 	readonly languageVersion: '1.0';
@@ -344,17 +345,18 @@ export async function buildProject(
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = buildImportModel(root, path, parsed.ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
+			const ast = cached?.parsed === parsed ? syntaxForRecheck(parsed.ast) : parsed.ast;
+			const importModel = buildImportModel(root, path, ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
-			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
+			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
-				validateFrontendComponentEmissionBoundary(parsed.ast, semantic, semantic.diagnostics);
+				validateFrontendComponentEmissionBoundary(ast, semantic, semantic.diagnostics);
 			}
 			if (!semantic.diagnostics.hasErrors && identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status !== 'ready') {
 				const message = repetitionHostLocator.status === 'none'
@@ -380,7 +382,7 @@ export async function buildProject(
 				}
 			}
 			if (!semantic.diagnostics.hasErrors) {
-				validateFrontendJsxUsage(parsed.ast, semantic, {
+				validateFrontendJsxUsage(ast, semantic, {
 					containingFile: path,
 					platform: config.platform,
 					...(jsInteropProvider === undefined ? {} : { jsInteropProvider }),
@@ -389,10 +391,12 @@ export async function buildProject(
 			}
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
+			// Import errors are reported at project level, outside the module's
+			// semantic diagnostics. They still invalidate this caller's output.
+			if (!importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
-				const emissionModule: A.ModuleNode = { ...parsed.ast, imports: emissionImports };
+				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
 					? { moduleSpecifier: rebaseRepetitionHostModuleSpecifier(repetitionHostLocator.locator, outputPath, root, config), exportName: repetitionHostLocator.locator.exportName }
 					: undefined;
@@ -405,7 +409,7 @@ export async function buildProject(
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
-			built = { ...parsed, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
+			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
@@ -660,10 +664,10 @@ function validateModulePolicy(root: string, config: ViruneConfig, path: string, 
 	for (const declaration of module.declarations) {
 		if (declaration.kind !== 'ExternDeclaration') continue;
 		if (declaration.module.startsWith('node:') && config.platform !== 'node') diagnostics.error('L4006', `Node.js module ${declaration.module} is not available for platform ${config.platform}`, declaration.span);
-		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', declaration.span);
-		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', declaration.span);
+		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', unsafeModifierSpanOf(declaration));
+		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', unsafeModifierSpanOf(declaration));
 	}
-	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', module.span);
+	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', unsafeModifierSpanOf(module));
 }
 
 function declarationHasRuntimeExport(declaration: A.Declaration): boolean {
