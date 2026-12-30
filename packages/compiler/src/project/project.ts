@@ -73,6 +73,7 @@ interface CachedProjectModule {
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
+const beginBuild = Symbol('beginBuild');
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -102,17 +103,45 @@ export function projectRuntimeModuleClosure(result: ProjectBuildResult, rootPath
  * explicit so one-shot CLI builds remain deterministic and side-effect free.
  */
 export class ProjectBuildCache {
-	readonly #entries = new Map<string, CachedProjectModule>();
-	readonly #fileIds = new Map<string, number>();
+	#entries = new Map<string, CachedProjectModule>();
+	#fileIds = new Map<string, number>();
 	#nextFileId = 1;
+	#generation = 0;
+	#baseline: { host: ProjectHost; inputs: string; token: object } | undefined;
+
+	/** Stage all mutations, including pruning and FileId allocation, until success. */
+	public [beginBuild]() {
+		const generation = ++this.#generation;
+		const cache = new ProjectBuildCache();
+		cache.#entries = new Map(this.#entries);
+		cache.#fileIds = new Map(this.#fileIds);
+		cache.#nextFileId = this.#nextFileId;
+		return {
+			cache,
+			baseline: this.#baseline,
+			commit: (host: ProjectHost, inputs: string, token?: object) => {
+				if (generation !== this.#generation) return;
+				this.#entries = cache.#entries;
+				this.#fileIds = cache.#fileIds;
+				this.#nextFileId = cache.#nextFileId;
+				this.#baseline = token === undefined ? undefined : { host, inputs, token };
+			},
+		};
+	}
 
 	public clear(): void {
+		this.#generation++;
+		this.#baseline = undefined;
 		this.#entries.clear();
 	}
 
 	public invalidate(path?: string): void {
 		if (path === undefined) this.clear();
-		else this.#entries.delete(resolve(path));
+		else {
+			this.#generation++;
+			this.#baseline = undefined;
+			this.#entries.delete(resolve(path));
+		}
 	}
 
 	public fileId(path: string): number {
@@ -139,10 +168,17 @@ export class ProjectBuildCache {
 }
 
 export interface ProjectHost {
+	/** Opt in only when independent reads can safely overlap and start out of order. */
+	readonly concurrentReads?: boolean;
 	readFile(path: string): Promise<string>;
 }
 
 export interface BuildProjectOptions {
+	/** Stable snapshot with a fresh identity. Supply previous only for a complete delta
+	 * covering contents, overlays, resolution, readability and host state. Paths must
+	 * be normalized absolute names as seen by readFile, including aliases. */
+	readonly sourceSnapshot?: { readonly token: object; readonly previous?: object; readonly changed: readonly string[] };
+	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number }) => void;
 	readonly write?: boolean;
 	readonly additionalEntries?: readonly string[];
 	readonly host?: ProjectHost;
@@ -157,6 +193,7 @@ export interface EntryPointValidationResult {
 }
 
 const nodeProjectHost: ProjectHost = {
+	concurrentReads: true,
 	readFile: path => readFile(path, 'utf8'),
 };
 
@@ -220,12 +257,16 @@ export async function buildProject(
 		? { write: optionsOrWrite, additionalEntries: legacyAdditionalEntries }
 		: optionsOrWrite;
 	const write = options.write ?? true;
-	const additionalEntries = options.additionalEntries ?? [];
+	const started = performance.now();
+	const additionalEntries = [...options.additionalEntries ?? []];
 	const host = options.host ?? nodeProjectHost;
 	const includeConfigEntry = options.includeConfigEntry ?? true;
 	const root = resolve(rootDirectory);
 	const projectDiagnostics = new DiagnosticBag();
-	const cache = options.incrementalCache;
+	const transaction = options.incrementalCache?.[beginBuild]();
+	const cache = transaction?.cache;
+	const snapshot = options.sourceSnapshot;
+	const changed = snapshot && new Set(snapshot.changed);
 	const jsInteropProvider = options.jsInteropProvider;
 	const mutableStats = { parsedModules: 0, reusedParsedModules: 0, checkedModules: 0, reusedCheckedModules: 0, emittedModules: 0, reusedEmittedModules: 0, invalidatedModules: 0 };
 	let config: ViruneConfig;
@@ -235,7 +276,26 @@ export async function buildProject(
 		projectDiagnostics.error('L5002', error instanceof Error ? error.message : String(error), spanAt(0, 0, 1, 1, 1));
 		return { root, config, modules: [], diagnostics: projectDiagnostics.items, stats: mutableStats };
 	}
+	const configured = performance.now();
 	const entry = resolve(root, config.entry);
+	const inputs = snapshot ? JSON.stringify([root, config, includeConfigEntry, additionalEntries]) : '';
+	const baseline = transaction?.baseline;
+	const canSkip = baseline !== undefined && baseline.host === host && baseline.inputs === inputs
+		&& snapshot?.previous === baseline.token && snapshot.token !== baseline.token
+		&& snapshot.changed.every(path => isAbsolute(path) && resolve(path) === path);
+	const reusableSource = (path: string) => canSkip && !changed?.has(path) ? cache?.get(path) : undefined;
+	let sourceReads = 0;
+	let readFailed = false;
+	const readSource = async (path: string) => {
+		const cached = reusableSource(path);
+		if (cached) return { text: cached.parsed.source.text, hash: cached.sourceHash };
+		sourceReads++;
+		try { return { text: await host.readFile(path) }; }
+		catch (error) { return { error }; }
+	};
+	// Reserve one of eight slots for DFS demand (including package resolution).
+	// Consume once at the first visit, even if reached through an earlier sibling.
+	const pending = new Map<string, ReturnType<typeof readSource>>();
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
 	const interfaceHashes = new Map<string, string>();
@@ -255,10 +315,17 @@ export async function buildProject(
 		}
 		if (visited.has(normalized)) return;
 		visiting.add(normalized);
-		let text: string;
-		try { text = await host.readFile(normalized); }
-		catch (error) { projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); visiting.delete(normalized); return; }
-		const sourceHash = contentHash(text);
+		const source = await (pending.get(normalized) ?? readSource(normalized));
+		pending.delete(normalized);
+		if ('error' in source) {
+			readFailed = true;
+			const { error } = source;
+			projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1));
+			visiting.delete(normalized);
+			return;
+		}
+		const text = source.text;
+		const sourceHash = source.hash ?? contentHash(text);
 		sourceHashes.set(normalized, sourceHash);
 		const cached = cache?.get(normalized);
 		let parsed: ParsedModule;
@@ -283,9 +350,23 @@ export async function buildProject(
 		if (parsed.ast !== undefined) {
 			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
 			validateSignatureVisibility(parsed.ast, projectDiagnostics);
-			for (const declaration of parsed.ast.imports) {
+			const imports = parsed.ast.imports;
+			let lookahead = 0;
+			for (const [index, declaration] of imports.entries()) {
 				if (declaration.sourceKind === 'javascript') continue;
-				const dependency = await resolveImport(root, normalized, declaration.source, host);
+				if (host.concurrentReads) {
+					lookahead = Math.max(index, lookahead);
+					while (lookahead < imports.length && pending.size < 7) {
+						const sibling = imports[lookahead++]!;
+						if (sibling.sourceKind === 'javascript' || !sibling.source.startsWith('.')) continue;
+						const path = relativeImport(normalized, sibling.source);
+						if (!path || visited.has(path) || visiting.has(path) || pending.has(path)) continue;
+						if (reusableSource(path)) continue;
+						pending.set(path, readSource(path));
+					}
+				}
+				const dependency = declaration.source.startsWith('.') ? relativeImport(normalized, declaration.source)
+					: await resolvePackageImport(root, declaration.source, host);
 				if (dependency === undefined) projectDiagnostics.error('L4003', `Cannot resolve import ${declaration.source}`, declaration.span);
 				else { resolvedImports.set(declaration, dependency); await visit(dependency, declaration); }
 			}
@@ -294,6 +375,7 @@ export async function buildProject(
 	};
 	if (includeConfigEntry) await visit(entry);
 	for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	const discovered = performance.now();
 	const repetitionHostLocator = discoverRepetitionHostLocator(
 		order.flatMap(path => {
 			const ast = parsedByPath.get(path)?.ast;
@@ -310,6 +392,7 @@ export async function buildProject(
 	}
 	const configFingerprint = contentHash(JSON.stringify({ root, config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
+	const interfaced = performance.now();
 	const builtByPath = new Map<string, BuiltModule>();
 	let cloneId = -1;
 	for (const path of order) {
@@ -419,6 +502,9 @@ export async function buildProject(
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
+	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
+		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads });
+	transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token);
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
 
@@ -602,11 +688,11 @@ export function validateEntryPoint(module: BuiltModule): EntryPointValidationRes
 	return diagnostics.hasErrors ? { diagnostics: diagnostics.items } : { main: namedMain, diagnostics: diagnostics.items };
 }
 
-async function resolveImport(projectRoot: string, importer: string, specifier: string, host: ProjectHost): Promise<string | undefined> {
-	if (specifier.startsWith('.')) {
-		if (extname(specifier) !== '.virune') return undefined;
-		return resolve(dirname(importer), specifier);
-	}
+function relativeImport(importer: string, specifier: string): string | undefined {
+	return extname(specifier) === '.virune' ? resolve(dirname(importer), specifier) : undefined;
+}
+
+async function resolvePackageImport(projectRoot: string, specifier: string, host: ProjectHost): Promise<string | undefined> {
 	const segments = specifier.split('/');
 	const packageName = specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
 	const subpathSegments = specifier.startsWith('@') ? segments.slice(2) : segments.slice(1);
