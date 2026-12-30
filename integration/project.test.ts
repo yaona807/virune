@@ -73,6 +73,29 @@ pub fn inRange(n: Int, Number: Int, globalThis: Int) -> Int {
 	assert.equal(api.inRange(2.5, 40, 2), 0);
 });
 
+test('Int.toFloat uses the number intrinsic for direct calls and function values', async () => {
+	const root = await project({
+		'helper.virune': 'pub fn other(n: Int) -> Float => -1.0\n',
+		'main.virune': `import { other as Number } from "./helper.virune"
+
+pub fn direct(n: Int) -> Float => Int.toFloat(n)
+
+pub fn indirect(n: Int, globalThis: Int) -> Float {
+	let convert = Int.toFloat
+	return convert(n + globalThis)
+}
+
+pub fn user(n: Int) -> Float => Number(n)
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.user(42), -1);
+	assert.equal(api.direct(42), 42);
+	assert.equal(api.indirect(41, 1), 42);
+});
+
 test('type-only imports are erased from JavaScript', async () => {
 	const root = await project({
 		'domain.virune': 'pub record User {\n\tname: String\n}\n',

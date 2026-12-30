@@ -818,7 +818,7 @@ export class JavaScriptEmitter {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const key = `${expression.target.name}.${expression.field}`;
 			const mapped: Record<string, string> = {
-				'Console.print': 'console.log', 'Int.toFloat': 'Number', 'Float.toInt': 'floatToInt',
+				'Console.print': 'console.log', 'Int.toFloat': '(0).constructor', 'Float.toInt': 'floatToInt',
 				'Duration.milliseconds': 'durationMilliseconds', 'Duration.seconds': 'durationSeconds', 'Duration.minutes': 'durationMinutes', 'Duration.hours': 'durationHours', 'Duration.toMilliseconds': 'durationToMilliseconds',
 				'List.length': 'listLength', 'List.isEmpty': 'listIsEmpty', 'List.isNotEmpty': 'listIsNotEmpty', 'List.first': 'listFirst', 'List.last': 'listLast', 'List.get': 'listGet',
 				'List.append': 'listAppend', 'List.prepend': 'listPrepend', 'List.concat': 'listConcat', 'List.take': 'listTake', 'List.drop': 'listDrop', 'List.reverse': 'listReverse',
