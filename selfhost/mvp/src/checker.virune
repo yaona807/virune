@@ -4016,7 +4016,9 @@ fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpTy
 fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpLocalRecordField>) -> MvpType {
 	let mut hasLocalRecord = false
 	for field in localFields {
-		if field.recordName == name {
+		// A trait-only entry has no type reference and must not hide the
+		// existing compiler model's field types.
+		if field.recordName == name && field.typeReference != "" {
 			hasLocalRecord = true
 			if field.fieldName == fieldName {
 				return typeFromName(field.typeReference)
@@ -6849,7 +6851,7 @@ fn namedCallMustUse(name: String, fields: List<MvpLocalRecordField>) -> Bool? {
 		return Some(true)
 	}
 	for field in fields {
-		if field.recordName == name {
+		if field.recordName == name && field.typeReference != "" {
 			return Some(field.declaresMustUse)
 		}
 	}

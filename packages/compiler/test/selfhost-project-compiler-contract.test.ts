@@ -6722,6 +6722,42 @@ test('structural equality checks all builtin and callable operands before emissi
 	});
 });
 
+test('record equality depends on the declaration even without lowered field types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-traits', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const imported of [false, true]) {
+			const type = imported ? 'List<Result<Left, Int>>' : 'List<Result<Packet, Int>>';
+			const body = `fn same(a: ${type}, b: ${type}) -> Bool => a == b\npub fn main() -> Int => 42\n`;
+			for (const field of ['Map<Int, String>', 'List<List<Int>>', 'Int32']) {
+				for (const derives of [' derives Eq', '', ' derives Eq']) {
+					const record = 'pub record Packet' + derives + ' { field: ' + field + ' }\n';
+					const sources = imported ? [
+						{ path: 'src/packet.virune', text: record },
+						{ path: entryPath, text: 'import { Packet as Left } from "./packet.virune"\n' + body },
+					] : [{ path: entryPath, text: record + body }];
+					const request = { ...input, entryPath, sources };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const warm = session.compile(request);
+					assert.equal(stable.accepted, derives !== '', record);
+					assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+					assert.equal(fresh.accepted, stable.accepted, record);
+					assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
+					if (!stable.accepted) assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('equality follows the local declaration through wrappers and derives edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
