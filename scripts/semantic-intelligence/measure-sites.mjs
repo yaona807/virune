@@ -1,5 +1,11 @@
 // One trial per criterion per direction. Pool (criterion, site) pairs,
 // so longer functions have more weight. A target always includes itself.
+// The hand labels describe the source at 666d3ac9cb701151508c4c947169fad7380b4a30.
+// From the built repository root, extract only the trusted source project:
+//   pinned=$(mktemp -d)
+//   git archive 666d3ac9cb701151508c4c947169fad7380b4a30 selfhost/mvp | tar -x -C "$pinned"
+//   node scripts/semantic-intelligence/measure-sites.mjs "$pinned/selfhost/mvp"
+// Never implicitly score the moving checkout against these fixed labels.
 import assert from 'node:assert/strict';
 import { checkedReturns, score } from './measure-returns.mjs';
 import { sliceAt } from './return-slice.mjs';
@@ -54,7 +60,11 @@ function sizes(functions, onlyReturns) {
 	return { trials, total, selected, unchanged, meanFunctionReduction: sum / functions.length };
 }
 
-const modules = await checkedReturns('selfhost/mvp');
+const args = process.argv.slice(2);
+if (args.length !== 1) {
+	throw new Error('Expected the pinned selfhost/mvp directory from 666d3ac9cb701151508c4c947169fad7380b4a30');
+}
+const modules = await checkedReturns(args[0]);
 const results = modules.flatMap(m => m.results);
 const supported = results.filter(f => f.status !== 'unknown');
 const backward = trials(modules, 'backward');

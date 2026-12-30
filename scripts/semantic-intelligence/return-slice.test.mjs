@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { compileSource } from '@virune/compiler/experimental';
 import { returnCases } from './return-cases.mjs';
 import { returnDependencies, sliceAt, sliceReturns } from './return-slice.mjs';
@@ -173,5 +175,15 @@ test('check 125 three-guard programs against explicit path enumeration', () => {
 		const [result] = returnDependencies(check(source));
 		const selected = sliceReturns(result).sites.map(site => site.line);
 		assert.deepEqual(selected, [...expected].sort((x, y) => x - y), source);
+	}
+});
+
+test('site measurement requires exactly one explicit pinned source directory', () => {
+	const script = fileURLToPath(new URL('./measure-sites.mjs', import.meta.url));
+	for (const args of [[], ['one', 'two']]) {
+		const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+		assert.equal(result.status, 1, result.stderr);
+		assert.match(result.stderr, /Expected the pinned selfhost\/mvp directory from 666d3ac/u);
+		assert.equal(result.stdout, '');
 	}
 });
