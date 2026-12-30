@@ -71,6 +71,39 @@ interface CachedProjectModule {
 	readonly built: BuiltModule;
 }
 
+type DependencyFingerprint = readonly [target: string, interfaceHash: string | undefined, hasComponent: boolean | undefined] | null;
+
+interface BuildFingerprintEvidence {
+	readonly sourceHash: string;
+	readonly dependencies: readonly DependencyFingerprint[] | undefined;
+	readonly configFingerprint: string;
+	readonly hostResolutionFingerprint: string;
+	readonly buildFingerprint: string;
+}
+
+const fingerprintEvidence = new WeakMap<CachedProjectModule, BuildFingerprintEvidence>();
+
+function dependenciesMatch(
+	previous: readonly DependencyFingerprint[] | undefined,
+	imports: readonly A.ImportDeclaration[] | undefined,
+	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
+	interfaceHashes: ReadonlyMap<string, string>,
+	moduleInterfaces: ReadonlyMap<string, ModuleInterface>,
+): boolean {
+	if (previous === undefined || imports === undefined) return previous === imports;
+	if (previous.length !== imports.length) return false;
+	// Package exports can swap targets or move an unresolved slot without changing the set of dependencies.
+	for (let i = 0; i < imports.length; i++) {
+		const dependency = previous[i];
+		const target = resolvedImports.get(imports[i]!);
+		if (target === undefined) {
+			if (dependency !== null) return false;
+		} else if (dependency?.[0] !== target || dependency[1] !== interfaceHashes.get(target)
+			|| dependency[2] !== moduleInterfaces.get(target)?.hasComponent) return false;
+	}
+	return true;
+}
+
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 
@@ -323,19 +356,26 @@ export async function buildProject(
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.
 		const identityRepetitions = repetitionSites.get(parsed) ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
-		let buildFingerprint: string | undefined;
-		if (cache !== undefined) {
-			// Package exports can swap the owners of two imports without changing the
-			// set of dependencies. Preserve declaration order and unresolved positions.
-			const dependencies = parsed.ast?.imports.map(declaration => {
-				const target = resolvedImports.get(declaration);
-				return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
-			});
-			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
-			buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
-		}
 		const cached = cache?.get(path);
-		if (cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
+		let evidence: BuildFingerprintEvidence | undefined;
+		if (cache !== undefined) {
+			const sourceHash = sourceHashes.get(path)!;
+			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint!;
+			const previous = cached?.parsed === parsed ? fingerprintEvidence.get(cached) : undefined;
+			if (previous !== undefined && previous.sourceHash === sourceHash && previous.configFingerprint === configFingerprint
+				&& previous.hostResolutionFingerprint === hostResolutionFingerprint
+				&& dependenciesMatch(previous.dependencies, parsed.ast?.imports, resolvedImports, interfaceHashes, moduleInterfaces)) {
+				evidence = previous;
+			} else {
+				const dependencies = parsed.ast?.imports.map((declaration): DependencyFingerprint => {
+					const target = resolvedImports.get(declaration);
+					return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
+				});
+				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint]));
+				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, buildFingerprint };
+			}
+		}
+		if (cached?.parsed === parsed && cached.buildFingerprint === evidence?.buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
 			builtByPath.set(path, cached.built);
@@ -421,9 +461,12 @@ export async function buildProject(
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
-		if (cache !== undefined && buildFingerprint !== undefined) {
+		if (cache !== undefined && evidence !== undefined) {
 			repetitionSites.set(parsed, identityRepetitions);
-			cache.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
+			const entry = { sourceHash: evidence.sourceHash, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint: evidence.buildFingerprint, importDiagnostics: importDiagnostics.items, built };
+			// A diagnostic source change can require a new entry even when its fingerprint is unchanged.
+			fingerprintEvidence.set(entry, evidence);
+			cache.set(path, entry);
 		}
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
