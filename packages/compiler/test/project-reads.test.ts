@@ -140,6 +140,34 @@ test('structural edits restore DFS order and shared dependencies without double 
 	await edit(entry, left + right + body, 3, 3);
 });
 
+test('shared leaf tables follow parse identity while re-exports replay diagnostics', async () => {
+	const barrel = resolve(root, 'src/barrel.virune');
+	const files = new Map([[config, '{}'], [dependency, value], [barrel, 'pub import { value } from "./value.virune"\n'],
+		[entry, 'import { value as indirect } from "./barrel.virune"\n' + main]]);
+	const host = { async readFile(path: string) { return files.get(path)!; } };
+	const builder = new IncrementalProjectBuilder();
+	async function check(hits: number) {
+		const result = await builder.build(root, { host, write: false, onProfile(profile) {
+			assert.equal(profile.reusedInterfaces, hits);
+			assert.equal(profile.builtInterfaces, 3 - hits);
+		} });
+		assert.deepEqual(products(result), products(await buildProject(root, { host, write: false })));
+		return result.diagnostics.filter(item => item.severity === 'error');
+	}
+	assert.deepEqual(await check(0), []);
+	assert.deepEqual(await check(1), []);
+	builder.invalidate(dependency);
+	assert.deepEqual(await check(0), []);
+	files.set(dependency, value.replace('pub', 'internal'));
+	assert.ok((await check(0)).some(item => item.code === 'L4018'));
+	assert.ok((await check(1)).some(item => item.code === 'L4018'));
+	files.set(dependency, 'internal fn value() -> String => "changed"\n');
+	assert.ok((await check(0)).some(item => item.message.includes('String') && item.message.includes('Int')));
+	await check(1);
+	files.set(dependency, value);
+	assert.deepEqual(await check(0), []);
+});
+
 test('external imports keep traversing even with complete notifications', async () => {
 	for (const source of ['import js { value } from "./value.virune"\n', 'import { value } from "missing"\n']) {
 		const host = { async readFile(path: string) {
@@ -178,6 +206,9 @@ test('late completion and thrown builds cannot publish staged modules or snapsho
 	await assert.rejects(builder.build(root, { host, write: false, onProfile() { throw new Error('abort'); } }), /abort/u);
 	text = value;
 	const next = await builder.build(root, { host, write: false, sourceSnapshot: { previous: token, token: {}, changed: [] },
-		onProfile: profile => assert.equal(profile.dfsVisits, 0) });
+		onProfile(profile) {
+			assert.equal(profile.dfsVisits, 0);
+			assert.equal(profile.reusedInterfaces, 1);
+		} });
 	assert.equal(next.modules[0], current.modules[0]);
 });

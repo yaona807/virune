@@ -4,6 +4,8 @@ Run `npm run build` first. Set `VIRUNE_BENCHMARK_OUTPUT` to a scratch JSON path 
 
 `milliseconds` measures the experimental builder call. `profile` separates configuration and setup, discovery (source I/O, parsing, resolution and policy), interfaces, and checking/emission including reuse and result assembly. `sourceReads` counts attempted module reads including retries, not configuration or package metadata. The fixture requires N/0/1/1 reads for cold, unchanged, body edit and signature edit respectively.
 
+`profile.builtInterfaces` and `profile.reusedInterfaces` count module tables, not hashes, checks or emitted files. Modules without an AST count toward neither. The star requires N/1/2/2 builds and 0/(N−1)/(N−2)/(N−2) hits: main always imports Virune and each edit replaces one leaf parse. A private weak map can reuse a diagnostic-free parse's table at the same normalized path only without Virune imports or re-exports. JavaScript-only imports do not supply Virune bindings. Tables retain syntax references, not resolved signatures; provider resolution, hashing and checking retain their own reuse rules. `interfacesMs` also includes repetition-host discovery and fingerprinting.
+
 ## Cold-build comparison
 
 After `npm run build`, run `node scripts/benchmark-incremental-cold.mjs`. This separate experiment prints JSON to stdout, removes its temporary projects and never writes `latest.json`. Allow time for 225 sequential Node processes. For each size (100/500/1000 including main) it uses a star, a single chain and a shared graph (floor(sqrt(N)) branches, one common leaf and evenly distributed private leaves). Compare hosts **within** a size and shape, not across different import workloads.

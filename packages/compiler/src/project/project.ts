@@ -78,6 +78,7 @@ interface Discovery {
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
+const leafInterfaces = new WeakMap<ParsedModule, ModuleInterface>();
 const beginBuild = Symbol('beginBuild');
 
 /**
@@ -188,7 +189,7 @@ export interface BuildProjectOptions {
 	 * covering contents, overlays, resolution, readability and host state. Paths must
 	 * be normalized absolute names as seen by readFile, including aliases. */
 	readonly sourceSnapshot?: { readonly token: object; readonly previous?: object; readonly changed: readonly string[] };
-	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number; dfsVisits: number }) => void;
+	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number; dfsVisits: number; builtInterfaces: number; reusedInterfaces: number }) => void;
 	readonly write?: boolean;
 	readonly additionalEntries?: readonly string[];
 	readonly host?: ProjectHost;
@@ -451,7 +452,8 @@ export async function buildProject(
 		}),
 	);
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
-	const moduleInterfaces = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics);
+	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
+		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const reexportTypes = new WeakMap<ExportEntry, string>();
 	for (const path of order) {
@@ -571,7 +573,8 @@ export async function buildProject(
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
 	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
-		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits });
+		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
+		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
 	transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery);
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
@@ -858,11 +861,24 @@ function buildModuleInterfaces(
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
 	diagnostics: DiagnosticBag,
-): ReadonlyMap<string, ModuleInterface> {
+	cache: WeakMap<ParsedModule, ModuleInterface> | undefined,
+) {
 	const interfaces = new Map<string, ModuleInterface>();
+	let reusedInterfaces = 0;
 	for (const path of order) {
-		const module = parsedByPath.get(path)?.ast;
-		if (module === undefined) continue;
+		const parsed = parsedByPath.get(path);
+		if (parsed?.ast === undefined) continue;
+		const module = parsed.ast;
+		// Only local syntax contributes here: no provider bindings, re-export
+		// diagnostics or imported signature visibility checks to replay.
+		const reusable = cache !== undefined && parsed.source.path === path && !parsed.diagnostics.length
+			&& !module.imports.some(item => item.sourceKind === 'virune' || item.public);
+		const cached = reusable ? cache.get(parsed) : undefined;
+		if (cached !== undefined) {
+			interfaces.set(path, cached);
+			reusedInterfaces++;
+			continue;
+		}
 		const exports = new Map<string, ExportEntry>();
 		const localTypes = new Map<string, TypeDeclaration>();
 		for (const declaration of module.declarations) {
@@ -899,9 +915,11 @@ function buildModuleInterfaces(
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
 		const hasComponent = module.declarations.some(declaration => declaration.kind === 'ComponentDeclaration');
-		interfaces.set(path, { exports, localTypes, importedTypes, hasComponent });
+		const moduleInterface = { exports, localTypes, importedTypes, hasComponent };
+		interfaces.set(path, moduleInterface);
+		if (reusable) cache.set(parsed, moduleInterface);
 	}
-	return interfaces;
+	return { moduleInterfaces: interfaces, reusedInterfaces };
 }
 
 interface ImportModel {
