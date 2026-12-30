@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
 import { buildProject } from '@virune/compiler/experimental';
-import { ResourceCleanupError } from '@virune/runtime';
+import { ResourceCleanupError, TaskCancelledError, rootTaskContext, type TaskContext } from '@virune/runtime';
 
 const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const temporaryRoot = join(repositoryRoot, '.test-tmp');
@@ -257,6 +257,219 @@ test('browser standard library builtins compile with browser-only imports', asyn
 	assert.match(js, /@virune\/stdlib\/browser\/storage/u);
 	assert.match(js, /@virune\/stdlib\/browser\/fetch/u);
 	assert.doesNotMatch(js, /@virune\/stdlib\/node\/fs/u);
+});
+
+test('indirect calls to synchronous Future factories receive the caller cancellation signal', async () => {
+	const root = await project({ 'main.virune': `
+fn pause(ms: Int) uses Task {
+	return Task.sleep(Duration.milliseconds(ms))
+}
+
+pub async fn run() -> Unit uses Task {
+	let waitFor = pause
+	return await waitFor(1)
+}
+
+fn again(ms: Int) uses Task {
+	return pause(ms + 1)
+}
+
+pub async fn choose(flag: Bool) -> Unit uses Task {
+	let start = if flag then pause else again
+	return await start(1)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		run(context: TaskContext): Promise<void>;
+		choose(flag: boolean, context: TaskContext): Promise<void>;
+	};
+	for (const start of [api.run, (context: TaskContext) => api.choose(true, context), (context: TaskContext) => api.choose(false, context)]) {
+		await start(rootTaskContext());
+		for (const early of [true, false]) {
+			const controller = new AbortController();
+			const reason = new Error('cancel Future factory');
+			if (early) controller.abort(reason);
+			const pending = start(rootTaskContext(controller.signal));
+			if (!early) controller.abort(reason);
+			await assert.rejects(pending, error => error instanceof TaskCancelledError && error.reason === reason);
+		}
+	}
+});
+
+test('cancelled indirect File calls leave the file unchanged', async () => {
+	const root = await project({ 'main.virune': `
+fn save(path: String) uses File {
+	return File.writeText(path, "updated")
+}
+
+fn stage(path: String) uses File {
+	return [save(path)]
+}
+
+fn apply<T>(path: String, action: fn(String) -> T uses *) -> T uses * => action(path)
+
+let later = fn(path: String) uses File => save(path)
+
+pub async fn alias(path: String) -> Result<Unit, JsError> uses File {
+	let action = save
+	return await action(path)
+}
+
+pub async fn indirect(path: String) -> Result<Unit, JsError> uses File {
+	let writes = apply(path, stage)
+	let first = match List.first(writes) {
+		Some(write) => write
+		None => save(path)
+	}
+	return await first
+}
+
+pub async fn deferred(path: String) -> Result<Unit, JsError> uses File {
+	return await later(path)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	type Write = (path: string, context: TaskContext) => Promise<{ $tag: string }>;
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<'alias' | 'indirect' | 'deferred', Write>;
+	for (const name of ['alias', 'indirect', 'deferred'] as const) {
+		const path = join(root, name + '.txt');
+		await writeFile(path, 'original', { flag: 'wx' });
+		const cancelled = rootTaskContext(AbortSignal.abort(new Error('write cancelled')));
+		assert.equal((await api[name](path, cancelled)).$tag, 'Err', name);
+		assert.equal(await readFile(path, 'utf8'), 'original', name);
+		assert.equal((await api[name](path, rootTaskContext())).$tag, 'Ok', name);
+		assert.equal(await readFile(path, 'utf8'), 'updated', name);
+	}
+});
+
+test('a sibling error cancels an aliased operation before its next effect', async () => {
+	const root = await project({ 'main.virune': `
+fn pause(ms: Int) uses Task {
+	return Task.sleep(Duration.milliseconds(ms))
+}
+
+async fn failed() -> Result<Int, String> => Err("sibling failed")
+
+async fn slow(report: fn(Int) -> Unit) -> Result<Int, String> uses Task {
+	let waitFor = pause
+	await waitFor(1)
+	report(99)
+	return Ok(99)
+}
+
+pub async fn run(report: fn(Int) -> Unit) -> Result<Int, String> uses Task {
+	let pair = await parallel try {
+		left: failed(),
+		right: slow(report),
+	}
+	return match pair {
+		Ok(result) => Ok(result.right)
+		Err(message) => Err(message)
+	}
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		run(report: (n: number) => void): Promise<unknown>;
+	};
+	const calls: number[] = [];
+	assert.deepEqual(await api.run(n => { calls.push(n); }), { $tag: 'Err', $values: ['sibling failed'] });
+	assert.deepEqual(calls, []);
+});
+
+test('Future factories passed to higher-order functions keep cancellation and evaluate once', async () => {
+	const root = await project({
+		'calls.virune': `
+pub fn unpack<T>(pair: (fn(Int) -> T, Int)) -> T {
+	return match pair { (action, value) => action(value) }
+}
+`,
+		'main.virune': `
+import { unpack } from "./calls.virune"
+
+fn undefined() -> Int => 1
+
+async fn identity(n: Int) -> Int => n
+
+async fn load(n: Int) -> Int {
+	let result = await parallel {
+		value: identity(n),
+	}
+	return result.value
+}
+
+fn work(n: Int) {
+	return load(n)
+}
+
+fn select(report: fn(Int) -> Unit) {
+	report(1)
+	return work
+}
+
+fn apply<T>(action: fn(Int) -> T) -> T => action(42)
+
+pub async fn mapped(values: List<Int>, report: fn(Int) -> Unit) -> Int {
+	let lift = List.map
+	let jobs = lift(values, select(report))
+	let first = match List.first(jobs) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+
+pub async fn applied() -> Int => await apply(work)
+
+pub async fn forwarded() -> Int => await unpack((work, 42))
+
+pub fn notify(report: fn(Int) -> Unit uses *) -> Unit uses * => report(42)
+
+fn keep<T>(action: fn(Int) -> T) -> fn(Int) -> T => action
+
+fn wrap(n: Int) {
+	return Some(work(n))
+}
+
+let stored = keep(wrap)
+
+pub async fn delayed() -> Int {
+	let first = match stored(42) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		mapped(values: number[], report: (n: number) => void, context: TaskContext): Promise<number>;
+		applied(context: TaskContext): Promise<number>;
+		forwarded(context: TaskContext): Promise<number>;
+		delayed(context: TaskContext): Promise<number>;
+		notify(report: (n: number) => void, context: TaskContext): void;
+	};
+	const calls: number[][] = [];
+	const report = (...args: number[]) => { calls.push(args); };
+	// The callee expression runs once, even if the mapper is not invoked.
+	assert.equal(await api.mapped([], report, rootTaskContext()), 0);
+	assert.equal(await api.mapped([42, 43], report, rootTaskContext()), 42);
+	const mapped = (context: TaskContext) => api.mapped([42], report, context);
+	for (const start of [mapped, api.applied, api.forwarded, api.delayed]) {
+		assert.equal(await start(rootTaskContext()), 42);
+		const controller = new AbortController();
+		controller.abort('cancel');
+		await assert.rejects(start(rootTaskContext(controller.signal)), TaskCancelledError);
+	}
+	// Even an open effect parameter can receive a host callback.
+	api.notify(report, rootTaskContext());
+	assert.deepEqual(calls, [[1], [1], [1], [1], [42]]);
 });
 
 test('sync functions propagate the caller task context to futures they create', async () => {
