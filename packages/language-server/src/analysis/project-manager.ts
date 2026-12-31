@@ -336,6 +336,8 @@ export class ProjectManager {
 		overlays: ReadonlyMap<string, string>,
 	): Promise<ProjectCore> {
 		const host: ProjectHost = {
+			// Overlays are captured for this analysis, but disk changes are not exhaustive.
+			concurrentReads: true,
 			readFile: async path => overlays.get(resolve(path)) ?? readFile(path, 'utf8'),
 		};
 		const builder = this.#builders.get(cacheId) ?? this.#createBuilder();

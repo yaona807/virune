@@ -34,6 +34,28 @@ function interopProvider(generation: number): JsInteropProvider {
 	};
 }
 
+test('only cached builds need the interop generation for a project without JS imports', async () => {
+	let reads = 0;
+	const jsInteropProvider = {
+		...interopProvider(1),
+		get generation() { reads++; return 1; },
+	};
+	const host = { async readFile(path: string) {
+		if (path.endsWith('virune.json')) return JSON.stringify({
+			languageVersion: '1.0', platform: 'node', entry: 'src/main.virune',
+			sourceDir: 'src', outDir: 'dist', target: 'es2022', sourceMap: false, sourcesContent: false,
+		});
+		return 'pub fn main() -> Int => 42\n';
+	} };
+	const options = { write: false, host, jsInteropProvider };
+	const fresh = await buildProject('virtual-generation', options);
+	assert.deepEqual(fresh.diagnostics, []);
+	assert.equal(reads, 0);
+	const cached = await buildProject('virtual-generation', { ...options, incrementalCache: new ProjectBuildCache() });
+	assert.deepEqual(cached.diagnostics, []);
+	assert.ok(reads > 0);
+});
+
 test('incremental builds reuse JS import modules within one interop generation', async t => {
 	const root = await mkdtemp(join(tmpdir(), 'virune-js-checked-cache-'));
 	t.after(() => rm(root, { recursive: true, force: true }));

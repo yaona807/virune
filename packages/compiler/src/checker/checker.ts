@@ -21,6 +21,7 @@ import type {
 import type { SourceSpan, SymbolId, TypeId } from '../source.js';
 import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
+import { PendingNamed } from '../types/pending-named.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
@@ -100,6 +101,24 @@ export interface TypeCheckerOptions {
 	readonly containingFile?: string;
 	readonly jsInteropProvider?: JsInteropProvider;
 }
+
+// Share only frozen descriptions. Resolve every type ID in the current arena;
+// even readonly collections on the experimental model are mutable from JS.
+const builtinEffects = Object.freeze(['Console', 'Task', 'File', 'Process', 'Network', 'Timer', 'Clock', 'Storage', 'Dom', 'Random', 'JavaScript']);
+const builtinPrimitives = Object.freeze([
+	Object.freeze({ name: 'Bool', key: 'bool' }), Object.freeze({ name: 'Int', key: 'int' }),
+	Object.freeze({ name: 'Float', key: 'float' }), Object.freeze({ name: 'BigInt', key: 'bigint' }),
+	Object.freeze({ name: 'String', key: 'string' }), Object.freeze({ name: 'Unit', key: 'unit' }),
+	Object.freeze({ name: 'Unknown', key: 'unknown' }), Object.freeze({ name: 'Never', key: 'never' }),
+]);
+const builtinIntegers = Object.freeze(['Byte', 'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64'].map(name => Object.freeze({
+	name, definitionId: `std:${name}`, underlying: name === 'Int64' || name === 'UInt64' ? 'bigint' : 'int',
+})));
+const builtinNamespaces = Object.freeze([
+	'List', 'Map', 'Set', 'Int', 'Float', 'String', 'Json', 'Console', 'Debug', 'Option', 'Result', 'Validation', 'Task', 'Duration',
+	'Queue', 'Stack', 'Stream', 'File', 'Path', 'Process', 'Http', 'HttpBody', 'Fetch', 'Timer', 'Storage', 'Dom', 'Crypto', 'Url',
+	'Bytes', 'MutableBytes', 'ByteOrder', ...builtinIntegers.map(integer => integer.name),
+]);
 
 export class TypeChecker {
 	readonly arena = new TypeArena();
@@ -209,41 +228,37 @@ export class TypeChecker {
 	}
 
 	private registerBuiltins(span: SourceSpan): void {
-		for (const effect of ['Console', 'Task', 'File', 'Process', 'Network', 'Timer', 'Clock', 'Storage', 'Dom', 'Random', 'JavaScript']) this.#effects.registerBuiltin(effect);
-		for (const [name, type] of [
-			['Bool', this.arena.bool], ['Int', this.arena.int], ['Float', this.arena.float], ['BigInt', this.arena.bigint], ['String', this.arena.string],
-			['Unit', this.arena.unit], ['Unknown', this.arena.unknown], ['Never', this.arena.never],
-		] as const) this.#namedTypes.set(name, type);
-		const jsError = this.arena.add({ kind: 'named', name: 'JsError', definitionId: 'std:JsError', declarationKind: 'record', arguments: [], fields: new Map([['name', this.arena.string], ['message', this.arena.string]]) });
-		this.#namedTypes.set('JsError', jsError);
-		const jsonError = this.arena.add({ kind: 'named', name: 'JsonError', definitionId: 'std:JsonError', declarationKind: 'record', arguments: [], fields: new Map([['path', this.arena.string], ['expected', this.arena.string], ['actual', this.arena.string], ['message', this.arena.string]]) });
-		this.#namedTypes.set('JsonError', jsonError);
-		const duration = this.arena.add({ kind: 'named', name: 'Duration', definitionId: 'std:Duration', declarationKind: 'newtype', arguments: [], underlying: this.arena.int });
-		this.#namedTypes.set('Duration', duration);
-		const taskTimeoutError = this.arena.add({ kind: 'named', name: 'TaskTimeoutError', definitionId: 'std:TaskTimeoutError', declarationKind: 'record', arguments: [], fields: new Map([['milliseconds', this.arena.int]]) });
-		this.#namedTypes.set('TaskTimeoutError', taskTimeoutError);
-		const supervisorRestartLimitError = this.arena.add({ kind: 'named', name: 'SupervisorRestartLimitError', definitionId: 'std:SupervisorRestartLimitError', declarationKind: 'record', arguments: [], fields: new Map([['restarts', this.arena.int]]) });
-		this.#namedTypes.set('SupervisorRestartLimitError', supervisorRestartLimitError);
-		const bytes = this.arena.add({ kind: 'named', name: 'Bytes', definitionId: 'std:Bytes', declarationKind: 'newtype', arguments: [], underlying: this.arena.unknown, derives: new Set(['Eq', 'Hash', 'Debug']) });
-		const mutableBytes = this.arena.add({ kind: 'named', name: 'MutableBytes', definitionId: 'std:MutableBytes', declarationKind: 'newtype', arguments: [], underlying: this.arena.unknown, mustUse: true });
-		this.#namedTypes.set('Bytes', bytes); this.#namedTypes.set('MutableBytes', mutableBytes);
-		const byteOrder = this.arena.add({ kind: 'named', name: 'ByteOrder', definitionId: 'std:ByteOrder', declarationKind: 'enum', arguments: [], variants: new Map([['BigEndian', []], ['LittleEndian', []]]), derives: new Set(['Eq', 'Hash', 'Debug']) });
-		this.#namedTypes.set('ByteOrder', byteOrder);
-		const bytesError = this.arena.add({ kind: 'named', name: 'BytesError', definitionId: 'std:BytesError', declarationKind: 'record', arguments: [], fields: new Map([['message', this.arena.string]]), derives: new Set(['Eq', 'Hash', 'Debug']) });
-		this.#namedTypes.set('BytesError', bytesError);
-		const integerRangeError = this.arena.add({ kind: 'named', name: 'IntegerRangeError', definitionId: 'std:IntegerRangeError', declarationKind: 'record', arguments: [], fields: new Map([['type', this.arena.string], ['value', this.arena.string]]), derives: new Set(['Eq', 'Hash', 'Debug']) });
-		this.#namedTypes.set('IntegerRangeError', integerRangeError);
-		for (const [name, underlying] of [['Byte', this.arena.int], ['Int8', this.arena.int], ['UInt8', this.arena.int], ['Int16', this.arena.int], ['UInt16', this.arena.int], ['Int32', this.arena.int], ['UInt32', this.arena.int], ['Int64', this.arena.bigint], ['UInt64', this.arena.bigint]] as const) {
-			this.#namedTypes.set(name, this.arena.add({ kind: 'named', name, definitionId: `std:${name}`, declarationKind: 'newtype', arguments: [], underlying, derives: new Set(['Eq', 'Hash', 'Debug']) }));
+		for (const effect of builtinEffects) this.#effects.registerBuiltin(effect);
+		for (const primitive of builtinPrimitives) this.#namedTypes.set(primitive.name, this.arena[primitive.key]);
+
+		// Capture IDs now: experimental clients can change the model before the first get.
+		const { string, int, bool, unknown } = this.arena;
+		const add = this.addBuiltinType.bind(this);
+		const derives = () => new Set(['Eq', 'Hash', 'Debug']);
+		add(new PendingNamed('JsError', 'record', () => ({ fields: new Map([['name', string], ['message', string]]) })));
+		add(new PendingNamed('JsonError', 'record', () => ({ fields: new Map([['path', string], ['expected', string], ['actual', string], ['message', string]]) })));
+		add(new PendingNamed('Duration', 'newtype', () => ({ underlying: int })));
+		add(new PendingNamed('TaskTimeoutError', 'record', () => ({ fields: new Map([['milliseconds', int]]) })));
+		add(new PendingNamed('SupervisorRestartLimitError', 'record', () => ({ fields: new Map([['restarts', int]]) })));
+		const bytes = add(new PendingNamed('Bytes', 'newtype', () => ({ underlying: unknown, derives: derives() })));
+		add(new PendingNamed('MutableBytes', 'newtype', () => ({ underlying: unknown, mustUse: true })));
+		add(new PendingNamed('ByteOrder', 'enum', () => ({ variants: new Map([['BigEndian', []], ['LittleEndian', []]]), derives: derives() })));
+		add(new PendingNamed('BytesError', 'record', () => ({ fields: new Map([['message', string]]), derives: derives() })));
+		add(new PendingNamed('IntegerRangeError', 'record', () => ({ fields: new Map([['type', string], ['value', string]]), derives: derives() })));
+		for (const { name, definitionId, underlying } of builtinIntegers) {
+			const base = this.arena[underlying];
+			add(new PendingNamed(name, 'newtype', () => ({ underlying: base, derives: derives() }), definitionId));
 		}
-		const httpBody = this.arena.add({ kind: 'named', name: 'HttpBody', definitionId: 'std:HttpBody', declarationKind: 'enum', arguments: [], variants: new Map([['Empty', []], ['Text', [this.arena.string]], ['Bytes', [bytes]]]), derives: new Set(['Eq', 'Hash', 'Debug']) });
-		this.#namedTypes.set('HttpBody', httpBody);
-		const httpResponse = this.arena.add({ kind: 'named', name: 'HttpResponse', definitionId: 'std:HttpResponse', declarationKind: 'record', arguments: [], fields: new Map([
-			['status', this.arena.int], ['ok', this.arena.bool], ['headers', this.arena.map(this.arena.string, this.arena.string)], ['body', httpBody],
-		]) });
-		this.#namedTypes.set('HttpResponse', httpResponse);
-		const fileHandle = this.arena.add({ kind: 'named', name: 'FileHandle', definitionId: 'std:FileHandle', declarationKind: 'newtype', arguments: [], underlying: this.arena.unknown, mustUse: true });
-		this.#namedTypes.set('FileHandle', fileHandle);
+		const httpBody = add(new PendingNamed('HttpBody', 'enum', () => ({
+			variants: new Map([['Empty', []], ['Text', [string]], ['Bytes', [bytes]]]), derives: derives(),
+		})));
+		// Intern the headers before HttpResponse to preserve all subsequent type IDs.
+		const headers = this.arena.map(string, string);
+		add(new PendingNamed('HttpResponse', 'record', () => ({
+			fields: new Map([['status', int], ['ok', bool], ['headers', headers], ['body', httpBody]]),
+		})));
+		add(new PendingNamed('FileHandle', 'newtype', () => ({ underlying: unknown, mustUse: true })));
+
 		const t = this.arena.variable('T');
 		const e = this.arena.variable('E');
 		this.defineBuiltin('Unit', this.arena.unit, span);
@@ -253,7 +268,13 @@ export class TypeChecker {
 		this.defineBuiltin('Ok', this.arena.function([t], this.arena.result(t, e), ['T', 'E']), span);
 		this.defineBuiltin('Err', this.arena.function([e], this.arena.result(t, e), ['T', 'E']), span);
 		this.defineBuiltin('None', this.arena.option(t), span);
-		for (const namespace of ['List', 'Map', 'Set', 'Int', 'Float', 'String', 'Json', 'Console', 'Debug', 'Option', 'Result', 'Validation', 'Task', 'Duration', 'Queue', 'Stack', 'Stream', 'File', 'Path', 'Process', 'Http', 'HttpBody', 'Fetch', 'Timer', 'Storage', 'Dom', 'Crypto', 'Url', 'Bytes', 'MutableBytes', 'ByteOrder', 'Byte', 'Int8', 'UInt8', 'Int16', 'UInt16', 'Int32', 'UInt32', 'Int64', 'UInt64']) this.defineBuiltin(namespace, this.arena.unknown, span);
+		for (const namespace of builtinNamespaces) this.defineBuiltin(namespace, this.arena.unknown, span);
+	}
+
+	private addBuiltinType(type: PendingNamed): TypeId {
+		const id = this.arena.add(type);
+		this.#namedTypes.set(type.name, id);
+		return id;
 	}
 
 	private defineBuiltin(name: string, typeId: TypeId, span: SourceSpan): void {
