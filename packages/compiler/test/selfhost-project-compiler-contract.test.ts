@@ -6821,6 +6821,85 @@ test('record equality depends on the declaration even without lowered field type
 	});
 });
 
+test('provider equality resolves scalar alias leaves inside structural record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-alias-eq', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const text = 'import { Packet } from "./model.virune"\nrecord Count { other: Int }\n'
+			+ 'fn same(a: Packet, b: Packet) -> Bool => a == b\npub fn main() -> Int => 42\n';
+		const direct = '\npub record Packet derives Eq { data: Map<Int, Count> }\n';
+		const nested = '\npub record Packet derives Eq { data: List<Part> }\n';
+		for (const [provider, accepted] of [
+			['pub type Count = Int' + direct, true],
+			['pub type Count = Float' + direct, false],
+			['pub type Count = Unit' + direct, true],
+			['pub type Count = Size\npub type Size = String' + direct, true],
+			['pub type Count = Size\npub type Size = Float' + direct, false],
+			['pub type Count = Int\npub record Part derives Eq { data: Map<Int, Count> }' + nested, true],
+			['pub record Part derives Eq { data: Map<Int, Float> }' + nested, false],
+			['pub type Count = Int' + direct, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, provider);
+			assert.equal(fresh.accepted, accepted, provider);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('an imported Eq record checks constructors after a scalar alias changes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('alias-field-edit', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		// Both providers name the alias Count. Only the first changes.
+		const text = 'import { Packet as Item } from "./model.virune"\n'
+			+ 'import { Packet as Label } from "./label.virune"\n'
+			+ 'fn make(n: Int) -> Item => Item { data: Map.set(Map.empty<Int, Int>(), 1, n) }\n'
+			+ 'fn label(s: String) -> Label => Label { data: Map.set(Map.empty<Int, String>(), 1, s) }\n'
+			+ 'pub fn main() -> Bool => make(1) == make(1) && make(1) != make(2) && label("a") != label("b")\n';
+		const provider = (target: string) => 'pub type Count = ' + target
+			+ '\npub record Packet derives Eq { data: Map<Int, Count> }\n';
+		for (const target of ['Int', 'String', 'Unit', 'Int']) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: provider(target) },
+				{ path: 'src/label.virune', text: provider('String') },
+			] };
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(fresh.accepted, target === 'Int', target);
+			if (target !== 'Int') {
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2043']);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else {
+				const result = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh));
+				assert.equal(result.panic, null);
+				assert.equal(result.returnValue, true);
+			}
+		}
+	});
+});
+
 test('equality follows imported function results without a complete record layout', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {

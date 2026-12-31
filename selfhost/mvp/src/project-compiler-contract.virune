@@ -1699,7 +1699,7 @@ fn recordFieldAliases(projectModule: ProjectLinkModulePayload, declarations: Lis
 		if target == "" && !exported {
 			target = optionText(collectionAliasTarget(projectModule, declaration))
 		}
-		if target != "" && target != "Unit" {
+		if target != "" {
 			aliases = List.append(aliases, MvpLocalTypeAlias {
 				name: declaration.text,
 				target: target,
@@ -1709,19 +1709,26 @@ fn recordFieldAliases(projectModule: ProjectLinkModulePayload, declarations: Lis
 	return aliases
 }
 
-fn supportsRecordAliasFields(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode) -> Bool {
+fn supportsRecordAliasFields(projectModule: ProjectLinkModulePayload, declarations: List<Int>, declaration: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> Bool {
 	let nodes = projectModule.parse.nodes
-	if declaration.kind != "RecordDeclaration" || List.isNotEmpty(declarationTypeParameterNames(nodes, declaration)) || List.isNotEmpty(recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))) {
+	if declaration.kind != "RecordDeclaration" || List.isNotEmpty(declarationTypeParameterNames(nodes, declaration)) {
 		return false
 	}
-	let start = declaration.span.start.offset
-	let exported = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
-	let aliases = recordFieldAliases(projectModule, declarations, !exported)
+	let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+	let requireEq = traits == ["Eq"]
+	if List.isNotEmpty(traits) && !requireEq {
+		return false
+	}
+	// Accept an Eq declaration only when both its witness and every field
+	// can be checked. A trait alone cannot validate a record constructor.
+	if requireEq && providerRecordEq(nodes, declarations, declaration.text, aliases) != Some(true) {
+		return false
+	}
 	return match localRecordBody(nodes, declarations, declaration.text) {
 		Some(body) => List.isNotEmpty(localFieldsFromRecord(nodes, body, declaration.text, "", ProjectRecordTraits {
-		declaresEq: false,
+		declaresEq: requireEq,
 		declaresMustUse: false,
-	}, [], false, false, aliases))
+	}, [], requireEq, false, aliases, if requireEq then Some("") else None))
 		None => false
 	}
 }
@@ -1733,6 +1740,8 @@ fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, decla
 	}
 	let mut names: List<String> = []
 	let mut privateNames: List<String> = []
+	let mut publicFields: List<MvpLocalTypeAlias> = []
+	let mut localFields: List<MvpLocalTypeAlias> = []
 	for alias in aliases {
 		names = List.append(names, alias.name)
 		if !hasPublicAlias(exports, projectModule.path, alias.name) {
@@ -1759,7 +1768,16 @@ fn unsupportedLocalAliasReference(projectModule: ProjectLinkModulePayload, decla
 					Some(_) => true
 					None => false
 				} {
-					if !supportsRecordAliasFields(projectModule, declarations, declaration) {
+					// Compute each visibility scope only on its first use.
+					let start = declaration.span.start.offset
+					let exported = String.slice(projectModule.source, start, Some(start + 3)) == "pub"
+					if exported && List.isEmpty(publicFields) {
+						publicFields = recordFieldAliases(projectModule, declarations, false)
+					}
+					if !exported && List.isEmpty(localFields) {
+						localFields = recordFieldAliases(projectModule, declarations, true)
+					}
+					if !supportsRecordAliasFields(projectModule, declarations, declaration, if exported then publicFields else localFields) {
 						return found
 					}
 				}
@@ -3409,12 +3427,17 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 
 // A signature can carry Eq even when lowering cannot represent the
 // provider's layout. Validate structural fields and collect nominal leaves.
-fn fieldEqDependencies(nodes: List<FrontendAstNode>, node: FrontendAstNode, owner: String, parameters: List<String>) -> List<String>? {
+fn fieldEqDependencies(nodes: List<FrontendAstNode>, node: FrontendAstNode, owner: String, parameters: List<String>, aliases: List<MvpLocalTypeAlias>) -> List<String>? {
 	if node.kind == "NamedTypeReference" {
 		if hasFieldName(parameters, node.text) {
 			return None
 		}
 		if builtinSourceTypeArity(node.text) < 0 {
+			for alias in aliases {
+				if alias.name == node.text {
+					return if builtinSupportsDerivedEq(alias.target) then Some(emptyTextList()) else None
+				}
+			}
 			return Some([node.text])
 		}
 		return if builtinSupportsDerivedEq(node.text) then Some(emptyTextList()) else None
@@ -3445,7 +3468,7 @@ fn fieldEqDependencies(nodes: List<FrontendAstNode>, node: FrontendAstNode, owne
 	let mut names: List<String> = []
 	while index < List.length(node.children) {
 		let child = projectAstNodeAt(nodes, List.get(node.children, index)?)
-		names = List.concat(names, fieldEqDependencies(nodes, child, owner, parameters)?)
+		names = List.concat(names, fieldEqDependencies(nodes, child, owner, parameters, aliases)?)
 		index = index + 1
 	}
 	return Some(names)
@@ -3463,7 +3486,7 @@ fn providerEqBody(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) ->
 
 // Visit each declaration in the provider once, including recursive types.
 // A name from the consumer cannot supply a missing witness.
-fn providerRecordEq(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String) -> Bool? {
+fn providerRecordEq(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String, aliases: List<MvpLocalTypeAlias>) -> Bool? {
 	let mut names = [name]
 	let mut index = 0
 	while index < List.length(names) {
@@ -3478,7 +3501,7 @@ fn providerRecordEq(nodes: List<FrontendAstNode>, declarations: List<Int>, name:
 				return Some(false)
 			}
 			let body = providerEqBody(nodes, item)?
-			let dependencies = fieldEqDependencies(nodes, body, current, declarationTypeParameterNames(nodes, item))?
+			let dependencies = fieldEqDependencies(nodes, body, current, declarationTypeParameterNames(nodes, item), aliases)?
 			for dependency in dependencies {
 				if !hasFieldName(names, dependency) {
 					names = List.append(names, dependency)
@@ -3500,7 +3523,7 @@ fn providerRecordEq(nodes: List<FrontendAstNode>, declarations: List<Int>, name:
 // An unlowered record returned by a function can have a provider key
 // even without a local import. Keep its traits under the resolved key.
 // Only an actual empty body proves a resolved empty layout.
-fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, traitsOnly: Bool) -> List<MvpLocalRecordField> {
+fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, traitsOnly: Bool, aliases: List<MvpLocalTypeAlias>) -> List<MvpLocalRecordField> {
 	for provider in modules {
 		if provider.path != binding.owner {
 			continue
@@ -3518,8 +3541,18 @@ fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLin
 				let child = projectAstNodeAt(nodes, childId)
 				if child.kind == "RecordBody" && (traitsOnly || resolved || List.isEmpty(child.children)) {
 					let properties = ProjectRecordTraits {
-						declaresEq: providerRecordEq(nodes, declarations, declaration.text) == Some(true),
+						declaresEq: providerRecordEq(nodes, declarations, declaration.text, aliases) == Some(true),
 						declaresMustUse: hasDeclarationAttribute(declaration, provider.parse, "mustUse"),
+					}
+					// Attach checked field types after name resolution. These facts
+					// must never create a new provider key or a runtime tag.
+					if arity == 0 && properties.declaresEq && List.isNotEmpty(child.children) {
+						let name = if traitsOnly then binding.localName else binding.key
+						let visible = if traitsOnly then "" else binding.localName
+						let fields = localFieldsFromRecord(nodes, childId, name, "", properties, [], true, false, aliases, Some(visible))
+						if List.isNotEmpty(fields) {
+							return fields
+						}
 					}
 					if traitsOnly {
 						return [fieldlessDeclaration(binding.localName, "", properties)]
@@ -3543,12 +3576,26 @@ fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLin
 	return []
 }
 
+fn providerRecordAliases(modules: List<ProjectLinkModulePayload>, owner: String) -> List<MvpLocalTypeAlias> {
+	for provider in modules {
+		if provider.path == owner {
+			let declarations = projectAstNodeAt(provider.parse.nodes, provider.parse.root).children
+			return recordFieldAliases(provider, declarations, false)
+		}
+	}
+	return []
+}
+
 fn recordScopeFields(allRecords: ProjectRecordBindings, modules: List<ProjectLinkModulePayload>, path: String) -> Result<List<MvpLocalRecordField>, List<JsonError>> {
 	let scope = allRecords.resolved
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut seen: List<String> = []
 	let mut provider = ""
 	let mut providerFields: List<MvpLocalRecordField> = []
+	// Reuse the current provider's aliases within this immutable module
+	// list. A fallback field lookup must not rescan every alias per record.
+	let mut aliasOwner = ""
+	let mut aliases: List<MvpLocalTypeAlias> = []
 	for binding in scope {
 		if binding.importer == path && !hasFieldName(seen, binding.key) {
 			// Generic specializations depend on the consuming AST and the
@@ -3564,7 +3611,11 @@ fn recordScopeFields(allRecords: ProjectRecordBindings, modules: List<ProjectLin
 				}
 			}
 			let selected = scopedRecordFieldsInModule(raw, binding.owner, binding.name, binding.key, path, scope)
-			let facts = if List.isEmpty(selected) then recordDeclarationFacts(binding, modules, false) else selected
+			if List.isEmpty(selected) && binding.owner != aliasOwner {
+				aliases = providerRecordAliases(modules, binding.owner)
+				aliasOwner = binding.owner
+			}
+			let facts = if List.isEmpty(selected) then recordDeclarationFacts(binding, modules, false, aliases) else selected
 			fields = List.concat(fields, facts)
 			seen = List.append(seen, binding.key)
 		}
@@ -3573,7 +3624,11 @@ fn recordScopeFields(allRecords: ProjectRecordBindings, modules: List<ProjectLin
 	// declaration traits under the same spelling the compact parser kept.
 	for binding in allRecords.traitsOnly {
 		if binding.importer == path && !hasFieldName(seen, binding.key) {
-			fields = List.concat(fields, recordDeclarationFacts(binding, modules, true))
+			if binding.owner != aliasOwner {
+				aliases = providerRecordAliases(modules, binding.owner)
+				aliasOwner = binding.owner
+			}
+			fields = List.concat(fields, recordDeclarationFacts(binding, modules, true, aliases))
 		}
 	}
 	return Ok(fields)
@@ -4885,6 +4940,45 @@ fn localRecordParameterCount(nodes: List<FrontendAstNode>, declarations: List<In
 	return 0
 }
 
+// Resolve scalar aliases in the declaring module. A nominal component
+// still needs the existing provider binding, even when nested in a Map.
+fn scalarFieldSpelling(nodes: List<FrontendAstNode>, node: FrontendAstNode, aliases: List<MvpLocalTypeAlias>) -> String? {
+	if node.kind == "NamedTypeReference" {
+		if isMvpScalarType(node.text) {
+			return Some(node.text)
+		}
+		for alias in aliases {
+			if alias.name == node.text && isMvpScalarType(alias.target) {
+				return Some(alias.target)
+			}
+		}
+		return None
+	}
+	let applied = node.kind == "GenericTypeReference"
+	if applied {
+		let arity = builtinGenericTypeArity(node.text)
+		if arity < 0 || node.text == "Stream" || List.length(node.children) != arity + 1 {
+			return None
+		}
+	} else {
+		if node.kind != "OptionalTypeReference" && node.kind != "TupleTypeReference" {
+			return None
+		}
+	}
+	let mut index = if applied then 1 else 0
+	let mut components: List<String> = []
+	while index < List.length(node.children) {
+		let child = projectAstNodeAt(nodes, List.get(node.children, index)?)
+		components = List.append(components, scalarFieldSpelling(nodes, child, aliases)?)
+		index = index + 1
+	}
+	if node.kind == "OptionalTypeReference" || node.text == "Option" {
+		return Some(List.get(components, 0)? + "?")
+	}
+	let name = if applied then node.text else "$Tuple"
+	return Some(name + "<" + String.join(components, ",") + ">")
+}
+
 fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptional: Bool, knownRecords: List<String>, allowCompositeFields: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>) -> String {
 	let value = projectAstNodeAt(nodes, typeId)
 	if value.kind == "NamedTypeReference" {
@@ -4894,7 +4988,9 @@ fn supportedLocalFieldType(nodes: List<FrontendAstNode>, typeId: Int, allowOptio
 		if List.isEmpty(value.children) {
 			for alias in aliases {
 				if alias.name == name {
-					return alias.target
+					// Unit is checked by scalarFieldSpelling but does not
+					// supply a field layout during provider selection.
+					return if alias.target == "Unit" then "" else alias.target
 				}
 			}
 		}
@@ -4977,7 +5073,7 @@ record ProjectRecordTraits {
 	declaresMustUse: Bool
 }
 
-fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, properties: ProjectRecordTraits, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>) -> List<MvpLocalRecordField> {
+fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String, identityLiteral: String, properties: ProjectRecordTraits, knownRecords: List<String>, allowLists: Bool, allowExplicitOption: Bool, aliases: List<MvpLocalTypeAlias>, checkedName: String?) -> List<MvpLocalRecordField> {
 	let body = projectAstNodeAt(nodes, bodyId)
 	let mut fields: List<MvpLocalRecordField> = []
 	let mut names: List<String> = []
@@ -4990,13 +5086,21 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 			Some(id) => id
 			None => -1
 		}
-		let typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists, allowExplicitOption, aliases)
+		let mut typeReference = supportedLocalFieldType(nodes, annotationId, true, knownRecords, allowLists, allowExplicitOption, aliases)
+		// Only checked names can use extra field types. None keeps the
+		// original lookup and representation rules during binding.
+		if typeReference == "" {
+			typeReference = match checkedName {
+				Some(_) => optionText(scalarFieldSpelling(nodes, projectAstNodeAt(nodes, annotationId), aliases))
+				None => ""
+			}
+		}
 		if typeReference == "" || typeFromName(typeReference) == MvpType.ErrorType {
 			return []
 		}
 		fields = List.append(fields, MvpLocalRecordField {
 			recordName: name,
-			visibleName: "",
+			visibleName: optionText(checkedName),
 			fieldName: field.text,
 			typeReference: typeReference,
 			identityLiteral: identityLiteral,
@@ -5087,7 +5191,7 @@ fn instantiatedRecordFields(nodes: List<FrontendAstNode>, declaration: FrontendA
 		if List.length(bindings) != List.length(parameters) {
 			continue
 		}
-		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, properties, [], true, true, bindings))
+		fields = List.concat(fields, localFieldsFromRecord(nodes, bodyId, name, identity, properties, [], true, true, bindings, None))
 	}
 	return fields
 }
@@ -5185,7 +5289,7 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				continue
 			}
 			let legacy: List<MvpLocalRecordField> = match body {
-				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, properties, knownRecords, false, false, fieldAliases)
+				Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, identity, properties, knownRecords, false, false, fieldAliases, None)
 				None => []
 			}
 			if !List.isEmpty(legacy) {
@@ -5193,8 +5297,10 @@ fn localRecordFieldsForModule(projectModule: ProjectLinkModulePayload, allowExpl
 				knownRecords = List.append(knownRecords, declaration.text)
 			} else {
 				// The checker can use additional facts without changing the emitted record shape.
+				let structuralEq = uniqueNames && properties.declaresEq && providerRecordEq(nodes, declarations, declaration.text, fieldAliases) == Some(true)
+				let checkedAliases = if structuralEq then List.concat(fieldAliases, aliases) else aliases
 				let extra: List<MvpLocalRecordField> = match body {
-					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", properties, declaredRecords, true, allowExplicitOption && List.isEmpty(traits), aliases)
+					Some(bodyId) => localFieldsFromRecord(nodes, bodyId, declaration.text, "", properties, declaredRecords, true, allowExplicitOption && List.isEmpty(traits), checkedAliases, if structuralEq then Some("") else None)
 					None => []
 				}
 				if uniqueNames && List.isEmpty(extra) {
