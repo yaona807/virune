@@ -987,24 +987,50 @@ export class JavaScriptEmitter {
 	private carriesFuture(typeId: TypeId): boolean {
 		const cached = this.#futureResults.get(typeId);
 		if (cached !== undefined) return cached;
-		const type = this.#semantic.arena.get(typeId);
-		this.#futureResults.set(typeId, false);
-		let found: boolean;
-		switch (type.kind) {
-			case 'future': case 'typeVariable': found = true; break;
-			// A factory may start a Future before returning a closure that
-			// exposes it, directly or via another callable.
-			case 'function': found = type.async || this.carriesFuture(type.result); break;
-			case 'list': case 'set': found = this.carriesFuture(type.element); break;
-			case 'map': found = this.carriesFuture(type.key) || this.carriesFuture(type.value); break;
-			case 'tuple': found = type.items.some(item => this.carriesFuture(item)); break;
-			case 'option': found = this.carriesFuture(type.value); break;
-			case 'result': found = this.carriesFuture(type.value) || this.carriesFuture(type.error); break;
-			case 'named': found = type.arguments.some(item => this.carriesFuture(item)) || (type.underlying !== undefined && this.carriesFuture(type.underlying)); break;
-			default: return false;
+		// Records and enums may refer back to each other. Collect reverse
+		// edges so a carrier can reach every parent, even across a cycle.
+		const parents = new Map<TypeId, TypeId[]>([[typeId, []]]);
+		const carriers = new Set<TypeId>();
+		for (const id of parents.keys()) {
+			const known = this.#futureResults.get(id);
+			if (known !== undefined) {
+				if (known) carriers.add(id);
+				continue;
+			}
+			const add = (child: TypeId) => {
+				const users = parents.get(child);
+				if (users === undefined) parents.set(child, [id]);
+				else users.push(id);
+			};
+			const type = this.#semantic.arena.get(id);
+			switch (type.kind) {
+				case 'future': case 'typeVariable': carriers.add(id); break;
+				// A factory may start a Future before returning a closure that exposes it.
+				case 'function':
+					if (type.async) carriers.add(id);
+					else add(type.result);
+					break;
+				case 'list': case 'set': add(type.element); break;
+				case 'map': add(type.key); add(type.value); break;
+				case 'tuple': for (const item of type.items) add(item); break;
+				case 'option': add(type.value); break;
+				case 'result': add(type.value); add(type.error); break;
+				case 'named':
+					for (const arg of type.arguments) add(arg);
+					if (type.underlying !== undefined) add(type.underlying);
+					for (const field of type.fields?.values() ?? []) add(field);
+					for (const payload of type.variants?.values() ?? []) {
+						for (const item of payload) add(item);
+					}
+					break;
+			}
 		}
-		this.#futureResults.set(typeId, found);
-		return found;
+		// Both Map and Set iterators visit newly added entries exactly once.
+		for (const id of carriers) {
+			for (const parent of parents.get(id) ?? []) carriers.add(parent);
+		}
+		for (const id of parents.keys()) this.#futureResults.set(id, carriers.has(id));
+		return carriers.has(typeId);
 	}
 
 	// A synchronous function may start cancellable operations even when

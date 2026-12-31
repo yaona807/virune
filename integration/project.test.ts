@@ -318,6 +318,20 @@ fn nested(n: Int) {
 	return fn() => async fn() => await pending
 }
 
+record Handle {
+	next: Option<Job>
+	resume: async fn() -> Int
+}
+
+enum Job { Waiting(Handle) }
+
+fn handle(n: Int) {
+	let pending = read(n)
+	return Handle { next: None, resume: async fn() => await pending }
+}
+
+fn packageJob(n: Int) => Waiting(handle(n))
+
 fn apply<T>(f: fn(Int) -> T) -> T => f(42)
 
 pub async fn direct() -> Int {
@@ -339,6 +353,15 @@ pub async fn mapped() -> Int {
 	return await get()
 }
 
+pub async fn packaged() -> Int {
+	let start = packageJob
+	let job = start(42)
+	let value = match job {
+		Waiting(item) => item.resume()
+	}
+	return await value
+}
+
 pub async fn forwarded() -> Int {
 	let get = apply(nested)
 	return await get()()
@@ -347,8 +370,8 @@ pub async fn forwarded() -> Int {
 	const result = await buildProject(root, true);
 	assert.deepEqual(errors(result), []);
 	type Run = (context: TaskContext) => Promise<number>;
-	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<'direct' | 'indirect' | 'mapped' | 'forwarded', Run>;
-	for (const run of [api.direct, api.mapped, api.indirect, api.forwarded]) {
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<'direct' | 'indirect' | 'mapped' | 'forwarded' | 'packaged', Run>;
+	for (const run of [api.direct, api.mapped, api.indirect, api.forwarded, api.packaged]) {
 		assert.equal(await run(rootTaskContext()), 42);
 		const controller = new AbortController();
 		const reason = new Error('cancel before creating the closure');
