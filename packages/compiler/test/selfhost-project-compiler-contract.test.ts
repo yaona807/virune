@@ -1019,6 +1019,53 @@ test('project rejects unknown declaration attributes and invalid JS export targe
 	});
 });
 
+test('record operands and empty control blocks use the same constructor grammar as Legacy', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const declarations = [
+			'record Box { ok: Bool }',
+			'record Pair { first: Int, second: Int }',
+			'record Holder<T> { value: T }',
+			'record Seq { items: List<Int> }',
+		].join('\n');
+		for (const [body, expected] of [
+			['{\n if Box { ok: true }.ok {\n  return 42\n }\n return 0\n}', true],
+			['{\n while Box { ok: true }.ok {\n  return 42\n }\n return 0\n}', true],
+			['=> match Box { ok: true } { _ => 42 }', true],
+			['{\n for n in Seq { items: [42] }.items {\n  return n\n }\n return 0\n}', true],
+			['{\n if Holder<Bool> { value: true }.value {\n  return 42\n }\n return 0\n}', true],
+			['{\n let flag = false\n if flag {}\n while flag {}\n return 42\n}', true],
+			['{\n let Upper = Box { ok: true }\n if Upper.ok {}\n return 42\n}', true],
+			['{\n let ok = true\n if Box { ok }.ok {\n  return 42\n }\n return 0\n}', true],
+			['{\n let first = 42\n return Pair { first, second: 0 }.first\n}', true],
+			['=> Pair { first, second: 0 }.first', false],
+			['{\n let first = false\n return Pair { first, second: 0 }.first\n}', false],
+			['=> value { a: 1 }', false],
+			['{\n discard value { inner: Box { ok: true } }\n return 42\n}', false],
+		] as const) {
+			for (const eol of ['\n', '\r\n']) {
+				const text = ('// 🌱\n' + declarations + '\npub fn main() -> Int ' + body + '\n').replaceAll('\n', eol);
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const raw = compileWithProjectCompilerBoundary(module, request);
+				const result = projectCompilerResultToKernelOutput(raw);
+				assert.equal(stable.accepted, expected, text);
+				assert.equal(result.accepted, expected, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				assert.deepEqual(stageKernelOutput(raw).diagnostics, stable.diagnostics, text);
+				if (!expected) {
+					assert.deepEqual(result.emittedModules, []);
+					continue;
+				}
+				const runtime = await executeKernelOutputWithNode(request, result);
+				assert.equal(runtime.panic, null, text);
+				assert.equal(runtime.returnValue, 42, text);
+			}
+		}
+	});
+});
+
+
 test('project rejects incomplete or invalid fields on locally declared record literals', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

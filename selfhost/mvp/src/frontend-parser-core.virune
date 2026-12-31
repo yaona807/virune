@@ -246,7 +246,19 @@ fn skipNewLines(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreState
 
 fn synchronizeLine(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreState {
 	let mut state = stateValue
-	while !atEnd(state, tokens) && currentKind(state, tokens) != FrontendTokenKind.NewLine && !isText(state, tokens, "}") {
+	// Leave the enclosing block's delimiter for its owner, but skip a
+	// matching brace opened on the same erroneous line.
+	let mut depth = 0
+	while !atEnd(state, tokens) && currentKind(state, tokens) != FrontendTokenKind.NewLine {
+		if isText(state, tokens, "{") {
+			depth = depth + 1
+		}
+		if isText(state, tokens, "}") {
+			if depth == 0 {
+				break
+			}
+			depth = depth - 1
+		}
 		state = advance(state)
 	}
 	return skipNewLines(state, tokens)
@@ -269,7 +281,8 @@ fn consumeLineEnd(stateValue: CoreState, tokens: List<FrontendToken>, context: S
 		// Leave the delimiter for the enclosing block after reporting the missing newline.
 		return addDiagnosticAt(state, tokens, "L0002", "Expected another item before " + currentText(state, tokens), state.index)
 	}
-	state = addDiagnosticAt(state, tokens, "L0002", "Expected a line end after " + context, state.index)
+	let message = if isText(state, tokens, "{") then "Expected another item before {" else "Expected a line end after " + context
+	state = addDiagnosticAt(state, tokens, "L0002", message, state.index)
 	return synchronizeLine(state, tokens)
 }
 
@@ -1449,7 +1462,10 @@ fn parsePrimary(stateValue: CoreState, tokens: List<FrontendToken>, stopAtBrace:
 		let list = parseListExpression(state, tokens)
 		return parsePostfix(list.state, tokens, start, list.id)
 	}
-	if !stopAtBrace && currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, start + 1).text == "<" {
+	// A record can be an operand of a condition or scrutinee. Only an
+	// uppercase identifier owns the brace, with or without type arguments.
+	// A value name leaves it to the enclosing block, even for an empty body.
+	if currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, start + 1).text == "<" {
 		let first = String.slice(text, 0, Some(1))
 		let adjacent = tokenAt(tokens, start).span.end.offset == tokenAt(tokens, start + 1).span.start.offset
 		if first >= "A" && first <= "Z" && adjacent && typeArgumentsFollowedBy(advance(state), tokens, "{") {
@@ -1462,9 +1478,12 @@ fn parsePrimary(stateValue: CoreState, tokens: List<FrontendToken>, stopAtBrace:
 			return parsePostfix(recordValue.state, tokens, start, recordValue.id)
 		}
 	}
-	if currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, state.index + 1).text == "{" && !stopAtBrace {
-		let recordValue = parseRecordExpression(state, tokens, text)
-		return parsePostfix(recordValue.state, tokens, start, recordValue.id)
+	if currentKind(state, tokens) == FrontendTokenKind.Identifier && tokenAt(tokens, start + 1).text == "{" {
+		let first = String.slice(text, 0, Some(1))
+		if first >= "A" && first <= "Z" {
+			let recordValue = parseRecordExpression(state, tokens, text)
+			return parsePostfix(recordValue.state, tokens, start, recordValue.id)
+		}
 	}
 	let kind = if currentKind(state, tokens) == FrontendTokenKind.Identifier then "IdentifierExpression" else "LiteralExpression"
 	state = advance(state)
