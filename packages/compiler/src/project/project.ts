@@ -141,6 +141,38 @@ export class ProjectBuildCache {
 	}
 }
 
+// File IDs belong to a cache, and the runtime dependency sidecar belongs to
+// this compiler instance. A matching digest proves neither. Only reuse the
+// exact entries of this cache's last completed build. In particular, a
+// provider written before a failed emit must not make older diagnostics in
+// an importer look current on the next build.
+const completedBuilds = new WeakMap<ProjectBuildCache, WeakSet<CachedProjectModule>>();
+
+function openProjectCache(cache: ProjectBuildCache | undefined) {
+	if (cache === undefined) return undefined;
+	const previous = completedBuilds.get(cache);
+	const current = new WeakSet<CachedProjectModule>();
+	return {
+		fileId: (path: string) => cache.fileId(path),
+		get(path: string): CachedProjectModule | undefined {
+			const entry = cache.get(path);
+			return entry !== undefined && previous?.has(entry) && entry.parsed.source.path === path ? entry : undefined;
+		},
+		retain(entry: CachedProjectModule): void {
+			current.add(entry);
+		},
+		set(path: string, entry: CachedProjectModule): void {
+			cache.set(path, entry);
+			current.add(entry);
+		},
+		commit(paths: ReadonlySet<string>): number {
+			const removed = cache.prune(paths);
+			completedBuilds.set(cache, current);
+			return removed;
+		},
+	};
+}
+
 export interface ProjectHost {
 	readFile(path: string): Promise<string>;
 }
@@ -228,7 +260,7 @@ export async function buildProject(
 	const includeConfigEntry = options.includeConfigEntry ?? true;
 	const root = resolve(rootDirectory);
 	const projectDiagnostics = new DiagnosticBag();
-	const cache = options.incrementalCache;
+	const cache = openProjectCache(options.incrementalCache);
 	const jsInteropProvider = options.jsInteropProvider;
 	const mutableStats = { parsedModules: 0, reusedParsedModules: 0, checkedModules: 0, reusedCheckedModules: 0, emittedModules: 0, reusedEmittedModules: 0, invalidatedModules: 0 };
 	let config: ViruneConfig;
@@ -343,6 +375,7 @@ export async function buildProject(
 				mutableStats.reusedEmittedModules++;
 				if (write && cached.built.outputPath !== undefined) await writeEmitOutput(cached.built.outputPath, cached.built.output, config.sourceMap);
 			}
+			cache?.retain(cached);
 			continue;
 		}
 		let built: BuiltModule;
@@ -397,7 +430,9 @@ export async function buildProject(
 			}
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
+			// Import errors are reported at project level, outside the module's
+			// semantic diagnostics. They still invalidate this caller's output.
+			if (!importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
@@ -422,7 +457,7 @@ export async function buildProject(
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
-	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
+	mutableStats.invalidatedModules = cache?.commit(new Set(order)) ?? 0;
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
 
