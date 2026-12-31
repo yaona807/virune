@@ -2,7 +2,8 @@
 // below are read. Do not evaluate any generated Virune code.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { relative, sep } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { buildProject, compileSource } from '@virune/compiler/experimental';
 import { createLocalProjectReader } from '../semantic-local-project-reader.mjs';
 import { returnCases } from './return-cases.mjs';
@@ -10,7 +11,7 @@ import { returnDependencies, sliceReturns } from './return-slice.mjs';
 
 const ratio = (n, d) => d ? n / d : null;
 
-function score(rows, mode, field, truth) {
+export function score(rows, mode, field, truth) {
 	let tp = 0, fp = 0, fn = 0, total = 0;
 	for (const row of rows) {
 		const found = new Set(row[mode][field]);
@@ -52,9 +53,7 @@ function authored() {
 	return { unknown: rows.length - known.length, scores, rows };
 }
 
-// Project totals are a coverage and size experiment. No precision claim
-// for unlabeled functions. Count the first reason for each abstention.
-async function observe(directory) {
+export async function checkedReturns(directory) {
 	const read = await createLocalProjectReader(directory);
 	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 	const project = await buildProject(directory, {
@@ -62,14 +61,23 @@ async function observe(directory) {
 	});
 	const error = project.diagnostics.find(d => d.severity === 'error');
 	if (error || !project.modules.length) throw new Error('Invalid project ' + directory + ' ' + (error?.code ?? ''));
+	return project.modules.map(module => ({
+		file: relative(project.root, module.source.path).split(sep).join('/'),
+		sha256: createHash('sha256').update(module.source.text).digest('hex'),
+		results: returnDependencies(module),
+	}));
+}
+
+// Project totals are a coverage and size experiment. No precision claim
+// for unlabeled functions. Count the first reason for each abstention.
+async function observe(directory) {
 	const firstReasons = {};
 	const checked = [];
 	const sources = [];
 	let unknown = 0, total = 0, retained = 0;
-	for (const module of project.modules) {
-		const file = relative(project.root, module.source.path).split(sep).join('/');
-		sources.push([file, createHash('sha256').update(module.source.text).digest('hex')]);
-		for (const result of returnDependencies(module)) {
+	for (const { file, sha256, results } of await checkedReturns(directory)) {
+		sources.push([file, sha256]);
+		for (const result of results) {
 			if (result.status === 'unknown') {
 				firstReasons[result.reason] = (firstReasons[result.reason] ?? 0) + 1;
 				unknown++;
@@ -87,8 +95,10 @@ async function observe(directory) {
 	};
 }
 
-const report = { authored: authored() };
-for (const directory of ['examples/user-directory', 'selfhost/kernel', 'selfhost/mvp']) {
-	report[directory] = await observe(directory);
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+	const report = { authored: authored() };
+	for (const directory of ['examples/user-directory', 'selfhost/kernel', 'selfhost/mvp']) {
+		report[directory] = await observe(directory);
+	}
+	process.stdout.write(JSON.stringify(report, null, 2) + '\n');
 }
-process.stdout.write(JSON.stringify(report, null, 2) + '\n');

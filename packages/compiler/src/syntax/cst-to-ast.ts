@@ -6,11 +6,12 @@ import { setRecordDeclarationSpan, setSyntaxStart, setUnsafeModifierSpan, type L
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
-const nodes = (ctx: Ctx, name: string): CstNode[] => (ctx[name] ?? []).filter((value): value is CstNode => !isToken(value));
-const tokens = (ctx: Ctx, name: string): IToken[] => (ctx[name] ?? []).filter(isToken);
-const firstToken = (ctx: Ctx, name: string): IToken | undefined => tokens(ctx, name)[0];
-const firstNode = (ctx: Ctx, name: string): CstNode | undefined => nodes(ctx, name)[0];
-const tokenText = (ctx: Ctx, name: string, index = 0): string => tokens(ctx, name)[index]?.image ?? '';
+const isNode = (value: CstNode | IToken): value is CstNode => !isToken(value);
+const nodes = (ctx: Ctx, name: string): CstNode[] => ctx[name]?.filter(isNode) ?? [];
+const tokens = (ctx: Ctx, name: string): IToken[] => ctx[name]?.filter(isToken) ?? [];
+const firstToken = (ctx: Ctx, name: string): IToken | undefined => ctx[name]?.find(isToken);
+const firstNode = (ctx: Ctx, name: string): CstNode | undefined => ctx[name]?.find(isNode);
+const tokenText = (ctx: Ctx, name: string): string => firstToken(ctx, name)?.image ?? '';
 const unquote = (image: string): string => JSON.parse(image) as string;
 const declarationVisibility = (ctx: Ctx): A.DeclarationVisibility => {
 	const image = firstToken(ctx, 'KwPub')?.image;
@@ -360,6 +361,12 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public parallelEntry(ctx: Ctx): A.ParallelEntryNode { return { name: tokenText(ctx, 'Identifier'), value: this.visitNode(firstNode(ctx, 'expression')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 
 	private foldBinary(ctx: Ctx, childName: string, operatorNames: readonly string[], factory?: (operator: string, left: A.Expression, right: A.Expression) => A.Expression): A.Expression {
+		// Most precedence levels just forward their single operand. Keep the
+		// full left fold (and its node ID order) for every operator chain.
+		const children = ctx[childName];
+		if (children?.length === 1 && isNode(children[0]!) && operatorNames.every(name => ctx[name] === undefined)) {
+			return this.visitNode(children[0]);
+		}
 		const values = this.visitNodes<A.Expression>(nodes(ctx, childName));
 		const operators = operatorNames.flatMap(name => tokens(ctx, name)).sort((a, b) => a.startOffset - b.startOffset);
 		let result = values[0]!;
@@ -386,7 +393,13 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	private mergeSpan(left: SourceSpan, right: SourceSpan): SourceSpan { return { fileId: left.fileId, start: left.start, end: right.end }; }
 	private spanFromChildren(children: readonly { readonly span: SourceSpan }[]): SourceSpan { return children.length === 0 ? zeroSpan(this.#fileId) : this.mergeSpan(children[0]!.span, children.at(-1)!.span); }
-	private currentNode(ctx: Ctx): CstNode | undefined { return Object.values(ctx).flat().find((value): value is CstNode => !isToken(value)); }
+	private currentNode(ctx: Ctx): CstNode | undefined {
+		for (const values of Object.values(ctx)) {
+			const node = values.find(isNode);
+			if (node !== undefined) return node;
+		}
+		return undefined;
+	}
 }
 
 export function buildAst(fileId: FileId, cst: CstNode): A.ModuleNode { return new AstBuilder(fileId).visit(cst) as A.ModuleNode; }

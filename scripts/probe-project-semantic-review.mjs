@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readdir } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildProject } from '../packages/compiler/dist/src/project/project.js';
@@ -44,11 +45,43 @@ function visitCalls(body, visit) {
 	for (const child of Object.values(body)) visitCalls(child, visit);
 }
 
-async function sample(dir, includeProjectConfiguration) {
+// Fixed discovery policy for stable, trusted local projects. Do not let a
+// sourceDir or test.include change silently narrow the other side's scope.
+// Use raw names so replacement decoding cannot alias a different file.
+async function discoverSrcEntries(dir) {
+	const list = path => readdir(path, { withFileTypes: true, encoding: 'buffer' });
+	const roots = (await list(dir)).filter(item => item.name.toString().toLowerCase() === 'src');
+	assert(roots.length === 1 && roots[0].name.toString() === 'src' && roots[0].isDirectory(),
+		'Expected a single src directory, not a link or case alias');
+	const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+	const directories = ['src'];
+	const sources = [];
+	for (const directory of directories) {
+		const names = new Set();
+		for (const item of await list(resolve(dir, directory))) {
+			const name = decoder.decode(item.name);
+			const folded = name.normalize('NFC').toLowerCase();
+			assert(!names.has(folded), 'Ambiguous source tree names');
+			names.add(folded);
+			assert(!name.includes('\\') && !name.includes(':'), 'Non-portable source tree name');
+			assert(!item.isSymbolicLink(), 'Unexpected link in src');
+			const path = directory + '/' + name;
+			if (item.isDirectory()) directories.push(path);
+			else if (name.endsWith('.virune')) {
+				assert(item.isFile(), 'Expected a regular Virune source');
+				sources.push(path);
+			}
+		}
+	}
+	return sources.sort();
+}
+
+async function sample(dir, { includeProjectConfiguration, includeSrcEntries }) {
 	const read = await createLocalProjectReader(dir);
+	const srcEntries = includeSrcEntries ? await discoverSrcEntries(dir) : [];
 	const manifestPath = resolve(dir, 'virune.json');
 	let manifestSha256 = null;
-	const project = await buildProject(dir, { write: false, host: { readFile: async path => {
+	const project = await buildProject(dir, { write: false, additionalEntries: srcEntries, host: { readFile: async path => {
 		const bytes = await read(path);
 		// Replacing invalid UTF-8 would let different byte sequences share a
 		// source digest with valid replacement-character text. Preserve BOMs
@@ -101,11 +134,19 @@ async function sample(dir, includeProjectConfiguration) {
 			}
 		});
 	}
+	const configuredEntry = relative(project.root, resolve(project.root, project.config.entry)).split(sep).join('/');
+	if (includeSrcEntries) {
+		for (const path of [configuredEntry, ...srcEntries]) assert(sourceHashes.has(path), 'Missing entry in checked closure');
+	}
 	const checkedSourceClosure = sorted(sourceHashes.keys()).map(path => [path, sourceHashes.get(path)]);
 	const sourceSha256 = digest(JSON.stringify(checkedSourceClosure));
 	const { languageVersion, platform, target } = project.config;
 	if (includeProjectConfiguration) assert.equal(typeof platform, 'string', 'Expected a scalar effective project platform');
-	return { facts, sourceSha256, checkedSourceClosure, configuration: { manifestSha256, languageVersion, platform, target } };
+	return {
+		facts, sourceSha256, checkedSourceClosure,
+		entries: { configuredEntry, discovered: srcEntries },
+		configuration: { manifestSha256, languageVersion, platform, target },
+	};
 }
 
 function shortestObservedPath(facts, root, changed) {
@@ -235,25 +276,34 @@ function compareCheckedSourceClosure(base, head) {
 export async function compareExperimentalProjectReview(baseDir, headDir, {
 	includeInternalSignatureDisplays = false, includeObservedCallSiteCounts = false,
 	includeUnresolvedCallSiteCounts = false, includeCheckedSourceClosure = false, includeProjectConfiguration = false,
+	includeSrcEntries = false,
 } = {}) {
-	const base = await sample(baseDir, includeProjectConfiguration === true);
-	const head = await sample(headDir, includeProjectConfiguration === true);
+	const discover = includeSrcEntries === true;
+	const options = { includeProjectConfiguration: discover || includeProjectConfiguration === true, includeSrcEntries: discover };
+	const base = await sample(baseDir, options);
+	const head = await sample(headDir, options);
 	return {
 		prototype: 'checked-project-review-probe-v1',
-		scope: 'Partial project scope: only the configured entry and its import closure are checked; comparison covers source functions in those modules. Public functions in modules outside that closure are not compared. Paths follow checked direct identifier calls, at most one per observed public function and side. A missing path is not proof of no impact. An empty result does not rule out project-wide changes.',
+		scope: (discover
+			? 'Partial project scope: configured entry, all .virune files under the fixed src directory (including specs), and their imports. Comparison covers source functions in those modules, not test bodies or unimported modules elsewhere.'
+			: 'Partial project scope: only the configured entry and its import closure are checked; comparison covers source functions in those modules. Public functions in modules outside that closure are not compared.')
+			+ ' Paths follow checked direct identifier calls, at most one per observed public function and side. A missing path is not proof of no impact. An empty result does not rule out project-wide changes.',
 		notAnalyzed: [
 			'runtime behavior', 'transitive effects', 're-export identities', 'indirect and foreign call targets',
 			'nominal type member contracts',
 		],
 		sourceSha256: { base: base.sourceSha256, head: head.sourceSha256 },
 		...compareFacts(base.facts, head.facts),
-		...(includeProjectConfiguration === true ? {
+		...(discover ? {
+			experimentalSrcEntries: { profile: 'src-virune-v1', scope: 'partial', base: base.entries, head: head.entries },
+		} : {}),
+		...(options.includeProjectConfiguration ? {
 			experimentalProjectConfiguration: {
 				scope: 'Effective language version, platform and target, plus the hash of manifest bytes read by the compiler (null if not read). Not a complete input closure, dependency identity or compatibility attestation.',
 				base: base.configuration, head: head.configuration,
 			},
 		} : {}),
-		...(includeCheckedSourceClosure === true ? {
+		...(discover || includeCheckedSourceClosure === true ? {
 			experimentalCheckedSourceClosure: compareCheckedSourceClosure(base.checkedSourceClosure, head.checkedSourceClosure),
 		} : {}),
 		// Opt-in display evidence only. Equal displays do not establish nominal
@@ -272,16 +322,18 @@ export async function compareExperimentalProjectReview(baseDir, headDir, {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
 	const [baseDir, headDir, ...flags] = process.argv.slice(2);
+	const supported = ['--call-site-counts', '--unresolved-call-site-counts', '--checked-source-closure', '--project-configuration', '--src-entries'];
 	if (baseDir === undefined || headDir === undefined
-		|| flags.some(flag => flag !== '--call-site-counts' && flag !== '--unresolved-call-site-counts' && flag !== '--checked-source-closure' && flag !== '--project-configuration')
+		|| flags.some(flag => !supported.includes(flag))
 		|| new Set(flags).size !== flags.length) {
-		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> [--call-site-counts] [--unresolved-call-site-counts] [--checked-source-closure] [--project-configuration]');
+		throw new Error('Usage: node scripts/probe-project-semantic-review.mjs <trusted-base-dir> <trusted-head-dir> ' + supported.map(flag => '[' + flag + ']').join(' '));
 	}
 	const options = {
 		includeObservedCallSiteCounts: flags.includes('--call-site-counts'),
 		includeUnresolvedCallSiteCounts: flags.includes('--unresolved-call-site-counts'),
 		includeCheckedSourceClosure: flags.includes('--checked-source-closure'),
 		includeProjectConfiguration: flags.includes('--project-configuration'),
+		includeSrcEntries: flags.includes('--src-entries'),
 	};
 	process.stdout.write(JSON.stringify(await compareExperimentalProjectReview(baseDir, headDir, options), null, 2) + '\n');
 }
