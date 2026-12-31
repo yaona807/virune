@@ -73,6 +73,9 @@ interface CachedProjectModule {
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
+// Keep the exact text that was hashed, independently of the public cache entry.
+// A caller can replace an entry or mutate a source object between builds.
+const parsedDigests = new WeakMap<ParsedModule, { readonly text: string; readonly hash: string }>();
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -290,16 +293,18 @@ export async function buildProject(
 		let text: string;
 		try { text = await host.readFile(normalized); }
 		catch (error) { projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); visiting.delete(normalized); return; }
-		const sourceHash = contentHash(text);
-		sourceHashes.set(normalized, sourceHash);
 		const cached = cache?.get(normalized);
+		const prior = cached === undefined ? undefined : parsedDigests.get(cached.parsed);
+		const sameText = prior !== undefined && prior.text === text;
+		const sourceHash = sameText ? prior.hash : contentHash(text);
+		sourceHashes.set(normalized, sourceHash);
 		let parsed: ParsedModule;
 		// ProjectHost can supply an editor buffer with an unpaired surrogate.
 		// Encoding it for the digest replaces it with U+FFFD. Compare the
 		// original text before reusing the parse or any facts derived from it.
 		// An AST construction exception can be transient even for identical
 		// text. Retry it without discarding ordinary lexer or parser diagnostics.
-		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
+		if (sameText && cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === prior.text
 			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
@@ -309,6 +314,7 @@ export async function buildProject(
 			}
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
+			if (cache !== undefined) parsedDigests.set(parsed, { text, hash: sourceHash });
 			mutableStats.parsedModules++;
 		}
 		parsedByPath.set(normalized, parsed);
