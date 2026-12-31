@@ -139,3 +139,75 @@ pub async fn run() -> Int {
 }`);
 	assert.equal(await api.run(), 42);
 });
+
+test('only the awaits reached by a match suspend the caller', async () => {
+	const api = await compileAndLoad(`
+pub async fn run(flag: Bool) -> Int {
+	let mut observed = 0
+	let choose = async fn() -> Int {
+		let n = match (if flag then 40 else await value(40)) {
+			x if flag || await decide(false) => if flag then x + 2 else await value(0)
+			_ => await value(7)
+		}
+		observed = n
+		return n
+	}
+	let pending = choose()
+	let before = observed
+	let after = await pending
+	return before + after
+}`);
+	assert.equal(await api.run(true), 84);
+	assert.equal(await api.run(false), 7);
+});
+
+test('awaiting a selected arm resumes in the same turn as a direct await', async () => {
+	const api = await compileAndLoad(`
+pub async fn run(report: fn(Int) -> Int) -> Int {
+	let n = match true {
+		true => await value(42)
+		false => 0
+	}
+	return report(n)
+}`);
+	const calls: number[] = [];
+	const pending = api.run((n: number) => { calls.push(n); return n; });
+	assert.deepEqual([...calls], []);
+	await Promise.resolve();
+	assert.deepEqual([...calls], [42]);
+	assert.equal(await pending, 42);
+});
+
+test('overlapping async lambda calls keep pattern bindings and interpolation separate', async () => {
+	const api = await compileAndLoad(`
+pub fn make() -> async fn(Int) -> String {
+	return async fn(input: Int) -> String => match [input, input + 1] {
+		[first, ...rest] if await decide(true) && List.length(rest) == 1 => "{first}"
+		_ => "unexpected"
+	}
+}`);
+	const run = api.make();
+	assert.deepEqual(await Promise.all([run(40), run(41)]), ['40', '41']);
+});
+
+test('closures saved by a match in a while condition keep the binding from their own iteration', async () => {
+	const api = await compileAndLoad(`
+pub async fn run() -> Int {
+	let mut i = 0
+	let mut saved = fn() -> Int => 0
+	let keep = fn(f: fn() -> Int) -> Bool {
+		if i == 0 {
+			saved = f
+		}
+		return i < 2
+	}
+	while match i {
+		n if await decide(true) => keep(fn() -> Int => n)
+		_ => false
+	} {
+		i = i + 1
+	}
+	return saved()
+}`);
+	assert.equal(await api.run(), 0);
+});
