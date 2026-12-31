@@ -2,7 +2,7 @@ import type { CstNode, IToken } from 'chevrotain';
 import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
 import { baseCstVisitorConstructor } from './parser.js';
-import { setRecordDeclarationSpan, setSyntaxStart, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
+import { setRecordDeclarationSpan, setSyntaxStart, setUnsafeModifierSpan, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
@@ -66,7 +66,10 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public module(ctx: Ctx): A.ModuleNode {
 		const imports = this.visitNodes<A.ImportDeclaration>(nodes(ctx, 'importDeclaration'));
 		const declarations = this.visitNodes<A.Declaration>(nodes(ctx, 'declaration'));
-		return { id: this.id(), kind: 'Module', span: this.spanFromChildren([...imports, ...declarations]), unsafe: firstToken(ctx, 'KwUnsafe') !== undefined, imports, declarations };
+		const unsafe = firstToken(ctx, 'KwUnsafe');
+		const module: A.ModuleNode = { id: this.id(), kind: 'Module', span: this.spanFromChildren([...imports, ...declarations]), unsafe: unsafe !== undefined, imports, declarations };
+		if (unsafe !== undefined) setUnsafeModifierSpan(module, tokenSpan(this.#fileId, unsafe));
+		return module;
 	}
 
 	public importDeclaration(ctx: Ctx): A.ImportDeclaration {
@@ -101,6 +104,9 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const result = { ...declaration, attributes } as A.Declaration;
 		if (result.kind === 'RecordDeclaration' && child !== undefined) {
 			setRecordDeclarationSpan(result, contextSpan(this.#fileId, child.children));
+		}
+		if (result.kind === 'ExternDeclaration' && result.unsafe && child !== undefined) {
+			setUnsafeModifierSpan(result, tokenSpan(this.#fileId, firstToken(child.children, 'KwUnsafe')));
 		}
 		return setSyntaxStart(result, nodeSpan(this.#fileId, child).start.offset);
 	}

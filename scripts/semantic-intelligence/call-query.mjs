@@ -1,4 +1,4 @@
-// Opt-in research on fresh compiler results. No package entry point or cache.
+// Opt-in research on checked compiler results. No package entry point.
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildProject } from '@virune/compiler/experimental';
@@ -28,7 +28,47 @@ function compareSites(a, b) {
 	return a.start - b.start || a.end - b.end;
 }
 
+// The compiler lowers both pipeline forms to calls. Retain each callee
+// anchor as a half-open UTF-16 offset range in the caller's source.
+function observations({ ast, semantic }, declarations) {
+	const hir = lowerToHir(ast, semantic);
+	const sites = [];
+	for (const fn of hir.module.declarations) {
+		if (fn.kind !== 'FunctionDeclaration') continue;
+		const caller = declarations.get(fn.span);
+		visitCalls(fn.body, (call, nested) => {
+			const { callee } = call;
+			const start = callee.span.start.offset;
+			const end = callee.span.end.offset + 1;
+			const symbol = callee.kind === 'IdentifierExpression'
+				? semantic.symbols.get(hir.symbolReferences.get(callee.id)) : undefined;
+			const target = symbol?.kind === 'function' ? declarations.get(symbol.span) : undefined;
+			const foreign = call.foreignCall || call.foreignConstruct;
+			if (nested || foreign || !target) {
+				const reason = nested ? 'nested-lambda' : foreign ? 'foreign'
+					: symbol?.kind === 'function' ? 'missing-origin' : symbol?.kind ?? callee.kind;
+				sites.push({ caller, start, end, reason });
+			} else {
+				sites.push({ caller, start, end, target });
+			}
+		});
+	}
+	return sites;
+}
+
 export function indexCalls(project) {
+	return assemble(project);
+}
+
+// One instance per trusted IncrementalProjectBuilder stream, starting
+// with the first build. Only the exact checked caller can reuse a row.
+// In particular, a re-export can change without editing its consumer.
+export function createCallIndexer() {
+	const cache = new WeakMap();
+	return project => assemble(project, cache);
+}
+
+function assemble(project, cache) {
 	const error = project.diagnostics.find(item => item.severity === 'error');
 	if (error) throw new Error(`Cannot query invalid project (${error.code})`);
 	if (project.modules.length === 0) throw new Error('No checked modules');
@@ -53,37 +93,33 @@ export function indexCalls(project) {
 		}
 	}
 
-	// The compiler lowers both pipeline forms to calls. Retain each callee
-	// anchor as a half-open UTF-16 offset range in the caller's source.
-	for (const { ast, semantic } of project.modules) {
-		const hir = lowerToHir(ast, semantic);
-		for (const fn of hir.module.declarations) {
-			if (fn.kind !== 'FunctionDeclaration') continue;
-			const caller = declarations.get(fn.span);
+	// Always rebuild both directions. A changed caller can add a new
+	// incoming edge to an unchanged target. Do not expose cache objects.
+	for (const module of project.modules) {
+		const saved = cache?.get(module);
+		const reuse = saved?.root === project.root;
+		const records = reuse ? saved.records : observations(module, declarations);
+		for (const { caller, target, start, end, reason } of records) {
 			const row = functions.get(caller);
-			visitCalls(fn.body, (call, nested) => {
-				const { callee } = call;
-				const site = { start: callee.span.start.offset, end: callee.span.end.offset + 1 };
-				const symbol = callee.kind === 'IdentifierExpression'
-					? semantic.symbols.get(hir.symbolReferences.get(callee.id)) : undefined;
-				const target = symbol?.kind === 'function' ? declarations.get(symbol.span) : undefined;
-				const foreign = call.foreignCall || call.foreignConstruct;
-				if (nested || foreign || !target) {
-					const reason = nested ? 'nested-lambda' : foreign ? 'foreign'
-						: symbol?.kind === 'function' ? 'missing-origin' : symbol?.kind ?? callee.kind;
-					row.unknown.push({ caller, ...site, reason });
-					return;
-				}
-				if (!row.outgoing.has(target)) {
-					const sites = [];
-					row.outgoing.set(target, sites);
-					functions.get(target).incoming.set(caller, sites);
-				}
-				row.outgoing.get(target).push(site);
-			});
-			for (const sites of row.outgoing.values()) sites.sort(compareSites);
-			row.unknown.sort(compareSites);
+			if (cache && (reason === 'missing-origin' || (target && !functions.has(target)))) {
+				throw new Error('Call origin unavailable. Start with a fresh project build.');
+			}
+			if (reason) {
+				row.unknown.push({ caller, start, end, reason });
+				continue;
+			}
+			if (!row.outgoing.has(target)) {
+				const sites = [];
+				row.outgoing.set(target, sites);
+				functions.get(target).incoming.set(caller, sites);
+			}
+			row.outgoing.get(target).push({ start, end });
 		}
+		if (cache && !reuse) cache.set(module, { root: project.root, records });
+	}
+	for (const row of functions.values()) {
+		for (const sites of row.outgoing.values()) sites.sort(compareSites);
+		row.unknown.sort(compareSites);
 	}
 	return functions;
 }
