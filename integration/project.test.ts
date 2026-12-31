@@ -383,13 +383,19 @@ pub async fn run(report: fn(Int) -> Unit) -> Result<Int, String> uses Task {
 
 test('Future factories passed to higher-order functions keep cancellation and evaluate once', async () => {
 	const root = await project({
+		'lists.virune': `
+let map = List.map
+pub fn collect<T>(values: List<Int>, callback: fn(Int) -> T) -> List<T> => map(values, callback)
+`,
 		'calls.virune': `
+pub import { collect as transform } from "./lists.virune"
+
 pub fn unpack<T>(pair: (fn(Int) -> T, Int)) -> T {
 	return match pair { (action, value) => action(value) }
 }
 `,
 		'main.virune': `
-import { unpack } from "./calls.virune"
+import { unpack, transform as throughAlias } from "./calls.virune"
 
 fn undefined() -> Int => 1
 
@@ -416,6 +422,16 @@ fn apply<T>(action: fn(Int) -> T) -> T => action(42)
 pub async fn mapped(values: List<Int>, report: fn(Int) -> Unit) -> Int {
 	let lift = List.map
 	let jobs = lift(values, select(report))
+	let first = match List.first(jobs) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+
+pub async fn imported(useLambda: Bool) -> Int {
+	let callback = fn(n: Int) => work(n)
+	let jobs = if useLambda then throughAlias([42], callback) else throughAlias([42], work)
 	let first = match List.first(jobs) {
 		Some(job) => job
 		None => load(0)
@@ -450,6 +466,7 @@ pub async fn delayed() -> Int {
 	assert.deepEqual(errors(result), []);
 	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
 		mapped(values: number[], report: (n: number) => void, context: TaskContext): Promise<number>;
+		imported(useLambda: boolean, context: TaskContext): Promise<number>;
 		applied(context: TaskContext): Promise<number>;
 		forwarded(context: TaskContext): Promise<number>;
 		delayed(context: TaskContext): Promise<number>;
@@ -461,11 +478,14 @@ pub async fn delayed() -> Int {
 	assert.equal(await api.mapped([], report, rootTaskContext()), 0);
 	assert.equal(await api.mapped([42, 43], report, rootTaskContext()), 42);
 	const mapped = (context: TaskContext) => api.mapped([42], report, context);
-	for (const start of [mapped, api.applied, api.forwarded, api.delayed]) {
+	// Array.map also passes an index. It must not become either callback's context.
+	const imported = (useLambda: boolean) => (context: TaskContext) => api.imported(useLambda, context);
+	for (const start of [mapped, imported(false), imported(true), api.applied, api.forwarded, api.delayed]) {
 		assert.equal(await start(rootTaskContext()), 42);
 		const controller = new AbortController();
-		controller.abort('cancel');
-		await assert.rejects(start(rootTaskContext(controller.signal)), TaskCancelledError);
+		const reason = new Error('cancelled by caller');
+		controller.abort(reason);
+		await assert.rejects(start(rootTaskContext(controller.signal)), error => error instanceof TaskCancelledError && error.reason === reason);
 	}
 	// Even an open effect parameter can receive a host callback.
 	api.notify(report, rootTaskContext());
