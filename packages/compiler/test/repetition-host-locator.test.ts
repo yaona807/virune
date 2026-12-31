@@ -24,6 +24,16 @@ test('repetition Host locator accepts the prototype extern declaration and prese
 	assert.equal(resolution.locator.declarationFile, '/project/src/host-locator.virune');
 });
 
+test('identical Host declarations retain both attribute spans in source order', () => {
+	const declaration = '@repetitionHost("render", 1)\nextern js "./host.js" {}\n';
+	const prefix = '// shifted\r\n';
+	const result = compileSource(source(prefix + declaration + declaration), { emit: false });
+	assert.ok(result.ast);
+	const resolution = discoverRepetitionHostLocator([{ path: 'test-1.virune', ast: result.ast }]);
+	assert.equal(resolution.status, 'ambiguous');
+	assert.deepEqual(resolution.locators.map(item => item.span.start.offset), [prefix.length, prefix.length + declaration.length]);
+});
+
 test('repetition Host locator discovery returns none without a valid locator', () => {
 	const result = compileSource(source('fn value() -> Int => 1\n'), { emit: false });
 	assert.deepEqual(errorCodes(result), []);
