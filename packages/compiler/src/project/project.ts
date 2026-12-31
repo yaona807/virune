@@ -866,15 +866,17 @@ function resolveViruneExport(exportsValue: unknown, key: string): string | undef
 }
 
 function isWithin(parent: string, child: string): boolean {
-	const value = relative(parent, child);
+	return isWithinRelativePath(relative(parent, child));
+}
+
+function isWithinRelativePath(value: string): boolean {
 	return value === '' || (!value.startsWith('..') && !isAbsolute(value));
 }
 
 function modulePackageScope(root: string, path: string): string | undefined {
-	const normalizedRoot = resolve(root);
-	const normalizedPath = resolve(path);
-	if (!isWithin(normalizedRoot, normalizedPath)) return undefined;
-	const segments = relative(normalizedRoot, normalizedPath).replaceAll('\\', '/').split('/');
+	const relativePath = relative(root, path);
+	if (!isWithinRelativePath(relativePath)) return undefined;
+	const segments = relativePath.replaceAll('\\', '/').split('/');
 	const nodeModulesIndex = segments.lastIndexOf('node_modules');
 	if (nodeModulesIndex < 0) return 'project';
 	const first = segments[nodeModulesIndex + 1];
