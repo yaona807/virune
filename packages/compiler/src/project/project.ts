@@ -72,11 +72,20 @@ interface CachedProjectModule {
 	readonly built: BuiltModule;
 }
 
+interface Discovery {
+	readonly order: readonly string[];
+	readonly resolvedImports: ReadonlyMap<A.ImportDeclaration, string>;
+}
+
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
+const leafInterfaces = new WeakMap<ParsedModule, ModuleInterface>();
 // Keep the exact text that was hashed, independently of the public cache entry.
 // A caller can replace an entry or mutate a source object between builds.
 const parsedDigests = new WeakMap<ParsedModule, { readonly text: string; readonly hash: string }>();
+// Multiple loaded compiler instances may receive the same cache. The staging
+// protocol is shared, but reuse evidence remains local to each compiler.
+const beginBuild = Symbol.for('virune.project-cache.begin-build.v1');
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -106,17 +115,51 @@ export function projectRuntimeModuleClosure(result: ProjectBuildResult, rootPath
  * explicit so one-shot CLI builds remain deterministic and side-effect free.
  */
 export class ProjectBuildCache {
-	readonly #entries = new Map<string, CachedProjectModule>();
-	readonly #fileIds = new Map<string, number>();
+	#entries = new Map<string, CachedProjectModule>();
+	#fileIds = new Map<string, number>();
 	#nextFileId = 1;
+	#generation = 0;
+	#committedRevision: object | undefined;
+	#baseline: { host: ProjectHost; inputs: string; token: object; discovery: Discovery | undefined } | undefined;
+
+	/** Stage all mutations, including pruning and FileId allocation, until success. */
+	public [beginBuild]() {
+		const generation = ++this.#generation;
+		const revision = {};
+		const cache = new ProjectBuildCache();
+		cache.#entries = new Map(this.#entries);
+		cache.#fileIds = new Map(this.#fileIds);
+		cache.#nextFileId = this.#nextFileId;
+		return {
+			cache,
+			revision,
+			previousRevision: this.#committedRevision,
+			baseline: this.#baseline,
+			commit: (host: ProjectHost, inputs: string, token?: object, discovery?: Discovery) => {
+				if (generation !== this.#generation) return false;
+				this.#entries = cache.#entries;
+				this.#fileIds = cache.#fileIds;
+				this.#nextFileId = cache.#nextFileId;
+				this.#committedRevision = revision;
+				this.#baseline = token === undefined ? undefined : { host, inputs, token, discovery };
+				return true;
+			},
+		};
+	}
 
 	public clear(): void {
+		this.#generation++;
+		this.#baseline = undefined;
 		this.#entries.clear();
 	}
 
 	public invalidate(path?: string): void {
 		if (path === undefined) this.clear();
-		else this.#entries.delete(resolve(path));
+		else {
+			this.#generation++;
+			this.#baseline = undefined;
+			this.#entries.delete(resolve(path));
+		}
 	}
 
 	public fileId(path: string): number {
@@ -147,11 +190,12 @@ export class ProjectBuildCache {
 // exact entries of this cache's last completed build. In particular, a
 // provider written before a failed emit must not make older diagnostics in
 // an importer look current on the next build.
-const completedBuilds = new WeakMap<ProjectBuildCache, WeakSet<CachedProjectModule>>();
+const completedBuilds = new WeakMap<ProjectBuildCache, { readonly revision: object; readonly entries: WeakSet<CachedProjectModule> }>();
 
-function openProjectCache(cache: ProjectBuildCache | undefined) {
-	if (cache === undefined) return undefined;
-	const previous = completedBuilds.get(cache);
+function openProjectCache(cache: ProjectBuildCache | undefined, owner: ProjectBuildCache | undefined, previousRevision: object | undefined, revision: object | undefined) {
+	if (cache === undefined || owner === undefined || revision === undefined) return undefined;
+	const completed = completedBuilds.get(owner);
+	const previous = completed?.revision === previousRevision ? completed?.entries : undefined;
 	const current = new WeakSet<CachedProjectModule>();
 	return {
 		fileId: (path: string) => cache.fileId(path),
@@ -166,19 +210,23 @@ function openProjectCache(cache: ProjectBuildCache | undefined) {
 			cache.set(path, entry);
 			current.add(entry);
 		},
-		commit(paths: ReadonlySet<string>): number {
-			const removed = cache.prune(paths);
-			completedBuilds.set(cache, current);
-			return removed;
-		},
+		prune(paths: ReadonlySet<string>): number { return cache.prune(paths); },
+		publish(): void { completedBuilds.set(owner, { revision, entries: current }); },
 	};
 }
 
 export interface ProjectHost {
+	/** Opt in only when independent reads can safely overlap and start out of order. */
+	readonly concurrentReads?: boolean;
 	readFile(path: string): Promise<string>;
 }
 
 export interface BuildProjectOptions {
+	/** Stable snapshot with a fresh identity. Supply previous only for a complete delta
+	 * covering contents, overlays, resolution, readability and host state. Paths must
+	 * be normalized absolute names as seen by readFile, including aliases. */
+	readonly sourceSnapshot?: { readonly token: object; readonly previous?: object; readonly changed: readonly string[] };
+	readonly onProfile?: (profile: { configMs: number; discoveryMs: number; interfacesMs: number; checkEmitMs: number; sourceReads: number; dfsVisits: number; builtInterfaces: number; reusedInterfaces: number }) => void;
 	readonly write?: boolean;
 	readonly additionalEntries?: readonly string[];
 	readonly host?: ProjectHost;
@@ -193,6 +241,7 @@ export interface EntryPointValidationResult {
 }
 
 const nodeProjectHost: ProjectHost = {
+	concurrentReads: true,
 	readFile: path => readFile(path, 'utf8'),
 };
 
@@ -256,12 +305,16 @@ export async function buildProject(
 		? { write: optionsOrWrite, additionalEntries: legacyAdditionalEntries }
 		: optionsOrWrite;
 	const write = options.write ?? true;
-	const additionalEntries = options.additionalEntries ?? [];
+	const started = performance.now();
+	const additionalEntries = [...options.additionalEntries ?? []];
 	const host = options.host ?? nodeProjectHost;
 	const includeConfigEntry = options.includeConfigEntry ?? true;
 	const root = resolve(rootDirectory);
 	const projectDiagnostics = new DiagnosticBag();
-	const cache = openProjectCache(options.incrementalCache);
+	const transaction = options.incrementalCache?.[beginBuild]();
+	const cache = openProjectCache(transaction?.cache, options.incrementalCache, transaction?.previousRevision, transaction?.revision);
+	const snapshot = options.sourceSnapshot;
+	const changed = snapshot && new Set(snapshot.changed);
 	const jsInteropProvider = options.jsInteropProvider;
 	const mutableStats = { parsedModules: 0, reusedParsedModules: 0, checkedModules: 0, reusedCheckedModules: 0, emittedModules: 0, reusedEmittedModules: 0, invalidatedModules: 0 };
 	let config: ViruneConfig;
@@ -271,7 +324,33 @@ export async function buildProject(
 		projectDiagnostics.error('L5002', error instanceof Error ? error.message : String(error), spanAt(0, 0, 1, 1, 1));
 		return { root, config, modules: [], diagnostics: projectDiagnostics.items, stats: mutableStats };
 	}
+	const configured = performance.now();
 	const entry = resolve(root, config.entry);
+	const inputs = snapshot ? JSON.stringify([root, config, includeConfigEntry, additionalEntries]) : '';
+	const baseline = transaction?.baseline;
+	const canSkip = baseline !== undefined && baseline.host === host && baseline.inputs === inputs
+		&& snapshot?.previous === baseline.token && snapshot.token !== baseline.token
+		&& snapshot.changed.every(path => isAbsolute(path) && resolve(path) === path);
+	const verifiedSource = (path: string) => {
+		const cached = cache?.get(path);
+		const prior = cached === undefined ? undefined : parsedDigests.get(cached.parsed);
+		// A complete snapshot permits skipping I/O only for the exact trusted source.
+		return cached !== undefined && prior !== undefined && cached.sourceHash === prior.hash
+			&& cached.parsed.source.text === prior.text ? prior : undefined;
+	};
+	const reusableSource = (path: string) => canSkip && !changed?.has(path) ? verifiedSource(path) : undefined;
+	let sourceReads = 0;
+	let readFailed = false;
+	const readSource = async (path: string) => {
+		const prior = reusableSource(path);
+		if (prior !== undefined) return { text: prior.text };
+		sourceReads++;
+		try { return { text: await host.readFile(path) }; }
+		catch (error) { return { error }; }
+	};
+	// Reserve one of eight slots for DFS demand (including package resolution).
+	// Consume once at the first visit, even if reached through an earlier sibling.
+	const pending = new Map<string, ReturnType<typeof readSource>>();
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
 	const interfaceHashes = new Map<string, string>();
@@ -279,28 +358,26 @@ export async function buildProject(
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
 	const origins = cache === undefined ? undefined : new ImportOrigins();
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
-	const resolvedImports = new Map<A.ImportDeclaration, string>();
 	let nextFileId = 1;
-	const visiting = new Set<string>();
-	const visited = new Set<string>();
-	const order: string[] = [];
-
-	const visit = async (path: string, fromImport?: A.ImportDeclaration): Promise<void> => {
-		const normalized = resolve(path);
-		if (visiting.has(normalized)) {
-			projectDiagnostics.error('L4002', `Module cycle detected at ${normalized}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); return;
+	let dfsVisits = 0;
+	let discoveryEligible = true;
+	const reuseParse = (path: string, cached: CachedProjectModule) => {
+		const { parsed } = cached;
+		parsedByPath.set(path, parsed);
+		sourceHashes.set(path, cached.sourceHash);
+		mutableStats.reusedParsedModules++;
+		unchangedDiagnosticSources.add(parsed.source.id);
+		if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
+			interfaceHashes.set(path, cached.interfaceHash);
 		}
-		if (visited.has(normalized)) return;
-		visiting.add(normalized);
-		let text: string;
-		try { text = await host.readFile(normalized); }
-		catch (error) { projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); visiting.delete(normalized); return; }
+		return parsed;
+	};
+	const prepare = (normalized: string, source: { text: string }) => {
+		const text = source.text;
 		const cached = cache?.get(normalized);
 		const prior = cached === undefined ? undefined : parsedDigests.get(cached.parsed);
 		const sameText = prior !== undefined && prior.text === text;
 		const sourceHash = sameText ? prior.hash : contentHash(text);
-		sourceHashes.set(normalized, sourceHash);
-		let parsed: ParsedModule;
 		// ProjectHost can supply an editor buffer with an unpaired surrogate.
 		// Encoding it for the digest replaces it with U+FFFD. Compare the
 		// original text before reusing the parse or any facts derived from it.
@@ -308,32 +385,117 @@ export async function buildProject(
 		// text. Retry it without discarding ordinary lexer or parser diagnostics.
 		if (sameText && cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === prior.text
 			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
-			parsed = cached.parsed;
-			mutableStats.reusedParsedModules++;
-			unchangedDiagnosticSources.add(parsed.source.id);
-			if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
-				interfaceHashes.set(normalized, cached.interfaceHash);
-			}
-		} else {
-			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
-			if (cache !== undefined) parsedDigests.set(parsed, { text, hash: sourceHash });
-			mutableStats.parsedModules++;
+			return reuseParse(normalized, cached);
 		}
+		const parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
+		if (cache !== undefined) parsedDigests.set(parsed, { text, hash: sourceHash });
+		mutableStats.parsedModules++;
+		sourceHashes.set(normalized, sourceHash);
 		parsedByPath.set(normalized, parsed);
+		return parsed;
+	};
+
+	const validate = (path: string, ast: A.ModuleNode, diagnostics: DiagnosticBag) => {
+		validateModulePolicy(root, config, path, ast, diagnostics);
+		validateSignatureVisibility(ast, diagnostics);
+	};
+	const reuseDiscovery = async (): Promise<Discovery | undefined> => {
+		if (!baseline?.discovery || !cache || !snapshot || snapshot.changed.length > 1) return;
+		const previous = baseline.discovery;
+		const path = snapshot.changed[0];
+		// Every graph node must still belong to this compiler's last completed
+		// generation and have the original exact source; otherwise run DFS.
+		if (previous.order.some(item => verifiedSource(item) === undefined)) return;
+		if (path === undefined) return previous;
+		const before = cache.get(path)?.parsed.ast;
+		if (!before || !previous.order.includes(path)) return;
+
+		// Leave the demand read (even a rejection) for DFS on a miss. A prepared
+		// parse is already counted, but diagnostics belong at its DFS position.
+		const demand = readSource(path);
+		pending.set(path, demand);
+		const source = await demand;
+		if ('error' in source) return;
+		const parsed = prepare(path, source);
+		const ast = parsed.ast;
+		if (!ast || parsed.diagnostics.length || ast.imports.length !== before.imports.length) return;
+		if (ast.imports.some((item, index) => item.sourceKind !== before.imports[index]!.sourceKind
+			|| item.source !== before.imports[index]!.source)) return;
+		const diagnostics = new DiagnosticBag();
+		validate(path, ast, diagnostics);
+		if (diagnostics.items.length) return;
+		if (ast === before || !ast.imports.length) return previous;
+		const targets = new Map(previous.resolvedImports);
+		for (const [index, declaration] of ast.imports.entries()) {
+			const old = before.imports[index]!;
+			targets.set(declaration, previous.resolvedImports.get(old)!);
+			targets.delete(old);
+		}
+		return { order: previous.order, resolvedImports: targets };
+	};
+
+	const visiting = new Set<string>();
+	const visited = new Set<string>();
+	const dfsOrder: string[] = [];
+	const dfsImports = new Map<A.ImportDeclaration, string>();
+	const visit = async (path: string, fromImport?: A.ImportDeclaration): Promise<void> => {
+		const normalized = resolve(path);
+		if (visiting.has(normalized)) {
+			projectDiagnostics.error('L4002', `Module cycle detected at ${normalized}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1)); return;
+		}
+		if (visited.has(normalized)) return;
+		dfsVisits++;
+		visiting.add(normalized);
+		const source = await (pending.get(normalized) ?? readSource(normalized));
+		pending.delete(normalized);
+		if ('error' in source) {
+			readFailed = true;
+			const { error } = source;
+			projectDiagnostics.error('L5001', `Cannot read module ${normalized}: ${error instanceof Error ? error.message : String(error)}`, fromImport?.span ?? spanAt(0, 0, 1, 1, 1));
+			visiting.delete(normalized);
+			return;
+		}
+		const parsed = parsedByPath.get(normalized) ?? prepare(normalized, source);
+		if (!parsed.ast || parsed.diagnostics.length) discoveryEligible = false;
 		if (parsed.ast !== undefined) {
-			validateModulePolicy(root, config, normalized, parsed.ast, projectDiagnostics);
-			validateSignatureVisibility(parsed.ast, projectDiagnostics);
-			for (const declaration of parsed.ast.imports) {
+			validate(normalized, parsed.ast, projectDiagnostics);
+			const imports = parsed.ast.imports;
+			let lookahead = 0;
+			for (const [index, declaration] of imports.entries()) {
+				if (declaration.sourceKind !== 'virune' || !declaration.source.startsWith('.')) discoveryEligible = false;
 				if (declaration.sourceKind === 'javascript') continue;
-				const dependency = await resolveImport(root, normalized, declaration.source, host);
+				if (host.concurrentReads) {
+					lookahead = Math.max(index, lookahead);
+					while (lookahead < imports.length && pending.size < 7) {
+						const sibling = imports[lookahead++]!;
+						if (sibling.sourceKind === 'javascript' || !sibling.source.startsWith('.')) continue;
+						const path = relativeImport(normalized, sibling.source);
+						if (!path || visited.has(path) || visiting.has(path) || pending.has(path)) continue;
+						if (reusableSource(path)) continue;
+						pending.set(path, readSource(path));
+					}
+				}
+				const dependency = declaration.source.startsWith('.') ? relativeImport(normalized, declaration.source)
+					: await resolvePackageImport(root, declaration.source, host);
 				if (dependency === undefined) projectDiagnostics.error('L4003', `Cannot resolve import ${declaration.source}`, declaration.span);
-				else { resolvedImports.set(declaration, dependency); await visit(dependency, declaration); }
+				else { dfsImports.set(declaration, dependency); await visit(dependency, declaration); }
 			}
 		}
-		visiting.delete(normalized); visited.add(normalized); order.push(normalized);
+		visiting.delete(normalized); visited.add(normalized); dfsOrder.push(normalized);
 	};
-	if (includeConfigEntry) await visit(entry);
-	for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	const reused = canSkip ? await reuseDiscovery() : undefined;
+	if (reused) {
+		for (const path of reused.order) {
+			if (parsedByPath.has(path)) continue;
+			reuseParse(path, cache!.get(path)!);
+		}
+	} else {
+		if (includeConfigEntry) await visit(entry);
+		for (const additionalEntry of additionalEntries) await visit(isAbsolute(additionalEntry) ? additionalEntry : resolve(root, additionalEntry));
+	}
+	const { order, resolvedImports } = reused ?? { order: dfsOrder, resolvedImports: dfsImports };
+	const discovery = discoveryEligible && !projectDiagnostics.items.length ? { order, resolvedImports } : undefined;
+	const discovered = performance.now();
 	const repetitionHostLocator = discoverRepetitionHostLocator(
 		order.flatMap(path => {
 			const ast = parsedByPath.get(path)?.ast;
@@ -341,7 +503,8 @@ export async function buildProject(
 		}),
 	);
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
-	const moduleInterfaces = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics);
+	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
+		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	const reexportTypes = new WeakMap<ExportEntry, string>();
 	for (const path of order) {
@@ -350,6 +513,7 @@ export async function buildProject(
 	}
 	const configFingerprint = contentHash(JSON.stringify({ root, config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
+	const interfaced = performance.now();
 	const builtByPath = new Map<string, BuiltModule>();
 	let cloneId = -1;
 	for (const path of order) {
@@ -484,7 +648,11 @@ export async function buildProject(
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
-	mutableStats.invalidatedModules = cache?.commit(new Set(order)) ?? 0;
+	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
+	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
+		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
+		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
+	if (transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery)) cache?.publish();
 	return { root, config, modules, diagnostics, stats: mutableStats };
 }
 
@@ -668,11 +836,11 @@ export function validateEntryPoint(module: BuiltModule): EntryPointValidationRes
 	return diagnostics.hasErrors ? { diagnostics: diagnostics.items } : { main: namedMain, diagnostics: diagnostics.items };
 }
 
-async function resolveImport(projectRoot: string, importer: string, specifier: string, host: ProjectHost): Promise<string | undefined> {
-	if (specifier.startsWith('.')) {
-		if (extname(specifier) !== '.virune') return undefined;
-		return resolve(dirname(importer), specifier);
-	}
+function relativeImport(importer: string, specifier: string): string | undefined {
+	return extname(specifier) === '.virune' ? resolve(dirname(importer), specifier) : undefined;
+}
+
+async function resolvePackageImport(projectRoot: string, specifier: string, host: ProjectHost): Promise<string | undefined> {
 	const segments = specifier.split('/');
 	const packageName = specifier.startsWith('@') ? segments.slice(0, 2).join('/') : segments[0]!;
 	const subpathSegments = specifier.startsWith('@') ? segments.slice(2) : segments.slice(1);
@@ -772,11 +940,24 @@ function buildModuleInterfaces(
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
 	diagnostics: DiagnosticBag,
-): ReadonlyMap<string, ModuleInterface> {
+	cache: WeakMap<ParsedModule, ModuleInterface> | undefined,
+) {
 	const interfaces = new Map<string, ModuleInterface>();
+	let reusedInterfaces = 0;
 	for (const path of order) {
-		const module = parsedByPath.get(path)?.ast;
-		if (module === undefined) continue;
+		const parsed = parsedByPath.get(path);
+		if (parsed?.ast === undefined) continue;
+		const module = parsed.ast;
+		// Only local syntax contributes here: no provider bindings, re-export
+		// diagnostics or imported signature visibility checks to replay.
+		const reusable = cache !== undefined && parsed.source.path === path && !parsed.diagnostics.length
+			&& !module.imports.some(item => item.sourceKind === 'virune' || item.public);
+		const cached = reusable ? cache.get(parsed) : undefined;
+		if (cached !== undefined) {
+			interfaces.set(path, cached);
+			reusedInterfaces++;
+			continue;
+		}
 		const exports = new Map<string, ExportEntry>();
 		const localTypes = new Map<string, TypeDeclaration>();
 		for (const declaration of module.declarations) {
@@ -813,9 +994,11 @@ function buildModuleInterfaces(
 		}
 		validateImportedSignatureVisibility(module, importedTypeVisibilities, diagnostics);
 		const hasComponent = module.declarations.some(declaration => declaration.kind === 'ComponentDeclaration');
-		interfaces.set(path, { exports, localTypes, importedTypes, hasComponent });
+		const moduleInterface = { exports, localTypes, importedTypes, hasComponent };
+		interfaces.set(path, moduleInterface);
+		if (reusable) cache.set(parsed, moduleInterface);
 	}
-	return interfaces;
+	return { moduleInterfaces: interfaces, reusedInterfaces };
 }
 
 interface ImportModel {
