@@ -4,15 +4,14 @@ import { parseDetailedDeclarationTokens, parseTypeReferenceTokens } from "./fron
 import { parseLambdaHeaderTokens } from "./frontend-lambda-parser.virune"
 import { parsePatternTokens } from "./frontend-pattern-parser.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, frontendAstNode, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
+import { DocumentationGroup, DocumentationState, declarationDocumentation, documentFrontendMembers, documentationBefore, initialDocumentation } from "./frontend-parser-model.virune"
 
 record CoreState {
 	index: Int
 	nodes: List<FrontendAstNode>
 	nodeChunks: List<FrontendParseResult>
 	diagnostics: List<ParserDiagnostic>
-	commentIndex: Int
-	pendingDocumentation: List<String>
-	moduleDocumentation: List<String>
+	documentation: DocumentationState
 	significantSeen: Bool
 }
 
@@ -59,37 +58,35 @@ record LoadedLambdaHeader {
 	isAsync: Bool
 }
 
-fn stateWith(state: CoreState, index: Int, nodes: List<FrontendAstNode>, nodeChunks: List<FrontendParseResult>, diagnostics: List<ParserDiagnostic>, commentIndex: Int, pendingDocumentation: List<String>, moduleDocumentation: List<String>, significantSeen: Bool) -> CoreState {
+fn stateWith(state: CoreState, index: Int, nodes: List<FrontendAstNode>, nodeChunks: List<FrontendParseResult>, diagnostics: List<ParserDiagnostic>, documentation: DocumentationState, significantSeen: Bool) -> CoreState {
 	return CoreState {
 		index: index,
 		nodes: nodes,
 		nodeChunks: nodeChunks,
 		diagnostics: diagnostics,
-		commentIndex: commentIndex,
-		pendingDocumentation: pendingDocumentation,
-		moduleDocumentation: moduleDocumentation,
+		documentation: documentation,
 		significantSeen: significantSeen,
 	}
 }
 
 fn withIndex(state: CoreState, index: Int) -> CoreState {
-	return stateWith(state, index, state.nodes, state.nodeChunks, state.diagnostics, state.commentIndex, state.pendingDocumentation, state.moduleDocumentation, state.significantSeen)
+	return stateWith(state, index, state.nodes, state.nodeChunks, state.diagnostics, state.documentation, state.significantSeen)
 }
 
 fn withNodeBuffers(state: CoreState, nodes: List<FrontendAstNode>, nodeChunks: List<FrontendParseResult>) -> CoreState {
-	return stateWith(state, state.index, nodes, nodeChunks, state.diagnostics, state.commentIndex, state.pendingDocumentation, state.moduleDocumentation, state.significantSeen)
+	return stateWith(state, state.index, nodes, nodeChunks, state.diagnostics, state.documentation, state.significantSeen)
 }
 
 fn withDiagnostics(state: CoreState, diagnostics: List<ParserDiagnostic>) -> CoreState {
-	return stateWith(state, state.index, state.nodes, state.nodeChunks, diagnostics, state.commentIndex, state.pendingDocumentation, state.moduleDocumentation, state.significantSeen)
+	return stateWith(state, state.index, state.nodes, state.nodeChunks, diagnostics, state.documentation, state.significantSeen)
 }
 
-fn withComments(state: CoreState, commentIndex: Int, pendingDocumentation: List<String>, moduleDocumentation: List<String>) -> CoreState {
-	return stateWith(state, state.index, state.nodes, state.nodeChunks, state.diagnostics, commentIndex, pendingDocumentation, moduleDocumentation, state.significantSeen)
+fn withComments(state: CoreState, documentation: DocumentationState) -> CoreState {
+	return stateWith(state, state.index, state.nodes, state.nodeChunks, state.diagnostics, documentation, state.significantSeen)
 }
 
 fn withSignificant(state: CoreState, significantSeen: Bool) -> CoreState {
-	return stateWith(state, state.index, state.nodes, state.nodeChunks, state.diagnostics, state.commentIndex, state.pendingDocumentation, state.moduleDocumentation, significantSeen)
+	return stateWith(state, state.index, state.nodes, state.nodeChunks, state.diagnostics, state.documentation, significantSeen)
 }
 
 fn fallbackPosition() -> FrontendPosition {
@@ -120,17 +117,6 @@ fn tokenAt(tokens: List<FrontendToken>, index: Int) -> FrontendToken {
 	return match List.get(tokens, index) {
 		Some(value) => value
 		None => fallbackToken()
-	}
-}
-
-fn commentAt(comments: List<FrontendComment>, index: Int) -> FrontendComment {
-	return match List.get(comments, index) {
-		Some(value) => value
-		None => FrontendComment {
-		kind: FrontendCommentKind.Ordinary,
-		text: "",
-		span: fallbackSpan(),
-	}
 	}
 }
 
@@ -296,49 +282,102 @@ fn consumeViewLineEnd(stateValue: CoreState, tokens: List<FrontendToken>, contex
 	return synchronizeLine(state, tokens)
 }
 
-fn ingestCommentsBefore(stateValue: CoreState, comments: List<FrontendComment>, line: Int, tokens: List<FrontendToken>) -> CoreState {
-	let mut state = stateValue
-	let mut commentIndex = state.commentIndex
-	let mut pending = state.pendingDocumentation
-	let mut moduleDocumentation = state.moduleDocumentation
-	let mut done = false
-	while commentIndex < List.length(comments) && !done {
-		let value = commentAt(comments, commentIndex)
-		if value.span.end.line > line {
-			done = true
-		} else {
-			if value.kind == FrontendCommentKind.ModuleDocumentation {
-				if state.significantSeen {
-					state = addDiagnosticAt(state, tokens, "L0011", "Module documentation must appear at the beginning of the file", state.index)
-				} else {
-					moduleDocumentation = List.append(moduleDocumentation, value.text)
-				}
-			} else {
-				if value.kind == FrontendCommentKind.DeclarationDocumentation {
-					pending = List.append(pending, value.text)
-				} else {
-					if List.length(pending) > 0 {
-						state = addDiagnosticAt(state, tokens, "L0010", "Declaration documentation is not attached to a declaration", state.index)
-						pending = []
-					}
-				}
-			}
-			commentIndex = commentIndex + 1
-		}
+fn documentationCommentAt(comments: List<FrontendComment>, index: Int) -> FrontendComment {
+	return match List.get(comments, index) {
+		Some(value) => value
+		None => panic("Missing documentation comment")
 	}
-	return withComments(state, commentIndex, pending, moduleDocumentation)
 }
 
-fn takeDocumentation(stateValue: CoreState, tokens: List<FrontendToken>, supported: Bool) -> ParsedDocumentation {
-	let mut state = stateValue
-	let documentation = state.pendingDocumentation
-	if !supported && List.length(documentation) > 0 {
-		state = addDiagnosticAt(state, tokens, "L0012", "Documentation comments cannot target this construct", state.index)
+fn documentationLines(comments: List<FrontendComment>, start: Int, end: Int) -> List<String> {
+	let mut first = start
+	let mut last = end
+	while first < last && documentationCommentAt(comments, first).text == "" {
+		first = first + 1
 	}
-	state = withComments(state, state.commentIndex, [], state.moduleDocumentation)
+	while first < last && documentationCommentAt(comments, last - 1).text == "" {
+		last = last - 1
+	}
+	let mut lines: List<String> = []
+	while first < last {
+		lines = List.append(lines, documentationCommentAt(comments, first).text)
+		first = first + 1
+	}
+	return lines
+}
+
+fn documentationGroups(lexed: FrontendLexResult) -> List<DocumentationGroup> {
+	let comments = lexed.comments
+	let mut groups: List<DocumentationGroup> = []
+	let mut index = 0
+	let mut barrier = 0
+	let mut tokenIndex = 0
+	let mut previousLine = 0
+	while index < List.length(comments) {
+		let first = documentationCommentAt(comments, index)
+		let start = index
+		index = index + 1
+		if first.kind == FrontendCommentKind.Ordinary {
+			continue
+		}
+		let mut last = first
+		while index < List.length(comments) {
+			let next = documentationCommentAt(comments, index)
+			if next.kind != first.kind || next.span.start.line != last.span.end.line + 1 {
+				break
+			}
+			last = next
+			index = index + 1
+		}
+		let mut target = -1
+		while tokenIndex < List.length(lexed.tokens) {
+			let token = tokenAt(lexed.tokens, tokenIndex)
+			if token.kind == FrontendTokenKind.EndOfFile {
+				break
+			}
+			if token.kind != FrontendTokenKind.NewLine {
+				if token.span.start.offset >= first.span.start.offset {
+					target = token.span.start.offset
+					break
+				}
+				previousLine = token.span.end.line
+			}
+			tokenIndex = tokenIndex + 1
+		}
+		// An ordinary or module comment breaks the association for every
+		// preceding group that would otherwise reach this same anchor.
+		if barrier < index {
+			barrier = index
+		}
+		while barrier < List.length(comments) && documentationCommentAt(comments, barrier).kind == FrontendCommentKind.DeclarationDocumentation {
+			barrier = barrier + 1
+		}
+		let blocked = barrier < List.length(comments) && documentationCommentAt(comments, barrier).span.start.offset < target
+		let begin = first.span.start
+		let end = last.span.end
+		let span = parserSpan(convertPosition(begin), convertPosition(end))
+		groups = List.append(groups, DocumentationGroup {
+			span: span,
+			lines: documentationLines(comments, start, index),
+			isModule: first.kind == FrontendCommentKind.ModuleDocumentation,
+			firstComment: start == 0,
+			inlineContent: previousLine == begin.line || target >= 0 && target < end.offset,
+			blocked: blocked,
+			target: target,
+		})
+	}
+	return groups
+}
+
+fn ingestCommentsBefore(state: CoreState, offset: Int) -> CoreState {
+	return withComments(state, documentationBefore(state.documentation, offset, state.significantSeen))
+}
+
+fn takeDocumentation(state: CoreState, tokens: List<FrontendToken>, supported: Bool) -> ParsedDocumentation {
+	let docs = declarationDocumentation(state.documentation, supported, currentText(state, tokens))
 	return ParsedDocumentation {
-		state: state,
-		documentation: if supported then documentation else [],
+		state: withComments(state, docs.state),
+		documentation: docs.lines,
 	}
 }
 
@@ -484,9 +523,7 @@ fn mergePatternValue(stateValue: CoreState, value: PatternTransport) -> CorePars
 		nodes: buffered.nodes,
 		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
-		commentIndex: stateValue.commentIndex,
-		pendingDocumentation: stateValue.pendingDocumentation,
-		moduleDocumentation: stateValue.moduleDocumentation,
+		documentation: stateValue.documentation,
 		significantSeen: stateValue.significantSeen,
 	}
 	return CoreParsedNode {
@@ -618,9 +655,7 @@ fn mergeLambdaHeaderValue(stateValue: CoreState, value: LambdaHeaderTransport) -
 		nodes: buffered.nodes,
 		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
-		commentIndex: stateValue.commentIndex,
-		pendingDocumentation: stateValue.pendingDocumentation,
-		moduleDocumentation: stateValue.moduleDocumentation,
+		documentation: stateValue.documentation,
 		significantSeen: stateValue.significantSeen,
 	}
 	return LoadedLambdaHeader {
@@ -1611,9 +1646,7 @@ fn mergeTypeReference(stateValue: CoreState, value: DetailedDeclarationTransport
 		nodes: buffered.nodes,
 		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
-		commentIndex: stateValue.commentIndex,
-		pendingDocumentation: stateValue.pendingDocumentation,
-		moduleDocumentation: stateValue.moduleDocumentation,
+		documentation: stateValue.documentation,
 		significantSeen: stateValue.significantSeen,
 	}
 	return CoreParsedNode {
@@ -2404,9 +2437,7 @@ fn mergeDetailedDeclaration(stateValue: CoreState, value: DetailedDeclarationTra
 		nodes: buffered.nodes,
 		nodeChunks: buffered.nodeChunks,
 		diagnostics: List.concat(stateValue.diagnostics, value.diagnostics),
-		commentIndex: stateValue.commentIndex,
-		pendingDocumentation: stateValue.pendingDocumentation,
-		moduleDocumentation: stateValue.moduleDocumentation,
+		documentation: stateValue.documentation,
 		significantSeen: stateValue.significantSeen,
 	}
 	return CoreParsedNode {
@@ -2717,21 +2748,18 @@ fn parseDeclaration(stateValue: CoreState, tokens: List<FrontendToken>) -> CoreP
 
 fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 	let tokens = lexed.tokens
-	let comments = lexed.comments
 	let mut state = CoreState {
 		index: 0,
 		nodes: [],
 		nodeChunks: [],
 		diagnostics: convertDiagnostics(lexed.diagnostics),
-		commentIndex: 0,
-		pendingDocumentation: [],
-		moduleDocumentation: [],
+		documentation: initialDocumentation(documentationGroups(lexed)),
 		significantSeen: false,
 	}
 	let mut children: List<Int> = []
 	state = skipNewLines(state, tokens)
 	if !atEnd(state, tokens) {
-		state = ingestCommentsBefore(state, comments, tokenAt(tokens, state.index).span.start.line, tokens)
+		state = ingestCommentsBefore(state, tokenAt(tokens, state.index).span.start.offset)
 	}
 	if isText(state, tokens, "unsafe") && tokenAt(tokens, state.index + 1).text == "module" {
 		let start = state.index
@@ -2748,7 +2776,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 		if atEnd(state, tokens) {
 			done = true
 		} else {
-			state = ingestCommentsBefore(state, comments, tokenAt(tokens, state.index).span.start.line, tokens)
+			state = ingestCommentsBefore(state, tokenAt(tokens, state.index).span.start.offset)
 			let before = state.index
 			let mut attributeIds: List<Int> = []
 			while isText(state, tokens, "@") {
@@ -2782,12 +2810,8 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 			}
 		}
 	}
-	state = ingestCommentsBefore(state, comments, 2147483647, tokens)
-	if List.length(state.pendingDocumentation) > 0 {
-		state = addDiagnosticAt(state, tokens, "L0010", "Declaration documentation is not attached to a declaration", state.index)
-		state = withComments(state, state.commentIndex, [], state.moduleDocumentation)
-	}
-	let root = addNode(state, tokens, "Module", "", 0, state.index + 1, children, state.moduleDocumentation)
+	state = ingestCommentsBefore(state, tokenAt(tokens, state.index).span.start.offset)
+	let root = addNode(state, tokens, "Module", "", 0, state.index + 1, children, state.documentation.moduleLines)
 	state = root.state
 	let mut accepted = true
 	for diagnostic in state.diagnostics {
@@ -2795,12 +2819,12 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 			accepted = false
 		}
 	}
-	return FrontendParseResult {
+	return documentFrontendMembers(FrontendParseResult {
 		accepted: accepted,
 		root: root.id,
 		nodes: completeCoreNodes(state),
 		diagnostics: state.diagnostics,
-	}
+	}, state.documentation)
 }
 
 @jsExport

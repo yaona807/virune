@@ -14,10 +14,11 @@ import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-hos
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
 import { parse } from '../syntax/parser.js';
-import type { LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
+import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
 import { lex } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { syntaxForRecheck } from './recheck-ast.js';
 
 export interface ViruneConfig {
 	readonly languageVersion: '1.0';
@@ -71,6 +72,7 @@ interface CachedProjectModule {
 }
 
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
+const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -268,6 +270,7 @@ export async function buildProject(
 	const entry = resolve(root, config.entry);
 	const parsedByPath = new Map<string, ParsedModule>();
 	const sourceHashes = new Map<string, string>();
+	const interfaceHashes = new Map<string, string>();
 	// A reused parse proves exact source identity, including trivia and positions.
 	// Imported declaration diagnostics can refer to providers whose interface hashes ignore spans.
 	const unchangedDiagnosticSources = new Set<FileId>([0]);
@@ -291,10 +294,19 @@ export async function buildProject(
 		sourceHashes.set(normalized, sourceHash);
 		const cached = cache?.get(normalized);
 		let parsed: ParsedModule;
-		if (cached?.sourceHash === sourceHash) {
+		// ProjectHost can supply an editor buffer with an unpaired surrogate.
+		// Encoding it for the digest replaces it with U+FFFD. Compare the
+		// original text before reusing the parse or any facts derived from it.
+		// An AST construction exception can be transient even for identical
+		// text. Retry it without discarding ordinary lexer or parser diagnostics.
+		if (cached?.sourceHash === sourceHash && cached.parsed.source.path === normalized && cached.parsed.source.text === text
+			&& (cached.parsed.ast !== undefined || !cached.parsed.diagnostics.some(item => item.code === 'L9001'))) {
 			parsed = cached.parsed;
 			mutableStats.reusedParsedModules++;
 			unchangedDiagnosticSources.add(parsed.source.id);
+			if (cached.interfaceHash && parsed.ast && hasLocalInterface(parsed.ast)) {
+				interfaceHashes.set(normalized, cached.interfaceHash);
+			}
 		} else {
 			parsed = parseSource({ id: cache?.fileId(normalized) ?? nextFileId++, path: normalized, text });
 			mutableStats.parsedModules++;
@@ -323,9 +335,11 @@ export async function buildProject(
 	const repetitionHostFingerprint = fingerprintRepetitionHostResolution(repetitionHostLocator);
 	const moduleInterfaces = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
-	const interfaceHashes = new Map<string, string>();
 	const reexportTypes = new WeakMap<ExportEntry, string>();
-	for (const path of order) interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
+	for (const path of order) {
+		if (interfaceHashes.has(path)) continue;
+		interfaceHashes.set(path, moduleInterfaceHash(path, moduleInterfaces.get(path), internalSignatures, reexportTypes));
+	}
 	const configFingerprint = contentHash(JSON.stringify({ root, config, jsInterop: jsInteropProvider === undefined ? null : { id: jsInteropProvider.id, version: jsInteropProvider.version, generation: jsInteropProvider.generation } }));
 
 	const builtByPath = new Map<string, BuiltModule>();
@@ -333,7 +347,9 @@ export async function buildProject(
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
-		const identityRepetitions = parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast);
+		// Repetition sites belong to the parse. The project-wide Host locator
+		// and its fingerprint still come from the current build.
+		const identityRepetitions = repetitionSites.get(parsed) ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
 		// Package exports can swap the owners of two imports without changing the
 		// set of dependencies. Preserve declaration order and unresolved positions.
 		const dependencies = parsed.ast?.imports.map(declaration => {
@@ -343,7 +359,7 @@ export async function buildProject(
 		const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint;
 		const buildFingerprint = contentHash(JSON.stringify([sourceHashes.get(path), dependencies, configFingerprint, hostResolutionFingerprint]));
 		const cached = cache?.get(path);
-		if (cached?.buildFingerprint === buildFingerprint
+		if (cached?.parsed === parsed && cached.buildFingerprint === buildFingerprint
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))) {
 			builtByPath.set(path, cached.built);
@@ -362,17 +378,18 @@ export async function buildProject(
 		if (parsed.ast === undefined || parsed.diagnostics.some(item => item.severity === 'error')) {
 			built = parsed;
 		} else {
-			const importModel = buildImportModel(root, path, parsed.ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
+			const ast = cached?.parsed === parsed ? syntaxForRecheck(parsed.ast) : parsed.ast;
+			const importModel = buildImportModel(root, path, ast, resolvedImports, moduleInterfaces, internalSignatures, importDiagnostics, cloneId);
 			for (const diagnostic of importDiagnostics.items) projectDiagnostics.add(diagnostic);
 			cloneId = importModel.nextId;
 			const { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports } = importModel;
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
-			const synthetic: A.ModuleNode = { ...parsed.ast, imports: parsed.ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...parsed.ast.declarations] };
+			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
-				validateFrontendComponentEmissionBoundary(parsed.ast, semantic, semantic.diagnostics);
+				validateFrontendComponentEmissionBoundary(ast, semantic, semantic.diagnostics);
 			}
 			if (!semantic.diagnostics.hasErrors && identityRepetitions.length > 0 && inSourceDirectory && repetitionHostLocator.status !== 'ready') {
 				const message = repetitionHostLocator.status === 'none'
@@ -398,7 +415,7 @@ export async function buildProject(
 				}
 			}
 			if (!semantic.diagnostics.hasErrors) {
-				validateFrontendJsxUsage(parsed.ast, semantic, {
+				validateFrontendJsxUsage(ast, semantic, {
 					containingFile: path,
 					platform: config.platform,
 					...(jsInteropProvider === undefined ? {} : { jsInteropProvider }),
@@ -407,10 +424,12 @@ export async function buildProject(
 			}
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			if (!diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
+			// Import errors are reported at project level, outside the module's
+			// semantic diagnostics. They still invalidate this caller's output.
+			if (!importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
-				const emissionModule: A.ModuleNode = { ...parsed.ast, imports: emissionImports };
+				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
 					? { moduleSpecifier: rebaseRepetitionHostModuleSpecifier(repetitionHostLocator.locator, outputPath, root, config), exportName: repetitionHostLocator.locator.exportName }
 					: undefined;
@@ -423,10 +442,11 @@ export async function buildProject(
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
-			built = { ...parsed, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
+			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
 		runtimeDependencies.set(built, moduleRuntimeDependencies);
 		builtByPath.set(path, built);
+		if (cache !== undefined) repetitionSites.set(parsed, identityRepetitions);
 		cache?.set(path, { sourceHash: sourceHashes.get(path)!, parsed, interfaceHash: interfaceHashes.get(path) ?? '', buildFingerprint, importDiagnostics: importDiagnostics.items, built });
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
@@ -447,7 +467,9 @@ function contentHash(value: string): string {
 
 function fingerprintRepetitionHostResolution(resolution: RepetitionHostLocatorResolution): string {
 	if (resolution.status === 'none') return contentHash('none');
-	const locatorKey = (locator: RepetitionHostLocator) => `${locator.declarationFile}\u0000${locator.module}\u0000${locator.exportName}\u0000${locator.protocolVersion}`;
+	// Escape lone surrogates before UTF-8 hashing. Encoding fields together
+	// also keeps embedded separators distinct from the locator boundaries.
+	const locatorKey = (locator: RepetitionHostLocator) => JSON.stringify([locator.declarationFile, locator.module, locator.exportName, locator.protocolVersion]);
 	if (resolution.status === 'ready') return contentHash(`ready\u0000${locatorKey(resolution.locator)}`);
 	return contentHash(`ambiguous\u0000${resolution.locators.map(locatorKey).sort().join('\u0001')}`);
 }
@@ -470,6 +492,14 @@ function rebaseRepetitionHostModuleSpecifierForValidation(locator: RepetitionHos
 	return rebased.startsWith('.') ? rebased : `./${rebased}`;
 }
 
+function hasLocalInterface(module: A.ModuleNode): boolean {
+	// The hash below follows provider declarations for re-exports and
+	// internal function signatures. Inspect the syntax, since a missing
+	// provider can make a re-export disappear from the resolved table.
+	return !module.imports.some(item => item.public)
+		&& !module.declarations.some(item => item.kind === 'FunctionDeclaration' && item.internal === true);
+}
+
 function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver, reexportTypes: WeakMap<ExportEntry, string>): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
@@ -479,7 +509,9 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 			if (entry.visibility === 'public' && entry.originPath !== path) {
 				let types = reexportTypes.get(entry);
 				if (types === undefined) {
-					const closure = collectTypeClosure(entry.originModule, referencedTypeNames(entry.declaration));
+					const roots = new Set<string>();
+					addSignatureTypeRoots(roots, entry.declaration);
+					const closure = collectTypeClosure(entry.originModule, roots);
 					types = contentHash(JSON.stringify([...closure].map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))])));
 					reexportTypes.set(entry, types);
 				}
@@ -494,7 +526,27 @@ function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | un
 				unavailable: resolved.unavailable,
 			};
 		});
-	return contentHash(JSON.stringify(entries));
+	const hidden = localSignatureTypes(path, moduleInterface);
+	return contentHash(JSON.stringify([entries, hidden]));
+}
+
+// Importing a newtype also clones its private representation. Collect the
+// reached local types once per module, including through private aliases.
+// Re-exports and internal function signatures have their own resolution above.
+function localSignatureTypes(path: string, moduleInterface: ModuleInterface): readonly unknown[] {
+	const local = [...moduleInterface.exports.values()].filter(entry => entry.originPath === path);
+	const module = local[0]?.originModule;
+	if (module === undefined || !module.declarations.some(declaration =>
+		isTypeDeclaration(declaration) && moduleInterface.exports.get(declaration.name)?.declaration !== declaration)) return [];
+
+	const roots = new Set<string>();
+	for (const { declaration, visibility } of local) {
+		if (visibility === 'internal' && declaration.kind === 'FunctionDeclaration') continue;
+		addSignatureTypeRoots(roots, declaration);
+	}
+	return [...collectTypeClosure(module, roots)]
+		.filter(([name, declaration]) => moduleInterface.exports.get(name)?.declaration !== declaration)
+		.map(([name, declaration]) => [name, canonicalAst(publicSignatureAst(declaration))]);
 }
 
 function publicSignatureAst(declaration: A.Declaration): unknown {
@@ -523,6 +575,9 @@ function publicSignatureAst(declaration: A.Declaration): unknown {
 }
 
 function canonicalAst(value: unknown): unknown {
+	// A referenced private declaration can still contain an invalid attribute.
+	// Hash its literal without letting JSON serialization replace diagnostics.
+	if (typeof value === 'bigint') return { bigint: value.toString() };
 	if (Array.isArray(value)) return value.map(canonicalAst);
 	if (value === null || typeof value !== 'object') return value;
 	const result: Record<string, unknown> = {};
@@ -642,10 +697,10 @@ function validateModulePolicy(root: string, config: ViruneConfig, path: string, 
 	for (const declaration of module.declarations) {
 		if (declaration.kind !== 'ExternDeclaration') continue;
 		if (declaration.module.startsWith('node:') && config.platform !== 'node') diagnostics.error('L4006', `Node.js module ${declaration.module} is not available for platform ${config.platform}`, declaration.span);
-		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', declaration.span);
-		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', declaration.span);
+		if (declaration.unsafe && !module.unsafe) diagnostics.error('L4007', 'unsafe extern requires an unsafe module declaration', unsafeModifierSpanOf(declaration));
+		if (declaration.unsafe && !inFfiDirectory) diagnostics.error('L4008', 'unsafe extern is allowed only under the source ffi/ directory', unsafeModifierSpanOf(declaration));
 	}
-	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', module.span);
+	if (module.unsafe && !inFfiDirectory) diagnostics.error('L4009', 'unsafe module is allowed only under the source ffi/ directory', unsafeModifierSpanOf(module));
 }
 
 function declarationHasRuntimeExport(declaration: A.Declaration): boolean {
@@ -809,9 +864,8 @@ function buildImportModel(
 					if (previous !== undefined && previous !== entry.item.local) diagnostics.error('L4012', `Type ${declaration.name} cannot be imported under multiple local names`, entry.item.span);
 					else explicitAliases.set(declaration.name, entry.item.local);
 					if (!importDeclaration.typeOnly && !entry.exported.typeOnly) valueTypes.add(declaration.name);
-					roots.add(declaration.name);
 				} else valueImports.push({ declaration, localName: entry.item.local });
-				for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
+				addSignatureTypeRoots(roots, declaration);
 			}
 
 			const rename = new Map<string, string | null>();
@@ -953,23 +1007,35 @@ function isTypeDeclaration(declaration: A.Declaration): declaration is TypeDecla
 	return declaration.kind === 'RecordDeclaration' || declaration.kind === 'EnumDeclaration' || declaration.kind === 'NewtypeDeclaration' || declaration.kind === 'TypeAliasDeclaration';
 }
 
+// Fingerprinting and import cloning must start from the same names. With a
+// duplicate declaration the name can select the first definition while the
+// exported signature still contributes its own references and diagnostics.
+function addSignatureTypeRoots(roots: Set<string>, declaration: A.Declaration): void {
+	if (isTypeDeclaration(declaration)) roots.add(declaration.name);
+	for (const name of referencedTypeNames(declaration)) if (!builtinTypeNames.has(name)) roots.add(name);
+}
+
 function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, onUnavailable?: (name: string) => void): ReadonlyMap<string, TypeDeclaration> {
 	const declarations = new Map<string, TypeDeclaration>();
 	for (const declaration of module.declarations) {
 		if (isTypeDeclaration(declaration) && !declarations.has(declaration.name)) declarations.set(declaration.name, declaration);
 	}
 	const result = new Map<string, TypeDeclaration>();
-	const visit = (name: string): void => {
-		if (builtinTypeNames.has(name) || result.has(name)) return;
+	// A local signature can reach a long chain even without any consumers.
+	// Push in reverse order to preserve the previous depth-first declaration
+	// and unavailable-name diagnostic order without using the JS call stack.
+	const pending = [...roots].reverse();
+	while (pending.length > 0) {
+		const name = pending.pop()!;
+		if (builtinTypeNames.has(name) || result.has(name)) continue;
 		const declaration = declarations.get(name);
 		if (declaration === undefined) {
 			onUnavailable?.(name);
-			return;
+			continue;
 		}
 		result.set(name, declaration);
-		for (const dependency of referencedTypeNames(declaration)) visit(dependency);
-	};
-	for (const root of roots) visit(root);
+		for (const dependency of [...referencedTypeNames(declaration)].reverse()) pending.push(dependency);
+	}
 	return result;
 }
 
