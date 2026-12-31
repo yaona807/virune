@@ -57,11 +57,14 @@ test('complete snapshots reuse only unchanged sources; gaps, inputs and failed r
 	} };
 	const builder = new IncrementalProjectBuilder();
 	let previous: object | undefined;
-	async function check(expected: string[], changed: string[] = [], current = host) {
+	async function check(expected: string[], changed: string[] = [], current = host, visits = 2) {
 		reads.length = 0;
 		const token = {};
 		const sourceSnapshot = { token, changed, ...(previous ? { previous } : {}) };
-		const result = await builder.build(root, { write: false, host: current, sourceSnapshot });
+		const result = await builder.build(root, { write: false, host: current, sourceSnapshot, onProfile(profile) {
+			assert.equal(profile.dfsVisits, visits);
+			assert.equal(profile.sourceReads, expected.length);
+		} });
 		assert.deepEqual(reads, expected);
 		const fresh = await buildProject(root, { write: false, host: current });
 		assert.deepEqual(products(result), products(fresh));
@@ -69,9 +72,13 @@ test('complete snapshots reuse only unchanged sources; gaps, inputs and failed r
 	}
 	const all = [entry, dependency];
 	await check(all);
-	await check([]);
+	await check([], [], host, 0);
+	await check([], [resolve(root, 'unknown.virune')]);
+	await check(all, all);
+	files.set(entry, `\n${main}`);
+	await check([entry], [entry], host, 0);
 	files.set(dependency, 'pub fn value() -> String => "text"\n');
-	await check([dependency], [dependency]);
+	await check([dependency], [dependency], host, 0);
 	files.set(dependency, value);
 	previous = {}; // notification gap
 	await check(all);
@@ -86,6 +93,67 @@ test('complete snapshots reuse only unchanged sources; gaps, inputs and failed r
 	reads.length = 0;
 	await builder.build(root, { host, write: false });
 	assert.deepEqual(reads, all);
+});
+
+test('structural edits restore DFS order and shared dependencies without double counting the probe', async () => {
+	const other = resolve(root, 'src/other.virune');
+	const left = 'import { value } from "./value.virune"\n';
+	const right = 'import { other } from "./other.virune"\n';
+	const body = 'pub fn main() -> Unit {\n\treturn Unit\n}\n';
+	const files = new Map([[config, '{}'], [dependency, value], [other, 'pub fn other() -> Int => 2\n']]);
+	const host = { concurrentReads: true, async readFile(path: string) { return files.get(path)!; } };
+	const builder = new IncrementalProjectBuilder();
+	let previous = {};
+	async function edit(path: string, text: string, visits: number, reads: number) {
+		files.set(path, text);
+		const token = {};
+		const result = await builder.build(root, { host, write: false, sourceSnapshot: { previous, token, changed: [path] },
+			onProfile(profile) {
+				assert.equal(profile.sourceReads, reads);
+				assert.equal(profile.dfsVisits, visits);
+			} });
+		previous = token;
+		const fresh = await buildProject(root, { host, write: false });
+		// Incremental FileIds stay stable when sibling order changes.
+		const outputs = (build: ProjectBuildResult) => build.modules.map(m => [m.source.path, m.outputPath, m.output]);
+		assert.deepEqual(outputs(result), outputs(fresh));
+		assert.deepEqual(result.diagnostics, fresh.diagnostics);
+		assert.equal(result.stats.parsedModules + result.stats.reusedParsedModules, fresh.modules.length);
+		return result;
+	}
+	await edit(entry, left + body, 2, 2);
+	await edit(entry, left + right + body, 3, 2);
+	await edit(entry, right + left + body, 3, 1);
+	assert.equal((await edit(entry, right + body, 2, 1)).stats.invalidatedModules, 1);
+	await edit(entry, left + body, 2, 2);
+	await edit(entry, left + right + body, 3, 2);
+	await edit(other, left + 'pub fn other() -> Int => value()\n', 3, 1);
+	await edit(other, left + 'pub fn other() -> Int => value() + 1\n', 0, 1);
+	const cycle = 'import { main } from "./main.virune"\n' + value;
+	assert.ok((await edit(dependency, cycle, 3, 1)).diagnostics.some(d => d.code === 'L4002'));
+	await edit(dependency, value, 3, 1);
+	const invalid = 'internal ' + left + right + 'record Secret { value: Int }\npub fn leak(x: Secret) -> Secret => x\n';
+	const policy = await edit(entry, invalid, 3, 1);
+	assert.deepEqual(policy.diagnostics.filter(d => ['L4019', 'L4010'].includes(d.code)).map(d => d.code), ['L4019', 'L4010']);
+	await edit(entry, left + right + body, 3, 1);
+	await edit(entry, left + right + 'pub fn broken(', 1, 1);
+	await edit(entry, left + right + body, 3, 3);
+});
+
+test('external imports keep traversing even with complete notifications', async () => {
+	for (const source of ['import js { value } from "./value.virune"\n', 'import { value } from "missing"\n']) {
+		const host = { async readFile(path: string) {
+			if (path === config) return '{}';
+			if (path === entry) return source;
+			throw new Error('missing package');
+		} };
+		const builder = new IncrementalProjectBuilder();
+		const token = {};
+		await builder.build(root, { host, write: false, sourceSnapshot: { token, changed: [] } });
+		const warm = await builder.build(root, { host, write: false, sourceSnapshot: { previous: token, token: {}, changed: [] },
+			onProfile: profile => assert.equal(profile.dfsVisits, 1) });
+		assert.deepEqual(products(warm), products(await buildProject(root, { host, write: false })));
+	}
 });
 
 test('late completion and thrown builds cannot publish staged modules or snapshot tokens', async () => {
@@ -109,7 +177,8 @@ test('late completion and thrown builds cannot publish staged modules or snapsho
 	text = 'pub fn stale() -> Int => 2\n';
 	await assert.rejects(builder.build(root, { host, write: false, onProfile() { throw new Error('abort'); } }), /abort/u);
 	text = value;
-	const next = await builder.build(root, { host, write: false, sourceSnapshot: { previous: token, token: {}, changed: [] } });
+	const next = await builder.build(root, { host, write: false, sourceSnapshot: { previous: token, token: {}, changed: [] },
+		onProfile: profile => assert.equal(profile.dfsVisits, 0) });
 	assert.equal(next.modules[0], current.modules[0]);
 });
 
@@ -123,35 +192,36 @@ test('snapshot reads require the last completed entry and exact private text', a
 	} };
 	const cache = new ProjectBuildCache();
 	let previous: object | undefined;
-	async function build() {
+	async function build(expectedVisits: number) {
 		reads.length = 0;
 		const token = {};
 		const result = await buildProject(root, {
 			host, write: false, incrementalCache: cache,
 			sourceSnapshot: { token, changed: [], ...(previous ? { previous } : {}) },
+			onProfile: profile => assert.equal(profile.dfsVisits, expectedVisits),
 		});
 		previous = token;
 		return result;
 	}
-	const initial = await build();
+	const initial = await build(2);
 	assert.deepEqual(reads, [entry, dependency]);
-	await build();
+	await build(0);
 	assert.deepEqual(reads, []);
 
 	// The host has not changed. The caller replaced the cached entry.
 	const original = cache.get(dependency)!;
 	cache.set(dependency, { ...original, parsed: { ...original.parsed, source: { ...original.parsed.source, text: 'invalid' } } });
-	const repaired = await build();
+	const repaired = await build(2);
 	assert.deepEqual(reads, [dependency]);
 	assert.deepEqual(products(repaired), products(initial));
 
 	// The same entry identity cannot vouch for a mutated SourceFile.
 	Object.assign(cache.get(dependency)!.parsed.source, { text: 'invalid' });
-	const recovered = await build();
+	const recovered = await build(2);
 	assert.deepEqual(reads, [dependency]);
 	const fresh = await buildProject(root, { host, write: false });
 	assert.deepEqual(products(recovered), products(fresh));
-	await build();
+	await build(0);
 	assert.deepEqual(reads, []);
 });
 
@@ -174,7 +244,8 @@ test('a snapshot committed by another compiler cannot validate an older entry', 
 	const current = await other.buildProject(root, { ...options, sourceSnapshot: { token: second, previous: first, changed: [dependency] } });
 	cache.set(dependency, saved);
 	reads.length = 0;
-	const recovered = await buildProject(root, { ...options, sourceSnapshot: { token: {}, previous: second, changed: [] } });
+	const recovered = await buildProject(root, { ...options, sourceSnapshot: { token: {}, previous: second, changed: [] },
+		onProfile: profile => assert.equal(profile.dfsVisits, 2) });
 	assert.deepEqual(reads, [entry, dependency]);
 	assert.deepEqual(products(recovered), products(current));
 });

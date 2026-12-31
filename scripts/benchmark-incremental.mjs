@@ -47,6 +47,7 @@ async function benchmark(moduleCount) {
 				write: false, sourceSnapshot: { token, previous, changed }, onProfile: value => { profile = value; },
 			}));
 			assert.equal(profile.sourceReads, previous ? changed.length : moduleCount);
+			assert.equal(profile.dfsVisits, previous ? 0 : moduleCount);
 			assert.equal(measurement.result.modules.length, moduleCount);
 			assert.deepEqual(measurement.result.diagnostics.filter(item => item.severity === 'error'), []);
 			previous = token;
