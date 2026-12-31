@@ -5748,8 +5748,8 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
-fn builtinSupportsEquality(name: String) -> Bool {
-	return name == "Bool" || name == "Int" || name == "Float" || name == "BigInt" || name == "String" || name == "Unit" || name == "Duration" || name == "Byte" || isFixedIntegerNamespace(name) || name == "Bytes" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" || name == "HttpBody"
+pub fn builtinSupportsDerivedEq(name: String) -> Bool {
+	return name == "Bool" || name == "Int" || name == "BigInt" || name == "String" || name == "Unit" || name == "Duration" || name == "Byte" || isFixedIntegerNamespace(name) || name == "Bytes" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" || name == "HttpBody"
 }
 
 // Map, Set and Result have named representations in the compact model.
@@ -5773,7 +5773,7 @@ fn missingEqualityComponent(name: String, fields: List<MvpLocalRecordField>) -> 
 		return false
 	}
 	if builtinSourceTypeArity(shape.name) >= 0 {
-		return !builtinSupportsEquality(shape.name)
+		return shape.name != "Float" && !builtinSupportsDerivedEq(shape.name)
 	}
 	// Decomposition strips whitespace inside applications. Use the local
 	// declaration and the same canonical form as a decoded specialization.

@@ -7,7 +7,7 @@
 import { publicPrefixAt } from "./project-linker.virune"
 import { FfiPlacementIssue, unsafeModulePlacement, unsafeExternPlacement } from "./frontend-ffi.virune"
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities, builtinSupportsDerivedEq } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { validMustUseTarget } from "./frontend-must-use.virune"
@@ -3132,6 +3132,20 @@ fn selectAppliedImports(modules: List<ProjectLinkModulePayload>, nodes: List<Fro
 	return selected
 }
 
+// A public signature can keep an exact imported name when the provider
+// has no complete field layout. The caller need not spell it in a type.
+fn signatureUsesRecordName(binding: ProjectRecordImport, dependencies: List<ProjectRecordImport>) -> Bool {
+	if binding.localName != binding.name {
+		return false
+	}
+	for dependency in dependencies {
+		if dependency.importer == binding.importer && dependency.key == binding.key {
+			return true
+		}
+	}
+	return false
+}
+
 fn referencesRecordName(nodes: List<FrontendAstNode>, name: String) -> Bool {
 	for node in nodes {
 		if node.text == name && (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference" || node.kind == "RecordExpression") {
@@ -3360,7 +3374,8 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		// spelling of that declaration in this module must use that same key.
 		for binding in candidates {
 			let bound = hasFieldName(boundKeys, binding.key)
-			if !bound && !referencesRecordName(nodes, binding.localName) || isGenericRecordProvider(modules, binding.owner, binding.name) {
+			let used = bound || referencesRecordName(nodes, binding.localName) || signatureUsesRecordName(binding, signatureDependencies)
+			if !used || isGenericRecordProvider(modules, binding.owner, binding.name) {
 				continue
 			}
 			if bound {
@@ -3392,38 +3407,131 @@ fn recordScopeAliases(scope: List<ProjectRecordImport>, path: String) -> List<Mv
 	return aliases
 }
 
+// A signature can carry Eq even when lowering cannot represent the
+// provider's layout. Validate structural fields and collect nominal leaves.
+fn fieldEqDependencies(nodes: List<FrontendAstNode>, node: FrontendAstNode, owner: String, parameters: List<String>) -> List<String>? {
+	if node.kind == "NamedTypeReference" {
+		if hasFieldName(parameters, node.text) {
+			return None
+		}
+		if builtinSourceTypeArity(node.text) < 0 {
+			return Some([node.text])
+		}
+		return if builtinSupportsDerivedEq(node.text) then Some(emptyTextList()) else None
+	}
+	let applied = node.kind == "GenericTypeReference"
+	if applied {
+		let arity = builtinGenericTypeArity(node.text)
+		if arity < 0 {
+			// A recursive specialization cannot assume its own derive.
+			if node.text == owner || hasFieldName(parameters, node.text) {
+				return None
+			}
+			return Some([node.text])
+		}
+		if node.text == "Stream" || List.length(node.children) != arity + 1 {
+			return None
+		}
+	} else {
+		let member = node.kind == "RecordField" || node.kind == "EnumVariant"
+		let body = node.kind == "RecordBody" || node.kind == "EnumBody"
+		if !member && !body && node.kind != "OptionalTypeReference" && node.kind != "TupleTypeReference" {
+			return None
+		}
+	}
+	// An applied builtin such as Map takes precedence over a parameter
+	// with the same spelling. Only visit its arguments.
+	let mut index = if applied then 1 else 0
+	let mut names: List<String> = []
+	while index < List.length(node.children) {
+		let child = projectAstNodeAt(nodes, List.get(node.children, index)?)
+		names = List.concat(names, fieldEqDependencies(nodes, child, owner, parameters)?)
+		index = index + 1
+	}
+	return Some(names)
+}
+
+fn providerEqBody(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> FrontendAstNode? {
+	for id in declaration.children {
+		let body = projectAstNodeAt(nodes, id)
+		if body.kind == "RecordBody" || body.kind == "EnumBody" {
+			return Some(body)
+		}
+	}
+	return None
+}
+
+// Visit each declaration in the provider once, including recursive types.
+// A name from the consumer cannot supply a missing witness.
+fn providerRecordEq(nodes: List<FrontendAstNode>, declarations: List<Int>, name: String) -> Bool? {
+	let mut names = [name]
+	let mut index = 0
+	while index < List.length(names) {
+		let current = List.get(names, index)?
+		let mut found = false
+		for id in declarations {
+			let item = projectAstNodeAt(nodes, id)
+			if item.text != current || item.kind != "RecordDeclaration" && item.kind != "EnumDeclaration" {
+				continue
+			}
+			if !hasFieldName(recordDerivedTraits(nodes, recordDeriveClause(nodes, item)), "Eq") {
+				return Some(false)
+			}
+			let body = providerEqBody(nodes, item)?
+			let dependencies = fieldEqDependencies(nodes, body, current, declarationTypeParameterNames(nodes, item))?
+			for dependency in dependencies {
+				if !hasFieldName(names, dependency) {
+					names = List.append(names, dependency)
+				}
+			}
+			found = true
+			break
+		}
+		if !found {
+			return None
+		}
+		index = index + 1
+	}
+	return Some(true)
+}
+
 // The checker and its cache key share one fact stream. An empty field
 // name cannot denote a source member and carries declaration traits only.
-// Only an actual empty body proves a resolved empty layout. An unlowered
-// binding keeps the local spelling and contributes no layout or identity.
+// An unlowered record returned by a function can have a provider key
+// even without a local import. Keep its traits under the resolved key.
+// Only an actual empty body proves a resolved empty layout.
 fn recordDeclarationFacts(binding: ProjectRecordImport, modules: List<ProjectLinkModulePayload>, traitsOnly: Bool) -> List<MvpLocalRecordField> {
 	for provider in modules {
 		if provider.path != binding.owner {
 			continue
 		}
 		let nodes = provider.parse.nodes
-		for id in projectAstNodeAt(nodes, provider.parse.root).children {
+		let declarations = projectAstNodeAt(nodes, provider.parse.root).children
+		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
 			if declaration.kind != "RecordDeclaration" || declaration.text != recordConstructorName(binding.name) {
 				continue
 			}
-			let application = binding.localName != "" && String.contains(binding.name, "<") && List.isNotEmpty(declarationTypeParameterNames(nodes, declaration))
+			let arity = List.length(declarationTypeParameterNames(nodes, declaration))
+			let resolved = if arity == 0 then binding.name == declaration.text else String.contains(binding.name, "<") && List.length(decomposeMvpTypeSpelling(binding.name).components) == arity
 			for childId in declaration.children {
 				let child = projectAstNodeAt(nodes, childId)
-				if child.kind == "RecordBody" && (traitsOnly || application || List.isEmpty(child.children)) {
-					let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
+				if child.kind == "RecordBody" && (traitsOnly || resolved || List.isEmpty(child.children)) {
 					let properties = ProjectRecordTraits {
-						declaresEq: hasFieldName(traits, "Eq"),
+						declaresEq: providerRecordEq(nodes, declarations, declaration.text) == Some(true),
 						declaresMustUse: hasDeclarationAttribute(declaration, provider.parse, "mustUse"),
 					}
 					if traitsOnly {
 						return [fieldlessDeclaration(binding.localName, "", properties)]
 					}
+					// An inferred empty record may have no local spelling. Preserve
+					// its resolved layout for call statements and attribute checks.
+					let reference = if binding.localName == "" then binding.name else binding.localName
 					return [MvpLocalRecordField {
 						recordName: binding.key,
 						visibleName: binding.localName,
 						fieldName: "",
-						typeReference: if List.isEmpty(child.children) then binding.localName else "",
+						typeReference: if List.isEmpty(child.children) then reference else "",
 						identityLiteral: "",
 						declaresEq: properties.declaresEq,
 						declaresMustUse: properties.declaresMustUse,
