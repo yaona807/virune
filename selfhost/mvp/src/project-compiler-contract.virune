@@ -327,15 +327,20 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 			severity: value.severity,
 			message: value.message,
 			span: projectParseEofSpan(source.text),
-		} else projectUnexpectedTokenDiagnostic(source.text, value)
+		} else positionProjectParseDiagnostic(source.text, value)
 		diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, positioned))
 	}
 	return diagnostics
 }
 
-fn projectUnexpectedTokenDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
+fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
+	if value.code == "L0010" || value.code == "L0011" || value.code == "L0012" || value.code == "L0013" {
+		// Documentation groups use half-open ranges in both project kernels.
+		let span = parserSpan(legacyDiagnosticPosition(text, start, false), legacyDiagnosticPosition(text, end, false))
+		return parserDiagnostic(value.code, value.message, span)
+	}
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
 	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
@@ -3976,7 +3981,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2023" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				if value.code == "L2097" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
