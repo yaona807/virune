@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { IncrementalProjectBuilder } from '../src/project/incremental.js';
-import { buildProject, type ProjectBuildResult, type ProjectHost } from '../src/project/project.js';
+import { buildProject, ProjectBuildCache, type ProjectBuildResult, type ProjectHost } from '../src/project/project.js';
 
 const root = resolve('virtual-project');
 const config = resolve(root, 'virune.json');
@@ -111,4 +111,70 @@ test('late completion and thrown builds cannot publish staged modules or snapsho
 	text = value;
 	const next = await builder.build(root, { host, write: false, sourceSnapshot: { previous: token, token: {}, changed: [] } });
 	assert.equal(next.modules[0], current.modules[0]);
+});
+
+test('snapshot reads require the last completed entry and exact private text', async () => {
+	const files = new Map([[config, '{}'], [entry, main], [dependency, value]]);
+	const reads: string[] = [];
+	const host: ProjectHost = { async readFile(path) {
+		if (path !== config) reads.push(path);
+		if (!files.has(path)) throw new Error('unreadable');
+		return files.get(path)!;
+	} };
+	const cache = new ProjectBuildCache();
+	let previous: object | undefined;
+	async function build() {
+		reads.length = 0;
+		const token = {};
+		const result = await buildProject(root, {
+			host, write: false, incrementalCache: cache,
+			sourceSnapshot: { token, changed: [], ...(previous ? { previous } : {}) },
+		});
+		previous = token;
+		return result;
+	}
+	const initial = await build();
+	assert.deepEqual(reads, [entry, dependency]);
+	await build();
+	assert.deepEqual(reads, []);
+
+	// The host has not changed. The caller replaced the cached entry.
+	const original = cache.get(dependency)!;
+	cache.set(dependency, { ...original, parsed: { ...original.parsed, source: { ...original.parsed.source, text: 'invalid' } } });
+	const repaired = await build();
+	assert.deepEqual(reads, [dependency]);
+	assert.deepEqual(products(repaired), products(initial));
+
+	// The same entry identity cannot vouch for a mutated SourceFile.
+	Object.assign(cache.get(dependency)!.parsed.source, { text: 'invalid' });
+	const recovered = await build();
+	assert.deepEqual(reads, [dependency]);
+	const fresh = await buildProject(root, { host, write: false });
+	assert.deepEqual(products(recovered), products(fresh));
+	await build();
+	assert.deepEqual(reads, []);
+});
+
+test('a snapshot committed by another compiler cannot validate an older entry', async () => {
+	const cache = new ProjectBuildCache();
+	const files = new Map([[config, '{}'], [entry, main], [dependency, value]]);
+	const reads: string[] = [];
+	const host: ProjectHost = { async readFile(path) {
+		if (path !== config) reads.push(path);
+		if (!files.has(path)) throw new Error('unreadable');
+		return files.get(path)!;
+	} };
+	const options = { host, write: false, incrementalCache: cache };
+	const first = {};
+	await buildProject(root, { ...options, sourceSnapshot: { token: first, changed: [] } });
+	const saved = cache.get(dependency)!;
+	const other = await import(new URL('../src/project/project.js?other-snapshot', import.meta.url).href) as typeof import('../src/project/project.js');
+	files.set(dependency, 'pub fn value() -> Int => 2\n');
+	const second = {};
+	const current = await other.buildProject(root, { ...options, sourceSnapshot: { token: second, previous: first, changed: [dependency] } });
+	cache.set(dependency, saved);
+	reads.length = 0;
+	const recovered = await buildProject(root, { ...options, sourceSnapshot: { token: {}, previous: second, changed: [] } });
+	assert.deepEqual(reads, [entry, dependency]);
+	assert.deepEqual(products(recovered), products(current));
 });
