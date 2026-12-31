@@ -1,6 +1,6 @@
 //! Canonical data-type semantic registration and type-reference resolution.
 import { builtinDeclaredTypeArity, builtinTypeApplicationArity } from "./builtin-names.virune"
-import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan } from "./frontend-parser-model.virune"
+import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserPosition, parserSpan, typeParameterBindings } from "./frontend-parser-model.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { FrontendSemanticResult, SemanticDeclaration, SemanticDiagnostic, SemanticInstantiation, SemanticInstantiatedMember, SemanticMember, SemanticSpan, SemanticType, semanticPosition, semanticSpan } from "./frontend-semantic-model.virune"
 
@@ -21,11 +21,6 @@ record ResolvedType {
 record ResolvedTypes {
 	state: SemanticState
 	ids: List<Int>
-}
-
-record CollectedParameters {
-	names: List<String>
-	diagnostics: List<SemanticDiagnostic>
 }
 
 fn toSemanticSpan(value: ParserSpan) -> SemanticSpan {
@@ -249,27 +244,6 @@ fn sourceIsPublic(source: String, node: FrontendAstNode) -> Bool {
 	return String.slice(source, node.span.start.offset, Some(end)) == "pub"
 }
 
-fn collectTypeParameters(node: FrontendAstNode, nodes: List<FrontendAstNode>) -> CollectedParameters {
-	let mut names: List<String> = []
-	let mut diagnostics: List<SemanticDiagnostic> = []
-	let containerId = childOfKindId(node, nodes, "TypeParameters")
-	if containerId >= 0 {
-		let container = nodeAt(nodes, containerId)
-		for childId in container.children {
-			let parameter = nodeAt(nodes, childId)
-			if containsName(names, parameter.text) {
-				diagnostics = List.append(diagnostics, semanticDiagnostic("L1003", "Duplicate type parameter " + parameter.text, parameter.span, Some("Rename or remove the duplicate type parameter.")))
-			} else {
-				names = List.append(names, parameter.text)
-			}
-		}
-	}
-	return CollectedParameters {
-		names: names,
-		diagnostics: diagnostics,
-	}
-}
-
 fn registerDeclarations(source: String, parsed: FrontendParseResult) -> SemanticState {
 	let mut state = stateWith([], [], [], [], [], [])
 	for diagnostic in parsed.diagnostics {
@@ -282,9 +256,9 @@ fn registerDeclarations(source: String, parsed: FrontendParseResult) -> Semantic
 			if declarationIndex(state.declarations, node.text) >= 0 {
 				state = addDiagnostic(state, semanticDiagnostic("L1001", "Duplicate definition " + node.text, node.span, Some("Use a unique type declaration name in this module.")))
 			} else {
-				let parameters = collectTypeParameters(node, parsed.nodes)
-				for diagnostic in parameters.diagnostics {
-					state = addDiagnostic(state, diagnostic)
+				let parameters = typeParameterBindings(node, parsed.nodes)
+				for issue in parameters.diagnostics {
+					state = addDiagnostic(state, semanticDiagnostic(issue.code, issue.message, issue.span, Some("Rename or remove the duplicate type parameter.")))
 				}
 				let declaration = SemanticDeclaration {
 					id: List.length(state.declarations),

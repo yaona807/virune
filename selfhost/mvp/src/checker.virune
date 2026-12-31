@@ -843,12 +843,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "CheckedStatement" && fieldName == "statements" {
 		return typeFromName("List" + "<" + "MvpHirStatement" + ">")
 	}
-	if base == "CollectedParameters" && fieldName == "diagnostics" {
-		return typeFromName("List" + "<" + "SemanticDiagnostic" + ">")
-	}
-	if base == "CollectedParameters" && fieldName == "names" {
-		return typeFromName("List" + "<" + "String" + ">")
-	}
 	if base == "CommonTypeValue" && fieldName == "diagnostics" {
 		return typeFromName("List" + "<" + "SemanticDiagnostic" + ">")
 	}

@@ -11,7 +11,7 @@ import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisi
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { validMustUseTarget } from "./frontend-must-use.virune"
-import { attributeArgumentCount, hasDeclarationAttribute } from "./frontend-parser-model.virune"
+import { attributeArgumentCount, hasDeclarationAttribute, typeParameterBindings } from "./frontend-parser-model.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinSourceTypeArity, builtinSourceReferenceArity, builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
@@ -6138,6 +6138,13 @@ fn moduleDuplicateTypeDiagnostics(projectModule: ProjectLinkModulePayload, alias
 			if !duplicate {
 				names = List.append(names, name)
 			}
+		}
+		let parameters = typeParameterBindings(declaration, nodes)
+		for issue in parameters.diagnostics {
+			let first = legacyDiagnosticPosition(projectModule.source, issue.span.start, false)
+			let last = legacyDiagnosticPosition(projectModule.source, issue.span.end, true)
+			let error = parserDiagnostic(issue.code, issue.message, parserSpan(first, last))
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, error))
 		}
 	}
 	return diagnostics
