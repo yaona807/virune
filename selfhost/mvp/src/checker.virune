@@ -4996,7 +4996,7 @@ fn checkInferredArgument(sourceId: Int, expected: MvpType, context: CheckContext
 	let node = sourceExpressionAt(context, sourceId)?
 	let checked = checkExpression(sourceId, context, expressions)?
 	if !assignableValue(checked.valueType, expected, allowOptional) {
-		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false))
+		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false, context.localRecordFields))
 	}
 	return Ok(checked)
 }
@@ -5212,11 +5212,21 @@ fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: Ch
 	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
 }
 
+// A bare declaration name can make different providers look identical:
+// Map<Int, Left> and Map<Int, Right> may both contain a record named Token.
+fn scopedMismatchName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
+	let text = typeName(value)
+	if String.contains(text, "$ProjectRecord$") {
+		return equalityDiagnosticName(text, fields)
+	}
+	return mismatchTypeName(value)
+}
+
 // Preserve the origin of a mismatch until project diagnostics are projected.
 // A failing subexpression (including propagation) may cover the full return span.
-fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, returned: Bool) -> MvpDiagnostic {
-	let mismatch = typeMismatch(actual, expected, location)
-	return if returned then errorDiagnostic("ReturnMismatch", mismatch.message, location) else mismatch
+fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, returned: Bool, fields: List<MvpLocalRecordField>) -> MvpDiagnostic {
+	let message = scopedMismatchName(actual, fields) + " cannot be used as " + scopedMismatchName(expected, fields)
+	return errorDiagnostic(if returned then "ReturnMismatch" else "L2043", message, location)
 }
 
 // Assignment may introduce an optional layer at the destination. Do not
@@ -5285,13 +5295,13 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned, context.localRecordFields))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
 	if !assignableValue(checked.valueType, expectedType, true) {
-		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned, context.localRecordFields))
 	}
 	return Ok(checked)
 }
@@ -5319,7 +5329,7 @@ fn checkInferredValidation(node: MvpExpression, expected: MvpType, context: Chec
 	}
 	let actual = validationResultType(item, failure)
 	if !typesCompatible(actual, expected) {
-		return Err(expectedValueMismatch(actual, expected, node.span, returned))
+		return Err(expectedValueMismatch(actual, expected, node.span, returned, context.localRecordFields))
 	}
 	return match validationSignature(node.text, item, failure, MvpType.ErrorType) {
 		Some(signature) => finishKnownCall(node, signature, CheckedArguments {
@@ -5612,7 +5622,7 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	if node.text == "==" || node.text == "!=" {
 		if !typesCompatible(left.valueType, right.valueType) {
 			let source = sourceExpressionAt(context, rightSourceId)?
-			return Err(typeMismatch(right.valueType, left.valueType, source.span))
+			return Err(expectedValueMismatch(right.valueType, left.valueType, source.span, false, context.localRecordFields))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
 			let display = equalityDiagnosticName(typeName(left.valueType), context.localRecordFields)
@@ -6799,7 +6809,7 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 		return [error]
 	}
 	return match findSignature(context.signatures, call.text) {
-		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true), error]
+		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true, context.localRecordFields), error]
 		None => [error]
 	}
 }
@@ -6817,7 +6827,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 	return match result {
 		Ok(_) => result
 		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
-		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
+		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
 		Err(_) => result
 	}
 	}

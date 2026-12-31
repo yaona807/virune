@@ -6900,6 +6900,76 @@ test('an imported Eq record checks constructors after a scalar alias changes', a
 	});
 });
 
+test('record equality uses the explicitly imported field owner alongside a scalar alias', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('imported-field-eq', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const text = 'import { Token as Key } from "./token.virune"\n'
+			+ 'import { Token as Peer } from "./peer.virune"\n'
+			+ 'pub type Count = Int\n'
+			+ 'pub record Packet derives Eq {\n data: Map<Int, Key>\n n: Count\n}\n'
+			+ 'fn make(value: Map<Int, Key>) -> Packet => Packet { data: value, n: 1 }\n'
+			+ 'fn same(p: Packet, value: Map<Int, Key>) -> Bool => p.data == value\n'
+			+ 'pub fn main() -> Int => 42\n';
+		const token = 'pub record Token derives Eq { id: Int }\n';
+		for (const [source, leaf, accepted] of [
+			[text, token, true],
+			[text, token.replace(' derives Eq', ''), false],
+			[text, token.replace('Int', 'Float'), false],
+			[text, token, true],
+			[text.replace('make(value: Map<Int, Key>', 'make(value: Map<Int, Peer>'), token, false],
+			[text.replace('p: Packet, value: Map<Int, Key>', 'p: Packet, value: Map<Int, Peer>'), token, false],
+			[text, token, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text: source },
+				{ path: 'src/token.virune', text: leaf },
+				{ path: 'src/peer.virune', text: token },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, source);
+			assert.equal(fresh.accepted, accepted, source);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+			if (source !== text) assert.deepEqual(fresh.diagnostics, stable.diagnostics.map(d => ({ notes: [], ...d })));
+		}
+	});
+});
+
+test('a local equality witness cannot expose a third module through a public record', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const alias of [false, true]) {
+			const provider = 'import { Token } from "./token.virune"\n'
+				+ (alias ? 'pub type Count = Int\n' : '')
+				+ 'pub record Packet derives Eq {\n data: Map<Int, Token>\n'
+				+ (alias ? ' n: Count\n' : '') + '}\n';
+			for (const body of ['fn same(a: Packet, b: Packet) -> Bool => a == b', 'fn pass(a: Packet) -> Packet => a']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text: '// 😀\r\nimport { Packet } from "./packet.virune"\r\n' + body + '\r\n' },
+					{ path: 'src/packet.virune', text: provider },
+					{ path: 'src/token.virune', text: 'pub record Token derives Eq { id: Int }\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.accepted, false);
+				assert.equal(fresh.accepted, false);
+				assert.equal(fresh.diagnostics[0]?.code, 'L4011');
+				assert.deepEqual(fresh.diagnostics, [{ notes: [], ...stable.diagnostics[0] }]);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('equality follows imported function results without a complete record layout', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
