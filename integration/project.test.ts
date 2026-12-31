@@ -298,6 +298,66 @@ pub async fn choose(flag: Bool) -> Unit uses Task {
 	}
 });
 
+test('a returned closure observes the cancellation context in which its Future was started', async () => {
+	const root = await project({ 'main.virune': `
+async fn make(n: Int) -> Int => n
+async fn read(n: Int) -> Int {
+	let result = await parallel {
+		value: make(n),
+	}
+	return result.value
+}
+
+fn stage(n: Int) {
+	let pending = read(n)
+	return fn() => pending
+}
+
+fn nested(n: Int) {
+	let pending = read(n)
+	return fn() => async fn() => await pending
+}
+
+fn apply<T>(f: fn(Int) -> T) -> T => f(42)
+
+pub async fn direct() -> Int {
+	let get = stage(42)
+	return await get()
+}
+
+pub async fn indirect() -> Int {
+	let start = stage
+	let get = start(42)
+	return await get()
+}
+
+pub async fn mapped() -> Int {
+	let get = match List.first(List.map([42], stage)) {
+		Some(value) => value
+		None => stage(0)
+	}
+	return await get()
+}
+
+pub async fn forwarded() -> Int {
+	let get = apply(nested)
+	return await get()()
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	type Run = (context: TaskContext) => Promise<number>;
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<'direct' | 'indirect' | 'mapped' | 'forwarded', Run>;
+	for (const run of [api.direct, api.mapped, api.indirect, api.forwarded]) {
+		assert.equal(await run(rootTaskContext()), 42);
+		const controller = new AbortController();
+		const reason = new Error('cancel before creating the closure');
+		controller.abort(reason);
+		await assert.rejects(run(rootTaskContext(controller.signal)),
+			error => error instanceof TaskCancelledError && error.reason === reason);
+	}
+});
+
 test('cancelled indirect File calls leave the file unchanged', async () => {
 	const root = await project({ 'main.virune': `
 fn save(path: String) uses File {

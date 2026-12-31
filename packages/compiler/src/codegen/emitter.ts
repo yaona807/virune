@@ -992,6 +992,9 @@ export class JavaScriptEmitter {
 		let found: boolean;
 		switch (type.kind) {
 			case 'future': case 'typeVariable': found = true; break;
+			// A factory may start a Future before returning a closure that
+			// exposes it, directly or via another callable.
+			case 'function': found = type.async || this.carriesFuture(type.result); break;
 			case 'list': case 'set': found = this.carriesFuture(type.element); break;
 			case 'map': found = this.carriesFuture(type.key) || this.carriesFuture(type.value); break;
 			case 'tuple': found = type.items.some(item => this.carriesFuture(item)); break;
