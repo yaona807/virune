@@ -329,6 +329,17 @@ export function parseSource(source: SourceFile): ParsedModule {
 	catch (error) { diagnostics.error('L9001', `AST construction failed: ${error instanceof Error ? error.message : String(error)}`, spanAt(source.id, 0, 1, 1, 1)); return { source, diagnostics: diagnostics.items }; }
 }
 
+// DiagnosticBag limits the number of messages it retains. A later
+// project error still invalidates that source's output and cached result.
+class ProjectDiagnostics extends DiagnosticBag {
+	public readonly errorSources = new Set<FileId>();
+
+	public override add(diagnostic: Diagnostic): void {
+		if (diagnostic.severity === 'error') this.errorSources.add(diagnostic.span.fileId);
+		super.add(diagnostic);
+	}
+}
+
 export async function buildProject(rootDirectory: string, options?: BuildProjectOptions): Promise<ProjectBuildResult>;
 export async function buildProject(rootDirectory: string, write?: boolean, additionalEntries?: readonly string[]): Promise<ProjectBuildResult>;
 export async function buildProject(
@@ -345,7 +356,7 @@ export async function buildProject(
 	const host = options.host ?? nodeProjectHost;
 	const includeConfigEntry = options.includeConfigEntry ?? true;
 	const root = resolve(rootDirectory);
-	const projectDiagnostics = new DiagnosticBag();
+	const projectDiagnostics = new ProjectDiagnostics();
 	const transaction = options.incrementalCache?.[beginBuild]();
 	const cache = openProjectCache(transaction?.cache, options.incrementalCache, transaction?.previousRevision, transaction?.revision);
 	const snapshot = options.sourceSnapshot;
@@ -540,12 +551,6 @@ export async function buildProject(
 	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
 		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
-	// Discovery and interface checks report errors outside the module's
-	// semantic diagnostics. Only suppress output for the source they identify.
-	const projectErrorSources = new Set<FileId>();
-	for (const diagnostic of projectDiagnostics.items) {
-		if (diagnostic.severity === 'error') projectErrorSources.add(diagnostic.span.fileId);
-	}
 	let repetitionHostFingerprint: string | undefined;
 	let configFingerprint: string | undefined;
 	if (cache !== undefined) {
@@ -563,7 +568,7 @@ export async function buildProject(
 	let cloneId = -1;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
-		const hasProjectError = projectErrorSources.has(parsed.source.id);
+		const hasProjectError = projectDiagnostics.errorSources.has(parsed.source.id);
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.

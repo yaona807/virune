@@ -201,6 +201,36 @@ test('buildProject can analyze an additional standalone file without the default
 	}
 });
 
+test('project errors beyond the diagnostic limit still prevent emission and cache reuse', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		const entry = join(root, 'src/main.virune');
+		const late = join(root, 'src/late.virune');
+		const valid = join(root, 'src/valid.virune');
+		const files = new Map([
+			[entry, 'pub fn main() -> Int => 1\n'],
+			[late, 'import { missing } from "./absent.virune"\npub fn late() -> Int => 2\n'],
+			[valid, 'pub fn value() -> Int => 3\n'],
+		]);
+		const options = { host: overlayHost(files), write: false, additionalEntries: [late, valid] };
+		const noisy = Array.from({ length: 100 }, (_, i) => 'import { v' + i + ' } from "./absent.virune"\n').join('');
+		for (const prefix of ['', noisy, noisy, '']) {
+			files.set(entry, prefix + 'pub fn main() -> Int => 1\n');
+			const warm = await builder.build(root, options);
+			const fresh = await buildProject(root, options);
+			for (const result of [fresh, warm]) {
+				assert.equal(result.diagnostics.length, prefix ? 100 : 1);
+				assert.ok(result.diagnostics.every(d => d.code === 'L5001'));
+				const blocked = result.modules.find(m => m.source.path === late)!;
+				assert.equal(blocked.output, undefined);
+				assert.equal(blocked.outputPath, undefined);
+				assert.ok(result.modules.find(m => m.source.path === valid)?.output);
+			}
+		}
+	});
+});
+
 test('incremental build reuses unchanged parse, type-check, and emit results', async () => {
 	await withProject(async root => {
 		const entry = join(root, 'src/main.virune');
