@@ -79,6 +79,7 @@ interface BuildFingerprintEvidence {
 	readonly dependencies: readonly DependencyFingerprint[] | undefined;
 	readonly configFingerprint: string;
 	readonly hostResolutionFingerprint: string;
+	readonly hasProjectError: boolean;
 	readonly buildFingerprint: string;
 }
 
@@ -539,6 +540,12 @@ export async function buildProject(
 	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
 		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
+	// Discovery and interface checks report errors outside the module's
+	// semantic diagnostics. Only suppress output for the source they identify.
+	const projectErrorSources = new Set<FileId>();
+	for (const diagnostic of projectDiagnostics.items) {
+		if (diagnostic.severity === 'error') projectErrorSources.add(diagnostic.span.fileId);
+	}
 	let repetitionHostFingerprint: string | undefined;
 	let configFingerprint: string | undefined;
 	if (cache !== undefined) {
@@ -556,6 +563,7 @@ export async function buildProject(
 	let cloneId = -1;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
+		const hasProjectError = projectErrorSources.has(parsed.source.id);
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.
@@ -567,7 +575,7 @@ export async function buildProject(
 			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint!;
 			const previous = cached?.parsed === parsed ? fingerprintEvidence.get(cached) : undefined;
 			if (previous !== undefined && previous.sourceHash === sourceHash && previous.configFingerprint === configFingerprint
-				&& previous.hostResolutionFingerprint === hostResolutionFingerprint
+				&& previous.hostResolutionFingerprint === hostResolutionFingerprint && previous.hasProjectError === hasProjectError
 				&& dependenciesMatch(previous.dependencies, parsed.ast?.imports, resolvedImports, interfaceHashes, moduleInterfaces)) {
 				evidence = previous;
 			} else {
@@ -575,8 +583,9 @@ export async function buildProject(
 					const target = resolvedImports.get(declaration);
 					return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
 				});
-				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint]));
-				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, buildFingerprint };
+				// A change in traversal order can move a cycle error between unchanged sources.
+				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError]));
+				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, buildFingerprint };
 			}
 		}
 		let reusable = cached !== undefined && cached.parsed === parsed && evidence !== undefined
@@ -670,9 +679,7 @@ export async function buildProject(
 			if (origins !== undefined) rememberImports(semantic, importedDeclarations, origins.sources);
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			// Import errors are reported at project level, outside the module's
-			// semantic diagnostics. They still invalidate this caller's output.
-			if (!importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
+			if (!hasProjectError && !importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
