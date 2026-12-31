@@ -48,6 +48,9 @@ async function benchmark(moduleCount) {
 			}));
 			assert.equal(profile.sourceReads, previous ? changed.length : moduleCount);
 			assert.equal(profile.dfsVisits, previous ? 0 : moduleCount);
+			const expectedBuilds = previous ? 1 + changed.length : moduleCount;
+			assert.equal(profile.builtInterfaces, expectedBuilds);
+			assert.equal(profile.reusedInterfaces, moduleCount - expectedBuilds);
 			assert.equal(measurement.result.modules.length, moduleCount);
 			assert.deepEqual(measurement.result.diagnostics.filter(item => item.severity === 'error'), []);
 			previous = token;
