@@ -6722,6 +6722,33 @@ test('structural equality checks all builtin and callable operands before emissi
 	});
 });
 
+test('equality displays async function references separately from their pending call results', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'pub async fn fetchOne(n: Int) -> Int => n\n';
+		for (const value of ['fetchOne', '(true, Some([fetchOne]))', 'fetchOne(1)', '[fetchOne(1)]']) {
+			for (const imported of [false, true]) {
+				const header = imported ? 'import { fetchOne } from "./api.virune"\n' : helper;
+				const text = `${header}fn same() -> Bool {
+	let a = ${value}
+	return a == a
+}
+pub fn main() -> Int => 42
+`;
+				const sources = [{ path: entryPath, text }];
+				if (imported) sources.push({ path: 'src/api.virune', text: helper });
+				const request = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(request);
+				const result = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.diagnostics[0]?.code, 'L2049', text);
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics.map(diagnostic => ({ notes: [], ...diagnostic })), text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('equality preserves nominal witnesses for wrapped multi-parameter records', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -5810,11 +5810,16 @@ fn equalityDiagnosticName(text: String, fields: List<MvpLocalRecordField>) -> St
 	}
 	let mut names: List<String> = []
 	for part in shape.components {
-		let display = equalityDiagnosticName(part, fields)
 		if shape.kind == "function" && List.length(names) + 1 == List.length(shape.components) {
-			return "fn(" + String.join(names, ", ") + ") -> " + display
+			// A callable stores the result of invoking it. Diagnostics display
+			// its declared return type, without the async call's Future layer.
+			let declared = match typeFromName(part) {
+				FutureType(inner) => inner
+				_ => part
+			}
+			return "fn(" + String.join(names, ", ") + ") -> " + equalityDiagnosticName(declared, fields)
 		}
-		names = List.append(names, display)
+		names = List.append(names, equalityDiagnosticName(part, fields))
 	}
 	let argumentsText = String.join(names, ", ")
 	if shape.kind == "tuple" {
