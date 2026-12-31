@@ -31,3 +31,9 @@ Every build checks reachable modules against the current project root. Package s
 Compare alternating baseline and modified builds with 100, 500 and 1000 reachable project modules, one declaration each, using side-effect imports and zero or one Host. Measure initial build, unchanged rebuild, one implementation edit and one Host addition or replacement. Check diagnostics and outputs against clean builds. Measure retained heap after GC with the cache live.
 
 Count work separately from timing. Each phase should still visit N modules and N declarations for Host extraction. For these in-root paths, expect N relative path computations in package scope instead of 2N, with no explicit root or module resolution there. Report timing variation separately from these counts; the regular incremental benchmark alone does not exercise Host changes.
+
+## One-shot build comparison
+
+`npm run benchmark:incremental` uses `IncrementalProjectBuilder` throughout. Its `clean` result includes populating an empty cache, including source, interface, configuration, repetition Host and per-module build fingerprints.
+
+For a one-shot comparison, call `buildProject(root, { write: false })` **without** `incrementalCache` on both revisions. This still resolves imports, discovers the Host, checks and emits modules, but skips cache-only fingerprints and their dependency lists. Keep the host, graph, compiler options, Node version and warm-up identical. Compare diagnostics, output paths and emitted contents outside the timed interval and check that all expected modules were built without reuse. Report repeated samples separately from incremental results; do not update `latest.json` with one-shot timings.
