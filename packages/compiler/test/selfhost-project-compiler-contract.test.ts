@@ -3608,7 +3608,7 @@ test('interpolation uses ordinary checked bindings inside records, branches and 
 test('interpolation rejects missing names, fields and namespace-only values before publishing JavaScript', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
-		for (const [path, code] of [['missing', 'L1010'], ['item.missing', 'L2014'], ['Json', 'L2020']] as const) {
+		for (const [path, code] of [['missing', 'L1010'], ['item.missing', 'L2014'], ['Json', 'L2020'], ['None', 'L2020']] as const) {
 			const text = 'record Item { n: Int }\r\npub fn main() -> String {\r\n let item = Item { n: 2 }\r\n return "🌱\\n{' + path + '}"\r\n}\r\n';
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
 			const candidate = await createSelfhostProjectKernel(module).compile(request);
@@ -3618,13 +3618,45 @@ test('interpolation rejects missing names, fields and namespace-only values befo
 			const location = candidate.diagnostics[0]!.span!;
 			assert.equal(location.start.offset, text.indexOf(path), path);
 			assert.equal(text.slice(location.start.offset, location.end.offset + 1), path, path);
-			if (path === 'Json') {
+			if (code === 'L2020') {
 				const standalone = await compileWithSelfhostMvp(module, request);
 				assert.equal(standalone.accepted, false);
 				assert.deepEqual(standalone.diagnostics.map(item => item.code), ['L2020']);
 				assert.deepEqual(standalone.emittedModules, []);
 			}
 		}
+	});
+});
+
+test('interpolation inference diagnostics keep inclusive UTF-16 spans without changing unrelated inference', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const text of [
+			'pub fn main() -> String => "{None}"\n',
+			'pub fn main() -> String => "🌱{None}"\n',
+			'// 🌱\r\npub fn main() -> String => "🌱{None}"\r\n',
+			'pub fn main() -> String => match Some(1) { Some(_) => "🌱{None}", None => "ok" }\n',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const result = await kernel.compile(request);
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.emittedModules, [], text);
+			assert.deepEqual(result.diagnostics.map(d => d.code), ['L2020'], text);
+			const { start, end } = result.diagnostics[0]!.span!;
+			const offset = text.indexOf('{None}') + 1;
+			const line = text.slice(0, offset).split('\n').length;
+			const column = offset - text.lastIndexOf('\n', offset);
+			assert.deepEqual(start, { offset, line, column }, text);
+			assert.deepEqual(end, { offset: offset + 3, line, column: column + 4 }, text);
+		}
+		// Existing non-interpolation projection is outside this change.
+		const text = '// 🌱\r\npub fn main() -> Int {\r\n let x = None\r\n return 1\r\n}\r\n';
+		const result = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.emittedModules, []);
+		assert.deepEqual(result.diagnostics.map(d => d.code), ['L2020']);
+		assert.equal(result.diagnostics[0]!.message, 'Cannot infer the Optional type of None without an expected type');
 	});
 });
 
