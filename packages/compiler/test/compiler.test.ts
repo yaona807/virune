@@ -20,6 +20,21 @@ test('typed HIR records resolved types, symbols, and MIR control flow', () => {
 	assert.ok(hir.mirFunctions[0]!.blocks.some(block => block.terminator.kind === 'branch'));
 });
 
+test('escaped extern bindings preserve the JavaScript member and the calling symbol', () => {
+	const result = compileSource(source([
+		'extern js "example" {',
+		' fn eval() -> Result<Int, JsError> = "eval"',
+		'}',
+		'pub fn main() -> Result<Int, JsError> => eval()',
+		'',
+	].join('\n')), { emit: true });
+	assert.deepEqual(result.diagnostics, []);
+	const code = result.output?.code ?? '';
+	assert.match(code, /function \$v_eval\(\)/u);
+	assert.match(code, /\$ffi0\["eval"\]\(\)/u);
+	assert.match(code, /return \$v_eval\(\);/u);
+});
+
 test('list literal diagnostics include both brackets and all items', () => {
 	for (const [literal, code] of [['[]', 'L2030'], ['[1]', 'L2043'], ['[1, 2]', 'L2043']] as const) {
 		const text = 'fn take(value: String) -> String => value\nfn wrong() -> String => take(' + literal + ')\n';

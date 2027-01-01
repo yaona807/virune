@@ -1489,6 +1489,7 @@ test('record metadata preserves visibility, declaration order and safe JavaScrip
 			'pub record Box<T> { value: T }\n',
 			'pub record Z { value: Int }\npub record A { value: String }\n',
 			'pub record class { value: Int }\npub fn main() -> Int => 42\n',
+			'pub record arguments { value: Int }\npub record intAdd { item: Int }\npub fn main() -> Int => 42\n',
 		]) {
 			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
 			const legacy = await compileWithLegacyKernel(project);
@@ -9964,6 +9965,12 @@ test('runtime helpers and source functions keep distinct bindings across modules
 			['intAdd', 'viruneEquals', ''],
 			['plus', 'intAdd', ''],
 			['intAdd', 'intAdd', '@jsExport\n'],
+			['eval', 'eval', ''],
+			['arguments', 'interface', ''],
+			['plus', 'protected', ''],
+			['private', 'package', '@jsExport\n'],
+			['class', 'public', ''],
+			['switch', 'switch', ''],
 		] as const) {
 			const project = {
 				...input, entryPath, sources: [
@@ -10010,7 +10017,7 @@ test('Legacy interpolation escapes the binding root and keeps property spelling'
 test('Legacy named imports retain provider enum values through escaped local aliases', async () => {
 	await withGeneratedCompiler(async (_module, input) => {
 		const entryPath = 'src/main.virune';
-		for (const name of ['Intl', 'intAdd', 'MyMood']) {
+		for (const name of ['Intl', 'intAdd', 'MyMood', 'eval', 'arguments']) {
 			const request = {
 				...input, entryPath, sources: [
 					{ path: entryPath, text: `import { Mood as ${name} } from "./mood.virune"\npub fn main() -> ${name} => ${name}.Happy\n` },
@@ -10023,6 +10030,66 @@ test('Legacy named imports retain provider enum values through escaped local ali
 			assert.equal(runtime.panic, null);
 			assert.deepEqual(runtime.returnValue, { $tag: 'Happy', $values: [] });
 		}
+	});
+});
+
+test('Legacy data declarations keep their export names, variant keys and tags when bindings require escaping', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [choice, tag, values] of [
+			['interface.arguments', 'arguments', []],
+			['interface.intAdd(41 + 1)', 'intAdd', [42]],
+			['call(42)', 'intAdd', [42]],
+		] as const) {
+			const request = {
+				...input, entryPath, sources: [
+					{ path: 'src/data.virune', text: [
+						'pub newtype protected = Int',
+						'pub enum eval { arguments, intAdd(Int) }',
+						'pub fn call(x: Int) -> eval => intAdd(x)',
+						'',
+					].join('\n') },
+					{ path: entryPath, text: [
+						'import { eval as interface, call, protected } from "./data.virune"',
+						`pub fn main() -> interface => ${choice}`,
+						'',
+					].join('\n') },
+				],
+			};
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.exitCode, 0, JSON.stringify(execution.panic));
+			assert.deepEqual(execution.returnValue, { $tag: tag, $values: values });
+		}
+	});
+});
+
+test('Legacy bare constructors on explicit enum imports use the imported object and its original tag', async () => {
+	await withGeneratedCompiler(async (_module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub enum State { Idle, Failed(Int), arguments(Int) }\n' };
+		for (const [binding, name, body, tag, payload] of [
+			['State', 'State', 'return Idle', 'Idle', []],
+			['State as S', 'S', 'return Failed(42)', 'Failed', [42]],
+			['State as eval', 'eval', 'let make = arguments\n return make(42)', 'arguments', [42]],
+			['State as class', 'class', 'return arguments(42)', 'arguments', [42]],
+		] as const) {
+			const text = `import { ${binding} } from "./helper.virune"\npub fn main() -> ${name} {\n ${body}\n}\n`;
+			const request = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const result = await compileWithLegacyKernel(request);
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			const execution = await executeKernelOutputWithNode(request, result);
+			assert.equal(execution.exitCode, 0, JSON.stringify(execution.panic));
+			assert.deepEqual(execution.returnValue, { $tag: tag, $values: payload });
+		}
+		const request = { ...input, entryPath, sources: [
+			helper,
+			{ path: entryPath, text: 'import type { State } from "./helper.virune"\npub fn main() -> State => Failed(42)\n' },
+		] };
+		const typeOnly = await compileWithLegacyKernel(request);
+		assert.equal(typeOnly.accepted, false);
+		assert.deepEqual(typeOnly.diagnostics.map(d => d.code), ['L1012']);
 	});
 });
 
