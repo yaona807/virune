@@ -257,8 +257,9 @@ fn namedTypesCompatible(actual: MvpType, expected: MvpType) -> Bool {
 			return false
 		}
 		index = index + 1
+		// The fixed seed needs an explicit back edge to prove the loop cannot fall through.
+		continue
 	}
-	return false
 }
 
 fn preferredType(left: MvpType, right: MvpType) -> MvpType {
