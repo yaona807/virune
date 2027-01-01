@@ -252,6 +252,41 @@ test('shallow and deep custom array callbacks preserve index coercion and bracke
 	}
 });
 
+test('a late Unknown does not force boxed-number probes on earlier typed records', t => {
+	const items = { kind: 'list', item: { kind: 'record', name: 'Item', fields: { n: int } } } as const;
+	const descriptor = { kind: 'record', name: 'Batch', fields: { items, extra: { kind: 'unknown' } } } as const;
+	const extra = new Number(Infinity);
+	const apply = t.mock.method(Reflect, 'apply');
+	const result = encodeJsonValue({ items: [{ n: 1 }, { n: 2 }], extra }, descriptor);
+	const probes = apply.mock.calls.filter(call => call.arguments[0] === Number.prototype.valueOf);
+	assert.deepEqual(errors(result).map(issue => issue.path), ['$.extra']);
+	assert.ok(probes.every(call => call.arguments[1] === extra));
+});
+
+test('a late opaque getter cannot introduce array iteration during number checking', () => {
+	const items = { kind: 'list', item: { kind: 'record', name: 'Item', fields: { n: int } } } as const;
+	const descriptor = { kind: 'record', name: 'Batch', fields: { items, extra: { kind: 'unknown' } } } as const;
+	const original = Array.prototype[Symbol.iterator];
+	let calls = 0;
+	let result: ReturnType<typeof encodeJsonValue>;
+	try {
+		result = encodeJsonValue({
+			items: [{ n: 1 }],
+			get extra() {
+				Array.prototype[Symbol.iterator] = function () {
+					calls++;
+					throw new Error('unexpected iterator');
+				};
+				return { value: 42 };
+			},
+		}, descriptor);
+	} finally {
+		Array.prototype[Symbol.iterator] = original;
+	}
+	assert.equal(calls, 0);
+	assert.deepEqual(result, { $tag: 'Ok', $values: ['{"items":[{"n":1}],"extra":{"value":42}}'] });
+});
+
 test('cached NumberData brands never cache or duplicate numeric conversion', () => {
 	const descriptor = { kind: 'unknown' } as const;
 	const original = Number.prototype.valueOf;
