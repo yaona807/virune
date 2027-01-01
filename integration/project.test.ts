@@ -167,6 +167,53 @@ test('derived JSON decoder and encoder round-trip external data', async () => {
 	assert.deepEqual(encoded, { $tag: 'Ok', $values: ['{"name":"Alice","nickname":"Al"}'] });
 });
 
+type JsonResult<T> = import('@virune/runtime').Result<T, readonly import('@virune/runtime').JsonError[]>;
+
+test('compiled JSON keeps signed Set keys and reports invalid array elements', async () => {
+	const root = await project({ 'main.virune': `@jsExport
+pub fn keyCount() -> Result<Int, List<JsonError>> {
+	let keys = Set.from([-0, 0, -1, 42])
+	let encoded = Json.encode<Set<Int>>(keys)?
+	let raw = Json.parse(encoded)?
+	let decoded = Json.decode<Set<Int>>(raw)?
+	return Ok(Set.size(decoded))
+}
+
+@jsExport
+pub fn overflow() -> Result<String, List<JsonError>> => Json.encode<List<Float>>([1.25, 1.0 / 0.0, 0.0 / 0.0])
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		keyCount(): JsonResult<number>;
+		overflow(): JsonResult<string>;
+	};
+	assert.deepEqual(module.keyCount(), { $tag: 'Ok', $values: [4] });
+	const overflow = module.overflow();
+	assert.equal(overflow.$tag, 'Err');
+	assert.deepEqual(overflow.$values[0].map(error => error.path), ['$[1]', '$[2]']);
+});
+
+test('compiled JSON re-encodes nested unknown numbers without losing signs or emitting null', async () => {
+	const root = await project({ 'main.virune': `@jsExport
+pub fn reprint(text: String) -> Result<String, List<JsonError>> {
+	let raw = Json.parse(text)?
+	let data = Json.decode<Map<String, Unknown>>(raw)?
+	return Json.encode<Map<String, Unknown>>(data)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		reprint(text: string): JsonResult<string>;
+	};
+	const signs = '{"values":[0,-0,{"nested":-0}]}';
+	assert.deepEqual(module.reprint(signs), { $tag: 'Ok', $values: [signs] });
+	const overflow = module.reprint('{"values":[1e400,{"nested":-1e400}]}');
+	assert.equal(overflow.$tag, 'Err');
+	assert.deepEqual(overflow.$values[0].map(error => error.path), ['$.values[0]', '$.values[1].nested']);
+});
+
 test('build output is deterministic', async () => {
 	const root = await project({ 'main.virune': 'pub fn main() -> Unit uses Console {\n\tConsole.print("stable")\n\treturn Unit\n}\n' });
 	assert.deepEqual(errors(await buildProject(root, true)), []);
