@@ -4,6 +4,12 @@ export interface IndexError { readonly kind: 'IndexError'; readonly index: numbe
 
 interface MapEntry<K, V> { key: K; value: V; }
 
+// The bucket index already applied Virune equality. A native Map or Set
+// would compare these keys again using SameValueZero and collapse -0 into 0.
+function* projectValues<T, U>(source: Iterable<T>, project: (value: T) => U): Generator<U, undefined> {
+	for (const value of source) yield project(value);
+}
+
 export class ViruneMap<K, V> implements ReadonlyMap<K, V> {
 	public readonly $viruneCollection = 'Map' as const;
 	readonly #buckets: ReadonlyMap<number, readonly MapEntry<K, V>[]>;
@@ -33,9 +39,9 @@ export class ViruneMap<K, V> implements ReadonlyMap<K, V> {
 	}
 	public get(key: K): V | undefined { return this.#buckets.get(viruneHash(key))?.find(entry => viruneEquals(entry.key, key))?.value; }
 	public has(key: K): boolean { return this.#buckets.get(viruneHash(key))?.some(entry => viruneEquals(entry.key, key)) === true; }
-	public entries(): MapIterator<[K, V]> { return new Map(this.#ordered.map(entry => [entry.key, entry.value])).entries(); }
-	public keys(): MapIterator<K> { return new Map(this.#ordered.map(entry => [entry.key, entry.value])).keys(); }
-	public values(): MapIterator<V> { return new Map(this.#ordered.map(entry => [entry.key, entry.value])).values(); }
+	public entries(): MapIterator<[K, V]> { return projectValues(this.#ordered, entry => [entry.key, entry.value]); }
+	public keys(): MapIterator<K> { return projectValues(this.#ordered, entry => entry.key); }
+	public values(): MapIterator<V> { return projectValues(this.#ordered, entry => entry.value); }
 	public forEach(callbackfn: (value: V, key: K, map: ReadonlyMap<K, V>) => void, thisArg?: unknown): void { for (const [key, value] of this) callbackfn.call(thisArg, value, key, this); }
 	public [Symbol.iterator](): MapIterator<[K, V]> { return this.entries(); }
 }
@@ -46,9 +52,9 @@ export class ViruneSet<T> implements ReadonlySet<T> {
 	public constructor(values: Iterable<T> = []) { this.#map = new ViruneMap(Array.from(values, value => [value, true] as const)); }
 	public get size(): number { return this.#map.size; }
 	public has(value: T): boolean { return this.#map.has(value); }
-	public entries(): SetIterator<[T, T]> { return new Set(this.values()).entries(); }
+	public entries(): SetIterator<[T, T]> { return projectValues(this.values(), value => [value, value]); }
 	public keys(): SetIterator<T> { return this.values(); }
-	public values(): SetIterator<T> { return new Set([...this.#map.keys()]).values(); }
+	public values(): SetIterator<T> { return this.#map.keys(); }
 	public forEach(callbackfn: (value: T, value2: T, set: ReadonlySet<T>) => void, thisArg?: unknown): void { for (const value of this) callbackfn.call(thisArg, value, value, this); }
 	public [Symbol.iterator](): SetIterator<T> { return this.values(); }
 }

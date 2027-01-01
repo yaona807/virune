@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
@@ -297,6 +297,36 @@ test('File handles can be released with async defer', async () => {
 	assert.deepEqual(errors(result), []);
 	const module = await import(`${pathToFileURL(join(root, 'dist/main.js')).href}?test=${Date.now()}`) as { read(path: string): Promise<{ $tag: string; $values: readonly unknown[] }> };
 	assert.deepEqual(await module.read(input), { $tag: 'Ok', $values: ['closed'] });
+});
+
+test('async defer closes the file handle on a cancelled read', async () => {
+	const root = await project({ 'main.virune': `
+async fn close(handle: FileHandle) -> Unit uses File {
+	let result = await File.close(handle)
+	match result {
+		Ok(_) => Unit
+		Err(error) => panic(error.message)
+	}
+}
+
+pub async fn read(handle: FileHandle) -> Result<String, JsError> uses File {
+	defer await close(handle)
+	return await File.read(handle)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	const handle = await open(join(root, 'src/main.virune'), 'r');
+	try {
+		const signal = AbortSignal.abort(new Error('cancelled read'));
+		const value = await module.read(handle, { signal });
+		assert.equal(value.$tag, 'Err');
+		assert.equal(value.$values[0].message, 'cancelled read');
+		assert.equal(handle.fd, -1);
+	} finally {
+		await handle.close();
+	}
 });
 
 test('browser standard library builtins compile with browser-only imports', async () => {
