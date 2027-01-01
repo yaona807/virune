@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { originalPositionFor, TraceMap } from '@jridgewell/trace-mapping';
@@ -41,6 +41,59 @@ test('buildProject emits an ES module and traceable source map', async () => {
 	const original = originalPositionFor(map, { line: generatedLine, column: 2 });
 	assert.equal(original.source?.endsWith('src/main.virune'), true);
 	assert.equal(original.line, 2);
+});
+
+test('pattern checks cannot capture Array or Number parameters or imports', async () => {
+	const root = await project({
+		'helper.virune': 'pub fn offset() -> Int => 2\n',
+		'main.virune': `import { offset as Array } from "./helper.virune"
+
+pub fn first(values: List<Int>) -> Int {
+	return match values {
+		[head, ..._] => head + Array()
+		[] => 0
+	}
+}
+
+pub fn inRange(n: Int, Number: Int, globalThis: Int) -> Int {
+	return match n {
+		1..=3 => Number + globalThis
+		_ => 0
+	}
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.first([40, 99]), 42);
+	assert.equal(api.first([]), 0);
+	assert.equal(api.inRange(3, 40, 2), 42);
+	assert.equal(api.inRange(4, 40, 2), 0);
+	assert.equal(api.inRange(2.5, 40, 2), 0);
+});
+
+test('Int.toFloat uses the number intrinsic for direct calls and function values', async () => {
+	const root = await project({
+		'helper.virune': 'pub fn other(n: Int) -> Float => -1.0\n',
+		'main.virune': `import { other as Number } from "./helper.virune"
+
+pub fn direct(n: Int) -> Float => Int.toFloat(n)
+
+pub fn indirect(n: Int, globalThis: Int) -> Float {
+	let convert = Int.toFloat
+	return convert(n + globalThis)
+}
+
+pub fn user(n: Int) -> Float => Number(n)
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.user(42), -1);
+	assert.equal(api.direct(42), 42);
+	assert.equal(api.indirect(41, 1), 42);
 });
 
 test('type-only imports are erased from JavaScript', async () => {
@@ -112,6 +165,53 @@ test('derived JSON decoder and encoder round-trip external data', async () => {
 	assert.equal(decoded.$tag, 'Ok');
 	const encoded = module.encodeUser({ name: 'Alice', nickname: 'Al' });
 	assert.deepEqual(encoded, { $tag: 'Ok', $values: ['{"name":"Alice","nickname":"Al"}'] });
+});
+
+type JsonResult<T> = import('@virune/runtime').Result<T, readonly import('@virune/runtime').JsonError[]>;
+
+test('compiled JSON keeps signed Set keys and reports invalid array elements', async () => {
+	const root = await project({ 'main.virune': `@jsExport
+pub fn keyCount() -> Result<Int, List<JsonError>> {
+	let keys = Set.from([-0, 0, -1, 42])
+	let encoded = Json.encode<Set<Int>>(keys)?
+	let raw = Json.parse(encoded)?
+	let decoded = Json.decode<Set<Int>>(raw)?
+	return Ok(Set.size(decoded))
+}
+
+@jsExport
+pub fn overflow() -> Result<String, List<JsonError>> => Json.encode<List<Float>>([1.25, 1.0 / 0.0, 0.0 / 0.0])
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		keyCount(): JsonResult<number>;
+		overflow(): JsonResult<string>;
+	};
+	assert.deepEqual(module.keyCount(), { $tag: 'Ok', $values: [4] });
+	const overflow = module.overflow();
+	assert.equal(overflow.$tag, 'Err');
+	assert.deepEqual(overflow.$values[0].map(error => error.path), ['$[1]', '$[2]']);
+});
+
+test('compiled JSON re-encodes nested unknown numbers without losing signs or emitting null', async () => {
+	const root = await project({ 'main.virune': `@jsExport
+pub fn reprint(text: String) -> Result<String, List<JsonError>> {
+	let raw = Json.parse(text)?
+	let data = Json.decode<Map<String, Unknown>>(raw)?
+	return Json.encode<Map<String, Unknown>>(data)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as {
+		reprint(text: string): JsonResult<string>;
+	};
+	const signs = '{"values":[0,-0,{"nested":-0}]}';
+	assert.deepEqual(module.reprint(signs), { $tag: 'Ok', $values: [signs] });
+	const overflow = module.reprint('{"values":[1e400,{"nested":-1e400}]}');
+	assert.equal(overflow.$tag, 'Err');
+	assert.deepEqual(overflow.$values[0].map(error => error.path), ['$.values[0]', '$.values[1].nested']);
 });
 
 test('build output is deterministic', async () => {
@@ -193,6 +293,157 @@ test('defer executes in LIFO order on early return', async () => {
 	assert.deepEqual(events, ['second', 'first']);
 });
 
+test('nested defer registrations survive loop exits and stay in their enclosing callable', async () => {
+	const root = await project({ 'main.virune': `
+pub fn loop() -> Unit uses Console {
+	for word in ["one", "two", "three"] {
+		defer Console.print(word)
+		if word == "one" {
+			continue
+		}
+		break
+	}
+	Console.print("after")
+}
+
+pub fn branches() -> Unit uses Console {
+	let mut n = 0
+	while n < 2 {
+		if n < 0 {
+			defer Console.print("never")
+		} else if n == 0 {
+			defer Console.print("first")
+		} else {
+			defer Console.print("second")
+		}
+		n = n + 1
+	}
+	Console.print("after")
+}
+
+pub fn nested() -> Unit uses Console {
+	defer Console.print("outside")
+	let act = fn() -> Unit uses Console {
+		defer Console.print("first")
+		for word in ["one", "two"] {
+			if word == "one" {
+				defer Console.print(word)
+			} else {
+				defer Console.print(word)
+				Console.print("inside")
+				return Unit
+			}
+		}
+	}
+	act()
+	Console.print("returned")
+}
+
+async fn close(word: String) -> Unit uses Console {
+	Console.print(word)
+}
+
+pub async fn asynchronous() -> Unit uses Console, Task {
+	let act = async fn() -> Unit uses Console, Task {
+		for word in ["one", "two"] {
+			defer await close(word)
+		}
+		Console.print("inside")
+	}
+	await act()
+	Console.print("returned")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<string, () => void | Promise<void>>;
+	for (const [name, expected] of [
+		['loop', ['after', 'two', 'one']],
+		['branches', ['after', 'second', 'first']],
+		['nested', ['inside', 'two', 'one', 'first', 'returned', 'outside']],
+		['asynchronous', ['inside', 'two', 'one', 'returned']],
+	] as const) {
+		const events: string[] = [];
+		const original = console.log;
+		console.log = value => { events.push(String(value)); };
+		try { await module[name]!(); } finally { console.log = original; }
+		assert.deepEqual(events, expected, name);
+	}
+});
+
+test('defer keeps match literals safe for script embedding without changing their values', async () => {
+	const value = '</script>"\\path';
+	const literal = JSON.stringify(value);
+	const root = await project({ 'main.virune': `
+pub fn run(word: String) -> Unit uses Console {
+	if true {
+		defer match word {
+			${literal} => Console.print(${literal})
+			_ => Console.print("other")
+		}
+	}
+	Console.print("body")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const path = join(root, 'dist/main.js');
+	assert.doesNotMatch(await readFile(path, 'utf8'), /<\/script>/iu);
+	const module = await import(pathToFileURL(path).href) as { run(word: string): void };
+	const events: string[] = [];
+	const original = console.log;
+	console.log = event => { events.push(String(event)); };
+	try { module.run(value); module.run('other'); } finally { console.log = original; }
+	assert.deepEqual(events, ['body', value, 'body', 'other']);
+});
+
+test('defer unwinds all reached registrations when propagation leaves a loop', async () => {
+	const root = await project({ 'main.virune': `
+pub fn run() -> Int? uses Console {
+	defer Console.print("first")
+	for word in ["one", "two", "three"] {
+		defer Console.print(word)
+		if word == "two" {
+			let missing: Int? = None
+			let n = missing?
+			Console.print("unreachable")
+		}
+		Console.print("body")
+	}
+	return Some(42)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): unknown };
+	const events: string[] = [];
+	const original = console.log;
+	console.log = value => { events.push(String(value)); };
+	try { assert.deepEqual(module.run(), { $tag: 'None', $values: [] }); } finally { console.log = original; }
+	assert.deepEqual(events, ['body', 'two', 'one', 'first']);
+});
+
+test('defer preserves the primary panic and the full cleanup order across nested blocks', async () => {
+	const root = await project({ 'main.virune': `
+pub fn fail() -> Unit {
+	defer panic("outer")
+	if true {
+		defer panic("inner")
+	}
+	panic("primary")
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { fail(): void };
+	assert.throws(module.fail, (error: unknown) => {
+		assert.ok(error instanceof ResourceCleanupError);
+		assert.match(String(error.primary), /primary/);
+		assert.deepEqual(error.cleanupErrors.map(value => (value as Error).message), ['inner', 'outer']);
+		return true;
+	});
+});
+
 test('Node standard library builtins compile, import selectively, and execute', async () => {
 	const root = await project({ 'main.virune': '@jsExport\npub fn joinPath(parts: List<String>) -> String {\n\treturn Path.join(parts)\n}\n\n@jsExport\npub async fn read(path: String) -> Result<String, JsError> uses File {\n\treturn await File.readText(path)\n}\n' });
 	const input = join(root, 'sample.txt');
@@ -244,6 +495,36 @@ test('File handles can be released with async defer', async () => {
 	assert.deepEqual(errors(result), []);
 	const module = await import(`${pathToFileURL(join(root, 'dist/main.js')).href}?test=${Date.now()}`) as { read(path: string): Promise<{ $tag: string; $values: readonly unknown[] }> };
 	assert.deepEqual(await module.read(input), { $tag: 'Ok', $values: ['closed'] });
+});
+
+test('async defer closes the file handle on a cancelled read', async () => {
+	const root = await project({ 'main.virune': `
+async fn close(handle: FileHandle) -> Unit uses File {
+	let result = await File.close(handle)
+	match result {
+		Ok(_) => Unit
+		Err(error) => panic(error.message)
+	}
+}
+
+pub async fn read(handle: FileHandle) -> Result<String, JsError> uses File {
+	defer await close(handle)
+	return await File.read(handle)
+}
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const module = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	const handle = await open(join(root, 'src/main.virune'), 'r');
+	try {
+		const signal = AbortSignal.abort(new Error('cancelled read'));
+		const value = await module.read(handle, { signal });
+		assert.equal(value.$tag, 'Err');
+		assert.equal(value.$values[0].message, 'cancelled read');
+		assert.equal(handle.fd, -1);
+	} finally {
+		await handle.close();
+	}
 });
 
 test('browser standard library builtins compile with browser-only imports', async () => {

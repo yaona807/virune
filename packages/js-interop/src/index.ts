@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { builtinModules, createRequire } from 'node:module';
+import { builtinModules } from 'node:module';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
 import ts from 'typescript';
+import { cacheScope } from './cache-scope.js';
+import { nodeTypeRoots } from './node-type-roots.js';
 import type {
 	CanonicalForeignTypeIdentity,
 	ContextualCallablePrimitiveKind,
@@ -127,6 +129,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	readonly id: string;
 	readonly version = `typescript-${ts.version}`;
 	readonly generation: number;
+	#cacheScope = Symbol();
 	readonly #projectRoot: string;
 	readonly #compilerOptions: ts.CompilerOptions;
 	readonly #jsxConfigurationValid: boolean;
@@ -137,6 +140,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	#nextTypeId = 1;
 
 	public constructor(options: TypeScriptInteropProviderOptions) {
+		Object.defineProperty(this, cacheScope, { get: () => this.#cacheScope });
 		this.id = options.providerId ?? 'typescript';
 		this.generation = options.generation ?? 1;
 		this.#projectRoot = resolve(options.projectRoot);
@@ -175,6 +179,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	}
 
 	public dispose(): void {
+		this.#cacheScope = Symbol();
 		this.#types.clear();
 		this.#references.clear();
 		for (const workspace of this.#workspaces.values()) workspace.languageService.dispose();
@@ -1784,15 +1789,6 @@ function safeTsName(value: string): string {
 
 function hash(value: string | NodeJS.ArrayBufferView): string {
 	return createHash('sha256').update(value).digest('hex');
-}
-
-function nodeTypeRoots(configured: readonly string[] | undefined): string[] | undefined {
-	const roots = new Set(configured ?? []);
-	try {
-		const packageJson = createRequire(import.meta.url).resolve('@types/node/package.json');
-		roots.add(dirname(dirname(packageJson)));
-	} catch { /* Node declarations may be supplied by the project instead. */ }
-	return roots.size === 0 ? undefined : [...roots];
 }
 
 function normalizedCustomConditions(configured: readonly string[] | undefined): string[] {

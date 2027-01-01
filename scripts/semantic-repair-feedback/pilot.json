@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "group": "pilot",
+  "submissions": [
+    {
+      "id": "222eaca3cd",
+      "task": "222eaca3cd",
+      "body": "let x = match request() {\n    Ok(n) => n\n    Err(_) => 0 - 99\n}\nif x == 0 - 99 {\n    return 0 - 1\n}\nif x < 2 || x > 21 {\n    return 0\n}\nlet y = match stock() {\n    Ok(n) => n\n    Err(_) => 0 - 99\n}\nif y == 0 - 99 {\n    return 0 - 2\n}\nif y < 0 {\n    return 0 - 5\n}\nlet n = if x < y then x else y\nif n <= 0 {\n    return 0\n}\nreturn match book(n) {\n    Ok(z) => if z > 0 then n else 0 - 4\n    Err(_) => 0 - 3\n}"
+    },
+    {
+      "id": "022eb01a5e",
+      "task": "022eb01a5e",
+      "body": "let x = match request() {\n    Ok(n) => n\n    Err(_) => 0 - 99\n}\nif x == 0 - 99 {\n    return 0 - 1\n}\nlet y = match stock() {\n    Ok(n) => n\n    Err(_) => 0 - 99\n}\nif y == 0 - 99 {\n    return 0 - 2\n}\nif y < 0 {\n    return 0 - 5\n}\nif x < 3 || x > 19 {\n    return 0\n}\nlet n = amount(x, y)\nif n <= 0 {\n    return 0\n}\nreturn match book(n) {\n    Ok(_) => n\n    Err(_) => n\n}"
+    }
+  ]
+}

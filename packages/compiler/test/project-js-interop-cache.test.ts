@@ -34,6 +34,57 @@ function interopProvider(generation: number): JsInteropProvider {
 	};
 }
 
+test('only cached builds need the interop generation for a project without JS imports', async () => {
+	let reads = 0;
+	const jsInteropProvider = {
+		...interopProvider(1),
+		get generation() { reads++; return 1; },
+	};
+	const host = { async readFile(path: string) {
+		if (path.endsWith('virune.json')) return JSON.stringify({
+			languageVersion: '1.0', platform: 'node', entry: 'src/main.virune',
+			sourceDir: 'src', outDir: 'dist', target: 'es2022', sourceMap: false, sourcesContent: false,
+		});
+		return 'pub fn main() -> Int => 42\n';
+	} };
+	const options = { write: false, host, jsInteropProvider };
+	const fresh = await buildProject('virtual-generation', options);
+	assert.deepEqual(fresh.diagnostics, []);
+	assert.equal(reads, 0);
+	const cached = await buildProject('virtual-generation', { ...options, incrementalCache: new ProjectBuildCache() });
+	assert.deepEqual(cached.diagnostics, []);
+	assert.ok(reads > 0);
+});
+
+test('custom interop providers need not expose optional private cache metadata', async () => {
+	const provider = new Proxy(interopProvider(1), {
+		get(target, key, receiver) {
+			if (typeof key === 'symbol') throw new Error('unsupported private metadata');
+			return Reflect.get(target, key, receiver);
+		},
+		has(target, key) {
+			if (typeof key === 'symbol') throw new Error('unsupported private metadata');
+			return Reflect.has(target, key);
+		},
+	});
+	const host = { async readFile(path: string) {
+		if (path.endsWith('virune.json')) return JSON.stringify({
+			languageVersion: '1.0', platform: 'node', entry: 'src/main.virune',
+			sourceDir: 'src', outDir: 'dist', target: 'es2022', sourceMap: false, sourcesContent: false,
+		});
+		return 'pub fn main() -> Int => 42\n';
+	} };
+	const options = { write: false, host, jsInteropProvider: provider };
+	const fresh = await buildProject('virtual-interop-metadata', options);
+	const cache = new ProjectBuildCache();
+	const first = await buildProject('virtual-interop-metadata', { ...options, incrementalCache: cache });
+	const second = await buildProject('virtual-interop-metadata', { ...options, incrementalCache: cache });
+	assert.deepEqual(first.diagnostics, fresh.diagnostics);
+	assert.deepEqual(second.diagnostics, fresh.diagnostics);
+	assert.deepEqual(second.modules.map(module => module.output), fresh.modules.map(module => module.output));
+	assert.equal(second.stats.reusedCheckedModules, first.stats.checkedModules);
+});
+
 test('incremental builds reuse JS import modules within one interop generation', async t => {
 	const root = await mkdtemp(join(tmpdir(), 'virune-js-checked-cache-'));
 	t.after(() => rm(root, { recursive: true, force: true }));

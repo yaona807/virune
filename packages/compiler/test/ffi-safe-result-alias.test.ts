@@ -16,6 +16,8 @@ test('safe externs validate the resolved Result payload through local and import
 		await writeFile(join(root, 'virune.json'), JSON.stringify({ platform: 'node', sourceMap: false }));
 		await writeFile(join(root, 'src/types.virune'), 'pub type Reply = Result<Int, JsError>\n');
 		await writeFile(join(root, 'src/main.virune'), `import type { Reply as Imported } from "./types.virune"
+type Forward = Middle
+type Middle = Local
 type Local = Result<Int, JsError>
 type Chain = Local
 type Batch = Result<List<Int>, JsError>
@@ -24,6 +26,7 @@ type Raw = Result<Unknown, JsError>
 extern js "./provider.js" {
 	fn direct() -> Result<Int, JsError> = "wrong"
 	fn local() -> Local = "wrong"
+	fn forward() -> Forward = "wrong"
 	fn imported() -> Imported = "wrong"
 	fn batch() -> Batch = "mixed"
 	async fn later() -> Chain = "wrongAsync"
@@ -34,6 +37,7 @@ extern js "./provider.js" {
 
 pub fn checkDirect() -> Result<Int, JsError> => direct()
 pub fn checkLocal() -> Result<Int, JsError> => local()
+pub fn checkForward() -> Result<Int, JsError> => forward()
 pub fn checkImported() -> Result<Int, JsError> => imported()
 pub fn checkBatch() -> Result<List<Int>, JsError> => batch()
 pub async fn checkAsync() -> Result<Int, JsError> => await later()
@@ -50,7 +54,7 @@ export async function reject() { throw new Error("offline") }
 export function good() { return 42 }
 `);
 		const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as Record<string, () => Result | Promise<Result>>;
-		for (const name of ['checkDirect', 'checkLocal', 'checkImported', 'checkBatch', 'checkAsync', 'checkRejection']) {
+		for (const name of ['checkDirect', 'checkLocal', 'checkForward', 'checkImported', 'checkBatch', 'checkAsync', 'checkRejection']) {
 			const value = await api[name]!();
 			assert.equal(value.$tag, 'Err', name);
 			const error = value.$values[0] as { name: string };

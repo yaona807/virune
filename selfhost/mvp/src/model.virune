@@ -823,11 +823,35 @@ fn lexerCurrent(chars: List<String>, index: Int) -> String? {
 	return List.get(chars, index)
 }
 
-fn charAtOrEmpty(chars: List<String>, index: Int) -> String {
+pub fn charAtOrEmpty(chars: List<String>, index: Int) -> String {
 	return match lexerCurrent(chars, index) {
 		Some(foundCharacter) => foundCharacter
 		None => ""
 	}
+}
+
+// The lexer keeps a string as a single token. Its embedded paths follow
+// the same identifier rules as ordinary names. Doubled braces are text.
+pub fn interpolationPathEnd(chars: List<String>, open: Int) -> Int {
+	if charAtOrEmpty(chars, open - 1) == "{" {
+		return -1
+	}
+	let mut index = open + 1
+	while isLetter(charAtOrEmpty(chars, index)) {
+		index = index + 1
+		while isIdentifierPart(charAtOrEmpty(chars, index)) {
+			index = index + 1
+		}
+		let next = charAtOrEmpty(chars, index)
+		if next == "}" && charAtOrEmpty(chars, index + 1) != "}" {
+			return index
+		}
+		if next != "." {
+			return -1
+		}
+		index = index + 1
+	}
+	return -1
 }
 
 fn matchesWord(chars: List<String>, index: Int, expected: String) -> Bool {
@@ -890,30 +914,26 @@ fn skipLineComment(chars: List<String>, index: Int) -> Int {
 	return cursor
 }
 
-fn attributeLineEnd(chars: List<String>, index: Int) -> Int {
-	let mut cursor = index
-	while cursor < List.length(chars) && charAtOrEmpty(chars, cursor) != "\n" {
-		cursor = cursor + 1
+fn isTypeOnlyDeclarationStart(chars: List<String>, index: Int, first: String) -> Bool {
+	// Only compare the complete word at a possible keyword start.
+	if first == "r" {
+		return matchesWord(chars, index, "record")
 	}
-	return cursor
-}
-
-fn isTypeOnlyDeclarationStart(chars: List<String>, index: Int) -> Bool {
-	if matchesWord(chars, index, "record") || matchesWord(chars, index, "enum") {
-		return true
+	if first == "e" {
+		return matchesWord(chars, index, "enum")
 	}
-	if matchesWord(chars, index, "internal") {
+	if first == "i" && matchesWord(chars, index, "internal") {
 		let afterInternal = skipWhitespace(chars, index + 8)
 		return matchesWord(chars, afterInternal, "record")
 	}
-	if !matchesWord(chars, index, "pub") {
+	if first != "p" || !matchesWord(chars, index, "pub") {
 		return false
 	}
 	let afterPublic = skipWhitespace(chars, index + 3)
 	return matchesWord(chars, afterPublic, "record") || matchesWord(chars, afterPublic, "enum")
 }
 
-fn typeOnlyDeclarationEnd(chars: List<String>, index: Int) -> Int? {
+fn balancedMetadataEnd(chars: List<String>, index: Int, opening: String, closing: String) -> Int? {
 	let mut cursor = index
 	let mut depth = 0
 	let mut opened = false
@@ -928,11 +948,11 @@ fn typeOnlyDeclarationEnd(chars: List<String>, index: Int) -> Int? {
 			cursor = skipLineComment(chars, cursor)
 			continue
 		}
-		if value == "{" {
+		if value == opening {
 			opened = true
 			depth = depth + 1
 		} else {
-			if value == "}" && opened {
+			if value == closing && opened {
 				depth = depth - 1
 				if depth == 0 {
 					return Some(cursor + 1)
@@ -944,9 +964,31 @@ fn typeOnlyDeclarationEnd(chars: List<String>, index: Int) -> Int? {
 	return None
 }
 
+// An attribute can share a line with the next attribute or declaration.
+// Leave the declaration and any following comment for the outer scan.
+fn attributeEnd(chars: List<String>, index: Int) -> Int {
+	let mut cursor = index + 1
+	while isHorizontalWhitespace(charAtOrEmpty(chars, cursor)) {
+		cursor = cursor + 1
+	}
+	while isIdentifierPart(charAtOrEmpty(chars, cursor)) {
+		cursor = cursor + 1
+	}
+	while isHorizontalWhitespace(charAtOrEmpty(chars, cursor)) {
+		cursor = cursor + 1
+	}
+	if charAtOrEmpty(chars, cursor) != "(" {
+		return cursor
+	}
+	return match balancedMetadataEnd(chars, cursor, "(", ")") {
+		Some(end) => end
+		None => cursor
+	}
+}
+
 /// The full frontend parser owns record, enum, and attribute AST metadata.
 /// The Pure Core runtime lowerer erases balanced type-only declarations and
-/// top-level attribute annotation lines before its function-only parser runs.
+/// top-level attributes before its function-only parser runs.
 /// Newlines and offsets remain stable for downstream diagnostics.
 fn lowerTypeOnlyDeclarations(source: String) -> String {
 	let chars = String.codePoints(source)
@@ -955,7 +997,6 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 	let mut braceDepth = 0
 	while index < List.length(chars) {
 		let value = charAtOrEmpty(chars, index)
-		let next = charAtOrEmpty(chars, index + 1)
 		if value == "\"" {
 			let end = skipString(chars, index)
 			while index < end {
@@ -964,7 +1005,7 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 			}
 			continue
 		}
-		if value == "/" && next == "/" {
+		if value == "/" && charAtOrEmpty(chars, index + 1) == "/" {
 			let end = skipLineComment(chars, index)
 			while index < end {
 				result = result + charAtOrEmpty(chars, index)
@@ -972,27 +1013,15 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 			}
 			continue
 		}
-		if braceDepth == 0 && value == "@" {
-			let annotationEnd = attributeLineEnd(chars, index)
-			while index < annotationEnd {
-				result = result + " "
-				index = index + 1
+		if braceDepth == 0 && (value == "@" || isTypeOnlyDeclarationStart(chars, index, value)) {
+			let end = if value == "@" then attributeEnd(chars, index) else match balancedMetadataEnd(chars, index, "{", "}") {
+				Some(limit) => limit
+				None => index
 			}
-			continue
-		}
-		if braceDepth == 0 && isTypeOnlyDeclarationStart(chars, index) {
-			let declarationEnd = typeOnlyDeclarationEnd(chars, index)
-			if match declarationEnd {
-				Some(_) => true
-				None => false
-			} {
-				let end = match declarationEnd {
-					Some(declarationLimit) => declarationLimit
-					None => index
-				}
+			if end > index {
 				while index < end {
 					let skipped = charAtOrEmpty(chars, index)
-					result = result + (if skipped == "\n" then "\n" else " ")
+					result = result + (if skipped == "\n" || skipped == "\r" then skipped else " ")
 					index = index + 1
 				}
 				continue
@@ -1058,6 +1087,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 	let mut index = 0
 	let mut line = 1
 	let mut column = 1
+	let mut boundary = lexerPosition(0, 1, 1)
 	let mut tokens: List<MvpToken> = []
 	let mut chunks: List<MvpLexTransport> = []
 	let mut diagnostics: List<MvpDiagnostic> = []
@@ -1073,28 +1103,19 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			Some(character) => character
 			None => ""
 		}
-		if isHorizontalWhitespace(value) {
+		if isHorizontalWhitespace(value) && (value != "\r" || index + 1 == List.length(chars) || charAtOrEmpty(chars, index + 1) == "\n") {
 			index = index + 1
 			column = column + 1
 			continue
 		}
-		if value == "\n" {
-			let start = lexerPosition(index, line, column)
-			index = index + 1
-			line = line + 1
-			column = 1
-			tokens = List.append(tokens, lexerToken(MvpTokenKind.NewLine, "\n", start, lexerPosition(index, line, column)))
-			continue
-		}
-		let next = lexerCurrent(chars, index + 1)
-		if value == "/" && (match next {
+		if value == "/" && (match lexerCurrent(chars, index + 1) {
 			Some(character) => character == "/"
 			None => false
 		}) {
 			index = index + 2
 			column = column + 2
 			while index < List.length(chars) && (match lexerCurrent(chars, index) {
-				Some(character) => character != "\n"
+				Some(character) => character != "\n" && character != "\r"
 				None => false
 			}) {
 				index = index + 1
@@ -1102,22 +1123,32 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			}
 			continue
 		}
-		let start = lexerPosition(index, line, column)
+		// Adjacent tokens share an immutable boundary. Whitespace and
+		// comments advance the cursor without producing a token.
+		let start = if boundary.offset == index then boundary else lexerPosition(index, line, column)
+		if value == "\n" {
+			index = index + 1
+			line = line + 1
+			column = 1
+			boundary = lexerPosition(index, line, column)
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.NewLine, "\n", start, boundary))
+			continue
+		}
 		if isLetter(value) {
-			let mut text = ""
-			while index < List.length(chars) && (match lexerCurrent(chars, index) {
-				Some(character) => isIdentifierPart(character)
-				None => false
-			}) {
-				let character = match lexerCurrent(chars, index) {
-					Some(item) => item
-					None => ""
+			let mut text = value
+			index = index + 1
+			column = column + 1
+			while index < List.length(chars) {
+				let character = charAtOrEmpty(chars, index)
+				if !isIdentifierPart(character) {
+					break
 				}
 				text = text + character
 				index = index + 1
 				column = column + 1
 			}
-			tokens = List.append(tokens, lexerToken(MvpTokenKind.Identifier, text, start, lexerPosition(index, line, column)))
+			boundary = lexerPosition(index, line, column)
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.Identifier, text, start, boundary))
 			continue
 		}
 		if isDigit(value) {
@@ -1146,7 +1177,8 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 				}
 				break
 			}
-			tokens = List.append(tokens, lexerToken(MvpTokenKind.Number, text, start, lexerPosition(index, line, column)))
+			boundary = lexerPosition(index, line, column)
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.Number, text, start, boundary))
 			continue
 		}
 		if value == "\"" {
@@ -1184,15 +1216,15 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 					escaped = false
 				}
 			}
-			let end = lexerPosition(index, line, column)
+			boundary = lexerPosition(index, line, column)
 			if closed {
-				tokens = List.append(tokens, lexerToken(MvpTokenKind.StringLiteral, text, start, end))
+				tokens = List.append(tokens, lexerToken(MvpTokenKind.StringLiteral, text, start, boundary))
 			} else {
-				diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Unterminated string literal", span(start, end)))
+				diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Unterminated string literal", span(start, boundary)))
 			}
 			continue
 		}
-		let combined = twoCharacterSymbol(value, next)
+		let combined = twoCharacterSymbol(value, lexerCurrent(chars, index + 1))
 		if match combined {
 			Some(_) => true
 			None => false
@@ -1203,20 +1235,23 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			}
 			index = index + 2
 			column = column + 2
-			tokens = List.append(tokens, lexerToken(MvpTokenKind.Symbol, text, start, lexerPosition(index, line, column)))
+			boundary = lexerPosition(index, line, column)
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.Symbol, text, start, boundary))
 			continue
 		}
 		if isSingleSymbol(value) {
 			index = index + 1
 			column = column + 1
-			tokens = List.append(tokens, lexerToken(MvpTokenKind.Symbol, value, start, lexerPosition(index, line, column)))
+			boundary = lexerPosition(index, line, column)
+			tokens = List.append(tokens, lexerToken(MvpTokenKind.Symbol, value, start, boundary))
 			continue
 		}
 		index = index + 1
 		column = column + 1
-		diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Unexpected character " + value, span(start, lexerPosition(index, line, column))))
+		boundary = lexerPosition(index, line, column)
+		diagnostics = List.append(diagnostics, errorDiagnostic("L0001", "Unexpected character " + value, span(start, boundary)))
 	}
-	let end = lexerPosition(index, line, column)
+	let end = if boundary.offset == index then boundary else lexerPosition(index, line, column)
 	tokens = List.append(tokens, lexerToken(MvpTokenKind.EndOfFile, "", end, end))
 	let complete = if List.isEmpty(chunks) then tokens else List.concat(joinMvpTokenChunks(chunks, 0, List.length(chunks)), tokens)
 	return MvpLexTransport {
