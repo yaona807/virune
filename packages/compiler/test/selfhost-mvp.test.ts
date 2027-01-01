@@ -402,6 +402,36 @@ async function loadMvpModule(): Promise<{ readonly root: string; readonly module
 	return { root, module: await import(moduleUrl) as SelfhostMvpModule };
 }
 
+test('standalone String calls and values use the standard text runtime', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const compiler = createSelfhostMvpKernel(loaded.module);
+		for (const expression of [
+			'String.endsWith("a🌿", "🌿")',
+			'String.join(String.split("a-b-c", "-"), ",") == "a,b,c"',
+			'String.toUpperCase(String.trim("  Straße  ")) == "STRASSE"',
+			'String.replace("aba", "a", "x") == "xbx"',
+			'match String.at("🌱ab", 1) { Some(x) => x == "a", None => false }',
+			'match String.at("🌱", 1) { Some(_) => false, None => true }',
+		]) {
+			const request = input(`pub fn main() -> Bool => ${expression}\n`);
+			const actual = await compiler.compile(request);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(request, actual)).returnValue, true, expression);
+		}
+		const ref = input('pub fn main() -> Bool {\n let suffix = String.endsWith\n return suffix("abc", "c")\n}\n');
+		const output = await compiler.compile(ref);
+		assert.deepEqual(output.diagnostics, []);
+		assert.equal((await executeKernelOutputWithNode(ref, output)).returnValue, true);
+		const invalid = await compiler.compile(input('pub fn main() -> Bool => String.endsWith(42, "a")\n'));
+		assert.equal(invalid.accepted, false);
+		assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043']);
+		assert.deepEqual(invalid.emittedModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('standalone Unicode calls preserve normalization forms and extended grapheme boundaries', async () => {
 	const loaded = await loadMvpModule();
 	try {
