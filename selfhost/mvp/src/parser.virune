@@ -1,7 +1,7 @@
 //! Direct AST parser for the minimal self-host compiler grammar.
 import { MvpDiagnostic, MvpExpression, MvpFunction, MvpImport, MvpImportBinding, MvpModule, MvpParameter, MvpPosition, MvpSpan, MvpStatement, MvpToken, MvpTokenKind, MvpType, errorDiagnostic, listType, optionalType, span, typeFromName, typeName, makeTupleType, MvpLexTransport, lexMvp } from "./model.virune"
 // Closed signature checks use the same type spelling as the checker.
-import { compactTypeName, genericArgument, splitTypeNames } from "./model.virune"
+import { charAtOrEmpty, compactTypeName, genericArgument, interpolationPathEnd, splitTypeNames } from "./model.virune"
 import { isValidationApplication } from "./builtin-names.virune"
 
 pub record MvpLocalTypeAlias {
@@ -1470,6 +1470,83 @@ fn parseMatchExpression(cursor: Cursor, expressions: ExpressionArena) -> Result<
 	}))
 }
 
+fn stringPosition(start: MvpPosition, index: Int) -> MvpPosition {
+	return MvpPosition {
+		offset: start.offset + index,
+		line: start.line,
+		column: start.column + index,
+	}
+}
+
+fn stringText(text: String, location: MvpSpan) -> MvpExpression {
+	return MvpExpression {
+		kind: "string",
+		text: text,
+		literalType: Some(MvpType.StringType),
+		children: [],
+		span: location,
+	}
+}
+
+// String tokens never cross a line. Scan the original spelling so a
+// reference after a Unicode character or an escape keeps its source range.
+// Interpolations alternate literal text and ordinary name expressions.
+fn parseString(cursor: Cursor, expressions: ExpressionArena) -> ParsedExpression {
+	let token = tokenAt(cursor)
+	let chars = String.codePoints(token.text)
+	let start = token.span.start
+	let mut index = 1
+	let mut segment = index
+	let mut text = ""
+	let mut children: List<Int> = []
+	let mut arena = expressions
+	while index < List.length(chars) - 1 {
+		let character = charAtOrEmpty(chars, index)
+		let next = charAtOrEmpty(chars, index + 1)
+		if character == "\\" {
+			// The lexer has already validated the escape alphabet.
+			text = text + (if next == "n" then "\n" else if next == "r" then "\r" else if next == "t" then "\t" else next)
+			index = index + 2
+			continue
+		}
+		if (character == "{" || character == "}") && character == next {
+			text = text + character
+			index = index + 2
+			continue
+		}
+		let end = if character == "{" then interpolationPathEnd(chars, index) else -1
+		if end < 0 {
+			text = text + character
+			index = index + 1
+			continue
+		}
+		let literal = addExpression(cursor, arena, stringText(text, span(stringPosition(start, segment), stringPosition(start, index))))
+		let path = addExpression(cursor, literal.expressions, MvpExpression {
+			kind: "identifier",
+			text: String.slice(token.text, index + 1, Some(end)),
+			literalType: None,
+			children: [],
+			span: span(stringPosition(start, index + 1), stringPosition(start, end)),
+		})
+		children = List.append(List.append(children, literal.expressionId), path.expressionId)
+		arena = path.expressions
+		index = end + 1
+		segment = index
+		text = ""
+	}
+	if List.isEmpty(children) {
+		return addExpression(advance(cursor), expressions, stringText(text, token.span))
+	}
+	let tail = addExpression(cursor, arena, stringText(text, span(stringPosition(start, segment), stringPosition(start, index))))
+	return addExpression(advance(cursor), tail.expressions, MvpExpression {
+		kind: "interpolation",
+		text: "",
+		literalType: Some(MvpType.StringType),
+		children: List.append(children, tail.expressionId),
+		span: token.span,
+	})
+}
+
 fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedExpression, MvpDiagnostic> {
 	let token = tokenAt(cursor)
 	if token.text == "if" {
@@ -1498,13 +1575,7 @@ fn parsePrimary(cursor: Cursor, expressions: ExpressionArena) -> Result<ParsedEx
 		}))
 	}
 	if token.kind == MvpTokenKind.StringLiteral {
-		return Ok(addExpression(advance(cursor), expressions, MvpExpression {
-			kind: "string",
-			text: token.text,
-			literalType: Some(MvpType.StringType),
-			children: [],
-			span: token.span,
-		}))
+		return Ok(parseString(cursor, expressions))
 	}
 	if token.text == "Unit" {
 		return Ok(addExpression(advance(cursor), expressions, MvpExpression {

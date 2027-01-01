@@ -9,6 +9,7 @@ export * from './types/types.js';
 export * from './hir/nodes.js';
 export * from './source.js';
 export { lex } from './syntax/tokens.js';
+export { syntaxStartOf } from './syntax/syntax-metadata.js';
 
 export { parseSource } from './project/project.js';
 export * from './project/incremental.js';

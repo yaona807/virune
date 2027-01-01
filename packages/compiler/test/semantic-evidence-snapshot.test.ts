@@ -533,6 +533,24 @@ test('input closure and source evidence reject malformed or non-contained identi
 	}
 });
 
+test('the stored evidence path must itself be a valid snapshot input', () => {
+	const value = input();
+	const root = value.roots[0]!;
+	const serialize = (sourcePath: string) => serializeExperimentalSemanticSnapshot({
+		...value,
+		roots: [{ ...root, dimensions: withDimensionSourcePath(root.dimensions, sourcePath) }],
+	});
+	for (const prefix of ['', './', '.\\.//', '././']) {
+		for (const tail of ['node:fs', 'v+1.0-test:source', 'file:///item', 'C:\\item', ' ', '\t/./']) {
+			assert.throws(() => serialize(prefix + tail), (error: unknown) => error instanceof SemanticSnapshotError
+				&& error.path === '$.roots[0].dimensions.publicAbi.sourceEvidence[0].sourcePath');
+		}
+		const bytes = serialize(prefix + 'src//./cafe\u0301\\part:two.virune');
+		assert.equal(bytes, serialize('src/café/part:two.virune'));
+		assert.equal(serializeExperimentalSemanticSnapshot(JSON.parse(bytes) as SemanticSnapshotInputV1), bytes);
+	}
+});
+
 test('case-colliding source paths fail closed across semantic dimensions', () => {
 	const value = input();
 	const first = value.roots[0]!;

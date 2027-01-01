@@ -731,6 +731,20 @@ pub fn scanFrontend(source: String) -> FrontendLexResult {
 			state = lexAdvance(state, 1)
 			continue
 		}
+		// Legacy supplies a final LF when the source ends in CR. In the middle
+		// of a line, consume only the invalid run, leaving any CRLF intact.
+		if value == "\r" {
+			let mut end = state.index
+			while end + 1 < List.length(chars) && characterOrEmpty(chars, end) == "\r" && characterOrEmpty(chars, end + 1) != "\n" {
+				end = end + 1
+			}
+			if end > state.index {
+				let start = position(state)
+				state = lexAdvance(state, end - state.index)
+				diagnostics = List.append(diagnostics, frontendError("Unexpected character \r", frontendSpan(start, position(state))))
+				continue
+			}
+		}
 		if value == "\n" || value == "\r" {
 			let start = position(state)
 			let width = if value == "\r" && characterOrEmpty(chars, state.index + 1) == "\n" then 2 else 1
