@@ -20,12 +20,17 @@ import { IncrementalProjectBuilder as BaseIncrementalProjectBuilder } from '../p
 import type { SourceFile } from '../source.js';
 import { registerExternalOperationSnapshot } from './operation-api.js';
 
+const outputPlanKey = Symbol.for('@virune/compiler/project-output-plan/v1');
+
 function registerProjectResult(result: ProjectBuildResult): ProjectBuildResult {
 	for (const module of result.modules) {
 		if (module.ast !== undefined && module.semantic !== undefined) registerExternalOperationSnapshot(module.ast, module.semantic);
 	}
 	// Keep the original BuiltModule identities: they carry runtime dependency evidence.
-	return { ...result, diagnostics: presentDiagnostics(result.diagnostics) };
+	const registered = { ...result, diagnostics: presentDiagnostics(result.diagnostics) };
+	const plan = Object.getOwnPropertyDescriptor(result, outputPlanKey);
+	if (plan !== undefined) Object.defineProperty(registered, outputPlanKey, plan);
+	return registered;
 }
 
 /** Experimental compiler entry point that attaches provider-independent operation evidence. */
@@ -63,6 +68,8 @@ export async function buildProject(
 		: await buildProjectBase(rootDirectory, optionsOrWrite);
 	return registerProjectResult(result);
 }
+
+Object.defineProperty(buildProject, outputPlanKey, { value: true });
 
 /** Stateful experimental project compiler; caching semantics remain owned by ProjectBuildCache. */
 export class IncrementalProjectBuilder extends BaseIncrementalProjectBuilder {

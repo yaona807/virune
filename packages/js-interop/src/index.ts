@@ -7,6 +7,7 @@ import { Script } from 'node:vm';
 import ts from 'typescript';
 import { cacheScope } from './cache-scope.js';
 import { nodeTypeRoots } from './node-type-roots.js';
+import { runtimeAssetCopies } from './interop-files.js';
 import type {
 	CanonicalForeignTypeIdentity,
 	ContextualCallablePrimitiveKind,
@@ -45,6 +46,57 @@ export interface TypeScriptInteropProviderOptions {
 	readonly providerId?: string;
 	readonly generation?: number;
 	readonly createLanguageService?: (host: ts.LanguageServiceHost) => ts.LanguageService;
+}
+
+// Only CLI builds with a copy plan have a second view of the filesystem.
+// Keep module identity, package scope and relative resolution at the output
+// path, while reading the bytes that would be copied there on success.
+// Shared private metadata, without a runtime dependency on the compiler
+// entry point when a provider is constructed on its own.
+type AssetProviderOptions = TypeScriptInteropProviderOptions & { readonly [runtimeAssetCopies]?: ReadonlyMap<string, string> };
+
+class RuntimeAssetHost implements ts.ModuleResolutionHost {
+	readonly #sources = new Map<string, string>();
+	readonly #directories = new Set<string>();
+
+	public constructor(options: TypeScriptInteropProviderOptions) {
+		for (const [output, source] of (options as AssetProviderOptions)[runtimeAssetCopies] ?? []) {
+			this.#sources.set(canonicalFilePath(output), source);
+			let dir = canonicalFilePath(dirname(output));
+			while (!this.#directories.has(dir)) {
+				this.#directories.add(dir);
+				dir = dirname(dir);
+			}
+		}
+	}
+
+	public source(path: string): string {
+		return this.#sources.size === 0 ? path : this.#sources.get(canonicalFilePath(path)) ?? path;
+	}
+
+	public readonly fileExists = (path: string) => ts.sys.fileExists(this.source(path));
+	public readonly readFile = (path: string) => ts.sys.readFile(this.source(path));
+	public readonly directoryExists = (path: string) =>
+		(this.#directories.size > 0 && this.#directories.has(canonicalFilePath(path))) || ts.sys.directoryExists(path);
+	public readonly realpath = (path: string) =>
+		this.source(path) === path ? ts.sys.realpath?.(path) ?? path : path;
+
+	public declarationHash(path: string): string | undefined {
+		try {
+			return hash(readFileSync(this.source(path)));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+			throw error;
+		}
+	}
+
+	public runtimeFile(path: string): string | undefined {
+		try {
+			return statSync(this.source(path), { throwIfNoEntry: false })?.isFile() ? path : undefined;
+		} catch {
+			return undefined;
+		}
+	}
 }
 
 interface UsageProjection {
@@ -131,6 +183,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 	readonly generation: number;
 	#cacheScope = Symbol();
 	readonly #projectRoot: string;
+	readonly #files: RuntimeAssetHost;
 	readonly #compilerOptions: ts.CompilerOptions;
 	readonly #jsxConfigurationValid: boolean;
 	readonly #createLanguageService: (host: ts.LanguageServiceHost) => ts.LanguageService;
@@ -144,6 +197,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		this.id = options.providerId ?? 'typescript';
 		this.generation = options.generation ?? 1;
 		this.#projectRoot = resolve(options.projectRoot);
+		this.#files = new RuntimeAssetHost(options);
 		const projectJsx = projectJsxCompilerOptions(this.#projectRoot);
 		this.#jsxConfigurationValid = projectJsx.valid || options.compilerOptions?.jsx !== undefined;
 		this.#compilerOptions = {
@@ -924,7 +978,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		const checker = program.getTypeChecker();
 		const expression = sourceFile.statements.find(ts.isExpressionStatement)?.expression;
 		const alias = sourceFile.statements.find(ts.isTypeAliasDeclaration)?.type;
-		const resolved = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, ts.sys, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+		const resolved = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, this.#files, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
 		return { program, checker, sourceFile, workspace, ...(expression === undefined ? {} : { valueNode: expression }), ...(alias === undefined ? {} : { typeNode: alias }), ...(resolved === undefined ? {} : { resolvedModule: resolved }) };
 	}
 
@@ -971,20 +1025,20 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			getScriptFileNames: () => [...virtualFiles.values()].map(file => file.path),
 			getScriptVersion: fileName => String(virtualFiles.get(canonicalFilePath(fileName))?.version ?? 0),
 			getScriptSnapshot: fileName => {
-				const text = virtualFiles.get(canonicalFilePath(fileName))?.text ?? ts.sys.readFile(fileName);
+				const text = virtualFiles.get(canonicalFilePath(fileName))?.text ?? this.#files.readFile(fileName);
 				return text === undefined ? undefined : ts.ScriptSnapshot.fromString(text);
 			},
 			getProjectVersion: () => String(workspace.projectVersion),
 			getCurrentDirectory: () => this.#projectRoot,
 			getDefaultLibFileName: options => ts.getDefaultLibFilePath(options),
-			fileExists: fileName => virtualFiles.has(canonicalFilePath(fileName)) || ts.sys.fileExists(fileName),
-			readFile: fileName => virtualFiles.get(canonicalFilePath(fileName))?.text ?? ts.sys.readFile(fileName),
+			fileExists: fileName => virtualFiles.has(canonicalFilePath(fileName)) || this.#files.fileExists(fileName),
+			readFile: fileName => virtualFiles.get(canonicalFilePath(fileName))?.text ?? this.#files.readFile(fileName),
 			readDirectory: ts.sys.readDirectory,
 			useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
 			getNewLine: () => ts.sys.newLine,
-			...(ts.sys.directoryExists === undefined ? {} : { directoryExists: ts.sys.directoryExists }),
+			directoryExists: this.#files.directoryExists,
 			...(ts.sys.getDirectories === undefined ? {} : { getDirectories: ts.sys.getDirectories }),
-			...(ts.sys.realpath === undefined ? {} : { realpath: ts.sys.realpath }),
+			realpath: this.#files.realpath,
 		};
 		const languageService = this.#createLanguageService(host);
 		workspace = { platform, compilerOptions, virtualFiles, languageService, projectVersion: 0 };
@@ -1041,7 +1095,8 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 
 	private moduleWitness(request: JsImportRequest, resolved: ts.ResolvedModuleFull | undefined): ModuleResolutionWitness {
 		const declarationInfo = findPackageInfo(resolved?.resolvedFileName);
-		const runtime = resolveRuntimeModule(request, new Set<string>(nodeDefaultImportConditions));
+		const declarationGraphHash = resolved && this.#files.declarationHash(resolved.resolvedFileName);
+		const runtime = resolveRuntimeModule(request, new Set<string>(nodeDefaultImportConditions), this.#files);
 		const runtimeInfo = runtime.path === undefined ? {} : findRuntimePackageInfo(request, runtime.path);
 		const runtimeScopeInfo = runtime.path === undefined ? {} : findPackageInfo(runtime.path);
 		const declarationEntry = packageRelativeLocator(resolved?.resolvedFileName, declarationInfo.packageJsonPath);
@@ -1060,7 +1115,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			conditions: witnessConditionsForPlatform(request.platform),
 			platform: request.platform,
 			providerVersion: this.version,
-			...(resolved?.resolvedFileName === undefined || !existsSync(resolved.resolvedFileName) ? {} : { declarationGraphHash: hash(readFileSync(resolved.resolvedFileName)) }),
+			...(declarationGraphHash === undefined ? {} : { declarationGraphHash }),
 			...(runtimeScopeInfo.packageJsonPath === undefined ? {} : { packageJsonHash: hash(readFileSync(runtimeScopeInfo.packageJsonPath)) }),
 			...(declarationInfo.packageJsonPath === undefined ? {} : { declarationPackageJsonHash: hash(readFileSync(declarationInfo.packageJsonPath)) }),
 		};
@@ -1874,7 +1929,7 @@ function isNodeBuiltinSpecifier(specifier: string): boolean {
 	return nodeBuiltinSpecifiers.has(specifier);
 }
 
-function resolveRuntimeModule(request: JsImportRequest, nodeImportConditions: ReadonlySet<string>): { readonly entry?: string; readonly path?: string; readonly format?: ModuleResolutionWitness['runtimeFormat'] } {
+function resolveRuntimeModule(request: JsImportRequest, nodeImportConditions: ReadonlySet<string>, files: RuntimeAssetHost): { readonly entry?: string; readonly path?: string; readonly format?: ModuleResolutionWitness['runtimeFormat'] } {
 	const specifier = request.moduleSpecifier;
 	if (isNodeBuiltinSpecifier(specifier)) {
 		const builtinName = specifier.startsWith('node:') ? specifier.slice('node:'.length) : specifier;
@@ -1884,17 +1939,17 @@ function resolveRuntimeModule(request: JsImportRequest, nodeImportConditions: Re
 	if (request.platform === 'browser') return { format: 'bundler' };
 	if (request.platform !== 'node') return { format: 'unknown' };
 
-	const runtimePath = resolveNodeRuntimePath(specifier, request.containingFile, nodeImportConditions);
+	const runtimePath = resolveNodeRuntimePath(specifier, request.containingFile, nodeImportConditions, files);
 	if (runtimePath === undefined) return { format: 'unknown' };
-	return runtimeModuleFromPath(runtimePath);
+	return runtimeModuleFromPath(runtimePath, files.source(runtimePath));
 }
 
-function resolveNodeRuntimePath(specifier: string, containingFile: string, nodeImportConditions: ReadonlySet<string>): string | undefined {
+function resolveNodeRuntimePath(specifier: string, containingFile: string, nodeImportConditions: ReadonlySet<string>, files: RuntimeAssetHost): string | undefined {
 	if (specifier.startsWith('./') || specifier.startsWith('../') || specifier.startsWith('/') || specifier.startsWith('file:')) {
 		try {
 			const url = specifier.startsWith('file:') ? new URL(specifier) : new URL(specifier, pathToFileURL(containingFile));
 			if (url.protocol !== 'file:' || url.search.length > 0 || url.hash.length > 0) return undefined;
-			return existingRuntimeFile(fileURLToPath(url));
+			return files.runtimeFile(fileURLToPath(url));
 		} catch {
 			return undefined;
 		}
@@ -1909,15 +1964,15 @@ function resolveNodeRuntimePath(specifier: string, containingFile: string, nodeI
 	if (packageJson === undefined) return undefined;
 	if (packageJson.exports !== undefined) {
 		const target = resolvePackageExports(packageJson.exports, parsed.subpath, packageRoot, nodeImportConditions);
-		return typeof target === 'string' ? existingRuntimeFile(target) : undefined;
+		return typeof target === 'string' ? files.runtimeFile(target) : undefined;
 	}
-	return resolveLegacyPackageRuntimePath(packageRoot, packageJson, parsed.subpath);
+	return resolveLegacyPackageRuntimePath(packageRoot, packageJson, parsed.subpath, files);
 }
 
-function resolveLegacyPackageRuntimePath(packageRoot: string, packageJson: RuntimePackageJson, subpath: string): string | undefined {
+function resolveLegacyPackageRuntimePath(packageRoot: string, packageJson: RuntimePackageJson, subpath: string, files: RuntimeAssetHost): string | undefined {
 	if (subpath !== '.') {
 		const target = resolveLegacyPackageTargetPath(packageRoot, subpath);
-		return target === undefined ? undefined : existingRuntimeFile(target);
+		return target === undefined ? undefined : files.runtimeFile(target);
 	}
 
 	if (packageJson.main !== undefined && packageJson.main.length > 0) {
@@ -1934,13 +1989,13 @@ function resolveLegacyPackageRuntimePath(packageRoot: string, packageJson: Runti
 		]) {
 			const locator = relative(resolve(packageRoot), resolve(candidate)).replaceAll('\\', '/');
 			if (locator === '..' || locator.startsWith('../') || locator.startsWith('/') || /^[A-Za-z]:\//u.test(locator)) continue;
-			const resolved = existingRuntimeFile(candidate);
+			const resolved = files.runtimeFile(candidate);
 			if (resolved !== undefined) return resolved;
 		}
 	}
 
 	for (const candidate of ['index.js', 'index.json', 'index.node']) {
-		const resolved = existingRuntimeFile(join(packageRoot, candidate));
+		const resolved = files.runtimeFile(join(packageRoot, candidate));
 		if (resolved !== undefined) return resolved;
 	}
 	return undefined;
@@ -1962,15 +2017,7 @@ function resolveLegacyPackageTargetPath(packageRoot: string, target: string): st
 	}
 }
 
-function existingRuntimeFile(path: string): string | undefined {
-	try {
-		return existsSync(path) && statSync(path).isFile() ? path : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-function runtimeModuleFromPath(path: string): { readonly entry: string; readonly path: string; readonly format: ModuleResolutionWitness['runtimeFormat'] } {
+function runtimeModuleFromPath(path: string, source: string): { readonly entry: string; readonly path: string; readonly format: ModuleResolutionWitness['runtimeFormat'] } {
 	const extension = extname(path);
 	const pathSegments = resolve(path).split(/[\\/]/u);
 	const underNodeModules = pathSegments.includes('node_modules');
@@ -1987,7 +2034,7 @@ function runtimeModuleFromPath(path: string): { readonly entry: string; readonly
 		if (packageScope.type === 'module') return { entry: path, path, format: 'esm' };
 		if (packageScope.type === 'commonjs') return { entry: path, path, format: 'commonjs' };
 	}
-	return { entry: path, path, format: canParseAsCommonJs(path) ? 'commonjs' : 'unknown' };
+	return { entry: path, path, format: canParseAsCommonJs(source) ? 'commonjs' : 'unknown' };
 }
 
 function findRuntimePackageScope(path: string): { readonly kind: 'none' } | { readonly kind: 'invalid' } | { readonly kind: 'valid'; readonly type?: string } {
