@@ -354,6 +354,78 @@ test('a jump out of a branch can carry a write beyond the loop', () => {
 }`, 'Option<T> cannot be used as Option<Int>');
 });
 
+test('a Never expression ends the arm before a later call on the skipped path', async () => {
+	for (const exit of ['panic("stop")', 'discard panic("stop")', 'stop()']) {
+		const api = await execute(`fn stop() -> Never => panic("stop")
+fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ if flag {
+  f = fn() => Some(x)
+  ${exit}
+ }
+ return f()
+}
+pub fn run(flag: Bool) -> Int? => choose("text", flag)`);
+		assert.deepEqual(api.run(false), { $tag: 'None', $values: [] });
+		assert.throws(() => api.run(true), /stop/u);
+	}
+});
+
+test('writing an outer binding does not export every local reader', async () => {
+	for (const value of ['Some(x)', 'other()']) {
+		const api = await execute(`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut saved = fn() => None
+ let work = fn() -> Int? {
+  let mut other = fn() => None
+  saved = fn() => ${value}
+  let mut f = fn() => None
+  if flag {
+   f = fn() => Some(x)
+   return None
+  }
+  return f()
+ }
+ return work()
+}
+pub fn run(flag: Bool) -> Int? => choose("text", flag)`);
+		assert.deepEqual(api.run(false), { $tag: 'None', $values: [] });
+		assert.deepEqual(api.run(true), api.run(false));
+	}
+});
+
+test('a saved reader belongs to the activation that returned it', async () => {
+	const api = await execute(`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut saved = fn() => None
+ let work = fn() -> Unit {
+  let mut f = fn() => None
+  if flag {
+   saved = fn() => f()
+   return Unit
+  }
+  f = fn() => Some(x)
+ }
+ discard work()
+ return saved()
+}
+pub fn run(flag: Bool) -> Int? => choose("text", flag)`);
+	assert.deepEqual(api.run(false), { $tag: 'None', $values: [] });
+	assert.deepEqual(api.run(true), api.run(false));
+	rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut source = fn() => None
+ let mut saved = fn() => None
+ let work = fn() -> Unit {
+  let mut f = fn() => source()
+  if flag {
+   saved = fn() => f()
+   return Unit
+  }
+ }
+ discard work()
+ source = fn() => Some(x)
+ return saved()
+}`, 'Option<T> cannot be used as Option<Int>');
+});
+
 test('returning from a callback preserves its writes and escaping readers', () => {
 	rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut saved = fn() => None

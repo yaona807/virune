@@ -27,7 +27,7 @@ import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBi
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
-import { type DeferredReads, TypeOperations } from './type-operations.js';
+import { type MutableReads, TypeOperations } from './type-operations.js';
 
 // The Safe FFI v1 runtime rejects descriptor nesting beyond this depth
 // (runtime/src/ffi-boundary.ts). Reject an unusable boundary before emission.
@@ -49,7 +49,7 @@ interface RefinementBranch {
 	readonly loopDepth: number;
 	readonly writes: BindingWrite[];
 	readonly undo: (() => void)[];
-	deferred?: DeferredReads | undefined;
+	deferred?: MutableReads | undefined;
 	readonly readers: NodeId[];
 	returns: boolean;
 	jumps: boolean;
@@ -57,8 +57,8 @@ interface RefinementBranch {
 
 interface FunctionContext {
 	readonly enclosing?: FunctionContext;
-	exportsCapture?: boolean;
-	deferred?: DeferredReads | undefined;
+	escaping?: Set<TypeId>;
+	deferred?: MutableReads | undefined;
 	readonly declaration: A.FunctionDeclaration | A.ComponentDeclaration | A.TestDeclaration | A.LambdaExpression;
 	readonly scope: Scope;
 	readonly async: boolean;
@@ -725,17 +725,30 @@ export class TypeChecker {
 		if (!branch) return;
 		if (!branch.returns || branch.jumps) branch.deferred = branch.owner.deferred;
 		branch.owner.deferred = incoming;
-		for (let i = branch.undo.length - 1; i >= 0; i--) branch.undo[i]!();
 		if (branch.jumps && parent?.owner === branch.owner && parent.loopDepth === branch.loopDepth) parent.jumps = true;
-		// A loop jump can reach the next iteration or leave the loop.
-		// A lambda's return can leave a reader in the caller's hands.
-		if (branch.returns && !branch.jumps && !branch.owner.exportsCapture) {
-			const declaration = branch.owner.declaration;
-			this.#types.endReaders(branch.readers, declaration.kind === 'LambdaExpression' ? declaration.id : undefined);
-			branch.writes.length = 0;
+		if (branch.returns && !branch.jumps) {
+			// Trace the values a caller can still read before undoing this
+			// arm's forwarding assignments. Other locals end with the arm.
+			const { declaration, escaping } = branch.owner;
+			const sources = escaping && this.#types.capturedSources(escaping);
+			this.#types.endReaders(branch.readers, declaration.kind === 'LambdaExpression' ? declaration.id : undefined, sources);
+			let kept = 0;
+			for (const write of branch.writes) {
+				const { target } = write;
+				const outside = declaration.kind === 'LambdaExpression' && branch.owner.scope.parent?.lookup(target.name) === target;
+				const binding = this.#capturedMutable.get(target.id);
+				if (outside) {
+					const value = this.#types.leaveActivation(write.value, declaration.id);
+					branch.writes[kept++] = value === write.value ? write : { ...write, value };
+				} else if (sources && binding !== undefined && this.#types.hasMutableCapture(binding, sources)) {
+					branch.writes[kept++] = write;
+				}
+			}
+			branch.writes.length = kept;
 		} else if (parent) {
 			for (const id of branch.readers) parent.readers.push(id);
 		}
+		for (let i = branch.undo.length - 1; i >= 0; i--) branch.undo[i]!();
 		return branch;
 	}
 
@@ -765,7 +778,11 @@ export class TypeChecker {
 		const branch = this.#branch;
 		if (!branch || branch.owner !== this.#currentFunction) return;
 		if (branch.loopDepth === this.#loopDepth) branch.returns = true;
-		if (value !== undefined && this.#types.hasMutableCapture(value)) branch.owner.exportsCapture = true;
+		if (value !== undefined) this.recordEscape(branch.owner, value);
+	}
+
+	private recordEscape(owner: FunctionContext, value: TypeId): void {
+		if (this.#types.hasMutableCapture(value)) (owner.escaping ??= new Set()).add(value);
 	}
 
 	private refineBinding(write: BindingWrite): void {
@@ -779,7 +796,7 @@ export class TypeChecker {
 		// lambdas. Returning from those lambdas does not end its lifetime.
 		for (let fn: FunctionContext | undefined = context; fn?.declaration.kind === 'LambdaExpression'; fn = fn.enclosing) {
 			if (fn.scope.parent?.lookup(target.name) !== target) break;
-			fn.exportsCapture = true;
+			this.recordEscape(fn, value);
 		}
 		const branch = this.#branch?.scope.lookup(target.name) === target ? this.#branch : undefined;
 		if (branch) {
@@ -891,7 +908,6 @@ export class TypeChecker {
 					else this.diagnostics.error('L2096', 'continue can be used only inside a loop', statement.span);
 				}
 				break;
-			case 'DiscardStatement': this.checkExpression(statement.expression, scope); break;
 			case 'AssignmentStatement': {
 				if (statement.invalidTarget !== undefined) {
 					this.checkExpression(statement.invalidTarget, scope);
@@ -987,7 +1003,12 @@ export class TypeChecker {
 				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
 				break;
 			}
-			case 'ExpressionStatement': { const result = this.checkExpression(statement.expression, scope); if (this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span); break; }
+			case 'DiscardStatement': case 'ExpressionStatement': {
+				const result = this.checkExpression(statement.expression, scope);
+				if (this.arena.equals(result, this.arena.never)) this.recordReturn();
+				if (statement.kind === 'ExpressionStatement' && this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span);
+				break;
+			}
 		}
 	}
 

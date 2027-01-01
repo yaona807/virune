@@ -14,7 +14,7 @@ export interface TypeOperationsOptions {
 // function. Other slots in the same result (e.g. Err(x)) can still be
 // inferred from a call, even when both variables have the same name.
 class CallSubstitutions extends Map<string, TypeId> {
-	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: DeferredReads) { super(); }
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: MutableReads) { super(); }
 
 	public isFixed(id: TypeId, name: string): boolean {
 		return !this.generic && this.enclosing.get(name) === id;
@@ -25,9 +25,13 @@ class CallSubstitutions extends Map<string, TypeId> {
 // unrelated generic parameter in the same type has the same spelling.
 class CaptureBindings extends Map<TypeId, TypeId> {}
 
-// A cleanup reads its bindings at callable exit. Each branch carries
-// the storage its registered cleanups can observe along that path.
-export type DeferredReads = Set<MutableSlot>;
+// Mutable storage accessible through a deferred call or escaping value.
+export type MutableReads = Set<MutableSlot>;
+
+interface ReaderEnd {
+	readonly owner: NodeId | undefined;
+	readonly escaping: ReadonlySet<MutableSlot> | undefined;
+}
 
 // An earlier closure can read a binding that is later assigned another
 // closure. Assignment adds a directed dependency, even between existing
@@ -38,7 +42,7 @@ class MutableSlot {
 	readonly #specializations = new Set<NodeId>();
 	fixed = false;
 
-	public constructor(readonly parameter: TypeId, private readonly endedReaders: ReadonlyMap<NodeId, NodeId | undefined>, readonly activationRegions?: readonly NodeId[]) {}
+	public constructor(readonly parameter: TypeId, private readonly endedReaders: ReadonlyMap<NodeId, ReaderEnd>, readonly activationRegions?: readonly NodeId[]) {}
 
 	public get specialized(): boolean {
 		if (this.activationRegions === undefined) return false; // A join is not mutable storage.
@@ -47,10 +51,8 @@ class MutableSlot {
 	}
 
 	private survives(region: NodeId): boolean {
-		if (this.endedReaders.has(region)) {
-			const owner = this.endedReaders.get(region);
-			if (owner === undefined || this.activationRegions?.includes(owner)) return false;
-		}
+		const end = this.endedReaders.get(region);
+		if (end && !end.escaping?.has(this) && (end.owner === undefined || this.activationRegions?.includes(end.owner))) return false;
 		return this.activationRegions === undefined || !this.activationRegions.includes(region);
 	}
 
@@ -87,7 +89,7 @@ class MutableSlot {
 		return valid;
 	}
 
-	public deferRead(reads: DeferredReads): void {
+	public collectSources(reads: MutableReads): void {
 		// An earlier registration can predate sources added on another
 		// path. Only skip slots visited by this particular traversal.
 		const visited = new Set<MutableSlot>();
@@ -119,7 +121,7 @@ class MutableSlot {
 export class TypeOperations {
 	readonly #arena: TypeArena;
 	readonly #mutableSlots = new Map<TypeId, MutableSlot>();
-	readonly #endedReaders = new Map<NodeId, NodeId | undefined>();
+	readonly #endedReaders = new Map<NodeId, ReaderEnd>();
 	readonly #diagnostics: DiagnosticBag;
 	readonly #appliedNamed = new Map<TypeId, AppliedNamed>();
 	readonly #specializedNamed = new Map<string, TypeId>();
@@ -293,14 +295,41 @@ export class TypeOperations {
 
 	// Readers created on a returning path cannot be called on its
 	// sibling. A binding from an outer activation can still be read.
-	public endReaders(readers: readonly NodeId[], owner: NodeId | undefined): void {
-		for (const id of readers) this.#endedReaders.set(id, owner);
+	public endReaders(readers: readonly NodeId[], owner: NodeId | undefined, escaping?: MutableReads): void {
+		const end = { owner, escaping };
+		for (const id of readers) this.#endedReaders.set(id, end);
 	}
 
-	public hasMutableCapture(typeId: TypeId): boolean {
+	public capturedSources(values: ReadonlySet<TypeId>): MutableReads {
+		const sources: MutableReads = new Set();
+		for (const value of values) this.matchVariables(value, value, (_, id) => this.#mutableSlots.get(id)?.collectSources(sources));
+		return sources;
+	}
+
+	// A local reader saved on a returning path cannot observe assignments
+	// in a later invocation. Keep a live link if it reaches outer storage.
+	public leaveActivation(typeId: TypeId, activation: NodeId): TypeId {
+		const bindings = new CaptureBindings();
+		this.matchVariables(typeId, typeId, (name, id) => {
+			const slot = this.#mutableSlots.get(id);
+			if (!slot || bindings.has(id)) return;
+			const sources: MutableReads = new Set();
+			slot.collectSources(sources);
+			for (const source of sources) {
+				if (source.fixed || (source.activationRegions && !source.activationRegions.includes(activation))) return;
+			}
+			bindings.set(id, this.#arena.variable(name));
+		});
+		return this.substitute(typeId, bindings);
+	}
+
+	public hasMutableCapture(typeId: TypeId, sources?: MutableReads): boolean {
 		if (!this.#mutableSlots.size) return false;
 		let found = false;
-		this.matchVariables(typeId, typeId, (_, id) => { if (this.#mutableSlots.has(id)) found = true; });
+		this.matchVariables(typeId, typeId, (_, id) => {
+			const slot = this.#mutableSlots.get(id);
+			if (slot && (!sources || sources.has(slot))) found = true;
+		});
 		return found;
 	}
 
@@ -327,14 +356,14 @@ export class TypeOperations {
 
 	// Check the assigned value, not the join of all earlier writes. A
 	// cleanup and a write in opposite arms cannot observe one another.
-	public checkDeferredWrite(before: TypeId, value: TypeId, reads: DeferredReads): boolean {
+	public checkDeferredWrite(before: TypeId, value: TypeId, reads: MutableReads): boolean {
 		let valid = true;
 		this.matchVariables(before, value, (_, id, assigned) => {
 			const slot = this.#mutableSlots.get(id);
 			if (!slot || !reads.has(slot)) return;
 			const source = this.#mutableSlots.get(assigned);
 			if (assigned === slot.parameter || source?.fixed) valid = false;
-			source?.deferRead(reads);
+			source?.collectSources(reads);
 		});
 		return valid;
 	}
@@ -391,7 +420,7 @@ export class TypeOperations {
 		return current;
 	}
 
-	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: DeferredReads): Map<string, TypeId> {
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: MutableReads): Map<string, TypeId> {
 		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred) : new Map();
 	}
 
@@ -412,7 +441,7 @@ export class TypeOperations {
 					// T? can flow to Unknown?, but List<T> is invariant.
 					if (position !== 'result' || !this.isAssignable(pattern, actual)) {
 						for (const region of call.repetitionRegions) capture.specializeAcross(region);
-						if (call.deferred) capture.deferRead(call.deferred);
+						if (call.deferred) capture.collectSources(call.deferred);
 					}
 				}
 			}
