@@ -19,7 +19,7 @@ import type {
 	NativeCallablePrimitiveKind,
 	PrimitiveBridgeKind,
 } from '../interop/types.js';
-import type { SourceSpan, SymbolId, TypeId } from '../source.js';
+import type { NodeId, SourceSpan, SymbolId, TypeId } from '../source.js';
 import { expressionBodySpanOf, recordConstructorSpanOf, recordDeclarationSpanOf } from '../syntax/syntax-metadata.js';
 import { TypeArena, type Type } from '../types/types.js';
 import { PendingNamed } from '../types/pending-named.js';
@@ -141,6 +141,8 @@ export class TypeChecker {
 	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #capturedMutable = new Map<SymbolId, TypeId>();
+	readonly #mutableActivationRegions = new Map<SymbolId, readonly NodeId[]>();
+	#repetitionRegions: readonly NodeId[] = [];
 	readonly #namedTypes = new Map<string, TypeId>();
 	readonly #recordDeclarations = new Map<string, A.RecordDeclaration>();
 	readonly #enumDeclarations = new Map<string, A.EnumDeclaration>();
@@ -696,7 +698,10 @@ export class TypeChecker {
 				if (!this.isAssignable(valueType, expected)) this.typeMismatch(valueType, expected, statement.value.span);
 				const symbol = this.#factory.create(statement.name, 'variable', expected, statement.span, { mutable: statement.mutable, declaration: statement });
 				if (!scope.define(symbol)) this.diagnostics.error('L1007', `Local name ${statement.name} shadows an existing name`, statement.span);
-				else { statement.symbolId = symbol.id; statement.inferredTypeId = expected; this.#symbols.set(symbol.id, symbol); }
+				else {
+					statement.symbolId = symbol.id; statement.inferredTypeId = expected; this.#symbols.set(symbol.id, symbol);
+					if (symbol.mutable) this.#mutableActivationRegions.set(symbol.id, this.#repetitionRegions);
+				}
 				break;
 			}
 			case 'ReturnStatement': {
@@ -729,17 +734,23 @@ export class TypeChecker {
 				const child = new Scope(scope); const symbol = this.#factory.create(statement.name, 'variable', itemType, statement.span, { declaration: statement });
 				if (!child.define(symbol)) this.diagnostics.error('L1008', `Loop variable ${statement.name} shadows an existing name`, statement.span); else { statement.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 				const previous = this.#loopScope;
+				const previousRegions = this.#repetitionRegions;
 				this.#loopScope = scope;
+				this.#repetitionRegions = [...previousRegions, statement.id];
 				this.#loopDepth++; this.checkBlock(statement.body, child); this.#loopDepth--;
 				this.#loopScope = previous;
+				this.#repetitionRegions = previousRegions;
 				break;
 			}
 			case 'WhileStatement': {
 				const previous = this.#loopScope;
+				const previousRegions = this.#repetitionRegions;
 				this.#loopScope = scope;
+				this.#repetitionRegions = [...previousRegions, statement.id];
 				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
 				this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--;
 				this.#loopScope = previous;
+				this.#repetitionRegions = previousRegions;
 				break;
 			}
 			case 'BreakStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span); break;
@@ -854,7 +865,7 @@ export class TypeChecker {
 						|| (context.declaration.kind === 'LambdaExpression' && context.scope.parent?.lookup(symbol.name) === symbol))) {
 						// A closure or a later iteration can see a subsequent assignment.
 						// A direct copy outside that scope keeps the original value.
-						typeId = this.#capturedMutable.get(symbol.id) ?? this.#types.captureMutable(typeId, context.typeParameters);
+						typeId = this.#capturedMutable.get(symbol.id) ?? this.#types.captureMutable(typeId, context.typeParameters, this.#mutableActivationRegions.get(symbol.id) ?? []);
 						this.#capturedMutable.set(symbol.id, typeId);
 					}
 					if (symbol.typeOnly) this.diagnostics.error('L1012', `Type-only import ${expression.name} cannot be used as a value`, expression.span);
@@ -1925,8 +1936,7 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		const repeated = this.#currentFunction?.declaration.kind === 'LambdaExpression' || this.#loopScope !== undefined;
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, repeated);
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
@@ -2128,7 +2138,9 @@ export class TypeChecker {
 		const typeId = this.#namedTypes.get(expression.name); const type = typeId === undefined ? undefined : this.arena.get(typeId);
 		if (typeId === undefined || type?.kind !== 'named' || type.declarationKind !== 'record' || type.fields === undefined) { this.diagnostics.error('L2024', `Unknown record type ${expression.name}`, expression.span); expression.entries.forEach(entry => this.checkExpression(entry.value, scope)); return this.arena.error; }
 		const declaration = this.#recordDeclarations.get(expression.name);
-		const substitutions = new Map<string, TypeId>();
+		const substitutions = declaration?.typeParameters.length
+			? this.callSubstitutions(declaration.typeParameters.map(parameter => parameter.name))
+			: new Map<string, TypeId>();
 		if (declaration !== undefined && expression.typeArguments.length > 0) {
 			if (expression.typeArguments.length !== declaration.typeParameters.length) this.diagnostics.error('L2046', `Expected ${declaration.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, expression.span);
 			expression.typeArguments.forEach((argument, index) => {
@@ -2165,7 +2177,32 @@ export class TypeChecker {
 	private checkRecordUpdate(expression: A.RecordUpdateExpression, scope: Scope): TypeId {
 		const base = this.checkExpression(expression.base, scope); const type = this.arena.get(base);
 		if (type.kind !== 'named' || type.declarationKind !== 'record' || type.fields === undefined) { this.diagnostics.error('L2028', 'Record update requires a record value', expression.base.span); return this.arena.error; }
-		for (const entry of expression.entries) { const expected = type.fields.get(entry.name); const actual = this.checkExpression(entry.value, scope, expected); if (expected === undefined) this.diagnostics.error('L2029', `Record has no field ${entry.name}`, entry.span); else if (!this.isAssignable(actual, expected)) this.typeMismatch(actual, expected, entry.value.span); }
+		// Updating a field can also refine an open argument to a captured
+		// enclosing parameter. Keep the nominal declaration's arguments and
+		// its field descriptors in agreement, without changing concrete types.
+		const declaration = this.#recordDeclarations.get(type.name);
+		const templateId = this.#namedTypes.get(type.name);
+		const template = templateId === undefined ? undefined : this.arena.get(templateId);
+		const parameters = declaration?.typeParameters ?? [];
+		const substitutions = parameters.length && template?.kind === 'named' && template.definitionId === type.definitionId
+			? this.callSubstitutions(parameters.map(parameter => parameter.name)) : undefined;
+		if (substitutions) parameters.forEach((parameter, index) => substitutions.set(parameter.name, type.arguments[index] ?? this.arena.error));
+		for (const entry of expression.entries) {
+			const expected = type.fields.get(entry.name);
+			const actual = this.checkExpression(entry.value, scope, expected);
+			if (expected === undefined) this.diagnostics.error('L2029', `Record has no field ${entry.name}`, entry.span);
+			else if (!this.isAssignable(actual, expected)) this.typeMismatch(actual, expected, entry.value.span);
+			else if (substitutions && template?.kind === 'named') {
+				const raw = template.fields?.get(entry.name);
+				if (raw !== undefined) this.unify(raw, actual, substitutions);
+			}
+		}
+		if (substitutions && template?.kind === 'named' && template.fields) {
+			const args = parameters.map(parameter => substitutions.get(parameter.name) ?? this.arena.error);
+			if (args.some((arg, index) => arg !== type.arguments[index])) {
+				return this.arena.namedInstance(template, args, { fields: new Map([...template.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])) });
+			}
+		}
 		return base;
 	}
 
@@ -2217,7 +2254,13 @@ export class TypeChecker {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return '*';
 			case 'BindingPattern': { const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern }); if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span); else { pattern.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } return '*'; }
-			case 'LiteralPattern': { const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string; if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span); return String(pattern.value); }
+			case 'LiteralPattern': {
+				const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string;
+				if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span);
+				// Keep quotes and escapes in the key, including inside constructor
+				// payloads. A string value cannot stand for a wildcard or separator.
+				return pattern.literalKind === 'String' ? JSON.stringify(pattern.value) : String(pattern.value);
+			}
 			case 'VariantPattern': {
 				let values: readonly TypeId[] | undefined;
 				if (pattern.name === 'Some') { const t = this.arena.get(target); if (t.kind === 'option') { values = [t.value]; } }
@@ -2243,9 +2286,19 @@ export class TypeChecker {
 			}
 			case 'RecordPattern': {
 				const typeId = this.#namedTypes.get(pattern.name); const type = typeId === undefined ? undefined : this.arena.get(typeId);
-				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.arena.display(target)}`, pattern.span);
-				else for (const field of pattern.fields) { const fieldType = type.fields.get(field.name); if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span); else this.checkPattern(field.pattern, fieldType, scope); }
-				return '*';
+				if (typeId === undefined || !this.arena.equals(typeId, target) || type?.kind !== 'named' || type.fields === undefined) {
+					this.diagnostics.error('L2033', `Record pattern ${pattern.name} does not match ${this.arena.display(target)}`, pattern.span);
+					return undefined;
+				}
+				const fields: string[] = [];
+				for (const field of pattern.fields) {
+					const fieldType = type.fields.get(field.name);
+					if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span);
+					else fields.push(`${field.name}:${this.checkPattern(field.pattern, fieldType, scope) ?? '?'}`);
+				}
+				// A record tests named fields in any order. Keep the source order
+				// for binding and diagnostics, then canonicalize only the key.
+				return `${pattern.name}{${fields.sort().join(',')}}`;
 			}
 			case 'RangePattern': {
 				if (!this.arena.equals(target, this.arena.int)) this.typeMismatch(this.arena.int, target, pattern.span);
@@ -2255,19 +2308,20 @@ export class TypeChecker {
 			case 'ListPattern': {
 				const targetType = this.arena.get(target);
 				if (targetType.kind !== 'list') { this.diagnostics.error('L2074', `List pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
-				for (const item of pattern.items) this.checkPattern(item, targetType.element, scope);
+				const keys = pattern.items.map(item => this.checkPattern(item, targetType.element, scope) ?? '?');
 				if (pattern.rest?.kind === 'BindingPattern') {
 					const symbol = this.#factory.create(pattern.rest.name, 'variable', target, pattern.rest.span, { declaration: pattern.rest });
 					if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.rest.name} shadows an existing name`, pattern.rest.span); else { pattern.rest.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
 				}
-				return '*';
+				if (pattern.rest !== undefined) keys.push('...*');
+				return `[${keys.join(',')}]`;
 			}
 			case 'TuplePattern': {
 				const targetType = this.arena.get(target);
 				if (targetType.kind !== 'tuple') { this.diagnostics.error('L2111', `Tuple pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
 				if (targetType.items.length !== pattern.items.length) this.diagnostics.error('L2112', `Tuple pattern expects ${targetType.items.length} items, received ${pattern.items.length}`, pattern.span);
-				pattern.items.forEach((item, index) => this.checkPattern(item, targetType.items[index] ?? this.arena.error, scope));
-				return '*';
+				const keys = pattern.items.map((item, index) => this.checkPattern(item, targetType.items[index] ?? this.arena.error, scope) ?? '?');
+				return `(${keys.join(',')})`;
 			}
 			case 'OrPattern': {
 				if (pattern.alternatives.some(item => this.patternHasBinding(item))) this.diagnostics.error('L2075', 'OR patterns cannot bind names in Virune 1.0', pattern.span);
@@ -2303,6 +2357,8 @@ export class TypeChecker {
 		if (!expression.expressionBody && expectedResult === undefined) this.diagnostics.error('L2084', 'Block lambdas require a return type unless the expected function type supplies one', expression.span);
 		const effects = expression.effects.length > 0 ? expression.effects : expectedType?.kind === 'function' ? expectedType.effects : [];
 		const previous = this.#currentFunction;
+		const previousRegions = this.#repetitionRegions;
+		this.#repetitionRegions = [...previousRegions, expression.id];
 		const context: FunctionContext = { declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
 		this.#currentFunction = context;
 		let result: TypeId;
@@ -2317,6 +2373,7 @@ export class TypeChecker {
 			for (const span of controlFlow.unreachable) this.diagnostics.error('L3006', 'Unreachable statement', span);
 		}
 		this.#currentFunction = previous;
+		this.#repetitionRegions = previousRegions;
 		if (expectedResult !== undefined && !this.isAssignable(result, expectedResult)) this.typeMismatch(result, expectedResult, expression.span);
 		// An expected type can contain open slots, even for a block lambda.
 		// Every return can tie those slots to an enclosing type parameter.

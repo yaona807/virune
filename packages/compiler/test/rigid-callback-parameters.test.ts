@@ -247,3 +247,108 @@ test('assigning a forwarding closure preserves the dependencies of earlier reade
 	const copy = await execute(source('second = first', 'Int?') + '\npub fn run() -> Int? => read("later")');
 	assert.deepEqual(copy.run(), { $tag: 'None', $values: [] });
 });
+
+test('a repeated reader distinguishes its surrounding activation from a surviving binding', async () => {
+	const api = await execute(`
+fn loopLocal<T>(x: T) -> Int? {
+ for n in [0, 1] {
+  let mut f = fn() => None
+  let read = fn() => f()
+  let earlier: Int? = read()
+  f = fn() => Some(x)
+  discard earlier
+ }
+ return None
+}
+fn lambdaLocal<T>(x: T) -> Int? {
+ let apply = fn() -> Int? {
+  let mut f = fn() => None
+  let read = fn() => f()
+  let earlier: Int? = read()
+  f = fn() => Some(x)
+  return earlier
+ }
+ return apply()
+}
+pub fn loopResult() -> Int? => loopLocal("text")
+pub fn lambdaResult() -> Int? => lambdaLocal("text")`);
+	assert.deepEqual(api.loopResult(), { $tag: 'None', $values: [] });
+	assert.deepEqual(api.lambdaResult(), { $tag: 'None', $values: [] });
+
+	rejected(`fn innerLoop<T>(x: T) -> Int? {
+ for n in [0, 1] {
+  let mut f = fn() => None
+  let read = fn() => f()
+  for m in [0, 1] {
+   let earlier: Int? = read()
+   if m == 1 {
+    return earlier
+   }
+   f = fn() => Some(x)
+  }
+ }
+ return None
+}`, 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+});
+
+test('a local closure escaping into a repeated surviving binding cannot hide its capture', async () => {
+	const program = (result: string) => `fn saved<T>(x: T) -> ${result} {
+ let mut previous = fn() => None
+ for n in [0, 1] {
+  let mut f = fn() => None
+  let read = fn() => f()
+  if n == 1 {
+   return previous()
+  }
+  previous = read
+  f = fn() => Some(x)
+ }
+ return None
+}`;
+	rejected(program('Int?'), 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+	const api = await execute(program('T?') + '\npub fn run() -> String? => saved("text")');
+	assert.deepEqual(api.run(), { $tag: 'Some', $values: ['text'] });
+});
+
+test('joined local captures do not create a synthetic surviving binding', async () => {
+	const api = await execute(`
+fn joined<T>(x: T, flag: Bool) -> Int? {
+ for n in [0, 1] {
+  let mut f = fn() => None
+  let mut g = fn() => None
+  let read = fn() => if flag then f() else g()
+  let earlier: Int? = read()
+  f = fn() => Some(x)
+  discard earlier
+ }
+ return None
+}
+pub fn run() -> Int? => joined("text", true)`);
+	assert.deepEqual(api.run(), { $tag: 'None', $values: [] });
+});
+
+test('contextual record construction and update retain captured outer type parameters', async () => {
+	const record = 'record Reader<T> { read: fn() -> T? }\n';
+	const construct = (result: string) => record + `fn read<T>(x: T) -> ${result} {
+ let mut r = Reader { read: fn() => None }
+ let get = fn() => r.read()
+ r = Reader { read: fn() => Some(x) }
+ return get()
+}`;
+	const update = (result: string) => record + `fn read<T>(x: T) -> ${result} {
+ let r = Reader { read: fn() => None }
+ let changed = r with { read: fn() => Some(x) }
+ return changed.read()
+}`;
+	for (const program of [construct, update]) {
+		rejected(program('Int?'), 'Option<T> cannot be used as Option<Int>');
+		const api = await execute(program('T?') + '\npub fn run() -> String? => read("text")');
+		assert.deepEqual(api.run(), { $tag: 'Some', $values: ['text'] });
+	}
+	// Concrete application arguments remain fixed: the record update does not
+	// specialize an annotated Reader<Int> to a different nominal argument.
+	rejected(record + `fn invalid<T>(x: T) -> Reader<Int> {
+ let r: Reader<Int> = Reader { read: fn() => None }
+ return r with { read: fn() => Some(x) }
+}`, 'Option<T> cannot be used as Option<Int>');
+});

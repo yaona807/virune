@@ -1,5 +1,5 @@
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
-import type { SourceSpan, TypeId } from '../source.js';
+import type { NodeId, SourceSpan, TypeId } from '../source.js';
 import { TypeArena, type Type } from '../types/types.js';
 
 type NamedType = Extract<Type, { readonly kind: 'named' }>;
@@ -14,7 +14,7 @@ export interface TypeOperationsOptions {
 // function. Other slots in the same result (e.g. Err(x)) can still be
 // inferred from a call, even when both variables have the same name.
 class CallSubstitutions extends Map<string, TypeId> {
-	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repeated: boolean) { super(); }
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[]) { super(); }
 
 	public isFixed(id: TypeId, name: string): boolean {
 		return !this.generic && this.enclosing.get(name) === id;
@@ -31,29 +31,58 @@ class CaptureBindings extends Map<TypeId, TypeId> {}
 class MutableSlot {
 	readonly #sources = new Set<MutableSlot>();
 	readonly #readers = new Set<MutableSlot>();
+	readonly #specializations = new Set<NodeId>();
 	fixed = false;
-	specialized = false;
 
-	public constructor(readonly parameter: TypeId) {}
+	public constructor(readonly parameter: TypeId, readonly activationRegions?: readonly NodeId[]) {}
 
-	public read(source: MutableSlot): void {
-		if (source === this) return;
-		this.#sources.add(source);
-		source.#readers.add(this);
-		if (source.fixed) this.mark('fixed');
-		if (this.specialized) source.mark('specialized');
+	public get specialized(): boolean {
+		if (this.activationRegions === undefined) return false; // A join is not mutable storage.
+		for (const region of this.#specializations) if (this.survives(region)) return true;
+		return false;
 	}
 
-	public mark(fact: 'fixed' | 'specialized'): void {
-		// A fixed parameter constrains readers. A concrete assumption
-		// in a reader constrains all possible sources of that value.
+	private survives(region: NodeId): boolean {
+		return this.activationRegions === undefined || !this.activationRegions.includes(region);
+	}
+
+	public read(source: MutableSlot): boolean {
+		if (source === this) return !(this.fixed && this.specialized);
+		this.#sources.add(source);
+		source.#readers.add(this);
+		let valid = !source.fixed || this.markFixed();
+		// Later assignments affect a prior repeated call only if the binding
+		// survives that repetition. Existing reads still see their sources.
+		for (const region of this.#specializations) {
+			if (this.survives(region) && !source.specializeAcross(region)) valid = false;
+		}
+		return valid;
+	}
+
+	public markFixed(): boolean {
+		let valid = true;
 		const pending: MutableSlot[] = [this];
 		while (pending.length) {
 			const slot = pending.pop()!;
-			if (slot[fact]) continue;
-			slot[fact] = true;
-			for (const other of fact === 'fixed' ? slot.#readers : slot.#sources) pending.push(other);
+			if (slot.specialized) valid = false;
+			if (slot.fixed) continue;
+			slot.fixed = true;
+			for (const reader of slot.#readers) pending.push(reader);
 		}
+		return valid;
+	}
+
+	public specializeAcross(region: NodeId): boolean {
+		let valid = true;
+		const pending: MutableSlot[] = [this];
+		while (pending.length) {
+			const slot = pending.pop()!;
+			if (slot.fixed && slot.activationRegions !== undefined && slot.survives(region)) valid = false;
+			if (slot.#specializations.has(region)) continue;
+			slot.#specializations.add(region);
+			for (const source of slot.#sources) pending.push(source);
+		}
+		return valid;
 	}
 }
 
@@ -235,7 +264,7 @@ export class TypeOperations {
 	// A repeated read can see a different value after type refinement.
 	// Give its open slots private identities so an assignment cannot affect
 	// another binding that started out with the same inferred type.
-	public captureMutable(typeId: TypeId, enclosing: ReadonlyMap<string, TypeId>): TypeId {
+	public captureMutable(typeId: TypeId, enclosing: ReadonlyMap<string, TypeId>, activationRegions: readonly NodeId[]): TypeId {
 		const type = this.#arena.get(typeId);
 		if (type.kind === 'function' && type.typeParameters.length) return typeId;
 		const slots = new CaptureBindings();
@@ -245,7 +274,7 @@ export class TypeOperations {
 			const slot = this.#arena.variable(name);
 			slots.set(id, slot);
 			// Calling this value can itself read another mutable binding.
-			const capture = new MutableSlot(parameter);
+			const capture = new MutableSlot(parameter, activationRegions);
 			const source = this.#mutableSlots.get(id);
 			if (source) capture.read(source);
 			this.#mutableSlots.set(slot, capture);
@@ -259,8 +288,8 @@ export class TypeOperations {
 			const slot = this.#mutableSlots.get(id);
 			if (!slot) return;
 			const source = this.#mutableSlots.get(value);
-			if (source) slot.read(source);
-			if (slot.parameter === value) slot.mark('fixed');
+			if (source && !slot.read(source)) valid = false;
+			if (slot.parameter === value && !slot.markFixed()) valid = false;
 			if (slot.fixed && slot.specialized) valid = false;
 		});
 		return valid;
@@ -305,8 +334,8 @@ export class TypeOperations {
 		return current;
 	}
 
-	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repeated: boolean): Map<string, TypeId> {
-		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repeated) : new Map();
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[]): Map<string, TypeId> {
+		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions) : new Map();
 	}
 
 	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void {
@@ -321,8 +350,9 @@ export class TypeOperations {
 					// still open. Keep the identity of the binding it reads.
 					const actual = this.#arena.get(value);
 					if (actual.kind === 'typeVariable' && actual.name === name) return;
-					// A direct call outside a loop finishes before reassignment.
-					if (call.repeated) capture.mark('specialized');
+					// A repeated call constrains only bindings that survive that
+					// loop iteration or lambda activation.
+					for (const region of call.repetitionRegions) capture.specializeAcross(region);
 				}
 			}
 			const existing = substitutions.get(name);

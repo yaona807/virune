@@ -12,13 +12,25 @@ export interface JsonError {
 export type Decoder<T> = (value: unknown, path?: string) => Result<T, readonly JsonError[]>;
 
 const actualType = (value: unknown): string => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-const failure = (path: string, expected: string, value: unknown): Result<never, readonly JsonError[]> => Err([{ path, expected, actual: actualType(value), message: `Expected ${expected} at ${path}, received ${actualType(value)}` }]);
+function expectedError(path: string, expected: string, value: unknown): JsonError {
+	const actual = actualType(value);
+	return { path, expected, actual, message: `Expected ${expected} at ${path}, received ${actual}` };
+}
+const failure = (path: string, expected: string, value: unknown): Result<never, readonly JsonError[]> => Err([expectedError(path, expected, value)]);
 
 export const decodeUnknown: Decoder<unknown> = value => Ok(value);
 export const decodeString: Decoder<string> = (value, path = '$') => typeof value === 'string' ? Ok(value) : failure(path, 'String', value);
 export const decodeBool: Decoder<boolean> = (value, path = '$') => typeof value === 'boolean' ? Ok(value) : failure(path, 'Bool', value);
 export const decodeInt: Decoder<number> = (value, path = '$') => typeof value === 'number' && Number.isSafeInteger(value) ? Ok(value) : failure(path, 'Int', value);
-export const decodeFloat: Decoder<number> = (value, path = '$') => typeof value === 'number' ? Ok(value) : failure(path, 'Float', value);
+export const decodeFloat: Decoder<number> = (value, path = '$') => {
+	if (typeof value !== 'number') return failure(path, 'Float', value);
+	// JSON.parse can overflow an exponent, and JSON.stringify silently
+	// replaces non-finite numbers with null. Preserve the field path here.
+	if (!Number.isFinite(value)) {
+		return Err([{ path, expected: 'finite Float', actual: 'number', message: `Non-finite Float ${value} at ${path} cannot be represented in JSON` }]);
+	}
+	return Ok(value);
+};
 
 export function decodeList<T>(item: Decoder<T>): Decoder<readonly T[]> {
 	return (value, path = '$') => {
@@ -211,92 +223,257 @@ function setJsonMember(output: Record<string, unknown>, key: string, value: unkn
 	}
 }
 
-function encodeLeaf(kind: FfiTypeDescriptor['kind'], value: unknown, path: string): DescriptorResult | undefined {
-	switch (kind) {
-		case 'unknown': return Ok(value);
-		case 'string': case 'bool': case 'int': case 'float': return Ok(value);
-		case 'bigint': return Err([{ path, expected: 'JSON-compatible value', actual: 'bigint', message: `BigInt cannot be encoded as JSON at ${path}` }]);
-		case 'unit': return Ok(null);
-		case 'undefined': return Err([{ path, expected: 'JSON-compatible value', actual: 'undefined', message: `undefined cannot be encoded as JSON at ${path}` }]);
-		case 'null': return value === null ? Ok(null) : failure(path, 'null', value);
-		case 'bytes': return value instanceof Uint8Array ? Ok(bytesToBase64(value)) : failure(path, 'Bytes', value);
-		default: return undefined;
-	}
+// Accumulate sibling errors in the order of the descriptor walk. Keep
+// path components until a diagnostic actually needs the formatted path.
+type EncodingPathPart = string | number | { readonly bracket: string };
+
+// The ordinary Array#forEach index is a number. A raw custom callback may
+// supply another index; preserve the old immediate coercion and bracket form.
+function arrayPathPart(index: number): EncodingPathPart {
+	return typeof index === 'number' ? index : { bracket: `${index}` };
 }
 
-function encodeDescriptor(value: unknown, descriptor: FfiTypeDescriptor, path: string, depth = 0): Result<unknown, readonly JsonError[]> {
-	if (depth >= inlineDescriptorDepth) return traverseDescriptorDeep(value, descriptor, path, encodeDescriptorDeep);
+interface EncodingState {
+	readonly path: EncodingPathPart[];
+	readonly errors: JsonError[];
+	needsNumberReplacer: boolean;
+	typedObjects?: object[];
+}
+
+function encodingPath(state: EncodingState): string {
+	let path = '$';
+	for (const part of state.path) path += typeof part === 'number' ? `[${part}]` : typeof part === 'string' ? `.${part}` : `[${part.bracket}]`;
+	return path;
+}
+
+function encodeChild(state: EncodingState, value: unknown, descriptor: FfiTypeDescriptor, part: EncodingPathPart, depth: number): unknown {
+	state.path.push(part);
+	try { return encodeDescriptor(state, value, descriptor, depth + 1); }
+	finally { state.path.pop(); }
+}
+
+function encodingFailure(state: EncodingState, expected: string, value: unknown): undefined {
+	state.errors.push(expectedError(encodingPath(state), expected, value));
+	return undefined;
+}
+
+function encodeNumberAt(value: unknown, kind: 'int' | 'float', path: string, errors: JsonError[]): unknown {
+	if (Object.is(value, -0)) {
+		// JSON.stringify(-0) gives "0". Virune can use both as distinct keys.
+		if ('rawJSON' in JSON && typeof JSON.rawJSON === 'function') return JSON.rawJSON('-0');
+		errors.push({ path, expected: 'signed zero', actual: 'number', message: `This host cannot preserve -0 in JSON at ${path}` });
+	} else {
+		const decoded = kind === 'int' ? decodeInt(value, path) : decodeFloat(value, path);
+		if (decoded.$tag === 'Ok') return decoded.$values[0];
+		errors.push(...decoded.$values[0]);
+	}
+	return undefined;
+}
+
+function encodeNumber(state: EncodingState, value: unknown, kind: 'int' | 'float'): unknown {
+	if (!Object.is(value, -0) && (kind === 'int' ? Number.isSafeInteger(value) : Number.isFinite(value))) return value;
+	return encodeNumberAt(value, kind, encodingPath(state), state.errors);
+}
+
+function trackUnknownNumber(state: EncodingState, value: unknown): unknown {
+	// Observe opaque values only at JSON.stringify traversal; do not pre-walk them.
+	if (typeof value === 'number') {
+		if (!Number.isFinite(value) || Object.is(value, -0)) state.needsNumberReplacer = true;
+	} else if (value !== null && (typeof value === 'object' || typeof value === 'function')) state.needsNumberReplacer = true;
+	return value;
+}
+
+// A later Unknown can require the replacer even after a large typed
+// subtree was built. Keep the output identities in either field order,
+// but only build the lookup table if serialization needs it.
+function rememberJsonObject<T extends object>(state: EncodingState, value: T): T {
+	(state.typedObjects ??= []).push(value);
+	return value;
+}
+
+function encodeDescriptor(state: EncodingState, value: unknown, descriptor: FfiTypeDescriptor, depth = 0): unknown {
+	if (depth >= inlineDescriptorDepth) {
+		const encoded = encodeDeepSubtree(state, value, descriptor, encodingPath(state));
+		if (encoded.$tag === 'Ok') return encoded.$values[0];
+		state.errors.push(...encoded.$values[0]);
+		return undefined;
+	}
 	const kind = descriptor.kind;
-	const leaf = encodeLeaf(kind, value, path);
-	if (leaf !== undefined) return leaf;
 	switch (kind) {
+		case 'unknown': return trackUnknownNumber(state, value);
+		case 'string': case 'bool': return value;
+		case 'int': case 'float': return encodeNumber(state, value, kind);
+		case 'bigint': {
+			const path = encodingPath(state);
+			state.errors.push({ path, expected: 'JSON-compatible value', actual: 'bigint', message: `BigInt cannot be encoded as JSON at ${path}` });
+			return undefined;
+		}
+		case 'unit': return null;
+		case 'undefined': {
+			const path = encodingPath(state);
+			state.errors.push({ path, expected: 'JSON-compatible value', actual: 'undefined', message: `undefined cannot be encoded as JSON at ${path}` });
+			return undefined;
+		}
+		case 'null': return value === null ? null : encodingFailure(state, 'null', value);
+		case 'bytes': return value instanceof Uint8Array ? bytesToBase64(value) : encodingFailure(state, 'Bytes', value);
 		case 'option': {
-			if (value !== null && typeof value === 'object' && (value as { $tag?: unknown }).$tag === 'None') return Ok(null);
-			if (value !== null && typeof value === 'object' && (value as { $tag?: unknown }).$tag === 'Some') return encodeDescriptor((value as { $values: readonly unknown[] }).$values[0], descriptor.value, path, depth + 1);
-			return Err([{ path, expected: 'Option', actual: actualType(value), message: `Invalid Option value at ${path}` }]);
+			if (value !== null && typeof value === 'object' && (value as { $tag?: unknown }).$tag === 'None') return null;
+			if (value !== null && typeof value === 'object' && (value as { $tag?: unknown }).$tag === 'Some') return encodeDescriptor(state, (value as { $values: readonly unknown[] }).$values[0], descriptor.value, depth + 1);
+			const path = encodingPath(state);
+			state.errors.push({ path, expected: 'Option', actual: actualType(value), message: `Invalid Option value at ${path}` });
+			return undefined;
 		}
 		case 'tuple': {
-			if (!Array.isArray(value) || value.length !== descriptor.items.length) return failure(path, `tuple of length ${descriptor.items.length}`, value);
-			const output: unknown[] = []; const errors: JsonError[] = [];
-			descriptor.items.forEach((item, index) => { const encoded = encodeDescriptor(value[index], item, `${path}[${index}]`, depth + 1); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); });
-			return errors.length > 0 ? Err(errors) : Ok(output);
+			if (!Array.isArray(value) || value.length !== descriptor.items.length) return encodingFailure(state, `tuple of length ${descriptor.items.length}`, value);
+			const output: unknown[] = [];
+			descriptor.items.forEach((item, index) => {
+				const before = state.errors.length;
+				const encoded = encodeChild(state, value[index], item, arrayPathPart(index), depth);
+				if (state.errors.length === before) output.push(encoded);
+			});
+			return output;
 		}
 		case 'list': {
-			if (!Array.isArray(value)) return failure(path, 'List', value);
-			return encodeSequence(value, descriptor.item, path, depth);
+			if (!Array.isArray(value)) return encodingFailure(state, 'List', value);
+			return encodeSequence(state, value, descriptor.item, depth);
 		}
 		case 'set': {
-			if (!isSetIterable(value)) return failure(path, 'Set', value);
-			return encodeSequence([...value], descriptor.item, path, depth);
+			if (!isSetIterable(value)) return encodingFailure(state, 'Set', value);
+			return encodeSequence(state, [...value], descriptor.item, depth);
 		}
 		case 'map': {
-			if (!isMapIterable(value) || descriptor.key.kind !== 'string') return Err([{ path, expected: 'Map<String, T>', actual: actualType(value), message: `Only Map<String, T> can be encoded as JSON at ${path}` }]);
-			const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
-			for (const [key, item] of value) { if (typeof key !== 'string') { errors.push({ path, expected: 'String key', actual: typeof key, message: `Map key must be String at ${path}` }); continue; } const encoded = encodeDescriptor(item, descriptor.value, `${path}.${key}`, depth + 1); if (encoded.$tag === 'Ok') setJsonMember(output, key, encoded.$values[0]); else errors.push(...encoded.$values[0]); }
-			return errors.length > 0 ? Err(errors) : Ok(output);
+			if (!isMapIterable(value) || descriptor.key.kind !== 'string') {
+				const path = encodingPath(state);
+				state.errors.push({ path, expected: 'Map<String, T>', actual: actualType(value), message: `Only Map<String, T> can be encoded as JSON at ${path}` });
+				return undefined;
+			}
+			const output: Record<string, unknown> = {};
+			for (const [key, item] of value) {
+				if (typeof key !== 'string') {
+					const path = encodingPath(state);
+					state.errors.push({ path, expected: 'String key', actual: typeof key, message: `Map key must be String at ${path}` });
+					continue;
+				}
+				const before = state.errors.length;
+				const encoded = encodeChild(state, item, descriptor.value, key, depth);
+				if (state.errors.length === before) setJsonMember(output, key, encoded);
+			}
+			return rememberJsonObject(state, output);
 		}
 		case 'record': {
-			if (value === null || typeof value !== 'object') return failure(path, descriptor.name, value);
-			const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
+			if (value === null || typeof value !== 'object') return encodingFailure(state, descriptor.name, value);
+			const output: Record<string, unknown> = {};
 			for (const [name, rawField] of Object.entries(descriptor.fields)) {
 				const mapped = 'type' in rawField;
 				const type = mapped ? rawField.type : rawField;
 				const jsonName = (mapped ? rawField.jsonName : undefined) ?? name;
-				const encoded = encodeDescriptor(getJsonMember(value as Record<string, unknown>, name), type, `${path}.${jsonName}`, depth + 1);
-				if (encoded.$tag === 'Ok') setJsonMember(output, jsonName, encoded.$values[0]); else errors.push(...encoded.$values[0]);
+				const field = getJsonMember(value as Record<string, unknown>, name);
+				const before = state.errors.length;
+				const encoded = encodeChild(state, field, type, typeof jsonName === 'string' ? jsonName : `${jsonName}`, depth);
+				if (state.errors.length === before) setJsonMember(output, jsonName, encoded);
 			}
-			return errors.length > 0 ? Err(errors) : Ok(output);
+			return rememberJsonObject(state, output);
 		}
-		case 'result': return encodeTagged(value, path, { Ok: [descriptor.value], Err: [descriptor.error] }, depth);
-		case 'enum': return encodeTagged(value, path, descriptor.variants, depth);
-		default: throw new Error('Unexpected leaf descriptor');
+		case 'result': return encodeTagged(state, value, { Ok: [descriptor.value], Err: [descriptor.error] }, depth);
+		case 'enum': return encodeTagged(state, value, descriptor.variants, depth);
 	}
 }
 
-function encodeSequence(values: readonly unknown[], descriptor: FfiTypeDescriptor, path: string, depth: number): Result<unknown, readonly JsonError[]> {
-	const output: unknown[] = []; const errors: JsonError[] = [];
-	values.forEach((item, index) => { const encoded = encodeDescriptor(item, descriptor, `${path}[${index}]`, depth + 1); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); });
-	return errors.length > 0 ? Err(errors) : Ok(output);
+function encodeSequence(state: EncodingState, values: readonly unknown[], descriptor: FfiTypeDescriptor, depth: number): unknown[] {
+	const output: unknown[] = [];
+	values.forEach((item, index) => {
+		const before = state.errors.length;
+		const encoded = encodeChild(state, item, descriptor, arrayPathPart(index), depth);
+		if (state.errors.length === before) output.push(encoded);
+	});
+	return output;
 }
 
-function encodeTagged(value: unknown, path: string, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>, depth: number): Result<unknown, readonly JsonError[]> {
-	if (value === null || typeof value !== 'object') return failure(path, 'enum', value);
+function encodeTagged(state: EncodingState, value: unknown, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>, depth: number): unknown {
+	if (value === null || typeof value !== 'object') return encodingFailure(state, 'enum', value);
 	const source = value as Record<string, unknown>; const tag = getJsonMember(source, '$tag');
-	if (typeof tag !== 'string') return failure(path, 'enum', value);
+	if (typeof tag !== 'string') return encodingFailure(state, 'enum', value);
 	const payload = getJsonMember(source, '$values');
-	if (!Array.isArray(payload)) return failure(path, 'enum', value);
+	if (!Array.isArray(payload)) return encodingFailure(state, 'enum', value);
 	const descriptors = taggedDescriptors(variants, tag, payload);
-	if (descriptors === undefined) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` }]);
-	const values: unknown[] = []; const errors: JsonError[] = [];
-	for (let index = 0; index < descriptors.length; index++) { const encoded = encodeDescriptor(payload[index], descriptors[index]!, `${path}.values[${index}]`, depth + 1); if (encoded.$tag === 'Ok') values.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }
-	return errors.length > 0 ? Err(errors) : Ok({ tag, values });
+	if (descriptors === undefined) {
+		const path = encodingPath(state);
+		state.errors.push({ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` });
+		return undefined;
+	}
+	const values: unknown[] = [];
+	state.path.push('values');
+	try {
+		for (let index = 0; index < descriptors.length; index++) {
+			const before = state.errors.length;
+			const encoded = encodeChild(state, payload[index], descriptors[index]!, index, depth);
+			if (state.errors.length === before) values.push(encoded);
+		}
+	}
+	finally { state.path.pop(); }
+	return rememberJsonObject(state, { tag, values });
+}
+
+// JSON.stringify unboxes Number objects after the replacer runs. Test the
+// internal slot with the intrinsic: prototype/tag probes can invoke Proxy
+// traps and change what JSON.stringify would have visited.
+const numberValueOf = Number.prototype.valueOf;
+// A NumberData internal slot is an immutable property of object identity.
+// Cache only that brand, never a value or a user conversion result.
+const numberObjectBrands = new WeakMap<object, boolean>();
+function isNumberObject(value: object): boolean {
+	if (Array.isArray(value)) return false;
+	const cached = numberObjectBrands.get(value);
+	if (cached !== undefined) return cached;
+	let numberObject = false;
+	try { Reflect.apply(numberValueOf, value, []); numberObject = true; } catch { /* Other objects lack NumberData. */ }
+	numberObjectBrands.set(value, numberObject);
+	return numberObject;
+}
+
+// Unknown may supply getters or toJSON. Check what JSON.stringify visits
+// and keep only the active ancestors, even for repeated references.
+function checkUnknownNumbers(errors: JsonError[], typedObjects?: readonly object[]) {
+	// Objects allocated by the typed walk cannot be boxed numbers.
+	const knownJsonObjects = typedObjects && new WeakSet<object>();
+	// Do not invoke an iterator installed by a user getter during encoding.
+	if (typedObjects !== undefined && knownJsonObjects !== undefined) {
+		for (let index = 0; index < typedObjects.length; index++) knownJsonObjects.add(typedObjects[index]!);
+	}
+	const holders: object[] = [];
+	const keys: string[] = [];
+	return function (this: object, key: string, item: unknown): unknown {
+		if (item === null || (typeof item !== 'object' && typeof item !== 'number')) return item;
+		// Use the same ToNumber conversion as JSON.stringify exactly once.
+		const value = typeof item === 'object' && !knownJsonObjects?.has(item) && isNumberObject(item) ? +item : item;
+		if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) return value;
+		while (holders.length && holders[holders.length - 1] !== this) {
+			holders.pop();
+			keys.pop();
+		}
+		if (typeof value === 'object') {
+			holders.push(value);
+			keys.push(key);
+			return value;
+		}
+		let path = '$';
+		for (let i = 0; i < holders.length; i++) {
+			const part = keys[i + 1] ?? key;
+			path += Array.isArray(holders[i]) ? `[${part}]` : `.${part}`;
+		}
+		return encodeNumberAt(value, 'float', path, errors);
+	};
 }
 
 export function encodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): Result<string, readonly JsonError[]> {
-	const encoded = encodeDescriptor(value, descriptor, '$');
-	if (encoded.$tag === 'Err') return encoded;
-	try { return Ok(JSON.stringify(encoded.$values[0])); }
-	catch (error) { return Err([{ path: '$', expected: 'JSON-serializable value', actual: actualType(value), message: error instanceof Error ? error.message : String(error) }]); }
+	const state: EncodingState = { path: [], errors: [], needsNumberReplacer: false };
+	const encoded = encodeDescriptor(state, value, descriptor);
+	if (state.errors.length > 0) return Err(state.errors);
+	try {
+		const text = JSON.stringify(encoded, state.needsNumberReplacer ? checkUnknownNumbers(state.errors, state.typedObjects) : undefined);
+		if (state.errors.length > 0) return Err(state.errors);
+		return text === undefined ? failure('$', 'JSON-serializable value', value) : Ok(text);
+	} catch (error) { return Err([{ path: '$', expected: 'JSON-serializable value', actual: actualType(value), message: error instanceof Error ? error.message : String(error) }]); }
 }
 
 type DescriptorResult = Result<unknown, readonly JsonError[]>;
@@ -436,9 +613,32 @@ function* decodeTaggedDeep(value: unknown, path: string, variants: Readonly<Reco
 	return errors.length > 0 ? Err(errors) : Ok(makeVariant(tag, output, typeId));
 }
 
-function* encodeDescriptorDeep(value: unknown, descriptor: FfiTypeDescriptor, path: string): DescriptorTraversal {
+function encodeDeepSubtree(state: EncodingState, value: unknown, descriptor: FfiTypeDescriptor, path: string): DescriptorResult {
+	return traverseDescriptorDeep(value, descriptor, path, (child, type, at) => encodeDescriptorDeep(state, child, type, at));
+}
+
+function encodeDeepLeaf(state: EncodingState, kind: FfiTypeDescriptor['kind'], value: unknown, path: string): DescriptorResult | undefined {
+	switch (kind) {
+		case 'unknown': return Ok(trackUnknownNumber(state, value));
+		case 'string': case 'bool': return Ok(value);
+		case 'int': case 'float': {
+			if (!Object.is(value, -0) && (kind === 'int' ? Number.isSafeInteger(value) : Number.isFinite(value))) return Ok(value);
+			const errors: JsonError[] = [];
+			const encoded = encodeNumberAt(value, kind, path, errors);
+			return errors.length > 0 ? Err(errors) : Ok(encoded);
+		}
+		case 'bigint': return Err([{ path, expected: 'JSON-compatible value', actual: 'bigint', message: `BigInt cannot be encoded as JSON at ${path}` }]);
+		case 'unit': return Ok(null);
+		case 'undefined': return Err([{ path, expected: 'JSON-compatible value', actual: 'undefined', message: `undefined cannot be encoded as JSON at ${path}` }]);
+		case 'null': return value === null ? Ok(null) : failure(path, 'null', value);
+		case 'bytes': return value instanceof Uint8Array ? Ok(bytesToBase64(value)) : failure(path, 'Bytes', value);
+		default: return undefined;
+	}
+}
+
+function* encodeDescriptorDeep(state: EncodingState, value: unknown, descriptor: FfiTypeDescriptor, path: string): DescriptorTraversal {
 	const kind = descriptor.kind;
-	const leaf = encodeLeaf(kind, value, path);
+	const leaf = encodeDeepLeaf(state, kind, value, path);
 	if (leaf !== undefined) return leaf;
 	switch (kind) {
 		case 'option': {
@@ -452,7 +652,7 @@ function* encodeDescriptorDeep(value: unknown, descriptor: FfiTypeDescriptor, pa
 			const items = descriptor.items;
 			const each = items.forEach;
 			if (each !== standardArrayForEach) {
-				Reflect.apply(each, items, [(item: FfiTypeDescriptor, index: number) => { const encoded = encodeDescriptor(value[index], item, `${path}[${index}]`, inlineDescriptorDepth); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }]);
+				Reflect.apply(each, items, [(item: FfiTypeDescriptor, index: number) => { const encoded = encodeDeepSubtree(state, value[index], item, `${path}[${index}]`); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }]);
 				return errors.length > 0 ? Err(errors) : Ok(output);
 			}
 			const length = arrayIterationLength(items);
@@ -466,17 +666,17 @@ function* encodeDescriptorDeep(value: unknown, descriptor: FfiTypeDescriptor, pa
 		}
 		case 'list': {
 			if (!Array.isArray(value)) return failure(path, 'List', value);
-			return yield* encodeSequenceDeep(value, descriptor.item, path);
+			return yield* encodeSequenceDeep(state, value, descriptor.item, path);
 		}
 		case 'set': {
 			if (!isSetIterable(value)) return failure(path, 'Set', value);
-			return yield* encodeSequenceDeep([...value], descriptor.item, path);
+			return yield* encodeSequenceDeep(state, [...value], descriptor.item, path);
 		}
 		case 'map': {
 			if (!isMapIterable(value) || descriptor.key.kind !== 'string') return Err([{ path, expected: 'Map<String, T>', actual: actualType(value), message: `Only Map<String, T> can be encoded as JSON at ${path}` }]);
 			const output: Record<string, unknown> = {}; const errors: JsonError[] = [];
 			for (const [key, item] of value) { if (typeof key !== 'string') { errors.push({ path, expected: 'String key', actual: typeof key, message: `Map key must be String at ${path}` }); continue; } const encoded = yield { value: item, descriptor: descriptor.value, path: `${path}.${key}` }; if (encoded.$tag === 'Ok') setJsonMember(output, key, encoded.$values[0]); else errors.push(...encoded.$values[0]); }
-			return errors.length > 0 ? Err(errors) : Ok(output);
+			return errors.length > 0 ? Err(errors) : Ok(rememberJsonObject(state, output));
 		}
 		case 'record': {
 			if (value === null || typeof value !== 'object') return failure(path, descriptor.name, value);
@@ -488,19 +688,19 @@ function* encodeDescriptorDeep(value: unknown, descriptor: FfiTypeDescriptor, pa
 				const encoded = yield { value: getJsonMember(value as Record<string, unknown>, name), descriptor: type, path: `${path}.${jsonName}` };
 				if (encoded.$tag === 'Ok') setJsonMember(output, jsonName, encoded.$values[0]); else errors.push(...encoded.$values[0]);
 			}
-			return errors.length > 0 ? Err(errors) : Ok(output);
+			return errors.length > 0 ? Err(errors) : Ok(rememberJsonObject(state, output));
 		}
-		case 'result': return yield* encodeTaggedDeep(value, path, { Ok: [descriptor.value], Err: [descriptor.error] });
-		case 'enum': return yield* encodeTaggedDeep(value, path, descriptor.variants);
+		case 'result': return yield* encodeTaggedDeep(state, value, path, { Ok: [descriptor.value], Err: [descriptor.error] });
+		case 'enum': return yield* encodeTaggedDeep(state, value, path, descriptor.variants);
 		default: throw new Error('Unexpected leaf descriptor');
 	}
 }
 
-function* encodeSequenceDeep(values: readonly unknown[], descriptor: FfiTypeDescriptor, path: string): DescriptorTraversal {
+function* encodeSequenceDeep(state: EncodingState, values: readonly unknown[], descriptor: FfiTypeDescriptor, path: string): DescriptorTraversal {
 	const output: unknown[] = []; const errors: JsonError[] = [];
 	const each = values.forEach;
 	if (each !== standardArrayForEach) {
-		Reflect.apply(each, values, [(item: unknown, index: number) => { const encoded = encodeDescriptor(item, descriptor, `${path}[${index}]`, inlineDescriptorDepth); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }]);
+		Reflect.apply(each, values, [(item: unknown, index: number) => { const encoded = encodeDeepSubtree(state, item, descriptor, `${path}[${index}]`); if (encoded.$tag === 'Ok') output.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }]);
 		return errors.length > 0 ? Err(errors) : Ok(output);
 	}
 	const length = arrayIterationLength(values);
@@ -512,7 +712,7 @@ function* encodeSequenceDeep(values: readonly unknown[], descriptor: FfiTypeDesc
 	return errors.length > 0 ? Err(errors) : Ok(output);
 }
 
-function* encodeTaggedDeep(value: unknown, path: string, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>): DescriptorTraversal {
+function* encodeTaggedDeep(state: EncodingState, value: unknown, path: string, variants: Readonly<Record<string, readonly FfiTypeDescriptor[]>>): DescriptorTraversal {
 	if (value === null || typeof value !== 'object') return failure(path, 'enum', value);
 	const source = value as Record<string, unknown>; const tag = getJsonMember(source, '$tag');
 	if (typeof tag !== 'string') return failure(path, 'enum', value);
@@ -522,5 +722,5 @@ function* encodeTaggedDeep(value: unknown, path: string, variants: Readonly<Reco
 	if (descriptors === undefined) return Err([{ path, expected: `one of ${Object.keys(variants).join(', ')}`, actual: tag, message: `Unknown or invalid enum variant ${tag} at ${path}` }]);
 	const values: unknown[] = []; const errors: JsonError[] = [];
 	for (let index = 0; index < descriptors.length; index++) { const encoded = yield { value: payload[index], descriptor: descriptors[index]!, path: `${path}.values[${index}]` }; if (encoded.$tag === 'Ok') values.push(encoded.$values[0]); else errors.push(...encoded.$values[0]); }
-	return errors.length > 0 ? Err(errors) : Ok({ tag, values });
+	return errors.length > 0 ? Err(errors) : Ok(rememberJsonObject(state, { tag, values }));
 }

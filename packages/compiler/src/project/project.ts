@@ -14,9 +14,10 @@ import { collectIdentityViewRepetitions, discoverRepetitionHostLocator, type Rep
 import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-host-usage-validation.js';
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
+import { FormattingSyntax } from '../syntax/formatting-syntax.js';
 import { parse } from '../syntax/parser.js';
 import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
-import { lex } from '../syntax/tokens.js';
+import { lex, type LexResult } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
 import { ImportOrigins, refreshImports, rememberImports } from './import-locations.js';
@@ -122,6 +123,27 @@ const parsedDigests = new WeakMap<ParsedModule, { readonly text: string; readonl
 // Multiple loaded compiler instances may receive the same cache. The staging
 // protocol is shared, but reuse evidence remains local to each compiler.
 const beginBuild = Symbol.for('virune.project-cache.begin-build.v1');
+
+// Provider handles belong to one checked interop model. Their lifetime is
+// process-local and must stay out of deterministic fingerprints and output.
+const interopScopeKey = Symbol.for('@virune/js-interop/checked-cache-scope/v1');
+const interopScopes = new WeakMap<SemanticModel['interop'], symbol | undefined>();
+
+function interopProviderScope(provider: JsInteropProvider): symbol | undefined {
+	// The token is optional private metadata, not part of the public
+	// JsInteropProvider interface. A custom provider need not expose it.
+	try {
+		if (!Reflect.has(provider, interopScopeKey)) return undefined;
+		const scope: unknown = Reflect.get(provider, interopScopeKey);
+		return typeof scope === 'symbol' ? scope : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function sameInteropScope(semantic: SemanticModel | undefined, scope: symbol | undefined): boolean {
+	return semantic === undefined || !interopScopes.has(semantic.interop) || interopScopes.get(semantic.interop) === scope;
+}
 
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
@@ -305,8 +327,24 @@ export async function loadConfig(root: string, host: ProjectHost = nodeProjectHo
 }
 
 export function parseSource(source: SourceFile): ParsedModule {
-	const diagnostics = new DiagnosticBag();
+	return parseLexedSource(source, lex(source.text));
+}
+
+interface FormattingParseResult extends ParsedModule {
+	readonly lexed: LexResult;
+	readonly syntax: FormattingSyntax;
+}
+
+/** Retain grouping information for formatting without changing the compiler AST. */
+export function parseSourceForFormatting(source: SourceFile): FormattingParseResult {
 	const lexed = lex(source.text);
+	const syntax = new FormattingSyntax(lexed.tokens, lexed.comments);
+	const parsed = parseLexedSource(source, lexed, lexed.comments.length === 0 ? undefined : syntax);
+	return { ...parsed, lexed, syntax };
+}
+
+function parseLexedSource(source: SourceFile, lexed: LexResult, formatting?: FormattingSyntax): ParsedModule {
+	const diagnostics = new DiagnosticBag();
 	for (const error of lexed.errors) diagnostics.error('L0001', error.message, spanAt(source.id, error.offset, error.length, error.line ?? 1, error.column ?? 1));
 	const parsed = parse(lexed.tokens);
 	for (const error of parsed.errors) {
@@ -325,7 +363,7 @@ export function parseSource(source: SourceFile): ParsedModule {
 	}
 	if (diagnostics.hasErrors) return { source, diagnostics: diagnostics.items };
 	try {
-		const ast = attachDocumentation(buildAst(source.id, parsed.cst), source, lexed.comments, lexed.tokens, diagnostics);
+		const ast = attachDocumentation(buildAst(source.id, parsed.cst, formatting), source, lexed.comments, lexed.tokens, diagnostics);
 		return { source, ast, diagnostics: diagnostics.items };
 	}
 	catch (error) { diagnostics.error('L9001', `AST construction failed: ${error instanceof Error ? error.message : String(error)}`, spanAt(source.id, 0, 1, 1, 1)); return { source, diagnostics: diagnostics.items }; }
@@ -364,6 +402,7 @@ export async function buildProject(
 	const snapshot = options.sourceSnapshot;
 	const changed = snapshot && new Set(snapshot.changed);
 	const jsInteropProvider = options.jsInteropProvider;
+	const providerScope = cache === undefined || jsInteropProvider === undefined ? undefined : interopProviderScope(jsInteropProvider);
 	const mutableStats = { parsedModules: 0, reusedParsedModules: 0, checkedModules: 0, reusedCheckedModules: 0, emittedModules: 0, reusedEmittedModules: 0, invalidatedModules: 0 };
 	let config: ViruneConfig;
 	try { config = await loadConfig(root, host); }
@@ -605,6 +644,7 @@ export async function buildProject(
 			&& cached.buildFingerprint === evidence.buildFingerprint
 			&& cached.built.source === parsed.source && runtimeDependencies.has(cached.built)
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
+			&& sameInteropScope(cached.built.semantic, providerScope)
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources));
 		if (reusable && cached !== undefined && origins !== undefined) {
 			const hasImportDiagnostics = cached.importDiagnostics.length > 0;
@@ -653,6 +693,9 @@ export async function buildProject(
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
 			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
+			if (cache !== undefined && (hasComponent || identityRepetitions.length > 0 || synthetic.imports.length > 0)) {
+				interopScopes.set(semantic.interop, providerScope);
+			}
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(sourceRoot, path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {

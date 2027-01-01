@@ -298,6 +298,35 @@ test('records containing Float cannot derive structural Eq', () => {
 	assert.ok(result.diagnostics.some(item => item.code === 'L2061'));
 });
 
+test('nested list and record patterns distinguish values, fields and list lengths', () => {
+	for (const [type, first, second, argument] of [
+		['(List<Int>, Int)', '([1], _)', '([2], _)', [[2], 0]],
+		['(List<Int>, Int)', '([1], _)', '([1, ..._], _)', [[1, 2], 0]],
+		['(List<Int>, Int)', '([], _)', '([_, ...tail], _)', [[1], 0]],
+		['(Box, Int)', '(Box { n: 1 }, _)', '(Box { n: 2 }, _)', [{ n: 2, m: 3 }, 0]],
+		['(Box, Int)', '(Box { n: 1 }, _)', '(Box { m: 1 }, _)', [{ n: 2, m: 1 }, 0]],
+		['List<Int>?', 'Some([1])', 'Some([2])', { $tag: 'Some', $values: [[2]] }],
+	] as const) {
+		const text = `record Box { n: Int, m: Int }\nfn pick(x: ${type}) -> Int => match x { ${first} => 1, ${second} => 2, _ => 0 }\n`;
+		const result = compileSource(source(text));
+		assert.deepEqual(result.diagnostics, [], text);
+		assert.equal(evaluatePureFunction(result.ast!, 'pick', [argument]), 2, text);
+	}
+});
+
+test('nested list and record patterns diagnose equal shapes independently of binding names and field order', () => {
+	for (const [type, first, second] of [
+		['(List<Int>, Int)', '([1], _)', '([1], _)'],
+		['(List<Int>, Int)', '([x, ...rest], _)', '([_, ..._], _)'],
+		['(Box, Int)', '(Box { n: 1, m: y }, _)', '(Box { m: _, n: 1 }, _)'],
+	] as const) {
+		const text = `record Box { n: Int, m: Int }\nfn pick(value: ${type}) -> Int => match value { ${first} => 1, ${second} => 2, _ => 0 }\n`;
+		const result = compileSource(source(text));
+		assert.deepEqual(result.diagnostics.map(item => item.code), ['L3002'], text);
+		assert.equal(result.diagnostics[0]!.span.start.offset, text.lastIndexOf(second) + 1, text);
+	}
+});
+
 test('tuple annotations and tuple patterns preserve element types', () => {
 	const result = compileSource(source(`fn swap(pair: (String, Int)) -> (Int, String) {
 	return match pair {
