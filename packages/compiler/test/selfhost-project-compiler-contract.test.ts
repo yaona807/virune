@@ -481,6 +481,59 @@ test('unsafe placement diagnostics follow the declaring module and retain indepe
 	});
 });
 
+test('a bare CR cannot hide the next declaration in a comment during lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('c'.repeat(64), compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const body = 'pub fn main() -> Int => 42';
+		for (const [text, accepted] of [
+			['// 😀\r\n' + body, true],
+			['// 😀\r' + body, false],
+			['// 😀\r\r' + body, false],
+			['// 😀\r\r\n' + body, false],
+			['// 😀\n' + body, true],
+			['// 😀\r\npub fn main() -> Int => (20 +\r22)', false],
+			['record X { a: Int\r b: Int }\n' + body, false],
+			['record X { a: Int,\r\n b: Int }\n' + body, true],
+			['enum X { A,\r B }\n' + body, false],
+			['enum X { A,\r\n B }\n' + body, true],
+			['@jsExport\r' + body, false],
+			['@jsExport\r\n' + body, true],
+			[body + '\r\t', false],
+			// Legacy appends an LF at EOF, completing this last CRLF.
+			[body + '\r', true],
+			['// 😀\r\n' + body, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const cached = session.compile(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			assert.equal(legacy.accepted, accepted);
+			assert.equal(fresh.accepted, accepted);
+			assert.deepEqual({ ...cached, stats: fresh.stats }, fresh);
+			assert.deepEqual(projectCompilerResultToKernelOutput(cached).diagnostics, legacy.diagnostics);
+			assert.equal(standalone.accepted, accepted);
+			if (accepted) {
+				assert.match(cached.emittedModules[0]!.code, /export function main\(/u);
+				assert.match(standalone.emittedModules[0]!.code, /export function main\(/u);
+			} else {
+				assert.equal(cached.diagnostics[0]?.code, 'L0001');
+				assert.equal(standalone.diagnostics[0]?.code, 'L0001');
+				assert.deepEqual(cached.emittedModules, []);
+				assert.deepEqual(standalone.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('malformed project source returns path-aware frontend diagnostics before project linking', async () => {
 	await withGeneratedCompiler((module, input) => {
 		const projectInput = focusedProjectInput(input);

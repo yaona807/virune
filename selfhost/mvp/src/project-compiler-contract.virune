@@ -341,6 +341,12 @@ fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> Pars
 		let span = parserSpan(legacyDiagnosticPosition(text, start, false), legacyDiagnosticPosition(text, end, false))
 		return parserDiagnostic(value.code, value.message, span)
 	}
+	if value.code == "L0001" && value.message == "Unexpected character \r" {
+		let first = legacyDiagnosticPosition(text, start, false)
+		let last = legacyDiagnosticPosition(text, end, false)
+		let message = "unexpected character: ->\r<- at offset: " + Debug.format(first.offset) + ", skipped " + Debug.format(last.offset - first.offset) + " characters."
+		return parserDiagnostic(value.code, message, parserSpan(first, last))
+	}
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
 	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {

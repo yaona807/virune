@@ -1002,7 +1002,9 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 		if braceDepth == 0 && value == "@" {
 			let annotationEnd = attributeLineEnd(chars, index)
 			while index < annotationEnd {
-				result = result + " "
+				let skipped = charAtOrEmpty(chars, index)
+				// Keep invalid bare CR visible to the lexer even in erased metadata.
+				result = result + (if skipped == "\r" then "\r" else " ")
 				index = index + 1
 			}
 			continue
@@ -1019,7 +1021,7 @@ fn lowerTypeOnlyDeclarations(source: String) -> String {
 				}
 				while index < end {
 					let skipped = charAtOrEmpty(chars, index)
-					result = result + (if skipped == "\n" then "\n" else " ")
+					result = result + (if skipped == "\n" || skipped == "\r" then skipped else " ")
 					index = index + 1
 				}
 				continue
@@ -1101,7 +1103,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			Some(character) => character
 			None => ""
 		}
-		if isHorizontalWhitespace(value) {
+		if isHorizontalWhitespace(value) && (value != "\r" || index + 1 == List.length(chars) || charAtOrEmpty(chars, index + 1) == "\n") {
 			index = index + 1
 			column = column + 1
 			continue
@@ -1113,7 +1115,7 @@ pub fn lexMvp(source: String) -> MvpLexTransport {
 			index = index + 2
 			column = column + 2
 			while index < List.length(chars) && (match lexerCurrent(chars, index) {
-				Some(character) => character != "\n"
+				Some(character) => character != "\n" && character != "\r"
 				None => false
 			}) {
 				index = index + 1
