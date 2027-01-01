@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { parseArgs } from 'node:util';
 import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from '@virune/js-interop';
@@ -259,11 +260,21 @@ async function collectViruneFiles(path: string): Promise<string[]> {
 }
 
 async function bindCommand(commandArgs: readonly string[]): Promise<number> {
-	const input = commandArgs.find(argument => !argument.startsWith('--'));
-	if (input === undefined) { console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]'); return 2; }
-	const valueAfter = (name: string): string | undefined => { const index = commandArgs.indexOf(name); return index < 0 ? undefined : commandArgs[index + 1]; };
-	const output = valueAfter('--out');
-	const moduleSpecifier = valueAfter('--module');
+	const usage = () => {
+		console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]');
+		return 2;
+	};
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, module: { type: 'string', multiple: true } },
+		});
+	} catch { return usage(); }
+	const { positionals: [input, ...extra], values: { out = [], module = [] } } = parsed;
+	if (!input || extra.length || out.length > 1 || module.length > 1 || out[0] === '' || module[0] === '') return usage();
+	const [output] = out;
+	const [moduleSpecifier] = module;
 	const result = await generateBindings({ cwd: process.cwd(), input, ...(output === undefined ? {} : { output }), ...(moduleSpecifier === undefined ? {} : { moduleSpecifier }) });
 	console.log(`Generated ${result.generatedFunctions} function binding(s) and ${result.generatedRecords} record binding(s) in ${result.outputPath} (${result.unknownMappings} Unknown fallback(s))`);
 	for (const warning of result.warnings) console.warn(`warning: ${warning}`);

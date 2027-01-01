@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile as read, writeFile as write } from 'node:fs';
-import { mkdir, rename } from 'node:fs/promises';
+import { mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -11,6 +11,7 @@ const writeFile = promisify(write);
 
 export interface GeneratedFile {
 	readonly sourcePath: string;
+	readonly producerIdentity?: string;
 	readonly path: string;
 	readonly text: string;
 }
@@ -59,7 +60,9 @@ export async function planGeneratedFiles<T extends GeneratedFile>(root: string, 
 			const batch = shared.slice(i, i + batchSize);
 			const inputs = await Promise.all(batch.map(file => existing(file.path)));
 			for (const [index, file] of batch.entries()) {
-				const key = JSON.stringify([relative(root, file.sourcePath), relative(root, file.path)]);
+				const identity = [relative(root, file.sourcePath), relative(root, file.path)];
+				if (file.producerIdentity !== undefined) identity.push(file.producerIdentity);
+				const key = JSON.stringify(identity);
 				const current = inputs[index];
 				const output = Buffer.from(file.text);
 				const recorded = receipts.get(key);
@@ -78,27 +81,41 @@ export async function planGeneratedFiles<T extends GeneratedFile>(root: string, 
 	}
 	return {
 		conflicts,
-		async write() {
+		async write(prepareReceipts = false) {
 			if (conflicts.length) throw new Error('Cannot overwrite a source file during in-place emission');
-			const directories = new Set<string>();
-			for (const file of files) {
-				if (receipts && !pending.has(file) && inSource(file)) continue;
-				const parent = dirname(file.path);
-				if (!directories.has(parent)) {
-					await mkdir(parent, { recursive: true });
-					directories.add(parent);
-				}
-				const before = pending.get(file);
-				if (before !== undefined && fingerprint(await readFile(file.path)) !== before) {
-					throw new Error('Output changed during the build: ' + relative(root, file.path));
-				}
-				await writeFile(file.path, file.text, { encoding: 'utf8', flag: pending.has(file) && before === undefined ? 'wx' : 'w' });
-			}
-			if (receipts && changed) {
+			let pendingPath: string | undefined;
+			const stageReceipt = async () => {
+				if (!receipts || !changed || pendingPath !== undefined) return;
 				await mkdir(dirname(receiptPath), { recursive: true });
-				const pendingPath = receiptPath + '.' + randomUUID();
-				await writeFile(pendingPath, JSON.stringify(Object.fromEntries(receipts)) + '\n', { flag: 'wx' });
-				await rename(pendingPath, receiptPath);
+				const staged = receiptPath + '.' + randomUUID();
+				await writeFile(staged, JSON.stringify(Object.fromEntries(receipts)) + '\n', { flag: 'wx' });
+				pendingPath = staged;
+			};
+			try {
+				// Binding output may be outside the project. Verify the ownership
+				// record is writable before changing that output.
+				if (prepareReceipts) await stageReceipt();
+				const directories = new Set<string>();
+				for (const file of files) {
+					if (receipts && !pending.has(file) && inSource(file)) continue;
+					const parent = dirname(file.path);
+					if (!directories.has(parent)) {
+						await mkdir(parent, { recursive: true });
+						directories.add(parent);
+					}
+					const before = pending.get(file);
+					if (before !== undefined && fingerprint(await readFile(file.path)) !== before) {
+						throw new Error('Output changed during the build: ' + relative(root, file.path));
+					}
+					await writeFile(file.path, file.text, { encoding: 'utf8', flag: pending.has(file) && before === undefined ? 'wx' : 'w' });
+				}
+				if (receipts && changed) await stageReceipt();
+				if (pendingPath !== undefined) {
+					await rename(pendingPath, receiptPath);
+					pendingPath = undefined;
+				}
+			} finally {
+				if (pendingPath !== undefined) await rm(pendingPath, { force: true });
 			}
 		},
 	};

@@ -1,9 +1,10 @@
 import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { formatSource } from '@virune/formatter';
 import ts from 'typescript';
+import { planGeneratedFiles } from './generated-files.js';
 
 export interface BindOptions {
 	readonly cwd: string;
@@ -139,9 +140,49 @@ export async function generateBindings(options: BindOptions): Promise<BindResult
 	const generated = renderBindings(resolved.moduleSpecifier, validRecords, validFunctions, warnings);
 	const formatted = formatSource(generated);
 	if (formatted.errors.length > 0) throw new Error(`Generated bindings could not be formatted after declaration filtering: ${formatted.errors.join(', ')}`);
-	await mkdir(dirname(outputPath), { recursive: true });
-	await writeFile(outputPath, formatted.text, 'utf8');
+	await writeBindings(options.cwd, resolved.path, resolved.moduleSpecifier, outputPath, formatted.text);
 	return { declarationPath: resolved.path, outputPath, moduleSpecifier: resolved.moduleSpecifier, generatedFunctions: validFunctions.length, generatedRecords: validRecords.length, warnings, unknownMappings: warnings.filter(warning => warning.includes('Unknown')).length };
+}
+
+async function bindingTarget(path: string) {
+	try { return await lstat(path, { bigint: true }); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+		throw error;
+	}
+}
+
+// Resolve an existing directory prefix without creating any directories.
+// The receipt must not be a destination or a parent, even via an alias.
+async function bindingLocation(path: string): Promise<string> {
+	let parent = dirname(path);
+	while (dirname(parent) !== parent && !await bindingTarget(parent)) parent = dirname(parent);
+	return resolve(await realpath(parent), relative(parent, path));
+}
+
+async function writeBindings(root: string, sourcePath: string, moduleSpecifier: string, path: string, text: string): Promise<void> {
+	const cache = resolve(root, '.virune-cache');
+	const receipt = join(cache, 'in-place-v1.json');
+	const [source, target, directory, record] = await Promise.all([
+		stat(sourcePath, { bigint: true }), bindingTarget(path), bindingTarget(cache), bindingTarget(receipt),
+	]);
+	// A receipt covers one declaration and one destination. It cannot grant
+	// permission to write through links or to replace the input itself.
+	const conflicts = (file: typeof target) => file !== undefined
+		&& (!file.isFile() || file.nlink !== 1n || (file.dev === source.dev && file.ino === source.ino));
+	if ((directory && !directory.isDirectory()) || conflicts(record)) {
+		throw new Error('Cannot overwrite binding metadata at ' + receipt);
+	}
+	const refused = () => new Error('Cannot overwrite ' + path + '. Choose another path with --out.');
+	if (conflicts(target)) throw refused();
+	const realCache = join(await realpath(root), '.virune-cache');
+	// Reserve the metadata path under case-folding too: a missing
+	// directory may later be created on a case-insensitive volume.
+	const first = relative(realCache.toLowerCase(), (await bindingLocation(path)).toLowerCase()).split(sep)[0];
+	if (!first || first === basename(receipt)) throw refused();
+	const plan = await planGeneratedFiles(root, [{ sourcePath, path, text, producerIdentity: `binding:${moduleSpecifier}` }], () => true);
+	if (plan.conflicts.length > 0) throw refused();
+	await plan.write(true);
 }
 
 function bindingFromSignature(
