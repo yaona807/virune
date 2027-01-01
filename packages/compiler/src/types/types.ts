@@ -1,6 +1,7 @@
 import type { ForeignTypeRef, ForeignTypeSnapshot } from '../interop/types.js';
 import type { TypeId } from '../source.js';
-import { displayTypeNode } from './type-display.js';
+import { displayTypeGraph, displayTypeNode } from './type-display.js';
+import { PendingNamed } from './pending-named.js';
 
 export type Type =
 	| { readonly kind: 'primitive'; readonly name: 'Bool' | 'Int' | 'Float' | 'BigInt' | 'String' | 'Unit' | 'Unknown' | 'Never' | 'InvalidType' }
@@ -38,7 +39,15 @@ export class TypeArena {
 		Object.assign(type, details);
 	}
 
-	public get(id: TypeId): Type { return this.#types[id] ?? this.#types[this.invalid]!; }
+	public get(id: TypeId): Type {
+		const type = this.#types[id];
+		if (type === undefined) return this.#types[this.invalid]!;
+		if (type.kind !== 'named' || !(type instanceof PendingNamed)) return type;
+		// Publish a normal mutable node once, including before setNamedDetails merges overrides.
+		const named = type.materialize();
+		this.#types[id] = named;
+		return named;
+	}
 	public option(value: TypeId): TypeId { return this.intern(`option:${value}`, { kind: 'option', value }); }
 	public result(value: TypeId, error: TypeId): TypeId { return this.intern(`result:${value}:${error}`, { kind: 'result', value, error }); }
 	public future(value: TypeId): TypeId { return this.intern(`future:${value}`, { kind: 'future', value }); }
@@ -61,7 +70,10 @@ export class TypeArena {
 		return id;
 	}
 
-	public display(id: TypeId): string { return displayTypeNode(this.get(id), item => this.display(item)); }
+	public display(id: TypeId): string {
+		// Extension overrides must still receive nested nodes.
+		return this.display === TypeArena.prototype.display ? displayTypeGraph(this, id) : displayTypeNode(this.get(id), item => this.display(item));
+	}
 
 	public equals(left: TypeId, right: TypeId): boolean {
 		if (left === right) return true;

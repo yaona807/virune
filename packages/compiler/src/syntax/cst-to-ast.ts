@@ -1,16 +1,18 @@
 import type { CstNode, IToken } from 'chevrotain';
 import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
+import type { FormattingSyntax } from './formatting-syntax.js';
 import { baseCstVisitorConstructor } from './parser.js';
 import { setRecordDeclarationSpan, setSyntaxStart, setUnsafeModifierSpan, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
-const nodes = (ctx: Ctx, name: string): CstNode[] => (ctx[name] ?? []).filter((value): value is CstNode => !isToken(value));
-const tokens = (ctx: Ctx, name: string): IToken[] => (ctx[name] ?? []).filter(isToken);
-const firstToken = (ctx: Ctx, name: string): IToken | undefined => tokens(ctx, name)[0];
-const firstNode = (ctx: Ctx, name: string): CstNode | undefined => nodes(ctx, name)[0];
-const tokenText = (ctx: Ctx, name: string, index = 0): string => tokens(ctx, name)[index]?.image ?? '';
+const isNode = (value: CstNode | IToken): value is CstNode => !isToken(value);
+const nodes = (ctx: Ctx, name: string): CstNode[] => ctx[name]?.filter(isNode) ?? [];
+const tokens = (ctx: Ctx, name: string): IToken[] => ctx[name]?.filter(isToken) ?? [];
+const firstToken = (ctx: Ctx, name: string): IToken | undefined => ctx[name]?.find(isToken);
+const firstNode = (ctx: Ctx, name: string): CstNode | undefined => ctx[name]?.find(isNode);
+const tokenText = (ctx: Ctx, name: string): string => firstToken(ctx, name)?.image ?? '';
 const unquote = (image: string): string => JSON.parse(image) as string;
 const declarationVisibility = (ctx: Ctx): A.DeclarationVisibility => {
 	const image = firstToken(ctx, 'KwPub')?.image;
@@ -52,7 +54,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	readonly #fileId: FileId;
 	readonly #ids = new IdGenerator();
 
-	public constructor(fileId: FileId) {
+	public constructor(fileId: FileId, private readonly formatting?: FormattingSyntax) {
 		super();
 		this.#fileId = fileId;
 		this.validateVisitor();
@@ -189,10 +191,13 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const target = this.visitNode<A.Expression>(firstNode(ctx, 'postfixExpression'));
 		const value = this.visitNode<A.Expression>(firstNode(ctx, 'expression'));
 		const span = nodeSpan(this.#fileId, this.currentNode(ctx));
-		if (target.kind === 'IdentifierExpression') return { id: this.id(), kind: 'AssignmentStatement', span: value.span, name: target.name, value };
-		if (target.kind === 'FieldExpression') return { id: this.id(), kind: 'MemberAssignmentStatement', span, target: target.target, field: target.field, value };
-		if (target.kind === 'IndexExpression') return { id: this.id(), kind: 'IndexAssignmentStatement', span, target: target.target, index: target.index, value };
-		return { id: this.id(), kind: 'AssignmentStatement', span, name: '', value, invalidTarget: target };
+		let statement: A.AssignmentStatement | A.MemberAssignmentStatement | A.IndexAssignmentStatement;
+		if (target.kind === 'IdentifierExpression') statement = { id: this.id(), kind: 'AssignmentStatement', span: value.span, name: target.name, value };
+		else if (target.kind === 'FieldExpression') statement = { id: this.id(), kind: 'MemberAssignmentStatement', span, target: target.target, field: target.field, value };
+		else if (target.kind === 'IndexExpression') statement = { id: this.id(), kind: 'IndexAssignmentStatement', span, target: target.target, index: target.index, value };
+		else statement = { id: this.id(), kind: 'AssignmentStatement', span, name: '', value, invalidTarget: target };
+		if (this.formatting?.groups.has(target)) this.formatting.assignmentTargets.set(statement, target);
+		return statement;
 	}
 	public deferStatement(ctx: Ctx): A.DeferStatement { return { id: this.id(), kind: 'DeferStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
 	public expressionStatement(ctx: Ctx): A.ExpressionStatement { return { id: this.id(), kind: 'ExpressionStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
@@ -215,7 +220,11 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		if (operator?.image === 'await') {
 			const awaitSpan = this.mergeSpan(tokenSpan(this.#fileId, operator), operand.kind === 'TryExpression' ? operand.operand.span : operand.span);
 			const awaited: A.AwaitExpression = { id: this.id(), kind: 'AwaitExpression', span: awaitSpan, operand: operand.kind === 'TryExpression' ? operand.operand : operand };
-			if (operand.kind === 'TryExpression') return { id: this.id(), kind: 'TryExpression', span: this.mergeSpan(tokenSpan(this.#fileId, operator), operand.span), operand: awaited };
+			if (operand.kind === 'TryExpression') {
+				const propagated: A.TryExpression = { id: this.id(), kind: 'TryExpression', span: this.mergeSpan(tokenSpan(this.#fileId, operator), operand.span), operand: awaited };
+				if (this.formatting?.groups.has(operand)) this.formatting.awaitOperands.set(propagated, operand);
+				return propagated;
+			}
 			return awaited;
 		}
 		return { id: this.id(), kind: 'UnaryExpression', span: this.mergeSpan(tokenSpan(this.#fileId, operator), operand.span), operator: operator?.image === '-' ? '-' : '!', operand };
@@ -315,7 +324,12 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public contextualAggregateExpression(ctx: Ctx): A.ContextualAggregateExpression { return { id: this.id(), kind: 'ContextualAggregateExpression', span: contextSpan(this.#fileId, ctx), entries: this.visitNodes(nodes(ctx, 'contextualAggregateEntry')) }; }
 	public contextualAggregateEntry(ctx: Ctx): A.ContextualAggregateEntryNode { return { name: tokenText(ctx, 'IdentifierName'), value: this.visitNode(firstNode(ctx, 'expression')), span: contextSpan(this.#fileId, ctx) }; }
 	public listExpression(ctx: Ctx): A.ListExpression { return { id: this.id(), kind: 'ListExpression', span: contextSpan(this.#fileId, ctx), items: this.visitNodes(nodes(ctx, 'expression')) }; }
-	public parenthesizedOrTupleExpression(ctx: Ctx): A.Expression { const values = this.visitNodes<A.Expression>(nodes(ctx, 'expression')); return values.length === 1 ? values[0] as A.Expression : { id: this.id(), kind: 'TupleExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: values }; }
+	public parenthesizedOrTupleExpression(ctx: Ctx): A.Expression {
+		const values = this.visitNodes<A.Expression>(nodes(ctx, 'expression'));
+		if (values.length !== 1) return { id: this.id(), kind: 'TupleExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: values };
+		this.formatting?.group(values[0]!, firstToken(ctx, 'LParen'));
+		return values[0]!;
+	}
 	public conditionalExpression(ctx: Ctx): A.ConditionalExpression { const expressions = this.visitNodes<A.Expression>(nodes(ctx, 'expression')); return { id: this.id(), kind: 'ConditionalExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), condition: expressions[0]!, thenExpression: expressions[1]!, elseExpression: expressions[2]! }; }
 	public matchExpression(ctx: Ctx): A.MatchExpression { return { id: this.id(), kind: 'MatchExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), target: this.visitNode(firstNode(ctx, 'expression')), arms: this.visitNodes(nodes(ctx, 'matchArm')) }; }
 	public matchArm(ctx: Ctx): A.MatchArmNode { const expressions = nodes(ctx, 'expression'); return { pattern: this.visitNode(firstNode(ctx, 'pattern')), ...(expressions.length > 1 ? { guard: this.visitNode<A.Expression>(expressions[0]) } : {}), expression: this.visitNode<A.Expression>(expressions.at(-1)), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
@@ -341,7 +355,11 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		return { id: this.id(), kind: 'ListPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes<A.Pattern>(nodes(ctx, 'pattern')), ...(rest === undefined ? {} : { rest }) };
 	}
 	public tuplePattern(ctx: Ctx): A.TuplePattern { return { id: this.id(), kind: 'TuplePattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), items: this.visitNodes(nodes(ctx, 'pattern')) }; }
-	public variantPattern(ctx: Ctx): A.VariantPattern { return { id: this.id(), kind: 'VariantPattern', span: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'pattern')) }; }
+	public variantPattern(ctx: Ctx): A.VariantPattern {
+		const pattern: A.VariantPattern = { id: this.id(), kind: 'VariantPattern', span: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'pattern')) };
+		if (pattern.values.length === 0) this.formatting?.group(pattern, firstToken(ctx, 'LParen'));
+		return pattern;
+	}
 	public recordPattern(ctx: Ctx): A.RecordPattern { return { id: this.id(), kind: 'RecordPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), fields: this.visitNodes(nodes(ctx, 'recordPatternField')), rest: firstToken(ctx, 'Spread') !== undefined }; }
 	public recordPatternField(ctx: Ctx): A.RecordPatternField { const name = tokenText(ctx, 'Identifier'); const patternNode = firstNode(ctx, 'pattern'); return { name, pattern: patternNode === undefined ? { id: this.id(), kind: 'BindingPattern', span: tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')), name } : this.visitNode(patternNode), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 	public lambdaExpression(ctx: Ctx): A.LambdaExpression {
@@ -360,6 +378,12 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public parallelEntry(ctx: Ctx): A.ParallelEntryNode { return { name: tokenText(ctx, 'Identifier'), value: this.visitNode(firstNode(ctx, 'expression')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 
 	private foldBinary(ctx: Ctx, childName: string, operatorNames: readonly string[], factory?: (operator: string, left: A.Expression, right: A.Expression) => A.Expression): A.Expression {
+		// Most precedence levels just forward their single operand. Keep the
+		// full left fold (and its node ID order) for every operator chain.
+		const children = ctx[childName];
+		if (children?.length === 1 && isNode(children[0]!) && operatorNames.every(name => ctx[name] === undefined)) {
+			return this.visitNode(children[0]);
+		}
 		const values = this.visitNodes<A.Expression>(nodes(ctx, childName));
 		const operators = operatorNames.flatMap(name => tokens(ctx, name)).sort((a, b) => a.startOffset - b.startOffset);
 		let result = values[0]!;
@@ -386,7 +410,13 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	private mergeSpan(left: SourceSpan, right: SourceSpan): SourceSpan { return { fileId: left.fileId, start: left.start, end: right.end }; }
 	private spanFromChildren(children: readonly { readonly span: SourceSpan }[]): SourceSpan { return children.length === 0 ? zeroSpan(this.#fileId) : this.mergeSpan(children[0]!.span, children.at(-1)!.span); }
-	private currentNode(ctx: Ctx): CstNode | undefined { return Object.values(ctx).flat().find((value): value is CstNode => !isToken(value)); }
+	private currentNode(ctx: Ctx): CstNode | undefined {
+		for (const values of Object.values(ctx)) {
+			const node = values.find(isNode);
+			if (node !== undefined) return node;
+		}
+		return undefined;
+	}
 }
 
-export function buildAst(fileId: FileId, cst: CstNode): A.ModuleNode { return new AstBuilder(fileId).visit(cst) as A.ModuleNode; }
+export function buildAst(fileId: FileId, cst: CstNode, formatting?: FormattingSyntax): A.ModuleNode { return new AstBuilder(fileId, formatting).visit(cst) as A.ModuleNode; }
