@@ -772,6 +772,10 @@ test('project preview preserves the JS-facing Option shape and Virune-facing val
 		for (const [text, value] of [
 			[unannotated, { $tag: 'Some', $values: [42] }],
 			['@jsExport\n' + unannotated, 42],
+			['@jsExport ' + unannotated, 42],
+			['@jsExport()\t' + unannotated, 42],
+			['@jsExport(// )\r\n) ' + unannotated, 42],
+			['@jsExport pub fn value() -> Int? => Some(42)\npub fn main() -> Int? => value()\n', { $tag: 'Some', $values: [42] }],
 			['@jsExport\npub fn main() -> Int? => None\n', { $type: 'undefined' }],
 			['@jsExport\npub fn value() -> Int? => Some(42)\npub fn main() -> Int? => value()\n', { $tag: 'Some', $values: [42] }],
 			[unannotated, { $tag: 'Some', $values: [42] }],
