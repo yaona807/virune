@@ -1,7 +1,7 @@
 import { isUtf8 } from 'node:buffer';
 import { constants, lstat, mkdir, open, readdir, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import { buildProject, loadConfig, type AttributeNode, type Declaration, type ModuleNode, type RecordFieldNode, type TypeReferenceNode } from '@virune/compiler/experimental';
+import { buildProject, loadConfig, type AttributeNode, type Declaration, type ModuleNode, type RecordExpression, type RecordFieldNode, type SemanticModel, type TypeReferenceNode } from '@virune/compiler/experimental';
 import { TypeScriptInteropProvider } from '@virune/js-interop';
 
 export interface ApiSnapshotOptions {
@@ -50,7 +50,7 @@ export async function createApiSnapshot(options: ApiSnapshotOptions): Promise<{ 
 	const sourceRoot = resolve(root, result.config.sourceDir);
 	const modules = result.modules
 		.filter(module => module.ast !== undefined && isInside(sourceRoot, resolve(module.source.path)))
-		.map(module => snapshotModule(module.ast!, relative(sourceRoot, module.source.path).replaceAll('\\', '/')))
+		.map(module => snapshotModule(module.ast!, relative(sourceRoot, module.source.path).replaceAll('\\', '/'), module.semantic))
 		.filter(module => module.declarations.length > 0)
 		.sort((left, right) => compareNames(left.path, right.path));
 	const snapshot: ApiSnapshot = { schemaVersion: 1, languageVersion: result.config.languageVersion, modules };
@@ -140,17 +140,41 @@ function isSnapshot(bytes: Buffer): boolean {
 	return true;
 }
 
-function snapshotModule(module: ModuleNode, path: string): ApiModule {
-	const declarations = module.declarations.filter(isPublicDeclaration).map(snapshotDeclaration);
+type TypePrinter = (reference: TypeReferenceNode | RecordExpression) => string;
+
+function snapshotModule(module: ModuleNode, path: string, semantic: SemanticModel | undefined): ApiModule {
+	const importedTypes = new Map<string, string>();
+	const declarations: ApiDeclaration[] = [];
 	// Re-exports also form part of the public surface. Track each binding
 	// separately so grouping and import order do not change the snapshot.
 	for (const entry of module.imports) {
-		if (!entry.public || entry.sourceKind !== 'virune') continue;
+		if (entry.sourceKind !== 'virune') continue;
 		for (const { imported, local } of entry.items) {
+			const binding = semantic?.namedTypes.get(local);
+			if (binding !== undefined && semantic?.arena.get(binding).kind === 'named') {
+				importedTypes.set(local, `import(${JSON.stringify(entry.source)}).${imported}`);
+			}
+			if (!entry.public) continue;
 			const item = imported === local ? imported : `${imported} as ${local}`;
 			const signature = `import${entry.typeOnly ? ' type' : ''} { ${item} } from ${JSON.stringify(entry.source)}`;
 			declarations.push({ kind: 'reexport', name: local, signature, attributes: [] });
 		}
+	}
+	// A private import contributes only where its type occurs in the public
+	// surface. A generic parameter can shadow the import even in optional types.
+	const print: TypePrinter = reference => {
+		let name = reference.name;
+		const origin = importedTypes.get(name);
+		if (reference.kind === 'RecordExpression') return (origin ?? name) + typeArguments(reference.typeArguments, print);
+		if (origin !== undefined && semantic && reference.resolvedTypeId !== undefined) {
+			let resolved = semantic.arena.get(reference.resolvedTypeId);
+			if (reference.optional && resolved.kind === 'option') resolved = semantic.arena.get(resolved.value);
+			if (resolved.kind !== 'typeVariable') name = origin;
+		}
+		return formatType(reference, name, print);
+	};
+	for (const declaration of module.declarations) {
+		if (isPublicDeclaration(declaration)) declarations.push(snapshotDeclaration(declaration, print));
 	}
 	declarations.sort((left, right) => compareNames(left.name, right.name) || compareNames(left.kind, right.kind));
 	return { path, declarations };
@@ -160,8 +184,8 @@ function isPublicDeclaration(declaration: Declaration): boolean {
 	return 'public' in declaration && declaration.public === true;
 }
 
-function snapshotDeclaration(declaration: Declaration): ApiDeclaration {
-	const attributes = 'attributes' in declaration ? declaration.attributes.map(snapshotAttribute) : [];
+function snapshotDeclaration(declaration: Declaration, typeReference: TypePrinter): ApiDeclaration {
+	const attributes = 'attributes' in declaration ? declaration.attributes.map(attribute => snapshotAttribute(attribute, typeReference)) : [];
 	switch (declaration.kind) {
 		case 'FunctionDeclaration': {
 			const parameters = declaration.parameters.map(parameter => `${parameter.name}: ${typeReference(parameter.type)}`).join(', ');
@@ -170,7 +194,7 @@ function snapshotDeclaration(declaration: Declaration): ApiDeclaration {
 			return { kind: 'function', name: declaration.name, signature: `${declaration.async ? 'async ' : ''}fn ${declaration.name}${typeParameters(declaration.typeParameters)}(${parameters}) -> ${result}${effects}`, attributes };
 		}
 		case 'RecordDeclaration':
-			return { kind: 'record', name: declaration.name, signature: `record ${declaration.name}${typeParameters(declaration.typeParameters)}${deriveClause(declaration.derives)} { ${declaration.fields.map(fieldSignature).join(', ')} }`, attributes };
+			return { kind: 'record', name: declaration.name, signature: `record ${declaration.name}${typeParameters(declaration.typeParameters)}${deriveClause(declaration.derives)} { ${declaration.fields.map(field => fieldSignature(field, typeReference)).join(', ')} }`, attributes };
 		case 'EnumDeclaration':
 			return { kind: 'enum', name: declaration.name, signature: `enum ${declaration.name}${typeParameters(declaration.typeParameters)}${deriveClause(declaration.derives)} { ${declaration.variants.map(variant => `${variant.name}${variant.values.length === 0 ? '' : `(${variant.values.map(typeReference).join(', ')})`}`).join(', ')} }`, attributes };
 		case 'NewtypeDeclaration': return { kind: 'newtype', name: declaration.name, signature: `newtype ${declaration.name} = ${typeReference(declaration.underlying)}`, attributes };
@@ -180,34 +204,35 @@ function snapshotDeclaration(declaration: Declaration): ApiDeclaration {
 	}
 }
 
-function fieldSignature(field: RecordFieldNode): string {
-	const annotations = field.attributes.map(snapshotAttribute)
+function fieldSignature(field: RecordFieldNode, typeReference: TypePrinter): string {
+	const annotations = field.attributes.map(attribute => snapshotAttribute(attribute, typeReference))
 		.sort((left, right) => compareNames(left.name, right.name))
 		.map(item => `@${item.name}${item.arguments.length === 0 ? '' : `(${item.arguments.join(', ')})`}`);
 	return [...annotations, `${field.name}: ${typeReference(field.type)}`].join(' ');
 }
 
-function snapshotAttribute(attribute: AttributeNode): ApiAttribute {
-	return { name: attribute.name, arguments: attribute.arguments.map(attributeArgument) };
+function snapshotAttribute(attribute: AttributeNode, print: TypePrinter): ApiAttribute {
+	return { name: attribute.name, arguments: attribute.arguments.map(argument => attributeArgument(argument, print)) };
 }
 
 // JSON defaults can be nested constants. Keep their values independent of
 // source offsets, spacing and comments.
-function attributeArgument(value: AttributeNode['arguments'][number]): string {
+function attributeArgument(value: AttributeNode['arguments'][number], print: TypePrinter): string {
+	const render = (argument: AttributeNode['arguments'][number]) => attributeArgument(argument, print);
 	switch (value.kind) {
 		case 'LiteralExpression':
 			if (value.literalKind === 'String') return JSON.stringify(value.value);
 			if (value.literalKind === 'BigInt') return `${String(value.value)}n`;
 			return String(value.value);
 		case 'IdentifierExpression': return value.name;
-		case 'ListExpression': return `[${value.items.map(attributeArgument).join(', ')}]`;
-		case 'TupleExpression': return `(${value.items.map(attributeArgument).join(', ')})`;
+		case 'ListExpression': return `[${value.items.map(render).join(', ')}]`;
+		case 'TupleExpression': return `(${value.items.map(render).join(', ')})`;
 		case 'RecordExpression': {
-			const fields = value.entries.map(entry => `${entry.name}: ${attributeArgument(entry.value)}`);
-			return `${value.name}${typeArguments(value.typeArguments)} { ${fields.join(', ')} }`;
+			const fields = value.entries.map(entry => `${entry.name}: ${render(entry.value)}`);
+			return `${print(value)} { ${fields.join(', ')} }`;
 		}
 		case 'CallExpression':
-			return `${attributeArgument(value.callee)}${typeArguments(value.typeArguments)}(${value.arguments.map(attributeArgument).join(', ')})`;
+			return `${render(value.callee)}${typeArguments(value.typeArguments, print)}(${value.arguments.map(render).join(', ')})`;
 		default: return `<${value.kind}>`;
 	}
 }
@@ -218,18 +243,18 @@ function typeParameters(parameters: readonly { readonly name: string }[]): strin
 
 function deriveClause(derives: readonly string[]): string { return derives.length === 0 ? '' : ` derives ${derives.join(', ')}`; }
 
-function typeArguments(types: readonly TypeReferenceNode[]): string {
+function typeArguments(types: readonly TypeReferenceNode[], typeReference: TypePrinter): string {
 	return types.length === 0 ? '' : `<${types.map(typeReference).join(', ')}>`;
 }
 
-function typeReference(reference: TypeReferenceNode): string {
+function formatType(reference: TypeReferenceNode, name: string, typeReference: TypePrinter): string {
 	if (reference.functionType !== undefined) {
 		const { async, parameters, result, effects } = reference.functionType;
 		const uses = effects.length === 0 ? '' : ` uses ${effects.join(', ')}`;
 		return `${async ? 'async ' : ''}fn(${parameters.map(typeReference).join(', ')}) -> ${typeReference(result)}${uses}${reference.optional ? '?' : ''}`;
 	}
 	if (reference.name === '$Tuple') return `(${reference.arguments.map(typeReference).join(', ')})${reference.optional ? '?' : ''}`;
-	return `${reference.name}${typeArguments(reference.arguments)}${reference.optional ? '?' : ''}`;
+	return `${name}${typeArguments(reference.arguments, typeReference)}${reference.optional ? '?' : ''}`;
 }
 
 function isInside(root: string, target: string): boolean {

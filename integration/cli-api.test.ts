@@ -58,6 +58,74 @@ test('CLI api tracks public imports by exported name and target independent of g
 	await assert.rejects(check(), /snapshot is out of date/u);
 });
 
+test('CLI api records the type binding used in a public signature, independent of its local spelling', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const source = join(root, 'src/main.virune');
+	const output = join(root, 'virune.api.json');
+	await writeFile(join(root, 'src/a.virune'), 'pub type First = Int\npub type Second = String\npub fn helper() -> Int => 1\n');
+	await writeFile(join(root, 'src/b.virune'), 'pub type First = String\npub type Second = String\npub fn helper() -> Int => 2\n');
+	const facade = (file: string, type: string, alias: string, helper: string) => [
+		'import { ' + type + ' as ' + alias + ' } from "./' + file + '.virune"',
+		'import { helper } from "./' + helper + '.virune"',
+		'pub record Box { x: ' + alias + ' }',
+		'@jsExport',
+		'pub fn echo(x: Box) -> Box => x',
+		'fn local() -> Int => helper()',
+		'',
+	].join('\n');
+	await writeFile(source, facade('a', 'First', 'Token', 'a'));
+	await runCli(['api', root]);
+	const before = await readFile(output, 'utf8');
+	const snapshot = JSON.parse(before);
+	const entry = snapshot.modules.find((item: { path: string }) => item.path === 'main.virune');
+	assert.deepEqual(entry.declarations.map((item: { name: string }) => item.name), ['Box', 'echo']);
+	assert.equal(entry.declarations[0].signature, 'record Box { x: import("./a.virune").First }');
+	const check = () => runCli(['api', root, '--check']);
+	await writeFile(source, facade('a', 'First', 'Id', 'b'));
+	await check();
+	for (const [file, type] of [['a', 'Second'], ['b', 'First'], ['b', 'Second']] as const) {
+		await writeFile(source, facade(file, type, 'Token', 'a'));
+		await assert.rejects(check(), /snapshot is out of date/u);
+		assert.equal(await readFile(output, 'utf8'), before);
+	}
+});
+
+test('CLI api follows type-only imports in nested types and respects generic parameters', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const source = join(root, 'src/main.virune');
+	for (const file of ['a', 'b']) await writeFile(join(root, 'src/' + file + '.virune'), 'pub record Item { x: Int }\n');
+	const moduleText = (file: string) => 'import type { Item as Token } from "./' + file + '.virune"\n'
+		+ 'pub record Local<Token> { stored: Token? }\n'
+		+ 'pub type Handler = fn(List<Token?>) -> (Token, Int)\n';
+	await writeFile(source, moduleText('a'));
+	await runCli(['api', root]);
+	const snapshot = JSON.parse(await readFile(join(root, 'virune.api.json'), 'utf8'));
+	const entry = snapshot.modules.find((item: { path: string }) => item.path === 'main.virune');
+	assert.deepEqual(entry.declarations.map((item: { signature: string }) => item.signature), [
+		'type Handler = fn(List<import("./a.virune").Item?>) -> (import("./a.virune").Item, Int)',
+		'record Local<Token> { stored: Token? }',
+	]);
+	await writeFile(source, moduleText('b'));
+	await assert.rejects(runCli(['api', root, '--check']), /snapshot is out of date/u);
+});
+
+test('CLI api ignores a private import rename inside a nested JSON default', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const path = join(root, 'src/main.virune');
+	await writeFile(join(root, 'src/model.virune'), 'pub record Point derives Json { x: Int }\n');
+	const source = 'import { Point as Origin } from "./model.virune"\n'
+		+ 'pub record Viewport derives Json {\n @jsonDefault(Some(Origin { x: 1 }))\n origin: Origin?\n}\n';
+	await writeFile(path, source);
+	await runCli(['api', root]);
+	await writeFile(path, source.replaceAll('Origin', 'Start'));
+	await runCli(['api', root, '--check']);
+	await writeFile(path, source.replace('x: 1', 'x: 2'));
+	await assert.rejects(runCli(['api', root, '--check']), /snapshot is out of date/u);
+});
+
 test('CLI api checks record field names, JS optionality and nested JSON defaults', async () => {
 	const root = await makeCliProject();
 	await runCli(['init', root]);
