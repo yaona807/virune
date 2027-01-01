@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { buildProject, type ProjectHost } from '../src/project/project.js';
+import { rootTaskContext, TaskCancelledError } from '@virune/runtime';
+import { buildProject, ProjectBuildCache, type ProjectHost } from '../src/project/project.js';
 
 async function withProject(run: (root: string) => Promise<void>, parent = tmpdir()): Promise<void> {
 	const root = await mkdtemp(join(parent, 'virune-project-host-'));
@@ -832,6 +833,138 @@ test('accepted repeated imports execute through a public forwarding module', asy
 			assert.equal(actual.run(), 42);
 		}, parent);
 	}
+});
+
+test('Virune imports of @jsExport functions retain native values through public aliases', async () => {
+	const parent = resolve('.cache');
+	await mkdir(parent, { recursive: true });
+	await withProject(async root => {
+		await writeFile(join(root, 'src/model.virune'), [
+			'@jsExport',
+			'pub fn source() -> Int? => Some(41)',
+			'@jsExport',
+			'pub fn identity(value: Int?) -> Int? => value',
+			'@jsExport',
+			'pub async fn later() -> Int? => Some(42)',
+			'@jsExport',
+			'pub async fn pause(ms: Int) -> Unit uses Task => await Task.sleep(Duration.milliseconds(ms))',
+			'pub fn increment(value: Int) -> Int => value + 1',
+		].join('\n') + '\n');
+		await writeFile(join(root, 'src/bridge.virune'), 'pub import { source as debugValue, identity, increment } from "./model.virune"\n');
+		await writeFile(join(root, 'src/api.virune'), 'pub import { debugValue as get, identity as copy, increment as add } from "./bridge.virune"\n');
+		await writeFile(join(root, 'src/main.virune'), [
+			'import { get, copy, add } from "./api.virune"',
+			'import { source as original, later, pause } from "./model.virune"',
+			'pub fn run() -> Int => match copy(get()) { Some(value) => add(value), None => 0 }',
+			'pub fn direct() -> Int => match original() { Some(value) => value, None => 0 }',
+			'pub async fn wait() -> Unit uses Task => await pause(1)',
+			'pub async fn delayed() -> Int {',
+			'\tlet result = await later()',
+			'\treturn match result { Some(value) => value, None => 0 }',
+			'}',
+		].join('\n') + '\n');
+
+		const result = await buildProject(root, { write: true });
+		assert.deepEqual(result.diagnostics.filter(item => item.severity === 'error'), []);
+		const entry = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		const reason = new Error('cancel imported function');
+		const cancelled = rootTaskContext(AbortSignal.abort(reason));
+		await assert.rejects(entry.wait(cancelled), error => error instanceof TaskCancelledError && error.reason === reason);
+		assert.equal(entry.direct(), 41);
+		assert.equal(await entry.delayed(), 42);
+		assert.equal(entry.run(), 42);
+		const api = await import(pathToFileURL(join(root, 'dist/api.js')).href);
+		const model = await import(pathToFileURL(join(root, 'dist/model.js')).href);
+		assert.equal(api.get, model.source);
+		assert.equal(api.copy, model.identity);
+		assert.equal(api.get(), 41);
+		assert.equal(api.copy(42), 42);
+		assert.throws(() => api.copy('invalid'));
+		assert.equal(await model.later(), 42);
+		assert.equal(api.add(41), 42);
+	}, parent);
+});
+
+test('imports from independently built @jsExport packages keep their public ESM names', async () => {
+	const parent = resolve('.cache');
+	await mkdir(parent, { recursive: true });
+	await withProject(async root => {
+		const library = join(root, 'node_modules/points');
+		await mkdir(join(library, 'src'), { recursive: true });
+		await writeFile(join(library, 'package.json'), JSON.stringify({
+			name: 'points', type: 'module',
+			exports: { '.': { virune: './src/main.virune', import: './dist/main.js' } },
+		}));
+		await writeFile(join(library, 'virune.json'), await readFile(join(root, 'virune.json')));
+		await writeFile(join(library, 'src/main.virune'), '@jsExport\npub fn add(n: Int) -> Int => n + 1\n');
+		const provider = await buildProject(library, { write: true });
+		assert.deepEqual(provider.diagnostics.filter(item => item.severity === 'error'), []);
+
+		await writeFile(join(root, 'src/api.virune'), 'pub import { add as advance } from "points"\n');
+		await writeFile(join(root, 'src/main.virune'), [
+			'import { add } from "points"',
+			'import { advance } from "./api.virune"',
+			'pub fn run() -> Int => advance(add(40))',
+		].join('\n') + '\n');
+		const consumer = await buildProject(root, { write: true });
+		assert.deepEqual(consumer.diagnostics.filter(item => item.severity === 'error'), []);
+		const entry = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+		assert.equal(entry.run(), 42);
+		const api = await import(pathToFileURL(join(root, 'dist/api.js')).href);
+		const external = await import(pathToFileURL(join(library, 'dist/main.js')).href);
+		assert.equal(api.advance, external.add);
+	}, parent);
+});
+
+test('an @jsExport alias can change its runtime link without changing its declaration', async () => {
+	await withProject(async root => {
+		const cache = new ProjectBuildCache();
+		const main = join(root, 'src/main.virune');
+		const files = new Map([
+			[join(root, 'virune.json'), JSON.stringify({ sourceDir: '.' })],
+			[join(root, 'node_modules/points/package.json'), JSON.stringify({ exports: { virune: './score.virune' } })],
+			[join(root, 'node_modules/points/score.virune'), '@jsExport\npub fn score() -> Int => 42\n'],
+			[main, 'import { read } from "./api.virune"\npub fn run() -> Int => read()\n'],
+		]);
+		const host = overlayHost(files);
+		for (const source of ['points', '../node_modules/points/score.virune', 'points']) {
+			files.set(join(root, 'src/api.virune'), 'pub import { score as read } from "' + source + '"\n');
+			const warm = await buildProject(root, { host, write: false, incrementalCache: cache });
+			const cold = await buildProject(root, { host, write: false });
+			assert.deepEqual(warm.diagnostics, []);
+			assert.deepEqual(warm.modules.map(item => item.output), cold.modules.map(item => item.output));
+			const code = warm.modules.find(item => item.source.path === main)?.output?.code;
+			assert.ok(code);
+			assert.equal(code.includes('$virune_native_read'), source !== 'points');
+		}
+	});
+});
+
+test('incremental @jsExport links follow the requested bindings of unchanged providers', async () => {
+	await withProject(async root => {
+		const cache = new ProjectBuildCache();
+		const provider = join(root, 'src/helper.virune');
+		const entry = join(root, 'src/main.virune');
+		const functions = '@jsExport\npub fn first() -> Int? => Some(1)\n@jsExport\npub fn second() -> Int? => Some(2)\npub fn other() -> Int => 3\n';
+		const unwrapped = functions.replaceAll('@jsExport\n', '');
+		for (const [name, source] of [
+			['other', functions], ['first', functions], ['second', functions], ['second', functions],
+			['second', unwrapped], ['second', functions], ['other', functions],
+		] as const) {
+			await writeFile(provider, source);
+			const value = name === 'other' ? 'get()' : 'match get() { Some(n) => n, None => 0 }';
+			await writeFile(entry, 'import { ' + name + ' as get } from "./helper.virune"\npub fn run() -> Int => ' + value + '\n');
+			const warm = await buildProject(root, { write: false, incrementalCache: cache });
+			const cold = await buildProject(root, { write: false });
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			assert.deepEqual(warm.diagnostics.filter(item => item.severity === 'error'), []);
+			assert.deepEqual(warm.modules.map(item => item.output), cold.modules.map(item => item.output));
+			const code = warm.modules.find(item => item.source.path === provider)?.output?.code;
+			assert.ok(code);
+			assert.equal(code.includes('$virune_native_first'), name === 'first');
+			assert.equal(code.includes('$virune_native_second'), name === 'second' && source === functions);
+		}
+	});
 });
 
 test('repeated private type imports do not relax alias and public export conflicts', async () => {
