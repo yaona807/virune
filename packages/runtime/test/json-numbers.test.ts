@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { FfiTypeDescriptor } from '../src/ffi.js';
 import {
 	None, Ok, Some, ViruneSet, viruneEquals, decodeFloat, decodeJsonValue, encodeJsonValue, parseJson, type JsonError, type Result,
 } from '../src/index.js';
@@ -202,4 +203,32 @@ test('an encoding reads each numeric descriptor kind once', () => {
 	const descriptor = { get kind(): 'int' | 'float' { return ++reads === 1 ? 'int' : 'float'; } };
 	assert.equal(encodeJsonValue(0.5, descriptor).$tag, 'Err');
 	assert.equal(reads, 1);
+});
+
+test('nested options preserve numeric validation across both descriptor traversals', () => {
+	function nest(value: unknown, type: FfiTypeDescriptor, depth: number) {
+		for (let i = 0; i < depth; i++) {
+			value = Some(value);
+			type = { kind: 'option', value: type };
+		}
+		return { value, type };
+	}
+	for (const depth of [0, 63, 64, 96, 2048]) {
+		const item = nest(-0, float, depth);
+		assert.deepEqual(encodeJsonValue(item.value, item.type), Ok('-0'));
+		const list = nest([0.5, 1, Infinity], { kind: 'list', item: int }, depth);
+		const descriptor = {
+			kind: 'record', name: 'Sample', fields: {
+				first: float, counts: { type: list.type, jsonName: 'sizes' }, last: float,
+			},
+		} as const;
+		const invalid = encodeJsonValue({ first: NaN, counts: list.value, last: -Infinity }, descriptor);
+		assert.deepEqual(errors(invalid).map(({ path, expected }) => [path, expected]), [
+			['$.first', 'finite Float'], ['$.sizes[0]', 'Int'], ['$.sizes[2]', 'Int'], ['$.last', 'finite Float'],
+		]);
+		let calls = 0;
+		const opaque = nest({ toJSON() { calls++; return { values: [-0, Infinity] }; } }, { kind: 'unknown' }, depth);
+		assert.deepEqual(errors(encodeJsonValue(opaque.value, opaque.type)).map(issue => issue.path), ['$.values[1]']);
+		assert.equal(calls, 1);
+	}
 });

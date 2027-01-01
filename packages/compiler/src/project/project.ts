@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type * as A from '../ast/nodes.js';
 import { checkModule, type SemanticModel } from '../checker/checker.js';
+import { referencedTypeNames, type TypeDeclaration } from '../checker/type-declarations.js';
 import { emitJavaScript, type EmitResult } from '../codegen/emitter.js';
 import { DiagnosticBag, type Diagnostic } from '../diagnostics/diagnostic.js';
 import { lowerToHir } from '../hir/lower.js';
@@ -996,7 +997,6 @@ interface ExportEntry {
 	readonly visibility: ExportVisibility;
 }
 
-type TypeDeclaration = A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
 
 interface ModuleInterface {
 	readonly hasComponent: boolean;
@@ -1201,7 +1201,7 @@ function buildImportModel(
 				return typeReferenceCloner(rename, next, signatureTypeBindings, parameters);
 			};
 
-			for (const [name, declaration] of orderImportedAliases(requiredTypes)) {
+			for (const [name, declaration] of requiredTypes) {
 				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
@@ -1351,64 +1351,6 @@ function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, on
 		result.set(name, declaration);
 		for (const dependency of [...referencedTypeNames(declaration)].reverse()) pending.push(dependency);
 	}
-	return result;
-}
-
-function orderImportedAliases(types: ReadonlyMap<string, TypeDeclaration>): Iterable<readonly [string, TypeDeclaration]> {
-	// Alias targets need their dependencies first, but the checker finalizes
-	// nominal declarations in separate phases whose existing order must stay.
-	const seen = new Set<string>();
-	const ordered = new Set<string>();
-	const visit = (name: string): boolean => {
-		const declaration = types.get(name);
-		if (declaration?.kind !== 'TypeAliasDeclaration') return true;
-		if (seen.has(name)) return ordered.has(name);
-		seen.add(name);
-		for (const dependency of referencedTypeNames(declaration)) {
-			if (!visit(dependency)) return false;
-		}
-		ordered.add(name);
-		return true;
-	};
-	for (const name of types.keys()) visit(name);
-	if (ordered.size < 2) return types;
-	const aliases = ordered.values();
-	// Aliases in or depending on cycles keep their old slots.
-	return [...types].map(([name, declaration]) => {
-		if (!ordered.has(name)) return [name, declaration] as const;
-		const alias = aliases.next().value!;
-		return [alias, types.get(alias)!] as const;
-	});
-}
-
-function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
-	const result = new Set<string>();
-	const addReference = (reference: A.TypeReferenceNode, typeParameters: ReadonlySet<string>): void => {
-		if (reference.functionType !== undefined) {
-			for (const parameter of reference.functionType.parameters) addReference(parameter, typeParameters);
-			addReference(reference.functionType.result, typeParameters);
-			return;
-		}
-		// The parser uses $Tuple for structural syntax. Only its elements
-		// can name declarations in the owning module.
-		if (reference.name !== '$Tuple' && !typeParameters.has(reference.name)) result.add(reference.name);
-		for (const argument of reference.arguments) addReference(argument, typeParameters);
-	};
-	if (declaration.kind === 'FunctionDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const parameter of declaration.parameters) addReference(parameter.type, parameters);
-		if (declaration.returnType !== undefined) addReference(declaration.returnType, parameters);
-	} else if (declaration.kind === 'ComponentDeclaration') {
-		for (const parameter of declaration.parameters) addReference(parameter.type, new Set());
-	} else if (declaration.kind === 'RecordDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const field of declaration.fields) addReference(field.type, parameters);
-	} else if (declaration.kind === 'EnumDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const variant of declaration.variants) for (const value of variant.values) addReference(value, parameters);
-	} else if (declaration.kind === 'NewtypeDeclaration') addReference(declaration.underlying, new Set());
-	else if (declaration.kind === 'TypeAliasDeclaration') addReference(declaration.target, new Set(declaration.typeParameters.map(item => item.name)));
-	else if (declaration.kind === 'TopLevelLetDeclaration' && declaration.annotation !== undefined) addReference(declaration.annotation, new Set());
 	return result;
 }
 

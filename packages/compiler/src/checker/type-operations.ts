@@ -1,6 +1,9 @@
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
 import type { SourceSpan, TypeId } from '../source.js';
-import { TypeArena } from '../types/types.js';
+import { TypeArena, type Type } from '../types/types.js';
+
+type NamedType = Extract<Type, { readonly kind: 'named' }>;
+interface AppliedNamed { readonly base: TypeId; readonly substitutions: ReadonlyMap<string, TypeId> }
 
 export interface TypeOperationsOptions {
 	readonly arena: TypeArena;
@@ -11,6 +14,8 @@ export interface TypeOperationsOptions {
 export class TypeOperations {
 	readonly #arena: TypeArena;
 	readonly #diagnostics: DiagnosticBag;
+	readonly #appliedNamed = new Map<TypeId, AppliedNamed>();
+	readonly #specializedNamed = new Map<string, TypeId>();
 
 	public constructor(options: TypeOperationsOptions) {
 		this.#arena = options.arena;
@@ -81,15 +86,26 @@ export class TypeOperations {
 	}
 
 	public containsTypeVariable(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return false; seen.add(typeId);
-		const type = this.#arena.get(typeId);
-		if (type.kind === 'typeVariable') return true;
-		if (type.kind === 'list' || type.kind === 'set' || type.kind === 'option' || type.kind === 'future') return this.containsTypeVariable(type.kind === 'list' ? type.element : type.kind === 'set' ? type.element : type.value, seen);
-		if (type.kind === 'map') return this.containsTypeVariable(type.key, seen) || this.containsTypeVariable(type.value, seen);
-		if (type.kind === 'result') return this.containsTypeVariable(type.value, seen) || this.containsTypeVariable(type.error, seen);
-		if (type.kind === 'tuple') return type.items.some(item => this.containsTypeVariable(item, seen));
-		if (type.kind === 'function') return type.parameters.some(item => this.containsTypeVariable(item, seen)) || this.containsTypeVariable(type.result, seen);
-		if (type.kind === 'named') return type.arguments.some(item => this.containsTypeVariable(item, seen));
+		const pending = [typeId];
+		while (pending.length > 0) {
+			const id = pending.pop()!;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			const type = this.#arena.get(id);
+			if (type.kind === 'typeVariable') return true;
+			switch (type.kind) {
+				case 'list': case 'set': pending.push(type.element); break;
+				case 'option': case 'future': pending.push(type.value); break;
+				case 'map': pending.push(type.value, type.key); break;
+				case 'result': pending.push(type.error, type.value); break;
+				case 'tuple': for (let i = type.items.length - 1; i >= 0; i--) pending.push(type.items[i]!); break;
+				case 'function':
+					pending.push(type.result);
+					for (let i = type.parameters.length - 1; i >= 0; i--) pending.push(type.parameters[i]!);
+					break;
+				case 'named': for (let i = type.arguments.length - 1; i >= 0; i--) pending.push(type.arguments[i]!); break;
+			}
+		}
 		return false;
 	}
 
@@ -111,19 +127,28 @@ export class TypeOperations {
 	}
 
 	public supportsJson(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return true; seen.add(typeId);
-		const type = this.#arena.get(typeId);
-		if (type.kind === 'primitive') return ['Bool', 'Int', 'Float', 'String', 'Unit', 'Unknown'].includes(type.name);
-		if (type.kind === 'list' || type.kind === 'set' || type.kind === 'option') return this.supportsJson(type.kind === 'list' ? type.element : type.kind === 'set' ? type.element : type.value, seen);
-		if (type.kind === 'map') return this.#arena.equals(type.key, this.#arena.string) && this.supportsJson(type.value, seen);
-		if (type.kind === 'result') return this.supportsJson(type.value, seen) && this.supportsJson(type.error, seen);
-		if (type.kind === 'tuple') return type.items.every(item => this.supportsJson(item, seen));
-		if (type.kind === 'named') {
-			if (type.derives?.has('Json') === true || type.name === 'JsonError') return true;
-			if ((type.declarationKind === 'newtype' || type.declarationKind === 'alias') && type.underlying !== undefined) return this.supportsJson(type.underlying, seen);
-			return false;
+		const pending = [typeId];
+		while (pending.length > 0) {
+			const id = pending.pop()!;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			const type = this.#arena.get(id);
+			switch (type.kind) {
+				case 'primitive': if (!['Bool', 'Int', 'Float', 'String', 'Unit', 'Unknown'].includes(type.name)) return false; break;
+				case 'list': case 'set': pending.push(type.element); break;
+				case 'option': pending.push(type.value); break;
+				case 'map': if (!this.#arena.equals(type.key, this.#arena.string)) return false; pending.push(type.value); break;
+				case 'result': pending.push(type.error, type.value); break;
+				case 'tuple': for (let i = type.items.length - 1; i >= 0; i--) pending.push(type.items[i]!); break;
+				case 'named':
+					if (type.derives?.has('Json') === true || type.name === 'JsonError') break;
+					if ((type.declarationKind === 'newtype' || type.declarationKind === 'alias') && type.underlying !== undefined) pending.push(type.underlying);
+					else return false;
+					break;
+				default: return false;
+			}
 		}
-		return false;
+		return true;
 	}
 
 	public supportsDerivedEq(typeId: TypeId, owner: TypeId, seen = new Set<TypeId>()): boolean {
@@ -191,6 +216,36 @@ export class TypeOperations {
 		else if (patternType.kind === 'named' && actualType.kind === 'named' && patternType.definitionId === actualType.definitionId && patternType.arguments.length === actualType.arguments.length) patternType.arguments.forEach((item, index) => this.unify(item, actualType.arguments[index]!, substitutions));
 	}
 
+	/** Apply a nominal declaration without copying its transitive member graph. */
+	public applyNamed(baseId: TypeId, args: readonly TypeId[], substitutions: ReadonlyMap<string, TypeId>, intern = false): TypeId {
+		const base = this.#arena.get(baseId);
+		if (base.kind !== 'named') return baseId;
+		const key = `${baseId}<${args.join(',')}>`;
+		if (intern) {
+			const existing = this.#specializedNamed.get(key);
+			if (existing !== undefined) return existing;
+		}
+		const named: NamedType = { kind: 'named', name: base.name, definitionId: base.definitionId, declarationKind: base.declarationKind, arguments: args, ...(base.derives === undefined ? {} : { derives: base.derives }), ...(base.mustUse === undefined ? {} : { mustUse: base.mustUse }) };
+		let fields: ReadonlyMap<string, TypeId> | undefined;
+		let variants: ReadonlyMap<string, readonly TypeId[]> | undefined;
+		// Only finalized member templates use this path. Pending recursive
+		// references retain the existing incomplete snapshot semantics.
+		if (base.declarationKind === 'record') Object.defineProperty(named, 'fields', { enumerable: true, get: () => {
+			if (fields === undefined && base.fields !== undefined) fields = new Map([...base.fields].map(([name, field]) => [name, this.substitute(field, substitutions)]));
+			return fields;
+		} });
+		if (base.declarationKind === 'enum') Object.defineProperty(named, 'variants', { enumerable: true, get: () => {
+			if (variants === undefined && base.variants !== undefined) variants = new Map([...base.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))]));
+			return variants;
+		} });
+		const id = this.#arena.add(named);
+		this.#appliedNamed.set(id, { base: baseId, substitutions });
+		if (intern) this.#specializedNamed.set(key, id);
+		return id;
+	}
+
+	public appliedNamedBase(typeId: TypeId): TypeId | undefined { return this.#appliedNamed.get(typeId)?.base; }
+
 	public substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId {
 		if (substitutions.size === 0) return typeId;
 		const type = this.#arena.get(typeId);
@@ -203,7 +258,23 @@ export class TypeOperations {
 		if (type.kind === 'result') return this.#arena.result(this.substitute(type.value, substitutions), this.substitute(type.error, substitutions));
 		if (type.kind === 'future') return this.#arena.future(this.substitute(type.value, substitutions));
 		if (type.kind === 'function') return this.#arena.function(type.parameters.map(item => this.substitute(item, substitutions)), this.substitute(type.result, substitutions), type.typeParameters, type.async, type.effects);
-		if (type.kind === 'named' && (type.arguments.some(item => this.containsTypeVariable(item)) || type.fields !== undefined || type.variants !== undefined)) return this.#arena.namedInstance(type, type.arguments.map(item => this.substitute(item, substitutions)), { ...(type.fields === undefined ? {} : { fields: new Map([...type.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])) }), ...(type.variants === undefined ? {} : { variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))])) }), ...(type.underlying === undefined ? {} : { underlying: this.substitute(type.underlying, substitutions) }) });
-		return typeId;
+		// Only open arguments can be specialized in the current scope. Closed
+		// members belong to their own declaration and may lead back to it.
+		if (type.kind !== 'named' || !type.arguments.some(item => this.containsTypeVariable(item))) return typeId;
+		const args = type.arguments.map(item => this.substitute(item, substitutions));
+		const applied = this.#appliedNamed.get(typeId);
+		if (applied !== undefined) {
+			const bindings = new Map([...applied.substitutions].map(([name, value]) => [name, this.substitute(value, substitutions)]));
+			return this.applyNamed(applied.base, args, bindings, true);
+		}
+		return this.#arena.namedInstance(type, args, {
+			...(type.fields === undefined ? {} : {
+				fields: new Map([...type.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])),
+			}),
+			...(type.variants === undefined ? {} : {
+				variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))])),
+			}),
+			...(type.underlying === undefined ? {} : { underlying: this.substitute(type.underlying, substitutions) }),
+		});
 	}
 }
