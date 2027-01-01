@@ -68,15 +68,19 @@ pub fn frontendAstNode(id: Int, kind: String, text: String, span: ParserSpan, ch
 	}
 }
 
-pub fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
-	let mut count = 0
+pub fn attributeArguments(attribute: FrontendAstNode, parse: FrontendParseResult) -> List<Int> {
+	let mut ids: List<Int> = []
 	for childId in attribute.children {
-		count = count + (match List.get(parse.nodes, childId) {
-			Some(child) => if child.kind == "CallArguments" then List.length(child.children) else 0
-			None => 0
-		})
+		ids = match List.get(parse.nodes, childId) {
+			Some(child) => if child.kind == "CallArguments" then List.concat(ids, child.children) else ids
+			None => ids
+		}
 	}
-	return count
+	return ids
+}
+
+pub fn attributeArgumentCount(attribute: FrontendAstNode, parse: FrontendParseResult) -> Int {
+	return List.length(attributeArguments(attribute, parse))
 }
 
 pub fn hasDeclarationAttribute(declaration: FrontendAstNode, parse: FrontendParseResult, name: String) -> Bool {

@@ -8,10 +8,10 @@ import { publicPrefixAt } from "./project-linker.virune"
 import { FfiPlacementIssue, unsafeModulePlacement, unsafeExternPlacement } from "./frontend-ffi.virune"
 import { knownEffect } from "./frontend-effect-checker.virune"
 import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities, builtinSupportsDerivedEq } from "./checker.virune"
-import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, runtimeImportLine, safeName } from "./emitter.virune"
+import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, recordMetadataBindingName, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { validMustUseTarget } from "./frontend-must-use.virune"
-import { attributeArgumentCount, hasDeclarationAttribute } from "./frontend-parser-model.virune"
+import { attributeArguments, hasDeclarationAttribute } from "./frontend-parser-model.virune"
 import { isBuiltinDataTypeName } from "./frontend-semantic.virune"
 import { builtinSourceTypeArity, builtinSourceReferenceArity, builtinGenericTypeArity, isBuiltinValueName, isGlobalBuiltinValueName, isSupportedQualifiedNamespace, isValidationApplication } from "./builtin-names.virune"
 import { FrontendAstNode, FrontendParseResult, ParserDiagnostic, ParserPosition, ParserSpan, parserDiagnostic, parserPosition, parserSpan } from "./frontend-parser-model.virune"
@@ -1274,7 +1274,7 @@ fn directImportedResult(records: List<ProjectRecordImport>, provider: String, lo
 	return false
 }
 
-fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>) -> Result<ImportedSignatures, List<ProjectCompilerDiagnosticV1>> {
+fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<ParsedMvpProjectSource>, frontendModules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>, packageLinks: List<PackageFunctionLink>, localRecords: List<String>) -> Result<ImportedSignatures, List<ProjectCompilerDiagnosticV1>> {
 	let mut signatures: List<ProjectExternalSignature> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for importValue in projectModule.moduleValue.imports {
@@ -1320,7 +1320,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						span: binding.span,
 					}
 					}
-					if isGlobalBuiltinValueName(binding.localName) {
+					if isGlobalBuiltinValueName(binding.localName) || hasFieldName(localRecords, binding.localName) {
 						let directBinding = DirectImportedBinding {
 							targetPath: targetPath,
 							localName: binding.localName,
@@ -2544,10 +2544,11 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
-// Legacy anchors incompatible match results to the complete scrutinee CST.
+// Legacy anchors incompatible match results and missing cases to the scrutinee.
 // The MVP expression arena drops grouping parentheses. Recover the range
 // from the matching frontend node using the owning source and match start.
-fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+fn matchTargetDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	let code = if item.code == "MatchResultMismatch" then "L2042" else if item.code == "MatchValueMismatch" then "L2043" else item.code
 	for source in modules {
 		if source.path != path {
 			continue
@@ -2562,14 +2563,14 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 				None => node
 			}
 			let location = recordDiagnosticSpan(text, nodes, target)
-			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+			return sourceDiagnostic(path, parserDiagnostic(code, item.message, location))
 		}
 	}
 	// Always project the internal diagnostic code, even if no frontend
 	// match node is available. Do not invent an unrelated source range.
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
-	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+	return sourceDiagnostic(path, parserDiagnostic(code, item.message, parserSpan(start, end)))
 }
 
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
@@ -4129,7 +4130,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
 	for source in parsedSources {
-		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks)
+		let declaredRecords = projectRecordNames(frontendModules, source.path)
+		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks, declaredRecords)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
 		let importErrors = match imported {
 			Ok(_) => noImportErrors
@@ -4297,6 +4299,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "L1006" || value.code == "L1007" || value.code == "L1008" {
+				diagnostics = List.append(diagnostics, checkedBindingDiagnostic(frontendModules, mvpDiagnostic(source.path, value), source.path, source.text))
+				continue
+			}
 			if value.code == "L1005" {
 				// Checker rejects the reserved declaration and continues body
 				// checking. Project source coordinates retain the Legacy anchor.
@@ -4329,9 +4335,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "MatchResultMismatch" {
+			if value.code == "MatchResultMismatch" || value.code == "MatchValueMismatch" || value.code == "L3003" || value.code == "L3004" || value.code == "L3005" {
 				let item = mvpDiagnostic(source.path, value)
-				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
+				diagnostics = List.append(diagnostics, matchTargetDiagnostic(frontendModules, source.path, source.text, item))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
@@ -4339,7 +4345,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				let patternRange = value.code == "L1011" || value.code == "L2111" || value.code == "L2112"
+				if patternRange || value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4347,7 +4354,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2031" || value.code == "L2032" || value.code == "L3002" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4377,7 +4384,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				sourcePath: source.path,
 				outputPath: outputPath(source.path),
 				preamble: modulePreamble(source, parsedSources, frontendModules, dependencies, jsExports.names, packageLinks)?,
-				statements: projectBodyStatements(compilation.codeBody, localFields, frontendModules, source.path, exports)?,
+				statements: projectBodyStatements(compilation.codeBody, localFields, declaredRecords, source.path, exports, source.moduleValue)?,
 				sourceMap: "",
 			})
 		}
@@ -4880,10 +4887,12 @@ fn rejectedFrontendBuild(request: ProjectCompilerRequestV1) -> Result<String, Li
 	}, 0, 0)
 }
 
-fn attributeSourceDiagnostic(path: String, attribute: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
-	let start = attribute.span.start
+fn attributeSourceDiagnostic(projectModule: ProjectLinkModulePayload, attribute: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
+	// The project boundary uses half-open UTF-16 ranges. The Stable
+	// diagnostic adapter converts the end offset of the single @ token.
+	let start = legacyDiagnosticPosition(projectModule.source, attribute.span.start, false)
 	let end = parserPosition(start.offset + 1, start.line, start.column + 1)
-	return sourceDiagnostic(path, parserDiagnostic(code, message, parserSpan(start, end)))
+	return sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, parserSpan(start, end)))
 }
 
 fn projectAstNodeAt(nodes: List<FrontendAstNode>, id: Int) -> FrontendAstNode {
@@ -4964,17 +4973,62 @@ fn functionTypeEffectDiagnostics(projectModule: ProjectLinkModulePayload) -> Lis
 	return diagnostics
 }
 
-fn strictJsonArgument(nodes: List<FrontendAstNode>, attribute: FrontendAstNode) -> Bool {
-	for id in attribute.children {
-		let argumentsNode = projectAstNodeAt(nodes, id)
-		if argumentsNode.kind == "CallArguments" && List.length(argumentsNode.children) == 1 {
-			for argumentId in argumentsNode.children {
-				let argument = projectAstNodeAt(nodes, argumentId)
-				return argument.kind == "IdentifierExpression" && argument.text == "strict"
-			}
+// The Stable AST elides grouping parentheses, but preserves tuples.
+fn attributeArgument(nodes: List<FrontendAstNode>, ids: List<Int>, index: Int) -> FrontendAstNode? {
+	let mut value = List.get(nodes, List.get(ids, index)?)?
+	while value.kind == "ParenthesizedExpression" && List.length(value.children) == 1 {
+		let child = List.get(value.children, 0)?
+		if child >= value.id {
+			return None
+		}
+		value = List.get(nodes, child)?
+	}
+	return Some(value)
+}
+
+fn strictJsonArgument(nodes: List<FrontendAstNode>, ids: List<Int>) -> Bool {
+	// Preserve the existing compact-compiler rejection of grouped strict
+	// attributes until its JSON decoder can enforce the strict record contract.
+	if List.length(ids) != 1 {
+		return false
+	}
+	return match List.get(ids, 0) {
+		Some(id) => match List.get(nodes, id) {
+			Some(value) => value.kind == "IdentifierExpression" && value.text == "strict"
+			None => false
+		}
+		None => false
+	}
+}
+
+// The frontend preserves the validated literal token in the expression.
+// Keep a malformed argument distinct from a well-typed unsupported version.
+fn repetitionHostVersion(nodes: List<FrontendAstNode>, ids: List<Int>) -> Bool? {
+	if List.length(ids) != 2 {
+		return None
+	}
+	let exportName = attributeArgument(nodes, ids, 0)?
+	let version = attributeArgument(nodes, ids, 1)?
+	if exportName.kind != "LiteralExpression" || !String.startsWith(exportName.text, "\"") || version.kind != "LiteralExpression" {
+		return None
+	}
+	let text = version.text
+	let first = String.slice(text, 0, Some(1))
+	let last = String.length(text) - 1
+	let suffix = String.slice(text, last, None)
+	let based = String.startsWith(text, "0x") || String.startsWith(text, "0b")
+	let floating = !based && (String.contains(text, ".") || String.contains(text, "e") || String.contains(text, "E"))
+	if first < "0" || first > "9" || suffix == "n" || floating {
+		return None
+	}
+	// One has the same digits in every supported base. Compare exactly
+	// without converting a potentially oversized version to a machine Int.
+	for digit in String.codePoints(String.slice(text, if based then 2 else 0, Some(last))) {
+		if digit != "0" && digit != "_" {
+			return Some(false)
 		}
 	}
-	return false
+	return Some(suffix == "1")
 }
 
 fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<ProjectCompilerDiagnosticV1> {
@@ -4985,11 +5039,15 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 		let declaration = projectAstNodeAt(nodes, declarationId)
 		let mut publicFunction = false
 		let mut genericFunction = false
+		let mut unsafeExtern = false
 		let mut attributes: List<FrontendAstNode> = []
 		for childId in declaration.children {
 			let child = projectAstNodeAt(nodes, childId)
 			if child.kind == "FunctionModifiers" {
 				publicFunction = child.text == "public" || child.text == "public async"
+			}
+			if child.kind == "ExternModifiers" && child.text == "unsafe" {
+				unsafeExtern = true
 			}
 			if child.kind == "TypeParameters" {
 				genericFunction = !List.isEmpty(child.children)
@@ -4998,62 +5056,66 @@ fn moduleAttributeDiagnostics(projectModule: ProjectLinkModulePayload) -> List<P
 				attributes = List.append(attributes, child)
 			}
 		}
-		let mut seenMustUse = false
+		let mut seen: List<String> = []
 		for attribute in attributes {
+			if hasFieldName(seen, attribute.text) {
+				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2051", "Duplicate attribute @" + attribute.text))
+			}
+			seen = List.append(seen, attribute.text)
+			let ids = attributeArguments(attribute, projectModule.parse)
 			if attribute.text == "mustUse" {
-				if seenMustUse {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2051", "Duplicate attribute @mustUse")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
-				}
-				seenMustUse = true
 				if !validMustUseTarget(declaration.kind) {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2090", "@mustUse can be used only on record, enum, or newtype declarations")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2090", "@mustUse can be used only on record, enum, or newtype declarations"))
 				}
-				if attributeArgumentCount(attribute, projectModule.parse) > 0 {
-					let error = attributeSourceDiagnostic(projectModule.path, attribute, "L2091", "@mustUse does not accept arguments")
-					diagnostics = List.append(diagnostics, typeReferenceDiagnostic(projectModule, error))
+				if List.isNotEmpty(ids) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2091", "@mustUse does not accept arguments"))
+				}
+				continue
+			}
+			if attribute.text == "repetitionHost" {
+				if declaration.kind != "ExternDeclaration" {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2130", "@repetitionHost can be used only on extern js declarations"))
+					continue
+				}
+				diagnostics = match repetitionHostVersion(nodes, ids) {
+					None => List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2131", "@repetitionHost requires exactly a String literal export name and Int literal protocol version"))
+					Some(supported) => if supported then diagnostics else List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2132", "@repetitionHost currently supports only protocol version 1"))
+				}
+				if unsafeExtern {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2133", "@repetitionHost cannot target unsafe extern js declarations"))
 				}
 				continue
 			}
 			if attribute.text == "json" {
 				if declaration.kind != "RecordDeclaration" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2056", "@json can be used only on records"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2056", "@json can be used only on records"))
 					continue
 				}
-				if !strictJsonArgument(nodes, attribute) {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2057", "@json currently accepts only the strict argument"))
+				if !strictJsonArgument(nodes, ids) {
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2057", "@json currently accepts only the strict argument"))
 				}
 				let traits = recordDerivedTraits(nodes, recordDeriveClause(nodes, declaration))
 				if !hasFieldName(traits, "Json") {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2058", "@json(strict) requires derives Json"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2058", "@json(strict) requires derives Json"))
 				}
 				continue
 			}
 			if attribute.text == "jsExport" {
 				if declaration.kind != "FunctionDeclaration" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2052", "@jsExport can be used only on functions"))
+					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2052", "@jsExport can be used only on functions"))
 				} else {
 					if !publicFunction {
-						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2053", "@jsExport function must be public"))
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2053", "@jsExport function must be public"))
 					}
 					if genericFunction {
-						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2054", "@jsExport does not support generic functions"))
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2054", "@jsExport does not support generic functions"))
 					}
-					for argumentId in attribute.children {
-						let hasArguments = match List.get(nodes, argumentId) {
-							Some(value) => value.kind == "CallArguments" && !List.isEmpty(value.children)
-							None => false
-						}
-						if hasArguments {
-							diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2055", "@jsExport does not accept arguments"))
-						}
+					if List.isNotEmpty(ids) {
+						diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2055", "@jsExport does not accept arguments"))
 					}
 				}
 			} else {
-				if attribute.text != "repetitionHost" {
-					diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule.path, attribute, "L2059", "Unknown attribute @" + attribute.text))
-				}
+				diagnostics = List.append(diagnostics, attributeSourceDiagnostic(projectModule, attribute, "L2059", "Unknown attribute @" + attribute.text))
 			}
 		}
 	}
@@ -5276,21 +5338,8 @@ fn localFieldsFromRecord(nodes: List<FrontendAstNode>, bodyId: Int, name: String
 	return fields
 }
 
-fn projectRecordNames(code: String, fields: List<MvpLocalRecordField>, modules: List<ProjectLinkModulePayload>, path: String) -> List<String> {
+fn projectRecordNames(modules: List<ProjectLinkModulePayload>, path: String) -> List<String> {
 	let mut names: List<String> = []
-	if code != "" {
-		// In executable modules preserve the existing constructor representation.
-		// Checking-only fields do not imply a runtime tag.
-		for field in fields {
-			let constructor = recordConstructorName(field.recordName)
-			if field.identityLiteral != "" && !hasFieldName(names, constructor) {
-				names = List.append(names, constructor)
-			}
-		}
-		return names
-	}
-	// A declaration-only module has no executable body or constructor facts.
-	// Its records (including empty and generic declarations) still have output.
 	for projectModule in modules {
 		if projectModule.path == path {
 			let nodes = projectModule.parse.nodes
@@ -5306,14 +5355,55 @@ fn projectRecordNames(code: String, fields: List<MvpLocalRecordField>, modules: 
 	return names
 }
 
-fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>, modules: List<ProjectLinkModulePayload>, path: String, exports: List<ProjectLinkExport>) -> Result<List<String>, List<JsonError>> {
+fn shadowsObject(moduleValue: MvpModule) -> Bool {
+	for function in moduleValue.functions {
+		if function.name == "Object" {
+			return true
+		}
+	}
+	for imported in moduleValue.imports {
+		for binding in imported.bindings {
+			if binding.localName == "Object" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn hasTaggedConstructor(fields: List<MvpLocalRecordField>, name: String) -> Bool {
+	for field in fields {
+		if field.identityLiteral != "" && recordConstructorName(field.recordName) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Exports describe declarations, even when lowering has no constructor
+// layout. Keep the private preambles and the values themselves unchanged.
+fn projectBodyStatements(code: String, fields: List<MvpLocalRecordField>, records: List<String>, path: String, exports: List<ProjectLinkExport>, moduleValue: MvpModule) -> Result<List<String>, List<JsonError>> {
 	let mut lines: List<String> = []
-	for name in projectRecordNames(code, fields, modules, path) {
-		lines = List.append(lines, "// record " + name)
-		if hasRecordDeclaration(exports, path, name) {
+	let freeze = if List.isNotEmpty(records) && shadowsObject(moduleValue) then "({}).constructor.freeze" else "Object.freeze"
+	for name in records {
+		let exported = hasRecordDeclaration(exports, path, name)
+		let preamble = code == "" || hasTaggedConstructor(fields, name)
+		if !exported && !preamble {
+			continue
+		}
+		if preamble {
+			lines = List.append(lines, "// record " + name)
+		}
+		if exported {
 			let label = Json.encode<String>(name)?
 			let identity = Json.encode<String>("project:" + path + "#" + name)?
-			lines = List.append(lines, "export const " + safeName(name) + " = Object.freeze({ name: " + label + ", typeId: " + identity + " });")
+			let visible = safeName(name)
+			let local = recordMetadataBindingName(name)
+			let prefix = if visible == local then "export " else ""
+			lines = List.append(lines, prefix + "const " + local + " = " + freeze + "({ name: " + label + ", typeId: " + identity + " });")
+			if local != visible {
+				lines = List.append(lines, "export { " + local + " as " + visible + " };")
+			}
 		}
 		lines = List.append(lines, "")
 	}
@@ -6361,6 +6451,46 @@ fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> L
 	return names
 }
 
+// The lowering checker owns the error. Recover its source range from
+// the same AST child used for module-level name collisions.
+fn bindingDiagnostic(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
+	let parameter = node.kind == "Parameter" || node.kind == "LambdaParameter"
+	let mut target = match List.get(node.children, if parameter then 0 else 1) {
+		Some(child) => projectAstNodeAt(projectModule.parse.nodes, child)
+		None => node
+	}
+	// An explicit annotation precedes the initializer in a let binding.
+	if node.kind == "LetStatement" {
+		let nodes = projectModule.parse.nodes
+		let annotations: List<Int> = match List.get(node.children, 0) {
+			Some(binding) => projectAstNodeAt(nodes, binding).children
+			None => []
+		}
+		target = match List.get(annotations, 0) {
+			Some(annotation) => projectAstNodeAt(nodes, annotation)
+			None => target
+		}
+	}
+	let span = recordDiagnosticSpan(projectModule.source, projectModule.parse.nodes, target)
+	return sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span))
+}
+
+fn checkedBindingDiagnostic(modules: List<ProjectLinkModulePayload>, item: ProjectCompilerDiagnosticV1, path: String, text: String) -> ProjectCompilerDiagnosticV1 {
+	let kind = if item.code == "L1006" then "Parameter" else if item.code == "L1007" then "LetStatement" else "ForStatement"
+	for source in modules {
+		if source.path == path {
+			for node in source.parse.nodes {
+				if node.kind == kind && node.span.start.offset == item.span.start.offset {
+					return bindingDiagnostic(source, node, item.code, item.message)
+				}
+			}
+		}
+	}
+	let start = legacyDiagnosticPosition(text, item.span.start, false)
+	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
+	return sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
+}
+
 fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	if List.isEmpty(reserved) {
@@ -6371,15 +6501,6 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 		let mut name = node.text
 		let mut code = ""
 		let mut label = ""
-		let mut sourceSpan = node.span
-		// Stable reports annotated parameters at their type, locals at
-		// the initializer, and loop bindings at the iterable expression.
-		if node.kind == "Parameter" || node.kind == "LambdaParameter" {
-			sourceSpan = match List.get(node.children, 0) {
-				Some(child) => projectAstNodeAt(nodes, child).span
-				None => node.span
-			}
-		}
 		if node.kind == "Parameter" {
 			code = "L1006"
 			label = "Parameter "
@@ -6388,10 +6509,6 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 			}
 		}
 		if node.kind == "LetStatement" || node.kind == "ForStatement" {
-			sourceSpan = match List.get(node.children, 1) {
-				Some(child) => projectAstNodeAt(nodes, child).span
-				None => node.span
-			}
 			let first = match List.get(node.children, 0) {
 				Some(child) => projectAstNodeAt(nodes, child).text
 				None => ""
@@ -6415,10 +6532,7 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 		}
 		if code != "" && hasFieldName(reserved, name) {
 			let message = label + name + " shadows an existing name"
-			let start = legacyDiagnosticPosition(projectModule.source, sourceSpan.start, false)
-			let end = legacyDiagnosticPosition(projectModule.source, sourceSpan.end, true)
-			let value = parserDiagnostic(code, message, parserSpan(start, end))
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+			diagnostics = List.append(diagnostics, bindingDiagnostic(projectModule, node, code, message))
 		}
 	}
 	return diagnostics
@@ -6697,6 +6811,8 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
 		frontendDiagnostics = List.concat(frontendDiagnostics, moduleFfiPlacementDiagnostics(projectModule))
+		// The compact project boundary emits every supplied source, including
+		// unused modules. Validate their attributes before publishing any code.
 		for value in moduleAttributeDiagnostics(projectModule) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
