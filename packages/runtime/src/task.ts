@@ -52,22 +52,51 @@ function linkedController(parent: AbortSignal): LinkedController {
 	return { controller, dispose: () => parent.removeEventListener('abort', abort) };
 }
 
+function matchesCancellation(signal: AbortSignal, error: unknown): boolean {
+	// A rejection can carry the reason directly or through a cooperative
+	// operation. The reason may be any value, including NaN or signed zero.
+	return signal.aborted && (Object.is(error, signal.reason)
+		|| (error instanceof TaskCancelledError && Object.is(error.reason, signal.reason)));
+}
+
 function throwIfCancelled(context: TaskContext): void {
 	if (context.signal.aborted) throw new TaskCancelledError(context.signal.reason);
 }
 
-export async function sleep(context: TaskContext, duration: Duration): Promise<void> {
-	throwIfCancelled(context);
-	await new Promise<void>((resolve, reject) => {
-		const cleanup = (): void => context.signal.removeEventListener('abort', abort);
-		const timer = setTimeout(() => { cleanup(); resolve(); }, duration.milliseconds);
+const maxTimerDelay = 2_147_483_647;
+
+function waitForTimer(context: TaskContext, delay: number): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const signal = context.signal;
+		if (signal.aborted) { reject(new TaskCancelledError(signal.reason)); return; }
+		const cleanup = (): void => signal.removeEventListener('abort', abort);
+		const timer = setTimeout(() => { cleanup(); resolve(); }, delay);
 		const abort = () => {
 			clearTimeout(timer);
 			cleanup();
-			reject(new TaskCancelledError(context.signal.reason));
+			reject(new TaskCancelledError(signal.reason));
 		};
-		context.signal.addEventListener('abort', abort, { once: true });
+		signal.addEventListener('abort', abort, { once: true });
+		// The abort event is not delivered retroactively to new listeners.
+		if (signal.aborted) abort();
 	});
+}
+
+export async function sleep(context: TaskContext, duration: Duration): Promise<void> {
+	throwIfCancelled(context);
+	let remaining = duration.milliseconds;
+	throwIfCancelled(context);
+	if (!Number.isFinite(remaining) || remaining < 0 || remaining > Number.MAX_SAFE_INTEGER) {
+		throw new RangeError('Task sleep must be a finite non-negative duration within the safe integer range');
+	}
+	// Node reduces an oversized timeout to 1 ms. Schedule one timer at a
+	// time and check for cancellation after the previous listener is gone.
+	while (remaining > maxTimerDelay) {
+		await waitForTimer(context, maxTimerDelay);
+		throwIfCancelled(context);
+		remaining -= maxTimerDelay;
+	}
+	await waitForTimer(context, remaining);
 }
 
 export async function parallel<T extends Record<string, (context: TaskContext) => Promise<unknown>>>(
@@ -115,15 +144,14 @@ export async function parallelTry<T extends Record<string, (context: TaskContext
 	try {
 		const outcomes = await Promise.all(names.map(async (name, index): Promise<Outcome> => {
 			try {
-				const value = await Promise.resolve().then(() => entries[name]!(childContext));
+				const value = await Promise.resolve().then(() => {
+					throwIfCancelled(childContext);
+					return entries[name]!(childContext);
+				});
 				if (value.$tag === 'Err' && !linked.controller.signal.aborted) linked.controller.abort(value.$values[0]);
 				return { kind: 'result', index, value };
 			} catch (error) {
-				const cancelled = linked.controller.signal.aborted && (
-					error === linked.controller.signal.reason
-					|| (error instanceof TaskCancelledError && error.reason === linked.controller.signal.reason)
-				);
-				if (cancelled) return { kind: 'cancelled', index };
+				if (matchesCancellation(childContext.signal, error)) return { kind: 'cancelled', index };
 				if (!linked.controller.signal.aborted) linked.controller.abort(error);
 				return { kind: 'throw', index, error };
 			}
@@ -151,20 +179,24 @@ export async function parallelTry<T extends Record<string, (context: TaskContext
 
 export async function withTimeout<T>(context: TaskContext, milliseconds: number, operation: (context: TaskContext) => Promise<T>): Promise<T> {
 	throwIfCancelled(context);
-	if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > 2_147_483_647) {
+	if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > maxTimerDelay) {
 		throw new RangeError('Task timeout must be a finite value between 0 and 2147483647 milliseconds');
 	}
 	const linked = linkedController(context.signal);
 	const timeoutError = new TaskTimeoutError(milliseconds);
 	const childContext = { signal: linked.controller.signal };
-	const operationInFlight = Promise.resolve().then(() => operation(childContext));
+	const operationInFlight = Promise.resolve().then(() => {
+		throwIfCancelled(childContext);
+		return operation(childContext);
+	});
 	const timer = setTimeout(() => linked.controller.abort(timeoutError), milliseconds);
 	let abortListener: (() => void) | undefined;
 	try {
 		const cancellation = new Promise<T>((_, reject) => {
 			abortListener = () => {
 				const reason = linked.controller.signal.reason;
-				reject(reason instanceof TaskTimeoutError ? reason : new TaskCancelledError(reason));
+				// An enclosing deadline cancels this scope even when both timers have the same duration.
+				reject(reason === timeoutError ? timeoutError : new TaskCancelledError(reason));
 			};
 			linked.controller.signal.addEventListener('abort', abortListener, { once: true });
 		});
@@ -190,44 +222,75 @@ export async function taskTimeout<T>(context: TaskContext, duration: Duration, o
 	}
 }
 
-export async function race<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
-	if (operations.length === 0) throw new Error('Task.race requires at least one operation');
+async function selectTask<T>(
+	context: TaskContext,
+	operations: readonly ((context: TaskContext) => Promise<T>)[],
+	mode: 'race' | 'firstOk',
+): Promise<T> {
+	if (operations.length === 0) throw new Error(`Task.${mode} requires at least one operation`);
 	throwIfCancelled(context);
-	const linked = linkedController(context.signal);
-	const childContext = { signal: linked.controller.signal };
-	const operationsInFlight = operations.map(operation => Promise.resolve().then(() => operation(childContext)));
+	// A shared child signal also closes the winner's resources. Keep one
+	// listener on the parent and identify the selected operation by index.
+	const children = new Map<number, AbortController>();
+	const cancel = (reason: unknown, selected?: number): void => {
+		for (const [index, child] of children) {
+			if (index !== selected) child.abort(reason);
+		}
+	};
+	const onAbort = (): void => cancel(context.signal.reason);
+	context.signal.addEventListener('abort', onAbort, { once: true });
+	let dispatched = false;
+	type Outcome = { index: number; value: T } | { index: number; error: unknown };
+	const dispatchedPromises: Promise<Outcome>[] = [];
+	let selected: number | undefined;
+	let reason: unknown = `Task.${mode} completed`;
 	try {
-		const value = await Promise.race(operationsInFlight);
-		linked.controller.abort('Task.race completed');
-		await Promise.allSettled(operationsInFlight);
-		return value;
+		// Read each array entry exactly once; a host getter may cancel the
+		// parent or throw while enumerating the operations.
+		const pending = operations.map((operation, index) => {
+			const controller = new AbortController();
+			children.set(index, controller);
+			if (context.signal.aborted) controller.abort(context.signal.reason);
+			const promise = Promise.resolve()
+				.then(() => {
+					const child = { signal: controller.signal };
+					throwIfCancelled(child);
+					dispatched = true;
+					return operation(child);
+				})
+				.then(value => ({ index, value }), (error: unknown) => {
+					if (mode === 'firstOk') throw error;
+					return { index, error };
+				});
+			dispatchedPromises.push(promise);
+			return promise;
+		});
+		const result = await (mode === 'race' ? Promise.race(pending) : Promise.any(pending));
+		// Native Promise combinators treat sparse host-array slots as
+		// fulfilled undefined values, as in the previous implementation.
+		if (result === undefined) return undefined as T;
+		selected = result.index;
+		if ('error' in result) throw result.error;
+		return result.value;
 	} catch (error) {
-		linked.controller.abort(error);
-		await Promise.allSettled(operationsInFlight);
+		// Promise.any aggregates the rejected dispatches even if the parent
+		// cancelled before a single operation could run.
+		if (!dispatched) throwIfCancelled(context);
+		reason = error;
 		throw error;
 	} finally {
-		linked.dispose();
+		context.signal.removeEventListener('abort', onAbort);
+		cancel(reason, selected);
+		await Promise.allSettled(dispatchedPromises);
 	}
 }
 
+export async function race<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
+	return selectTask(context, operations, 'race');
+}
+
 export async function firstOk<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
-	if (operations.length === 0) throw new Error('Task.firstOk requires at least one operation');
-	throwIfCancelled(context);
-	const linked = linkedController(context.signal);
-	const childContext = { signal: linked.controller.signal };
-	const operationsInFlight = operations.map(operation => Promise.resolve().then(() => operation(childContext)));
-	try {
-		const value = await Promise.any(operationsInFlight);
-		linked.controller.abort('Task.firstOk completed');
-		await Promise.allSettled(operationsInFlight);
-		return value;
-	} catch (error) {
-		linked.controller.abort(error);
-		await Promise.allSettled(operationsInFlight);
-		throw error;
-	} finally {
-		linked.dispose();
-	}
+	return selectTask(context, operations, 'firstOk');
 }
 
 export async function retry<T, E>(
@@ -245,7 +308,7 @@ export async function retry<T, E>(
 		const factor = policy.backoffFactor ?? 1;
 		if (!Number.isFinite(factor) || factor < 0) throw new RangeError('Retry backoffFactor must be a finite non-negative number');
 		const delay = policy.delay.milliseconds * factor ** (attempt - 1);
-		if (!Number.isFinite(delay) || delay < 0 || delay > 2_147_483_647) throw new RangeError('Retry delay exceeds the supported timer range');
+		if (!Number.isFinite(delay) || delay < 0 || delay > maxTimerDelay) throw new RangeError('Retry delay exceeds the supported timer range');
 		await sleep(context, { milliseconds: delay });
 	}
 	return last as Result<T, E>;
@@ -271,8 +334,7 @@ export async function mapParallel<T, U>(
 			try {
 				output[index] = await mapper(values[index] as T, index, childContext);
 			} catch (error) {
-				const cancellation = childContext.signal.aborted && (error === childContext.signal.reason || (error instanceof TaskCancelledError && error.reason === childContext.signal.reason));
-				if (!cancellation && primaryFailure === undefined) primaryFailure = { index, error };
+				if (!matchesCancellation(childContext.signal, error) && primaryFailure === undefined) primaryFailure = { index, error };
 				if (!childContext.signal.aborted) linked.controller.abort(error);
 				return;
 			}

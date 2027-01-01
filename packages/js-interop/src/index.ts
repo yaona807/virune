@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
-import { dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
 import ts from 'typescript';
@@ -59,37 +59,202 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 	readonly #sources = new Map<string, string>();
 	readonly #adapters = new Map<string, string>();
 	readonly #directories = new Set<string>();
+	readonly #physicalPaths = new Map<string, string | undefined>();
+	readonly #ambiguousAliases = new Map<string, boolean>();
+	readonly #resolvedRealPaths = new Set<string>();
+	readonly #inodePaths = new Map<string, string | undefined>();
+	readonly #sourceInodes = new Map<string, string>();
+	readonly #adapterInodes = new Map<string, string>();
 
 	public constructor(options: TypeScriptInteropProviderOptions) {
+		const destinations = new Map<string, string>();
+		const owners = new Map<string, string>();
 		for (const [output, source] of (options as AssetProviderOptions)[runtimeAssetCopies] ?? []) {
-			if (typeof source === 'string') this.#sources.set(canonicalFilePath(output), source);
-			else this.#adapters.set(canonicalFilePath(output), source.text);
-			let dir = canonicalFilePath(dirname(output));
-			while (!this.#directories.has(dir)) {
-				this.#directories.add(dir);
-				dir = dirname(dir);
+			this.requireUnambiguousDestination(output);
+			const physical = this.physicalPath(output);
+			const physicalKey = canonicalFilePath(physical ?? output);
+			const priorDestination = destinations.get(physicalKey);
+			if (priorDestination !== undefined && priorDestination !== output) throw new Error(`Conflicting planned runtime output paths: ${priorDestination} and ${output}`);
+			destinations.set(physicalKey, output);
+			const inode = this.linkedInode(output);
+			if (inode !== undefined) {
+				const priorOwner = owners.get(inode);
+				if (priorOwner !== undefined && priorOwner !== output) throw new Error(`Conflicting linked runtime output paths: ${priorOwner} and ${output}`);
+				owners.set(inode, output);
+				if (typeof source === 'string') this.#sourceInodes.set(inode, source);
+				else this.#adapterInodes.set(inode, source.text);
+			}
+			for (const path of new Set([output, physical ?? output])) {
+				if (typeof source === 'string') this.#sources.set(canonicalFilePath(path), source);
+				else this.#adapters.set(canonicalFilePath(path), source.text);
+				let dir = canonicalFilePath(dirname(path));
+				while (!this.#directories.has(dir)) {
+					this.#directories.add(dir);
+					dir = dirname(dir);
+				}
 			}
 		}
 	}
 
+	// The writer follows native filesystem traversal but Node loads the
+	// JavaScript realpath. Reject a planned destination if they differ.
+	// New ordinary leaves are fine; a dangling output link is not a safe
+	// destination (distinct from an import alias into a planned output).
+	private requireUnambiguousDestination(path: string): void {
+		let current = path;
+		const refused = () => new Error(`Ambiguous planned runtime output path: ${path}`);
+		for (;;) {
+			let logical: string | undefined;
+			let native: string | undefined;
+			try { logical = realpathSync(current); } catch { /* possibly missing */ }
+			try { native = realpathSync.native(current); } catch { /* possibly missing */ }
+			if (logical !== undefined || native !== undefined) {
+				if (logical === undefined || native === undefined || canonicalFilePath(logical) !== canonicalFilePath(native)) throw refused();
+				return;
+			}
+			if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw refused();
+			const parent = dirname(current);
+			if (parent === current) throw refused();
+			current = parent;
+		}
+	}
+
+	// A planned output may not exist yet, but its existing ancestor can
+	// already be reachable through directory links. A dangling link to
+	// exactly such an output is also resolvable in the staged view. Keep
+	// unresolvable ordinary paths absent, and cache only for this build.
+	private physicalPath(path: string): string | undefined {
+		// Use Node's JavaScript realpath, as its ESM loader does. Native
+		// realpath can follow a link target containing `..` differently.
+		if (this.#physicalPaths.has(path)) return this.#physicalPaths.get(path);
+		this.#physicalPaths.set(path, undefined);
+		let physical: string | undefined;
+		try { physical = realpathSync(path); this.#resolvedRealPaths.add(path); }
+		catch (error) {
+			const parent = dirname(path);
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT' && parent !== path) {
+				try {
+					const entry = lstatSync(path, { throwIfNoEntry: false });
+					if (entry?.isSymbolicLink()) {
+						const target = readlinkSync(path);
+						if (isAbsolute(target)) physical = this.physicalPath(target);
+						else {
+							const ancestor = this.physicalPath(parent);
+							if (ancestor !== undefined) physical = this.physicalPath(resolve(ancestor, target));
+						}
+					} else if (basename(path) !== '..' && basename(path) !== '.') {
+						const ancestor = this.physicalPath(parent);
+						if (ancestor !== undefined) physical = resolve(ancestor, basename(path));
+					}
+				} catch { /* unresolved path */ }
+			}
+		}
+		this.#physicalPaths.set(path, physical);
+		return physical;
+	}
+
+	// Existing outputs may have hard-link aliases that realpath cannot
+	// distinguish. The writer changes the underlying inode in place.
+	private linkedInode(path: string): string | undefined {
+		const key = canonicalFilePath(path);
+		if (this.#inodePaths.has(key)) return this.#inodePaths.get(key);
+		let inode: string | undefined;
+		try {
+			const info = statSync(path, { bigint: true, throwIfNoEntry: false });
+			if (info?.isFile() && info.nlink > 1n) inode = `${info.dev}:${info.ino}`;
+		} catch { /* unresolved path */ }
+		this.#inodePaths.set(key, inode);
+		return inode;
+	}
+
+	private planned<T>(map: ReadonlyMap<string, T>, inodes: ReadonlyMap<string, T>, path: string): T | undefined {
+		if (map.size === 0) return undefined;
+		const direct = map.get(canonicalFilePath(path));
+		if (direct !== undefined) return direct;
+		const physical = this.physicalPath(path);
+		const byPath = physical === undefined ? undefined : map.get(canonicalFilePath(physical));
+		if (byPath !== undefined || inodes.size === 0) return byPath;
+		const inode = this.linkedInode(path);
+		return inode === undefined ? undefined : inodes.get(inode);
+	}
+
 	public source(path: string): string {
-		return this.#sources.size === 0 ? path : this.#sources.get(canonicalFilePath(path)) ?? path;
+		return this.planned(this.#sources, this.#sourceInodes, path) ?? path;
 	}
 
 	private adapterText(path: string): string | undefined {
-		return this.#adapters.size ? this.#adapters.get(canonicalFilePath(path)) : undefined;
+		return this.planned(this.#adapters, this.#adapterInodes, path);
 	}
 
-	public readonly fileExists = (path: string) => this.adapterText(path) !== undefined || ts.sys.fileExists(this.source(path));
-	public readonly readFile = (path: string) => this.adapterText(path) ?? ts.sys.readFile(this.source(path));
-	public readonly directoryExists = (path: string) =>
-		(this.#directories.size > 0 && this.#directories.has(canonicalFilePath(path))) || ts.sys.directoryExists(path);
+	// Node's module loader and native filesystem traversal can disagree
+	// for link targets containing `..` after another symbolic link. Never
+	// fall back to stale disk bytes at such an alias of a staged output.
+	private ambiguousAlias(path: string): boolean {
+		if (this.#sources.size === 0 && this.#adapters.size === 0) return false;
+		const cached = this.#ambiguousAliases.get(path);
+		if (cached !== undefined) return cached;
+		const resolved = this.physicalPath(path);
+		let ambiguous = false;
+		if (!this.#resolvedRealPaths.has(path) || (resolved !== undefined && canonicalFilePath(resolved) !== canonicalFilePath(path))) {
+			try {
+				const native = canonicalFilePath(realpathSync.native(path));
+				ambiguous = (this.#adapters.has(native) || this.#sources.has(native))
+					&& (resolved === undefined || canonicalFilePath(resolved) !== native);
+			} catch { /* not an existing alias */ }
+		}
+		this.#ambiguousAliases.set(path, ambiguous);
+		return ambiguous;
+	}
+
+	public readonly fileExists = (path: string) => {
+		if (this.adapterText(path) !== undefined) return true;
+		const source = this.source(path);
+		return ts.sys.fileExists(source) && (source !== path || !this.ambiguousAlias(path));
+	};
+	public readonly readFile = (path: string) => {
+		const adapter = this.adapterText(path);
+		if (adapter !== undefined) return adapter;
+		const source = this.source(path);
+		return source === path && this.ambiguousAlias(path) ? undefined : ts.sys.readFile(source);
+	};
+	public readonly directoryExists = (path: string) => {
+		if (this.#directories.size > 0) {
+			if (this.#directories.has(canonicalFilePath(path))) return true;
+			const physical = this.physicalPath(path);
+			if (physical !== undefined && this.#directories.has(canonicalFilePath(physical))) return true;
+		}
+		return ts.sys.directoryExists(path);
+	};
 	public readonly realpath = (path: string) =>
-		this.adapterText(path) === undefined && this.source(path) === path ? ts.sys.realpath?.(path) ?? path : path;
+		this.adapterText(path) === undefined && this.source(path) === path ? ts.sys.realpath?.(path) ?? path : this.physicalPath(path) ?? path;
+
+	public get hasPlannedOutputs(): boolean {
+		return this.#sources.size > 0 || this.#adapters.size > 0;
+	}
+
+	// TypeScript may retain the lexical filename for relative imports,
+	// even with preserveSymlinks disabled. Node loads a symlinked module
+	// from its resolved location, so its own relative imports start there.
+	// Hardlinks, in contrast, retain their own distinct module pathname.
+	public resolvePlannedModule(result: ts.ResolvedModuleWithFailedLookupLocations): ts.ResolvedModuleWithFailedLookupLocations {
+		const module = result.resolvedModule;
+		if (module === undefined) return result;
+		const path = module.resolvedFileName;
+		if (this.adapterText(path) === undefined && this.source(path) === path) return result;
+		const resolved = this.physicalPath(path);
+		if (resolved === undefined || canonicalFilePath(resolved) === canonicalFilePath(path)) return result;
+		const extension = resolved.endsWith('.mjs') ? ts.Extension.Mjs
+			: resolved.endsWith('.cjs') ? ts.Extension.Cjs
+				: resolved.endsWith('.js') ? ts.Extension.Js : module.extension;
+		return { ...result, resolvedModule: { ...module, resolvedFileName: resolved, extension } };
+	}
 
 	public declarationHash(path: string): string | undefined {
 		try {
-			return hash(this.adapterText(path) ?? readFileSync(this.source(path)));
+			const adapter = this.adapterText(path);
+			if (adapter !== undefined) return hash(adapter);
+			const source = this.source(path);
+			return source === path && this.ambiguousAlias(path) ? undefined : hash(readFileSync(source));
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
 			throw error;
@@ -98,8 +263,10 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 
 	public runtimeFile(path: string): string | undefined {
 		try {
-			if (this.adapterText(path) !== undefined) return path;
-			return statSync(this.source(path), { throwIfNoEntry: false })?.isFile() ? path : undefined;
+			if (this.adapterText(path) !== undefined) return this.physicalPath(path) ?? path;
+			const source = this.source(path);
+			if (source !== path) return statSync(source, { throwIfNoEntry: false })?.isFile() ? this.physicalPath(path) ?? path : undefined;
+			return statSync(source, { throwIfNoEntry: false })?.isFile() && !this.ambiguousAlias(path) ? path : undefined;
 		} catch {
 			return undefined;
 		}
@@ -985,7 +1152,8 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		const checker = program.getTypeChecker();
 		const expression = sourceFile.statements.find(ts.isExpressionStatement)?.expression;
 		const alias = sourceFile.statements.find(ts.isTypeAliasDeclaration)?.type;
-		const resolved = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, this.#files, undefined, undefined, ts.ModuleKind.ESNext).resolvedModule;
+		const resolution = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, this.#files, undefined, undefined, ts.ModuleKind.ESNext);
+		const resolved = (request.platform === 'node' ? this.#files.resolvePlannedModule(resolution) : resolution).resolvedModule;
 		return { program, checker, sourceFile, workspace, ...(expression === undefined ? {} : { valueNode: expression }), ...(alias === undefined ? {} : { typeNode: alias }), ...(resolved === undefined ? {} : { resolvedModule: resolved }) };
 	}
 
@@ -1047,6 +1215,12 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			...(ts.sys.getDirectories === undefined ? {} : { getDirectories: ts.sys.getDirectories }),
 			realpath: this.#files.realpath,
 		};
+		if (platform === 'node' && this.#files.hasPlannedOutputs) {
+			const resolutionCache = ts.createModuleResolutionCache(this.#projectRoot, canonicalFilePath, compilerOptions);
+			host.resolveModuleNameLiterals = (literals, containingFile, redirectedReference, options, containingSourceFile) => literals.map(literal =>
+				this.#files.resolvePlannedModule(ts.resolveModuleName(literal.text, containingFile, options, host,
+					resolutionCache, redirectedReference, ts.getModeForUsageLocation(containingSourceFile, literal, options))));
+		}
 		const languageService = this.#createLanguageService(host);
 		workspace = { platform, compilerOptions, virtualFiles, languageService, projectVersion: 0 };
 		this.#workspaces.set(platform, workspace);

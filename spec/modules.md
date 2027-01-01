@@ -20,6 +20,10 @@ For the root project, modules in that project share one application/package scop
 
 `internal` is a declaration visibility modifier. It does not define an `internal import` or internal re-export form. A runtime JavaScript binding for an internal declaration may be emitted as an ESM export when needed for sibling-module linking; that runtime export does not make the declaration part of the published Virune API.
 
+Run `virune api` to record public declarations in `virune.api.json`, then use `virune api --check` to detect changes without rewriting the snapshot. The snapshot includes public re-exports, nested function signatures and the JSON and JavaScript attributes on record fields. A type imported into a public signature is shown with its source and original name, for example `import("./users.virune").Id`. Renaming a private import locally does not change that signature. After upgrading, review any newly recorded details before committing a regenerated snapshot.
+
+Use `--out path` for a different location. Regeneration can update an existing v1 snapshot. Keep review notes in a separate file. If the destination contains other data or shares a file through a link, choose a new path.
+
 ## `[module.import]` Imports
 Imports are named. `import type` removes the import from generated JavaScript. `pub import` re-exports the imported identity. A `pub import` cannot promote an `internal` declaration into published public API.
 

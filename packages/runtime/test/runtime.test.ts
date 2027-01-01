@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import test from 'node:test';
 import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listAll, listAny, listFilter, listFind, listFlatMap, listFold, listGet, listMap, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
 
@@ -107,6 +108,33 @@ test('equality preserves primitive identity before structural comparison', () =>
 
 test('deep equality supports records and lists', () => {
 	assert.equal(viruneEquals({ a: [1, 2] }, { a: [1, 2] }), true);
+});
+
+test('parallelTry returns Err(NaN) after a sibling observes cancellation', async () => {
+	const { durationMilliseconds, sleep } = await import('../src/index.js');
+	const result = await parallelTry(rootTaskContext(), {
+		sibling: async child => {
+			await sleep(child, durationMilliseconds(200));
+			assert.fail('the sibling should be cancelled');
+		},
+		failure: async () => Err(Number.NaN),
+	});
+	assert.deepEqual(result, Err(Number.NaN));
+});
+
+test('mapParallel matches NaN cancellation and keeps distinct signed zero rejections', async () => {
+	const { mapParallel, TaskCancelledError } = await import('../src/index.js');
+	const parent = new AbortController();
+	await assert.rejects(mapParallel(rootTaskContext(parent.signal), [1], 1, async (_value, _index, child) => {
+		parent.abort(Number.NaN);
+		throw child.signal.reason;
+	}), error => error instanceof TaskCancelledError && Number.isNaN(error.reason));
+
+	const other = new AbortController();
+	await assert.rejects(mapParallel(rootTaskContext(other.signal), [1], 1, async () => {
+		other.abort(-0);
+		throw 0;
+	}), error => Object.is(error, 0));
 });
 
 test('parallelTry selects leftmost source error', async () => {
@@ -286,6 +314,148 @@ test('Task.race observes first settlement while Task.firstOk observes first fulf
 		async () => { throw new Error('ignored failure'); },
 		async () => 3,
 	]), 3);
+});
+
+test('Task.race and Task.firstOk leave the selected operation live and settle every sibling', async () => {
+	const { taskFirstOk, taskRace } = await import('../src/index.js');
+	for (const choose of [taskRace, taskFirstOk]) {
+		const parent = new AbortController();
+		const handle = { closed: false };
+		const events: string[] = [];
+		const result = await choose(rootTaskContext(parent.signal), [
+			async child => {
+				await new Promise<void>(resolve => child.signal.addEventListener('abort', () => {
+					events.push('sibling cancelled');
+					resolve();
+				}, { once: true }));
+				await Promise.resolve();
+				events.push('sibling settled');
+				return handle;
+			},
+			async child => {
+				child.signal.addEventListener('abort', () => { handle.closed = true; }, { once: true });
+				return handle;
+			},
+		]);
+		assert.strictEqual(result, handle);
+		assert.deepEqual(events, ['sibling cancelled', 'sibling settled']);
+		assert.equal(result.closed, false);
+		parent.abort();
+		assert.equal(result.closed, false);
+	}
+});
+
+test('Task.race preserves the first rejection without cancelling its source', async () => {
+	const { taskRace } = await import('../src/index.js');
+	const failure = new Error('selected rejection');
+	const cancelled: number[] = [];
+	await assert.rejects(taskRace(rootTaskContext(), [0, 1].map(index => async child => {
+		child.signal.addEventListener('abort', () => { cancelled.push(index); }, { once: true });
+		throw failure;
+	})), error => error === failure);
+	assert.deepEqual(cancelled, [1]);
+});
+
+test('Task.firstOk cancels earlier failures and retains aggregate failure order', async () => {
+	const { taskFirstOk } = await import('../src/index.js');
+	const failures = [new Error('first'), new Error('second')];
+	for (const success of [true, false]) {
+		const cancelled: number[] = [];
+		const chosen = taskFirstOk(rootTaskContext(), failures.map((failure, index) => async child => {
+			child.signal.addEventListener('abort', () => { cancelled.push(index); }, { once: true });
+			if (index === 1 && success) return 42;
+			throw failure;
+		}));
+		if (success) {
+			assert.equal(await chosen, 42);
+			assert.deepEqual(cancelled, [0]);
+		} else {
+			await assert.rejects(chosen, error => {
+				assert.ok(error instanceof AggregateError);
+				assert.deepEqual(error.errors, failures);
+				return true;
+			});
+			assert.deepEqual(cancelled, [0, 1]);
+		}
+	}
+});
+
+test('cancelling a queued Task.race or Task.firstOk skips every operation', async () => {
+	const { taskFirstOk, taskRace, TaskCancelledError } = await import('../src/index.js');
+	for (const choose of [taskRace, taskFirstOk]) {
+		const parent = new AbortController();
+		const reason = new Error('stopped before dispatch');
+		const calls: number[] = [];
+		const chosen = choose(rootTaskContext(parent.signal), [0, 1, 2].map(index => async () => calls.push(index)));
+		parent.abort(reason);
+		await assert.rejects(chosen, error => error instanceof TaskCancelledError && error.reason === reason);
+		assert.deepEqual(calls, []);
+		assert.equal(getEventListeners(parent.signal, 'abort').length, 0);
+	}
+});
+
+test('Task selectors read host array accessors once and preserve cancellation during enumeration', async () => {
+	const { taskRaceBuiltin, taskFirstOkBuiltin, TaskCancelledError } = await import('../src/index.js');
+	for (const choose of [taskRaceBuiltin, taskFirstOkBuiltin]) {
+		let reads = 0;
+		const changing: (() => Promise<number>)[] = [];
+		Object.defineProperty(changing, 0, { get() { const value = ++reads; return async () => value * 10; } });
+		assert.equal(await choose(changing, rootTaskContext()), 10);
+		assert.equal(reads, 1);
+		const parent = new AbortController();
+		let calls = 0;
+		const aborting: (() => Promise<number>)[] = [];
+		Object.defineProperty(aborting, 0, { get() { parent.abort('during enumeration'); return async () => ++calls; } });
+		await assert.rejects(choose(aborting, rootTaskContext(parent.signal)), error => error instanceof TaskCancelledError && error.reason === 'during enumeration');
+		assert.equal(calls, 0);
+		assert.equal(getEventListeners(parent.signal, 'abort').length, 0);
+		const failed = new AbortController();
+		const throwing = [async () => ++calls];
+		Object.defineProperty(throwing, 1, { get() { throw new Error('cannot read operation'); } });
+		await assert.rejects(choose(throwing, rootTaskContext(failed.signal)), /cannot read operation/u);
+		assert.equal(calls, 0);
+		assert.equal(getEventListeners(failed.signal, 'abort').length, 0);
+		for (const index of [0, 1]) {
+			const sparse = new Array<() => Promise<number>>(2);
+			sparse[index] = async () => 17;
+			assert.equal(await choose(sparse, rootTaskContext()), undefined);
+		}
+	}
+});
+
+test('a queued parallel try cannot replace cancellation with a child Err', async () => {
+	const { TaskCancelledError } = await import('../src/index.js');
+	const parent = new AbortController();
+	const reason = new Error('stopped before dispatch');
+	const calls: string[] = [];
+	const result = parallelTry(rootTaskContext(parent.signal), {
+		left: async () => Err(calls.push('left')),
+		right: async () => Ok(calls.push('right')),
+	});
+	parent.abort(reason);
+	await assert.rejects(result, error => error instanceof TaskCancelledError && error.reason === reason);
+	assert.deepEqual(calls, []);
+	assert.equal(getEventListeners(parent.signal, 'abort').length, 0);
+});
+
+test('parent cancellation reaches every pending Task.race and Task.firstOk operation', async () => {
+	const { taskFirstOk, taskRace } = await import('../src/index.js');
+	for (const choose of [taskRace, taskFirstOk]) {
+		const parent = new AbortController();
+		const reason = new Error('parent stopped');
+		const causes: unknown[] = [];
+		const chosen = choose(rootTaskContext(parent.signal), [0, 1, 2].map(() => child => new Promise<never>((_, reject) => {
+			child.signal.addEventListener('abort', () => {
+				causes.push(child.signal.reason);
+				reject(child.signal.reason);
+			}, { once: true });
+		})));
+		await Promise.resolve();
+		parent.abort(reason);
+		await assert.rejects(chosen, error => choose === taskRace ? error === reason : error instanceof AggregateError);
+		assert.equal(causes.length, 3);
+		for (const cause of causes) assert.strictEqual(cause, reason);
+	}
 });
 
 test('Task.parallel cancels siblings, waits for settlement, and reports the leftmost rejection', async () => {

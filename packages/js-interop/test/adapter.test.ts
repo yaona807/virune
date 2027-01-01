@@ -143,10 +143,12 @@ console.log(JSON.stringify(compilerImports));
 	assert.deepEqual(JSON.parse(stdout), []);
 });
 
-test('the standalone adapter and compiler use the same generated-file planner', async () => {
+test('the CLI, standalone adapter and compiler use the same generated-file planner', async () => {
 	const source = await readFile(new URL('../../../compiler/src/project/generated-files.ts', import.meta.url), 'utf8');
-	const mirror = await readFile(new URL('../../src/generated-files.ts', import.meta.url), 'utf8');
-	assert.equal(mirror.slice(mirror.indexOf('\n') + 1), source);
+	for (const name of ['js-interop', 'cli']) {
+		const mirror = await readFile(new URL(`../../../${name}/src/generated-files.ts`, import.meta.url), 'utf8');
+		assert.equal(mirror.slice(mirror.indexOf('\n') + 1), source, name);
+	}
 });
 
 test('a standalone adapter build does not require any compiler implementation import', async () => {

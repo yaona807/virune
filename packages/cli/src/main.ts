@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { parseArgs } from 'node:util';
 import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from '@virune/js-interop';
@@ -262,11 +263,21 @@ async function collectViruneFiles(path: string): Promise<string[]> {
 }
 
 async function bindCommand(commandArgs: readonly string[]): Promise<number> {
-	const input = commandArgs.find(argument => !argument.startsWith('--'));
-	if (input === undefined) { console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]'); return 2; }
-	const valueAfter = (name: string): string | undefined => { const index = commandArgs.indexOf(name); return index < 0 ? undefined : commandArgs[index + 1]; };
-	const output = valueAfter('--out');
-	const moduleSpecifier = valueAfter('--module');
+	const usage = () => {
+		console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]');
+		return 2;
+	};
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, module: { type: 'string', multiple: true } },
+		});
+	} catch { return usage(); }
+	const { positionals: [input, ...extra], values: { out = [], module = [] } } = parsed;
+	if (!input || extra.length || out.length > 1 || module.length > 1 || out[0] === '' || module[0] === '') return usage();
+	const [output] = out;
+	const [moduleSpecifier] = module;
 	const result = await generateBindings({ cwd: process.cwd(), input, ...(output === undefined ? {} : { output }), ...(moduleSpecifier === undefined ? {} : { moduleSpecifier }) });
 	console.log(`Generated ${result.generatedFunctions} function binding(s) and ${result.generatedRecords} record binding(s) in ${result.outputPath} (${result.unknownMappings} Unknown fallback(s))`);
 	for (const warning of result.warnings) console.warn(`warning: ${warning}`);
@@ -301,29 +312,119 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 }
 
 async function apiCommand(commandArgs: readonly string[]): Promise<number> {
-	const valueAfter = (name: string): string | undefined => {
-		const index = commandArgs.indexOf(name);
-		return index < 0 ? undefined : commandArgs[index + 1];
+	const usage = () => {
+		console.error('Usage: virune api [project] [--out path] [--check]');
+		return 2;
 	};
-	const positional: string[] = [];
-	for (let index = 0; index < commandArgs.length; index++) {
-		const argument = commandArgs[index]!;
-		if (argument === '--out') { index++; continue; }
-		if (argument.startsWith('--')) continue;
-		positional.push(argument);
-	}
-	const root = resolve(positional[0] ?? '.');
-	const output = valueAfter('--out');
-	const check = commandArgs.includes('--check');
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, check: { type: 'boolean' } },
+		});
+	} catch { return usage(); }
+	const { positionals, values: { out = [], check = false } } = parsed;
+	if (positionals.length > 1 || out.length > 1 || out[0] === '') return usage();
+	const root = resolve(positionals[0] ?? '.');
+	const [output] = out;
 	const result = await createApiSnapshot({ root, ...(output === undefined ? {} : { output }), check });
 	console.log(`${check ? 'Checked' : 'Wrote'} public API snapshot ${result.path}`);
 	return 0;
 }
 
+function withinPath(parent: string, path: string): boolean {
+	const local = relative(parent, path);
+	return local === '' || (!isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep));
+}
+
+// Keep the resolved prefix of a configured path even when an entry or
+// source directory has not been created yet. Broken links are ambiguous.
+async function cleanInputPaths(path: string): Promise<{ paths: string[]; exists: boolean }> {
+	let existing = path;
+	for (;;) {
+		try { await lstat(existing); break; }
+		catch (error) {
+			const parent = dirname(existing);
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === existing) throw error;
+			existing = parent;
+		}
+	}
+	const paths = [resolve(await realpath(existing), relative(existing, path))];
+	// realpath alone loses intermediate links. Keep each directory needed
+	// to reach the input, including the directories of link targets.
+	const pending = [existing];
+	const seen = new Set<string>();
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		const parent = dirname(current);
+		if (parent === current || seen.has(current)) continue;
+		seen.add(current);
+		pending.push(parent);
+		const directory = await realpath(parent);
+		paths.push(directory);
+		const component = join(directory, basename(current));
+		if ((await lstat(component)).isSymbolicLink()) {
+			const target = await readlink(component);
+			// A link can traverse a directory before leaving it via "..".
+			// Preserve that dependency instead of normalizing the target.
+			pending.push(isAbsolute(target) ? target : directory + sep + target);
+		}
+	}
+	return { paths, exists: existing === path };
+}
+
+// Never follow directory symlinks while inspecting what rm would remove.
+// A nested output can otherwise contain an input other than the entry.
+async function containsCleanProtectedInput(directory: string): Promise<boolean> {
+	const pending = [directory];
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		for (const entry of await readdir(current, { withFileTypes: true })) {
+			const name = entry.name.toLowerCase();
+			if (name === '.git' || name === 'virune.json' || name.endsWith('.virune') || name.endsWith('.interop.ts')) return true;
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(current, entry.name));
+		}
+	}
+	return false;
+}
+
 async function cleanProject(root: string): Promise<void> {
-	let outDir = 'dist';
-	try { const config = JSON.parse(await readFile(join(root, 'virune.json'), 'utf8')) as { outDir?: string }; outDir = config.outDir ?? outDir; } catch {}
-	await Promise.all([rm(resolve(root, outDir), { recursive: true, force: true }), rm(join(root, '.virune-cache'), { recursive: true, force: true })]);
+	const config = await loadConfig(root);
+	const output = resolve(root, config.outDir);
+	const cache = resolve(root, '.virune-cache');
+	const source = resolve(root, config.sourceDir);
+	const entry = resolve(root, config.entry);
+	const settings = resolve(root, 'virune.json');
+	const [realRoot, realSource, realEntry, realSettings] = await Promise.all([
+		realpath(root), cleanInputPaths(source), cleanInputPaths(entry), cleanInputPaths(settings),
+	]);
+	// loadConfig also supplies defaults in a directory unrelated to Virune.
+	// Only a configured project or a real default entry identifies a project.
+	if (!realSettings.exists && (!realEntry.exists || !(await stat(entry)).isFile())) {
+		throw new Error('Cannot clean without virune.json or the default entry ' + config.entry);
+	}
+	const inputs = [source, entry, settings];
+	const realInputs = [...realSource.paths, ...realEntry.paths, ...realSettings.paths];
+	// Validate *both* destinations before deleting either. A clean must
+	// never recursively remove a source directory, its parent, or a path
+	// outside the project. Reject aliased output directories as well.
+	for (const destination of [output, cache]) {
+		const unsafe = () => new Error(`Cannot clean unsafe output directory ${relative(root, destination) || '.'}. Choose a dedicated outDir inside the project.`);
+		if (relative(root, destination) === '' || !withinPath(root, destination)
+			|| relative(root, destination).split(sep).some(part => part.toLowerCase() === '.git')
+			|| inputs.some(input => withinPath(destination, input))) throw unsafe();
+		let info;
+		try { info = await lstat(destination); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+		if (info === undefined) continue;
+		if (!info.isDirectory() || info.isSymbolicLink()) throw unsafe();
+		const real = await realpath(destination);
+		if (!withinPath(realRoot, real) || relative(realRoot, real) === ''
+			|| relative(resolve(realRoot, relative(root, destination)), real) !== ''
+			|| realInputs.some(input => withinPath(real, input))
+			|| await containsCleanProtectedInput(real)) throw unsafe();
+	}
+	await Promise.all([rm(output, { recursive: true, force: true }), rm(cache, { recursive: true, force: true })]);
 	console.log('Removed Virune build artifacts.');
 }
 
