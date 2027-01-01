@@ -79,6 +79,7 @@ interface BuildFingerprintEvidence {
 	readonly dependencies: readonly DependencyFingerprint[] | undefined;
 	readonly configFingerprint: string;
 	readonly hostResolutionFingerprint: string;
+	readonly hasProjectError: boolean;
 	readonly buildFingerprint: string;
 }
 
@@ -328,6 +329,17 @@ export function parseSource(source: SourceFile): ParsedModule {
 	catch (error) { diagnostics.error('L9001', `AST construction failed: ${error instanceof Error ? error.message : String(error)}`, spanAt(source.id, 0, 1, 1, 1)); return { source, diagnostics: diagnostics.items }; }
 }
 
+// DiagnosticBag limits the number of messages it retains. A later
+// project error still invalidates that source's output and cached result.
+class ProjectDiagnostics extends DiagnosticBag {
+	public readonly errorSources = new Set<FileId>();
+
+	public override add(diagnostic: Diagnostic): void {
+		if (diagnostic.severity === 'error') this.errorSources.add(diagnostic.span.fileId);
+		super.add(diagnostic);
+	}
+}
+
 export async function buildProject(rootDirectory: string, options?: BuildProjectOptions): Promise<ProjectBuildResult>;
 export async function buildProject(rootDirectory: string, write?: boolean, additionalEntries?: readonly string[]): Promise<ProjectBuildResult>;
 export async function buildProject(
@@ -344,7 +356,7 @@ export async function buildProject(
 	const host = options.host ?? nodeProjectHost;
 	const includeConfigEntry = options.includeConfigEntry ?? true;
 	const root = resolve(rootDirectory);
-	const projectDiagnostics = new DiagnosticBag();
+	const projectDiagnostics = new ProjectDiagnostics();
 	const transaction = options.incrementalCache?.[beginBuild]();
 	const cache = openProjectCache(transaction?.cache, options.incrementalCache, transaction?.previousRevision, transaction?.revision);
 	const snapshot = options.sourceSnapshot;
@@ -556,6 +568,7 @@ export async function buildProject(
 	let cloneId = -1;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path)!;
+		const hasProjectError = projectDiagnostics.errorSources.has(parsed.source.id);
 		const hasComponent = moduleInterfaces.get(path)?.hasComponent === true;
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.
@@ -567,7 +580,7 @@ export async function buildProject(
 			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint!;
 			const previous = cached?.parsed === parsed ? fingerprintEvidence.get(cached) : undefined;
 			if (previous !== undefined && previous.sourceHash === sourceHash && previous.configFingerprint === configFingerprint
-				&& previous.hostResolutionFingerprint === hostResolutionFingerprint
+				&& previous.hostResolutionFingerprint === hostResolutionFingerprint && previous.hasProjectError === hasProjectError
 				&& dependenciesMatch(previous.dependencies, parsed.ast?.imports, resolvedImports, interfaceHashes, moduleInterfaces)) {
 				evidence = previous;
 			} else {
@@ -575,8 +588,9 @@ export async function buildProject(
 					const target = resolvedImports.get(declaration);
 					return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
 				});
-				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint]));
-				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, buildFingerprint };
+				// A change in traversal order can move a cycle error between unchanged sources.
+				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError]));
+				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, buildFingerprint };
 			}
 		}
 		let reusable = cached !== undefined && cached.parsed === parsed && evidence !== undefined
@@ -670,9 +684,7 @@ export async function buildProject(
 			if (origins !== undefined) rememberImports(semantic, importedDeclarations, origins.sources);
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
-			// Import errors are reported at project level, outside the module's
-			// semantic diagnostics. They still invalidate this caller's output.
-			if (!importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
+			if (!hasProjectError && !importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
 				const relativePath = relative(resolve(root, config.sourceDir), path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
