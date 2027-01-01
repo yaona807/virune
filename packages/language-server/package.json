@@ -20,7 +20,7 @@
 		"@virune/formatter": "1.1.0",
 		"@virune/js-interop": "1.1.0",
 		"vscode-languageserver": "10.1.1",
-		"vscode-languageserver-textdocument": "1.0.14"
+		"vscode-languageserver-textdocument": "1.0.16"
 	},
 	"scripts": {
 		"build": "tsc -b",
