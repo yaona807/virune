@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -102,6 +102,125 @@ test('CLI formatter check detects and then fixes formatting', async () => {
 	await assert.rejects(runCli(['fmt', '--check', root]));
 	assert.match((await runCli(['fmt', root])).stdout, /Formatted/u);
 	assert.match((await runCli(['fmt', '--check', root])).stdout, /Checked 1 file/u);
+});
+
+test('CLI bind checks output options before writing any bindings', async () => {
+	const root = await makeCliProject();
+	const declaration = join(root, 'lib.d.ts');
+	await writeFile(declaration, 'export function parse(value: string): string;\n');
+	for (const options of [['--out'], ['--out', '--module', 'lib'], ['--out', 'x', '--out', 'y']]) {
+		await assert.rejects(runCli(['bind', declaration, ...options], root), /Usage: virune bind/u);
+	}
+	assert.deepEqual(await readdir(root), ['lib.d.ts']);
+	await runCli(['bind', '--out', 'codec.virune', declaration, '--module', 'lib'], root);
+	assert.match(await readFile(join(root, 'codec.virune'), 'utf8'), /pub fn parse/u);
+});
+
+test('CLI bind rejects linked output files and reserves its generation record', async () => {
+	const root = await makeCliProject();
+	const declaration = join(root, 'lib.d.ts');
+	await writeFile(declaration, 'export function parse(value: string): string;\n');
+	const output = join(root, 'lib.virune');
+	const command = ['bind', declaration, '--out', output];
+	const record = join(root, '.virune-cache/in-place-v1.json');
+	await assert.rejects(runCli(['bind', declaration, '--out', record], root), /Cannot overwrite/u);
+	await runCli(command, root);
+	const first = await readFile(output, 'utf8');
+	await link(output, join(root, 'backup.virune'));
+	await writeFile(declaration, 'export function convert(value: string): string;\n');
+	await assert.rejects(runCli(command, root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), first);
+	assert.equal(await readFile(join(root, 'backup.virune'), 'utf8'), first);
+});
+
+test('CLI bind keeps the generation record separate from output through directory aliases', async () => {
+	const root = await makeCliProject();
+	const cache = join(root, '.virune-cache');
+	const alias = join(root, 'generated');
+	await mkdir(cache);
+	await symlink(cache, alias, process.platform === 'win32' ? 'junction' : 'dir');
+	await writeFile(join(root, 'lib.d.ts'), 'export function parse(value: string): string;\n');
+	for (const output of ['in-place-v1.json', 'in-place-v1.json/output.virune']) {
+		await assert.rejects(runCli(['bind', 'lib.d.ts', '--out', join(alias, output)], root), /Cannot overwrite/u);
+		assert.deepEqual(await readdir(cache), []);
+	}
+});
+
+test('CLI bind can recover matching generated files without a local cache', async () => {
+	const root = await makeCliProject();
+	const original = await makeCliProject();
+	const input = 'export function parse(value: string): string;\n';
+	const changed = 'export function convert(value: string): string;\n';
+	const command = ['bind', 'lib.d.ts', '--out', 'lib.virune'];
+	await writeFile(join(original, 'lib.d.ts'), input);
+	await runCli(command, original);
+	const output = join(root, 'lib.virune');
+	const declaration = join(root, 'lib.d.ts');
+	const generated = await readFile(join(original, 'lib.virune'), 'utf8');
+	await writeFile(output, generated);
+	await writeFile(declaration, changed);
+	await assert.rejects(runCli(command, root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), generated);
+	await writeFile(declaration, input);
+	await runCli(command, root);
+	await writeFile(declaration, changed);
+	await runCli(command, root);
+	assert.match(await readFile(output, 'utf8'), /pub fn convert/u);
+});
+
+test('CLI bind preserves hand-written sources and its declaration input', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src/ffi'), { recursive: true });
+	const declaration = join(root, 'lib.d.ts');
+	const input = 'export function parse(value: string): string;\n';
+	const output = join(root, 'src/ffi/lib.virune');
+	const source = 'pub fn main() -> Int => 42\n';
+	await writeFile(declaration, input);
+	await writeFile(output, source);
+	await assert.rejects(runCli(['bind', declaration, '--module', 'lib'], root), /Cannot overwrite/u);
+	await assert.rejects(runCli(['bind', declaration, '--out', declaration], root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), source);
+	assert.equal(await readFile(declaration, 'utf8'), input);
+});
+
+test('CLI bind updates its own output until a developer edits it', async () => {
+	const root = await makeCliProject();
+	const declaration = join(root, 'lib.d.ts');
+	const output = join(root, 'src/ffi/lib.virune');
+	const command = ['bind', declaration, '--module', 'lib'];
+	await writeFile(declaration, 'export function parse(value: string): string;\n');
+	await runCli(command, root);
+	const first = await readFile(output, 'utf8');
+	assert.match(first, /pub fn parse/u);
+	await runCli(command, root);
+	assert.equal(await readFile(output, 'utf8'), first);
+	await writeFile(declaration, 'export function convert(value: string): string;\n');
+	await runCli(command, root);
+	const next = await readFile(output, 'utf8');
+	assert.match(next, /pub fn convert/u);
+	const edited = next + '\n// Keep this manual mapping.\n';
+	await writeFile(output, edited);
+	await assert.rejects(runCli(command, root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), edited);
+});
+
+test('CLI bind keeps distinct scoped packages with the same basename separate', async () => {
+	const root = await makeCliProject();
+	for (const scope of ['a', 'b']) {
+		const directory = join(root, 'node_modules', '@' + scope, 'codec');
+		await mkdir(directory, { recursive: true });
+		await writeFile(join(directory, 'package.json'), JSON.stringify({ name: '@' + scope + '/codec', types: 'index.d.ts' }));
+		await writeFile(join(directory, 'index.d.ts'), `export function ${scope}(value: string): string;\n`);
+	}
+	const output = join(root, 'src/ffi/codec.virune');
+	await runCli(['bind', '@a/codec'], root);
+	const first = await readFile(output, 'utf8');
+	assert.match(first, /@a\/codec/u);
+	await assert.rejects(runCli(['bind', '@b/codec'], root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), first);
+	const other = join(root, 'src/ffi/b-codec.virune');
+	await runCli(['bind', '@b/codec', '--out', other], root);
+	assert.match(await readFile(other, 'utf8'), /@b\/codec/u);
 });
 
 test('CLI bind generates type-checkable Virune FFI declarations from TypeScript declarations', async () => {

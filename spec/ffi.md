@@ -5,6 +5,8 @@
 ## `[ffi.explicit]` Explicit boundary
 JavaScript and npm values enter through `extern js`. Normal imports cannot directly trust JavaScript values.
 
+Use `virune bind lib.d.ts --module lib` to generate `src/ffi/lib.virune`. Review the bindings, especially any `Unknown` mappings. Rerunning the command can update unedited output from the same declaration file. Without its record in `.virune-cache`, Virune only reuses a file that already matches the generated text. If you've edited the bindings or two packages share a file name, choose a separate destination with `--out src/ffi/other.virune` and compare the files.
+
 ## `[ffi.optional-arguments]` Optional extern arguments
 Omit the longest trailing sequence of optional `extern js` arguments whose JavaScript boundary representation is `undefined`. Keep any `undefined` before a later argument so the JavaScript argument positions do not change.
 

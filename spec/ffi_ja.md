@@ -5,6 +5,8 @@
 ## `[ffi.explicit]` 明示的な境界
 JavaScriptやnpmの値は`extern js`を通じてViruneへ入ります。通常のインポートでJavaScriptの値を直接信頼することはできません。
 
+`virune bind lib.d.ts --module lib` は `src/ffi/lib.virune` にバインディングを生成します。生成物を確認し、特に `Unknown` に変換された型に注意してください。同じ宣言ファイルからの再生成では、未編集の出力を更新できます。`.virune-cache` に生成記録がない場合、生成内容と完全に一致するファイルだけを再利用します。手で編集した場合やパッケージのファイル名が重なる場合は、`--out src/ffi/other.virune` で別の出力先を指定し、差分を確認してください。
+
 ## `[ffi.optional-arguments]` 省略可能な`extern`引数
 `extern js`の末尾に並ぶ省略可能引数のうち、JavaScript境界表現が`undefined`になる連続した末尾部分は、呼び出しから省略します。後続の引数がある位置の`undefined`は、JavaScriptの引数位置を変えないため保持します。
 
