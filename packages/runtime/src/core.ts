@@ -118,8 +118,15 @@ export function makeRecord<T extends Record<string, unknown>>(fields: T, typeId?
 	return value;
 }
 
+// Field spreads and Object.entries omit the identity installed by makeRecord and makeVariant.
+function copyNominalType<T extends object>(source: object, target: T): T {
+	const type = Object.getOwnPropertyDescriptor(source, '$type');
+	if (type?.enumerable === false && typeof type.value === 'string') Object.defineProperty(target, '$type', type);
+	return target;
+}
+
 export function updateRecord<T extends Record<string, unknown>>(base: T, updates: Partial<T>): Readonly<T> {
-	return makeRecord({ ...base, ...updates });
+	return copyNominalType(base, makeRecord({ ...base, ...updates }));
 }
 
 interface ViruneMapLike {
@@ -241,7 +248,7 @@ export function cloneValue<T>(value: T): T {
 	if (value instanceof Set) return new Set([...value].map(item => cloneValue(item))) as T;
 	const result = Object.create(Object.getPrototypeOf(value) === null ? null : Object.prototype) as Record<string, unknown>;
 	for (const [key, item] of Object.entries(value as Record<string, unknown>)) result[key] = cloneValue(item);
-	return result as T;
+	return copyNominalType(value, result) as T;
 }
 
 export function resultMap<T, E, U>(value: Result<T, E>, mapper: (item: T) => U): Result<U, E> {

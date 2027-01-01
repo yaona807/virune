@@ -45,15 +45,57 @@ test('bare and explicit pipeline targets infer generic arguments and contextual 
 	assert.equal(mismatch.output, undefined);
 });
 
-test('generic call arguments infer before applying substitutions in both forms', () => {
+test('explicit pipelines retain contextual substitutions for later arguments', () => {
 	for (const [prefix, direct, piped] of [
 		['fn f(x: List<Int>?) -> List<Int>', 'Option.unwrapOr(x, [])', 'x |> Option.unwrapOr([])'],
 		['fn f(x: Result<Int?, String>) -> Int?', 'Result.unwrapOr(x, None)', 'x |> Result.unwrapOr(None)'],
+		['fn f() -> Int', 'Set.size(Set.add(Set.empty<Int?>(), None))', 'Set.empty<Int?>() |> Set.add(None) |> Set.size'],
+		['fn ap<T>(x: T, f: fn(T) -> Int) -> Int => f(x)\nfn read() -> Int', 'ap<Int>(42, fn(x) => x)', '42 |> ap<Int>(fn(x) => x)'],
+	] as const) {
+		const ordinary = compile(prefix + ' => ' + direct);
+		const pipeline = compile(prefix + ' => ' + piped);
+		// Direct-call inference is unchanged; this correction prevents a
+		// previously accepted explicit pipeline from regressing.
+		assert.ok(ordinary.diagnostics.some(d => d.code === 'L2043'), direct);
+		assert.equal(ordinary.output, undefined, direct);
+		assert.deepEqual(pipeline.diagnostics, [], piped);
+		assert.ok(pipeline.output, piped);
+	}
+	const invalid = compile('fn ap<T>(x: T, f: fn(T) -> Int) -> Int => f(x)\nfn bad() -> Int => 42 |> ap<Int>(fn(x) => true)');
+	assert.ok(invalid.diagnostics.some(d => d.code === 'L2043'));
+	assert.equal(invalid.output, undefined);
+});
+
+test('context-dependent later arguments produce the original runtime values', async t => {
+	const result = compile([
+		'fn choose(x: List<Int>?) -> List<Int> => x |> Option.unwrapOr([])',
+		'fn apply<T>(x: T, f: fn(T) -> Int) -> Int => f(x)',
+		'pub fn fallback() -> Int => List.length(choose(None))',
+		'pub fn supplied() -> Int => List.length(choose(Some([1, 2])))',
+		'pub fn callback() -> Int => 42 |> apply<Int>(fn(x) => x)',
+		'pub fn setSize() -> Int => Set.empty<Int?>() |> Set.add(None) |> Set.size',
+	].join('\n'));
+	assert.deepEqual(result.diagnostics, []);
+	assert.ok(result.output);
+	const temp = join(dirname(fileURLToPath(import.meta.url)), '../../../../.test-tmp');
+	await mkdir(temp, { recursive: true });
+	const root = await mkdtemp(join(temp, 'pipeline-context-'));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const entry = join(root, 'main.mjs');
+	await writeFile(entry, result.output.code);
+	const api = await import(pathToFileURL(entry).href);
+	assert.equal(api.fallback(), 0);
+	assert.equal(api.supplied(), 2);
+	assert.equal(api.callback(), 42);
+	assert.equal(api.setSize(), 1);
+});
+
+test('the inserted first argument follows the shared call context', () => {
+	for (const [prefix, direct, piped] of [
 		['fn f() -> Validation<List<Int>, String>', 'Validation.collect<Int, String>([])', '[] |> Validation.collect<Int, String>()'],
 		['fn f() -> Validation<Int?, String>', 'Validation.valid<Int?, String>(None)', 'None |> Validation.valid<Int?, String>()'],
-		['fn f() -> Int', 'Set.size(Set.add(Set.empty<Int?>(), None))', 'Set.empty<Int?>() |> Set.add(None) |> Set.size'],
 		['fn keep<T>(x: T) -> T => x\nfn f() -> Result<Int, String>', 'keep<Result<Int, String>>(Ok(42))', 'Ok(42) |> keep<Result<Int, String>>()'],
-	]) {
+	] as const) {
 		const ordinary = compile(prefix + ' => ' + direct);
 		const pipeline = compile(prefix + ' => ' + piped);
 		assert.ok(ordinary.diagnostics.some(d => d.code === 'L2043'), direct);
