@@ -420,7 +420,7 @@ export class JavaScriptEmitter {
 				this.#writer.line(`for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable)}) {`);
 				this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
 			}
-			case 'WhileStatement': this.#writer.line(`while (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+			case 'WhileStatement': this.#writer.line(this.whileHeader(statement.condition, this.#contextName)); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
 			case 'AssignmentStatement':
 				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
 				this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`);
@@ -675,13 +675,17 @@ export class JavaScriptEmitter {
 		const contextName = ownsContext ? `$lambdaCtx${this.#temporary++}` : outerContextName;
 		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
-		if (expression.expressionBody) lines.push(`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`);
+		if (expression.expressionBody) lines.push(...this.inlineScope(2, () => [`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`]));
 		else lines.push(...this.inlineBlock(expression.body as A.BlockStatement, contextName, expression.async, 2));
 		lines.push('\t} catch ($error) {', '\t\tif (isPropagation($error)) return $error.value;', '\t\tthrow $error;', '\t}', '}');
 		return `(${lines.join('\n')})`;
 	}
 
 	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+		return this.inlineScope(indent, () => this.inlineBlockBody(block, contextName, async, indent));
+	}
+
+	private inlineBlockBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
 		const prefix = '\t'.repeat(indent);
 		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
 		if (!hasDefer) return block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent));
@@ -715,7 +719,7 @@ export class JavaScriptEmitter {
 				if (deferStack === undefined) throw new Error('defer emitted without an inline defer stack');
 				return [`${prefix}${deferStack}.push(${async ? 'async ' : ''}() => ${this.expression(statement.expression, contextName)});`];
 			}
-			case 'WhileStatement': return [`${prefix}while (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
+			case 'WhileStatement': return [prefix + this.whileHeader(statement.condition, contextName), ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
 			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
 			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent);
 		}
@@ -743,6 +747,8 @@ export class JavaScriptEmitter {
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
 			const path = match[1]!.replace(/^[^.]+/u, root => {
+				const local = this.#interpolatedBindings.get(root);
+				if (local !== undefined) return local;
 				const symbol = this.#semantic.globalScope.lookup(root);
 				return symbol === undefined ? localBinding(root) : this.nameOf(symbol.id, root);
 			});
@@ -884,34 +890,125 @@ export class JavaScriptEmitter {
 		return `(${left} ${expression.operator} ${right})`;
 	}
 
+	// A synchronous wrapper must not enclose a nested await. Cache the decisions
+	// so a chain of nested matches is scanned only once.
+	readonly #matchAwaits = new WeakMap<A.MatchExpression, boolean>();
+
+	private containsAwait(expression: A.Expression): boolean {
+		switch (expression.kind) {
+			case 'AwaitExpression': return true;
+			case 'MatchExpression': {
+				const cached = this.#matchAwaits.get(expression);
+				if (cached !== undefined) return cached;
+				const suspends = this.containsAwait(expression.target) || expression.arms.some(arm =>
+					(arm.guard !== undefined && this.containsAwait(arm.guard)) || this.containsAwait(arm.expression));
+				this.#matchAwaits.set(expression, suspends);
+				return suspends;
+			}
+			case 'CallExpression': return this.containsAwait(expression.callee) || expression.arguments.some(arg => this.containsAwait(arg));
+			case 'FieldExpression': return this.containsAwait(expression.target);
+			case 'IndexExpression': return this.containsAwait(expression.target) || this.containsAwait(expression.index);
+			case 'BinaryExpression': case 'PipelineExpression': return this.containsAwait(expression.left) || this.containsAwait(expression.right);
+			case 'UnaryExpression': case 'TryExpression': return this.containsAwait(expression.operand);
+			case 'ConditionalExpression': return this.containsAwait(expression.condition) || this.containsAwait(expression.thenExpression) || this.containsAwait(expression.elseExpression);
+			case 'ListExpression': case 'TupleExpression': return expression.items.some(item => this.containsAwait(item));
+			case 'RecordExpression': case 'RecordUpdateExpression': case 'ContextualAggregateExpression':
+				return (expression.kind === 'RecordUpdateExpression' && this.containsAwait(expression.base))
+					|| expression.entries.some(entry => this.containsAwait(entry.value));
+			// Lambdas and child tasks own their awaits. Views are direct component returns.
+			case 'LambdaExpression': case 'ParallelExpression': case 'ViewExpression':
+			case 'LiteralExpression': case 'IdentifierExpression': case 'WildcardExpression': return false;
+		}
+	}
+
+	// An await belongs to the surrounding async function. Even an async wrapper
+	// that returns immediately would yield when the selected arm never awaited.
+	// Declare its temporaries beside the statement or inside the inline lambda.
+	#matchLocals: string[] | undefined;
+	// Interpolations carry names, whereas ordinary reads use the arm's symbol IDs.
+	readonly #interpolatedBindings = new Map<string, string>();
+
+	private withMatchLocals<T>(emit: () => T): { locals: string[]; result: T } {
+		const outer = this.#matchLocals;
+		const locals: string[] = [];
+		this.#matchLocals = locals;
+		try { return { locals, result: emit() }; }
+		finally { this.#matchLocals = outer; }
+	}
+
+	private inlineScope(indent: number, emit: () => string[]): string[] {
+		const { locals, result } = this.withMatchLocals(emit);
+		if (locals.length > 0) result.unshift(`${'\t'.repeat(indent)}let ${locals.join(', ')};`);
+		return result;
+	}
+
+	private whileHeader(condition: A.Expression, contextName: string): string {
+		const { locals, result } = this.withMatchLocals(() => this.expression(condition, contextName));
+		// A closure may capture a pattern binding from a previous iteration.
+		return locals.length === 0 ? `while (${result}) {` : `for (let ${locals.join(', ')}; ${result};) {`;
+	}
+
+	private inlineMatch(expression: A.MatchExpression, contextName: string, temp: string): string {
+		const locals = [temp];
+		const lines = [`(${temp} = ${this.expression(expression.target, contextName)},`];
+		for (const arm of expression.arms) {
+			const names: string[] = [];
+			const pattern = this.pattern(arm.pattern, temp, (binding, value) => {
+				const local = `${temp}_${locals.length}`;
+				locals.push(local);
+				names.push(binding.name);
+				if (binding.symbolId !== undefined) this.#symbolNames.set(binding.symbolId, local);
+				this.#interpolatedBindings.set(binding.name, local);
+				return `${local} = ${value}`;
+			});
+			let test = pattern.condition;
+			if (arm.guard !== undefined || pattern.bindings.length > 0) {
+				const guard = arm.guard === undefined ? 'true' : this.expression(arm.guard, contextName);
+				test = `(${test}) && (${[...pattern.bindings, guard].join(', ')})`;
+			}
+			const body = this.expression(arm.expression, contextName);
+			for (const name of names) this.#interpolatedBindings.delete(name);
+			lines.push(`\t${test} ? ${body} :`);
+		}
+		lines.push(`\tpanic('Non-exhaustive match reached at runtime'))`);
+		if (this.#matchLocals === undefined) this.#writer.write(`let ${locals.join(', ')}; `);
+		else this.#matchLocals.push(...locals);
+		return lines.join('\n');
+	}
+
 	private match(expression: A.MatchExpression, contextName: string): string {
 		const temp = `$match${this.#temporary++}`;
-		const lines: string[] = [`(() => {`, `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
+		if (this.containsAwait(expression)) return this.inlineMatch(expression, contextName, temp);
+		const lines = ['(() => {', `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
 		for (const arm of expression.arms) {
-			const pattern = this.pattern(arm.pattern, temp);
+			const pattern = this.pattern(arm.pattern, temp, (binding, value) => `const ${this.nameOf(binding.symbolId, binding.name)} = ${value};`);
 			lines.push(`\tif (${pattern.condition}) {`);
 			for (const binding of pattern.bindings) lines.push(`\t\t${binding}`);
-			if (arm.guard !== undefined) lines.push(`\t\tif (${this.expression(arm.guard, contextName)}) return ${this.expression(arm.expression, contextName)};`);
-			else lines.push(`\t\treturn ${this.expression(arm.expression, contextName)};`);
+			const guard = arm.guard === undefined ? '' : `if (${this.expression(arm.guard, contextName)}) `;
+			const body = this.expression(arm.expression, contextName);
+			lines.push(`\t\t${guard}return ${body};`);
 			lines.push('\t}');
 		}
 		lines.push(`\treturn panic('Non-exhaustive match reached at runtime');`, '})()');
 		return lines.join('\n');
 	}
 
-	private pattern(pattern: A.Pattern, target: string): { condition: string; bindings: string[] } {
+	private pattern(
+		pattern: A.Pattern, target: string,
+		bind: (binding: A.BindingPattern, value: string) => string,
+	): { condition: string; bindings: string[] } {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return { condition: 'true', bindings: [] };
-			case 'BindingPattern': return { condition: 'true', bindings: [`const ${this.nameOf(pattern.symbolId, pattern.name)} = ${target};`] };
+			case 'BindingPattern': return { condition: 'true', bindings: [bind(pattern, target)] };
 			case 'LiteralPattern': return { condition: `viruneEquals(${target}, ${JSON.stringify(pattern.value)})`, bindings: [] };
 			case 'VariantPattern': {
 				const conditions = [`${target}.$tag === ${JSON.stringify(pattern.name)}`]; const bindings: string[] = [];
-				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
+				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'RecordPattern': {
 				const conditions: string[] = []; const bindings: string[] = [];
-				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
+				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`, bind); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
 			// Array, Number and globalThis can all be source bindings. Resolve
@@ -920,18 +1017,18 @@ export class JavaScriptEmitter {
 			case 'ListPattern': {
 				const conditions = [`[].constructor.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
 				const bindings: string[] = [];
-				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
-				if (pattern.rest?.kind === 'BindingPattern') bindings.push(`const ${this.nameOf(pattern.rest.symbolId, pattern.rest.name)} = ${target}.slice(${pattern.items.length});`);
+				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
+				if (pattern.rest?.kind === 'BindingPattern') bindings.push(bind(pattern.rest, `${target}.slice(${pattern.items.length})`));
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'TuplePattern': {
 				const conditions = [`[].constructor.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
 				const bindings: string[] = [];
-				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
+				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'OrPattern': {
-				const alternatives = pattern.alternatives.map(item => this.pattern(item, target));
+				const alternatives = pattern.alternatives.map(item => this.pattern(item, target, bind));
 				// An enclosing pattern joins its tag, length and child tests with &&.
 				const condition = `(${alternatives.map(item => item.condition).join(' || ')})`;
 				return { condition, bindings: alternatives.flatMap(item => item.bindings) };
