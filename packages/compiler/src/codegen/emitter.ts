@@ -340,7 +340,8 @@ export class JavaScriptEmitter {
 			const foreignMember = `$ffi${externIndex}[${javascriptStringLiteral(fn.jsName)}]`;
 			const directCall = `${foreignMember}(${encodedArguments})`;
 			const spreadCall = `${foreignMember}(...$args)`;
-			const argumentSetup = `const $args = [${encodedArguments}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === undefined) $args.pop();`;
+			// A parameter or a module binding can shadow the JavaScript name undefined.
+			const argumentSetup = `const $args = [${encodedArguments}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === void 0) $args.pop();`;
 			if (declaration.unsafe) {
 				const body = trailingOptional === 0 ? `{ return ${directCall}; }` : `{ ${argumentSetup} return ${spreadCall}; }`;
 				this.#writer.line(`${fn.async ? 'async ' : ''}function ${name}(${args.join(', ')}) ${body}`);
