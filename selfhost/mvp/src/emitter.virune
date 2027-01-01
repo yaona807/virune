@@ -383,6 +383,16 @@ fn emitField(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "(" + receiver + ")." + expression.text
 }
 
+// A callback receives the source arguments. Only an async invocation
+// has the private Future type and needs the caller's task context.
+fn emitCallbackCall(callee: String, values: List<String>, result: MvpType) -> String {
+	let args = match result {
+		FutureType(_) => List.append(values, "$ctx")
+		_ => values
+	}
+	return callee + "(" + String.join(args, ", ") + ")"
+}
+
 fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 	let calleeId = childAt(expression, 0)
 	let calleeExpression = expressionAt(context.expressions, calleeId)
@@ -405,6 +415,9 @@ fn emitInvoke(expression: MvpHirExpression, context: EmitContext) -> String {
 		return emitJsonParse(textAt(argumentValues, 0))
 	}
 	let callee = emitExpression(calleeId, context)
+	if calleeExpression.kind != "function" {
+		return emitCallbackCall(callee, argumentValues, expression.valueType)
+	}
 	if List.isEmpty(argumentValues) {
 		return "(" + callee + ")($ctx)"
 	}
@@ -667,7 +680,7 @@ fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 		return emitCall(expression, context)
 	}
 	if expression.kind == "boundCall" {
-		return localBindingName(expression.text) + "(" + String.join(emitArguments(expression.children, context), ", ") + ")"
+		return emitCallbackCall(localBindingName(expression.text), emitArguments(expression.children, context), expression.valueType)
 	}
 	if expression.kind == "tuple" {
 		return "[" + String.join(emitArguments(expression.children, context), ", ") + "]"

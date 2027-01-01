@@ -818,6 +818,65 @@ test('unwrap fallbacks infer before directional optional assignment', async () =
 	});
 });
 
+test('calls through returned and selected callbacks preserve the source argument list', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'fn keep(action: fn(Int, Int) -> Int) -> fn(Int, Int) -> Int => action',
+			'pub fn call(action: fn(Int, Int) -> Int) -> Int => keep(action)(40, 2)',
+			'pub fn choose(action: fn(Int, Int) -> Int) -> Int => (if true then action else action)(19, 23)',
+			'pub fn produce(make: fn() -> fn() -> Int) -> Int => make()()',
+			'',
+		].join('\n');
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const actual = await createSelfhostProjectKernel(module).compile(project);
+		const stable = await compileWithLegacyKernel(project);
+		assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+		assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+		const dir = await mkdtemp(join(temporaryRoot, 'callback-arguments-'));
+		try {
+			const path = join(dir, 'entry.mjs');
+			await writeFile(path, actual.emittedModules[0]!.code);
+			type Callback = (...args: unknown[]) => number;
+			const api = await import(pathToFileURL(path).href) as {
+				call(action: Callback): number;
+				choose(action: Callback): number;
+				produce(make: () => Callback): number;
+			};
+			const received: unknown[][] = [];
+			const count: Callback = (...args) => { received.push(args); return args.length; };
+			assert.equal(api.call(count), 2);
+			assert.equal(api.choose(count), 2);
+			assert.equal(api.produce(() => count), 0);
+			assert.deepEqual(received, [[40, 2], [19, 23], []]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+		assert.deepEqual(actual.emittedModules, stable.emittedModules);
+	});
+});
+
+test('indirect async calls preserve the enclosing task context', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const body of [
+			'{\n let step = next\n return await step(41)\n}',
+			'{\n let first = next\n let second = first\n return await second(41)\n}',
+			'=> await (if true then next else next)(41)',
+		]) {
+			const text = 'async fn next(x: Int) -> Int => x + 1\npub async fn main() -> Int ' + body + '\n';
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const actual = await kernel.compile(project);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			assert.deepEqual(actual.emittedModules, stable.emittedModules, body);
+			assert.equal((await executeKernelOutputWithNode(project, actual)).returnValue, 42);
+		}
+	});
+});
+
 test('Option and Result payload operations check callbacks and execute both branches', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
