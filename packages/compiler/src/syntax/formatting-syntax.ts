@@ -5,7 +5,7 @@ import type * as A from '../ast/nodes.js';
 // which parentheses kept comments inside expressions, and which operand an
 // await had before the parser lifted a trailing question mark.
 export class FormattingSyntax {
-	public readonly groups = new WeakMap<A.Expression | A.VariantPattern, number>();
+	public readonly groups: WeakMap<A.Expression | A.VariantPattern, number> = new WeakMap();
 	public readonly awaitOperands = new WeakMap<A.TryExpression, A.TryExpression>();
 	public readonly assignmentTargets = new WeakMap<A.Statement, A.Expression>();
 
