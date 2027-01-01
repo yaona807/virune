@@ -65,8 +65,10 @@ export const listIsNotEmpty = <T>(values: readonly T[]): boolean => values.lengt
 export function listGet<T>(values: readonly T[], index: number): Option<T> { return Number.isSafeInteger(index) && index >= 0 && index < values.length ? Some(values[index] as T) : None; }
 export function listSet<T>(values: readonly T[], index: number, value: T): Result<readonly T[], IndexError> { if (!Number.isSafeInteger(index) || index < 0 || index >= values.length) return Err({ kind: 'IndexError', index, length: values.length }); const next = values.slice(); next[index] = value; return Ok(next); }
 export const listAppend = <T>(values: readonly T[], value: T): readonly T[] => [...values, value];
-export const listMap = <T, U>(values: readonly T[], mapper: (value: T) => U): readonly U[] => values.map(mapper);
-export const listFilter = <T>(values: readonly T[], predicate: (value: T) => boolean): readonly T[] => values.filter(predicate);
+// Native array methods also pass an index and the array. A generated
+// Virune function reserves the next argument for its task context.
+export const listMap = <T, U>(values: readonly T[], mapper: (value: T) => U): readonly U[] => values.map(function(this: unknown, value) { return Reflect.apply(mapper, this, [value]); });
+export const listFilter = <T>(values: readonly T[], predicate: (value: T) => boolean): readonly T[] => values.filter(function(this: unknown, value) { return Reflect.apply(predicate, this, [value]); });
 export const listFirst = <T>(values: readonly T[]): Option<T> => listGet(values, 0);
 export const mapEmpty = <K, V>(): ReadonlyMap<K, V> => new ViruneMap<K, V>();
 export const mapSet = <K, V>(map: ReadonlyMap<K, V>, key: K, value: V): ReadonlyMap<K, V> => new ViruneMap([...map, [key, value] as const]);
@@ -88,11 +90,21 @@ export const listTake = <T>(values: readonly T[], count: number): readonly T[] =
 export const listDrop = <T>(values: readonly T[], count: number): readonly T[] => values.slice(Math.max(0, count));
 export const listReverse = <T>(values: readonly T[]): readonly T[] => [...values].reverse();
 export const listSort = <T>(values: readonly T[], compare: (left: T, right: T) => number): readonly T[] => [...values].sort(compare);
-export const listFind = <T>(values: readonly T[], predicate: (value: T) => boolean): Option<T> => { const value = values.find(predicate); return value === undefined ? None : Some(value); };
-export const listAny = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.some(predicate);
-export const listAll = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.every(predicate);
-export const listFold = <T, U>(values: readonly T[], initial: U, reducer: (state: U, value: T) => U): U => values.reduce(reducer, initial);
-export const listFlatMap = <T, U>(values: readonly T[], mapper: (value: T) => readonly U[]): readonly U[] => values.flatMap(mapper);
+export const listFind = <T>(values: readonly T[], predicate: (value: T) => boolean): Option<T> => {
+	// Native find preserves the input's traversal semantics, but undefined
+	// represents both a missing match and a matching Unit.
+	let matchedUnit = false;
+	const value = values.find(function(this: unknown, item) {
+		const accepts = Reflect.apply(predicate, this, [item]);
+		if (accepts && item === undefined) matchedUnit = true;
+		return accepts;
+	});
+	return value === undefined && !matchedUnit ? None : Some(value as T);
+};
+export const listAny = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.some(function(this: unknown, value) { return Reflect.apply(predicate, this, [value]); });
+export const listAll = <T>(values: readonly T[], predicate: (value: T) => boolean): boolean => values.every(function(this: unknown, value) { return Reflect.apply(predicate, this, [value]); });
+export const listFold = <T, U>(values: readonly T[], initial: U, reducer: (state: U, value: T) => U): U => values.reduce(function(this: unknown, state, value) { return Reflect.apply(reducer, this, [state, value]); }, initial);
+export const listFlatMap = <T, U>(values: readonly T[], mapper: (value: T) => readonly U[]): readonly U[] => values.flatMap(function(this: unknown, value) { return Reflect.apply(mapper, this, [value]); });
 export function listZip<T, U>(left: readonly T[], right: readonly U[]): readonly (readonly [T, U])[] { const length = Math.min(left.length, right.length); return Array.from({ length }, (_, index) => [left[index] as T, right[index] as U] as const); }
 export const listEnumerate = <T>(values: readonly T[]): readonly (readonly [number, T])[] => values.map((value, index) => [index, value] as const);
 export const listUnique = <T>(values: readonly T[]): readonly T[] => [...new ViruneSet(values)];
