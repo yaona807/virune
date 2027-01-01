@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
+import { parseArgs } from 'node:util';
 import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from '@virune/js-interop';
@@ -298,20 +299,21 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 }
 
 async function apiCommand(commandArgs: readonly string[]): Promise<number> {
-	const valueAfter = (name: string): string | undefined => {
-		const index = commandArgs.indexOf(name);
-		return index < 0 ? undefined : commandArgs[index + 1];
+	const usage = () => {
+		console.error('Usage: virune api [project] [--out path] [--check]');
+		return 2;
 	};
-	const positional: string[] = [];
-	for (let index = 0; index < commandArgs.length; index++) {
-		const argument = commandArgs[index]!;
-		if (argument === '--out') { index++; continue; }
-		if (argument.startsWith('--')) continue;
-		positional.push(argument);
-	}
-	const root = resolve(positional[0] ?? '.');
-	const output = valueAfter('--out');
-	const check = commandArgs.includes('--check');
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, check: { type: 'boolean' } },
+		});
+	} catch { return usage(); }
+	const { positionals, values: { out = [], check = false } } = parsed;
+	if (positionals.length > 1 || out.length > 1 || out[0] === '') return usage();
+	const root = resolve(positionals[0] ?? '.');
+	const [output] = out;
 	const result = await createApiSnapshot({ root, ...(output === undefined ? {} : { output }), check });
 	console.log(`${check ? 'Checked' : 'Wrote'} public API snapshot ${result.path}`);
 	return 0;
