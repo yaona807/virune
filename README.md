@@ -64,6 +64,8 @@ Change the message and run `virune run` again. The `uses Console` declaration sh
 - `virune build`: emit ES2022 JavaScript.
 - `npm run fmt`: format the source code. After adding tests, run them with `npm test`.
 
+Set `outDir` to a dedicated directory such as `dist`. If a JavaScript file and a Virune module would both produce `dist/value.js`, rename one input and update its imports. For in-place builds, Virune records file hashes in `.virune-cache` to detect edits. Move edited files aside or change `outDir` before retrying.
+
 ### VS Code extension
 
 The npm CLI does not include the extension. Download the `.vsix` from the [latest stable GitHub release](https://github.com/yaona807/virune/releases/latest) and select **Extensions: Install from VSIX...** from the VS Code Command Palette. The extension adds syntax highlighting, completion, type information, and formatting for `.virune` files.

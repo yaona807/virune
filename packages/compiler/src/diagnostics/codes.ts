@@ -45,6 +45,8 @@ const SPECIFIC_EXPLANATIONS: Readonly<Record<string, string>> = {
 	L4009: 'An unsafe module must be located under the project source ffi directory.',
 	L4010: 'If a declaration exposes a less-visible type, use a type visible at that boundary. If a Node-only API is unavailable, target node or replace the API.',
 	L4011: 'If an imported signature refers to an unavailable type, use a supported type visible across that boundary. If a browser-only API is unavailable, target browser or replace the API.',
+	L4021: 'A generated module would conflict with a JavaScript runtime asset or become a new input.',
+	L4022: 'An in-place build would overwrite an existing or edited file in the source directory.',
 	L4204: 'Virune could not prove a safe concrete JavaScript interop call or callback shape.',
 	L4212: 'A JavaScript import resolved to TypeScript any and therefore lacks a safe concrete boundary shape.',
 	L4213: 'A safe JavaScript boundary used a type that Virune cannot fully validate.',

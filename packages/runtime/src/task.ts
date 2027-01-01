@@ -60,20 +60,25 @@ const maxTimerDelay = 2_147_483_647;
 
 function waitForTimer(context: TaskContext, delay: number): Promise<void> {
 	return new Promise<void>((resolve, reject) => {
-		const cleanup = (): void => context.signal.removeEventListener('abort', abort);
+		const signal = context.signal;
+		if (signal.aborted) { reject(new TaskCancelledError(signal.reason)); return; }
+		const cleanup = (): void => signal.removeEventListener('abort', abort);
 		const timer = setTimeout(() => { cleanup(); resolve(); }, delay);
 		const abort = () => {
 			clearTimeout(timer);
 			cleanup();
-			reject(new TaskCancelledError(context.signal.reason));
+			reject(new TaskCancelledError(signal.reason));
 		};
-		context.signal.addEventListener('abort', abort, { once: true });
+		signal.addEventListener('abort', abort, { once: true });
+		// The abort event is not delivered retroactively to new listeners.
+		if (signal.aborted) abort();
 	});
 }
 
 export async function sleep(context: TaskContext, duration: Duration): Promise<void> {
 	throwIfCancelled(context);
 	let remaining = duration.milliseconds;
+	throwIfCancelled(context);
 	if (!Number.isFinite(remaining) || remaining < 0 || remaining > Number.MAX_SAFE_INTEGER) {
 		throw new RangeError('Task sleep must be a finite non-negative duration within the safe integer range');
 	}

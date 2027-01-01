@@ -131,3 +131,35 @@ test('a timeout cancelled before dispatch does not start its operation', async (
 	assert.equal(calls, 0);
 	assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
 });
+
+test('sleep observes cancellation triggered while reading a structural Duration', async t => {
+	const controller = new AbortController();
+	const reason = new Error('cancelled during duration read');
+	const schedule = t.mock.method(globalThis, 'setTimeout', () => { throw new Error('unexpected timer'); });
+	const duration = {
+		get milliseconds() {
+			controller.abort(reason);
+			return maxDelay + 1;
+		},
+	};
+	await assert.rejects(taskSleepBuiltin(duration, rootTaskContext(controller.signal)), error => error instanceof TaskCancelledError && error.reason === reason);
+	assert.equal(schedule.mock.callCount(), 0);
+	assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
+
+test('sleep handles an abort between scheduling and subscribing', async t => {
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	const controller = new AbortController();
+	const reason = new Error('cancelled while scheduling');
+	const timers = globalThis.setTimeout;
+	const clear = t.mock.method(globalThis, 'clearTimeout');
+	const schedule = t.mock.method(globalThis, 'setTimeout', (callback: () => void, delay?: number) => {
+		controller.abort(reason);
+		return timers(callback, delay);
+	});
+	await assert.rejects(sleep(rootTaskContext(controller.signal), durationMilliseconds(maxDelay + 1)),
+		error => error instanceof TaskCancelledError && error.reason === reason);
+	assert.equal(schedule.mock.callCount(), 1);
+	assert.deepEqual(clear.mock.calls.map(call => call.arguments[0]), [schedule.mock.calls[0]!.result]);
+	assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+});
