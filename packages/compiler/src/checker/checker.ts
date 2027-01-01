@@ -1,4 +1,5 @@
 import type * as A from '../ast/nodes.js';
+import { pipelineCall } from '../ast/pipeline.js';
 import { analyzeControlFlow } from '../analysis/control-flow.js';
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
 import { Scope, SymbolFactory, type SymbolInfo } from '../binder/symbols.js';
@@ -27,6 +28,11 @@ import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
 import { TypeOperations } from './type-operations.js';
+
+// The Safe FFI v1 runtime rejects descriptor nesting beyond this depth
+// (runtime/src/ffi-boundary.ts). Reject an unusable boundary before emission.
+const maximumSafeFfiDescriptorDepth = 64;
+type SafeFfiProblem = 'depth' | 'unsafe';
 
 interface FunctionContext {
 	readonly declaration: A.FunctionDeclaration | A.ComponentDeclaration | A.TestDeclaration | A.LambdaExpression;
@@ -152,6 +158,9 @@ export class TypeChecker {
 	readonly #platform: 'node' | 'browser' | 'neutral';
 	readonly #moduleId: string;
 	readonly #types: TypeOperations;
+	readonly #finalizedTypeIds = new Set<TypeId>();
+	readonly #noOpenEffect = new Set<TypeId>();
+	#declarationsFinalized = false;
 	readonly #jsInteropProvider: JsInteropProvider | undefined;
 	readonly #containingFile: string;
 	readonly #interopUsages: import('../interop/types.js').ForeignUsage[] = [];
@@ -176,6 +185,7 @@ export class TypeChecker {
 
 	public check(module: A.ModuleNode): SemanticModel {
 		this.registerBuiltins(module.span);
+		for (const builtin of this.#namedTypes.values()) this.#finalizedTypeIds.add(builtin);
 		this.registerForeignImports(module);
 		this.registerTypes(module);
 		this.finalizeTypes();
@@ -326,7 +336,9 @@ export class TypeChecker {
 		]);
 		for (const declaration of typesInDependencyOrder(declarations, this.#signatureTypeBindings)) {
 			this.finalizeType(declaration);
+			this.#finalizedTypeIds.add(this.#namedTypes.get(declaration.name)!);
 		}
+		this.#declarationsFinalized = true;
 	}
 
 	private finalizeType(declaration: TypeDeclaration): void {
@@ -467,9 +479,15 @@ export class TypeChecker {
 		if (declaration.attributes.some(attribute => attribute.name === 'jsExport')) {
 			for (const parameter of declaration.parameters) {
 				const symbol = parameter.symbolId === undefined ? undefined : this.#symbols.get(parameter.symbolId);
-				if (symbol !== undefined && !this.isSafeFfiType(symbol.typeId)) this.diagnostics.error('L4213', `@jsExport parameter ${parameter.name} has type ${this.arena.display(symbol.typeId)}, which cannot be fully validated at the JavaScript boundary; use Unknown and decode explicitly`, parameter.span);
+				if (symbol !== undefined) {
+					const problem = this.safeFfiProblem(symbol.typeId);
+					if (problem !== undefined) this.diagnostics.error('L4213', `@jsExport parameter ${parameter.name} has type ${this.safeFfiTypeName(symbol.typeId, parameter.type.name, problem)}, which cannot be fully validated at the JavaScript boundary; use Unknown and decode explicitly`, parameter.span);
+				}
 			}
-			if (context.returnType !== undefined && !this.isSafeFfiType(context.returnType)) this.diagnostics.error('L4213', `@jsExport return type ${this.arena.display(context.returnType)} cannot be fully validated at the JavaScript boundary; use Unknown and encode explicitly`, declaration.returnType?.span ?? declaration.span);
+			if (context.returnType !== undefined) {
+				const problem = this.safeFfiProblem(context.returnType);
+				if (problem !== undefined) this.diagnostics.error('L4213', `@jsExport return type ${this.safeFfiTypeName(context.returnType, declaration.returnType?.name ?? 'return type', problem)} cannot be fully validated at the JavaScript boundary; use Unknown and encode explicitly`, declaration.returnType?.span ?? declaration.span);
+			}
 		}
 		const previous = this.#currentFunction; const previousLoopDepth = this.#loopDepth; this.#currentFunction = context; this.#loopDepth = 0;
 		if (declaration.expressionBody) context.returnTypes.push(this.checkExpression(declaration.body as A.Expression, scope, context.returnType));
@@ -537,13 +555,18 @@ export class TypeChecker {
 				if (parameter.optional) optionalSeen = true;
 				else if (optionalSeen) this.diagnostics.error('L2115', 'Optional extern parameters must be trailing', parameter.span);
 				const parameterType = this.resolveTypeReference(parameter.type, new Map());
-				if (!declaration.unsafe && !this.isSafeFfiType(parameterType)) this.diagnostics.error('L4213', `Safe extern parameter ${parameter.name} has type ${this.arena.display(parameterType)}, which cannot be fully validated; use Unknown or an adapter`, parameter.span);
+				if (!declaration.unsafe) {
+					const problem = this.safeFfiProblem(parameterType);
+					if (problem !== undefined) this.diagnostics.error('L4213', `Safe extern parameter ${parameter.name} has type ${this.safeFfiTypeName(parameterType, parameter.type.name, problem)}, which cannot be fully validated; use Unknown or an adapter`, parameter.span);
+				}
 			}
 			const returnType = this.resolveTypeReference(fn.returnType, new Map());
 			if (!declaration.unsafe) {
 				const type = this.arena.get(returnType);
 				if (type.kind !== 'result' && !(type.kind === 'future' && this.arena.get(type.value).kind === 'result')) this.diagnostics.error('L4001', `Safe extern function ${fn.name} must return Result`, fn.span);
-				if (!this.isSafeFfiType(returnType)) this.diagnostics.error('L4213', `Safe extern return type ${this.arena.display(returnType)} cannot be fully validated; use Result<Unknown, E> or an adapter`, fn.returnType.span);
+				const result = type.kind === 'future' ? this.arena.get(type.value) : type;
+				const problem = this.safeFfiProblem(returnType, result.kind === 'result' ? result.value : returnType);
+				if (problem !== undefined) this.diagnostics.error('L4213', `Safe extern return type ${this.safeFfiTypeName(returnType, fn.returnType.name, problem)} cannot be fully validated; use Result<Unknown, E> or an adapter`, fn.returnType.span);
 			}
 		}
 	}
@@ -807,12 +830,11 @@ export class TypeChecker {
 				break;
 			}
 			case 'WildcardExpression': this.diagnostics.error('L2011', 'Wildcard can only be used in patterns or pipeline placeholders', expression.span); typeId = this.arena.error; break;
-			case 'CallExpression': typeId = this.checkCall(expression, scope, expected); break;
+			case 'CallExpression': case 'PipelineExpression': typeId = this.checkCall(expression, scope, expected); break;
 			case 'FieldExpression': typeId = this.checkField(expression, scope); break;
 			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
-			case 'PipelineExpression': typeId = this.checkPipeline(expression, scope); break;
 			case 'TryExpression': typeId = this.checkTry(expression, scope); break;
 			case 'AwaitExpression': typeId = this.checkAwait(expression, scope); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected); break;
@@ -1131,7 +1153,7 @@ export class TypeChecker {
 		return this.arena.foreign(resolution.result);
 	}
 
-	private checkForeignCall(expression: A.CallExpression, scope: Scope, callee: ForeignTypeSnapshot): TypeId {
+	private checkForeignCall(expression: A.CallExpression, scope: Scope, callee: ForeignTypeSnapshot, site: A.CallExpression): TypeId {
 		this.requireEffects(['JavaScript'], expression.span);
 		if (expression.typeArguments.length > 0) this.diagnostics.error('L4203', 'Explicit Virune type arguments are not supported for JavaScript calls; use a TypeScript interop adapter', expression.span);
 		let preparedArguments = expression.arguments.map((argument, index) => this.prepareForeignCallValue(argument, scope, index === expression.arguments.length - 1));
@@ -1276,8 +1298,9 @@ export class TypeChecker {
 				descriptor: boundary,
 			});
 		}
-		if (invocationKind === 'call') expression.foreignCall = true;
-		else expression.foreignConstruct = true;
+		// Preserve the proof on the original syntax, including an explicit pipeline target.
+		if (invocationKind === 'call') site.foreignCall = true;
+		else site.foreignConstruct = true;
 		this.#interopUsages.push({ kind: invocationKind, nodeId: expression.id, span: expression.span, foreignType: resolution.result, receiverMode: invocationKind === 'call' ? resolution.receiverMode : 'none', ...(invocationKind === 'call' ? { mayReject: resolution.mayReject } : {}) });
 		return this.arena.foreign(resolution.result);
 	}
@@ -1867,7 +1890,10 @@ export class TypeChecker {
 		}
 	}
 
-	private checkCall(expression: A.CallExpression, scope: Scope, expected?: TypeId): TypeId {
+	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
+		const pipelineTarget = source.kind === 'PipelineExpression' ? source.right : undefined;
+		const expression = source.kind === 'PipelineExpression' ? pipelineCall(source) : source;
+		const callSpan = pipelineTarget?.span ?? expression.span;
 		if (expression.callee.kind === 'IdentifierExpression') {
 			const component = scope.lookup(expression.callee.name);
 			if (component?.kind === 'component') {
@@ -1879,14 +1905,25 @@ export class TypeChecker {
 		}
 		const calleeTypeId = this.checkExpression(expression.callee, scope);
 		const calleeType = this.arena.get(calleeTypeId);
-		if (calleeType.kind === 'foreign') return this.checkForeignCall(expression, scope, calleeType.snapshot);
+		if (pipelineTarget !== undefined && pipelineTarget.kind !== 'CallExpression' && (calleeType.kind !== 'function' || calleeType.parameters.length !== 1)) {
+			this.diagnostics.error('L2019', 'Pipeline target must be a function accepting the piped value', pipelineTarget.span);
+			for (const argument of expression.arguments) this.checkExpression(argument, scope);
+			return this.arena.error;
+		}
+		if (calleeType.kind === 'foreign') {
+			const site = pipelineTarget?.kind === 'CallExpression' ? pipelineTarget : expression;
+			return this.checkForeignCall(expression, scope, calleeType.snapshot, site);
+		}
 		if (calleeType.kind !== 'function') { this.diagnostics.error('L2012', `Value of type ${this.arena.display(calleeTypeId)} is not callable`, expression.callee.span); expression.arguments.forEach(arg => this.checkExpression(arg, scope)); return this.arena.error; }
-		this.requireEffects(calleeType.effects.filter(effect => effect !== '*'), expression.span);
-		if (expression.arguments.length !== calleeType.parameters.length) this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, expression.span);
+		this.requireEffects(calleeType.effects.filter(effect => effect !== '*'), callSpan);
+		if (expression.arguments.length !== calleeType.parameters.length) {
+			if (pipelineTarget !== undefined) this.diagnostics.error('L2018', `Pipeline target expects ${calleeType.parameters.length} arguments`, callSpan);
+			else this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, callSpan);
+		}
 		const substitutions = new Map<string, TypeId>();
 		const argumentTypes: TypeId[] = [];
 		if (expression.typeArguments.length > 0) {
-			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, expression.span);
+			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, callSpan);
 			expression.typeArguments.forEach((argument, index) => {
 				const name = calleeType.typeParameters[index];
 				if (name !== undefined) substitutions.set(name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map()));
@@ -1894,7 +1931,12 @@ export class TypeChecker {
 		}
 		expression.arguments.forEach((argument, index) => {
 			const parameter = calleeType.parameters[index] ?? this.arena.error;
-			const argumentType = this.checkExpression(argument, scope, parameter);
+			// Explicit pipelines have historically contextualized later arguments
+			// using the input and earlier type evidence. Preserve that accepted
+			// syntax while checking every argument through the shared call path.
+			const argumentExpected = pipelineTarget?.kind === 'CallExpression' && index > 0
+				? this.substitute(parameter, substitutions) : parameter;
+			const argumentType = this.checkExpression(argument, scope, argumentExpected);
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
@@ -2017,38 +2059,6 @@ export class TypeChecker {
 		if (expression.operator === '!') { this.requireBool(operand, expression.operand.span); return this.arena.bool; }
 		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(operand)) this.diagnostics.error('L2017', 'Unary minus requires a numeric value', expression.span);
 		return operand;
-	}
-
-	private checkPipeline(expression: A.PipelineExpression, scope: Scope): TypeId {
-		const leftType = this.checkExpression(expression.left, scope);
-		if (expression.right.kind === 'CallExpression') {
-			const calleeTypeId = this.checkExpression(expression.right.callee, scope); const callee = this.arena.get(calleeTypeId);
-			if (callee.kind !== 'function') return this.arena.error;
-			this.requireEffects(callee.effects.filter(effect => effect !== '*'), expression.right.span);
-			const args = [expression.left, ...expression.right.arguments];
-			if (callee.parameters.length !== args.length) this.diagnostics.error('L2018', `Pipeline target expects ${callee.parameters.length} arguments`, expression.right.span);
-			const substitutions = new Map<string, TypeId>();
-			if (expression.right.typeArguments.length > 0) {
-				if (expression.right.typeArguments.length !== callee.typeParameters.length) this.diagnostics.error('L2046', `Expected ${callee.typeParameters.length} type arguments, received ${expression.right.typeArguments.length}`, expression.right.span);
-				expression.right.typeArguments.forEach((argument, index) => { const name = callee.typeParameters[index]; if (name !== undefined) substitutions.set(name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map())); });
-			}
-			for (let index = 0; index < args.length; index++) {
-				const argument = args[index]!;
-				const parameter = callee.parameters[index] ?? this.arena.error;
-				const actual = index === 0 ? leftType : this.checkExpression(argument, scope, this.substitute(parameter, substitutions));
-				this.unify(parameter, actual, substitutions);
-				const expectedParameter = this.substitute(parameter, substitutions);
-				if (!this.isAssignable(actual, expectedParameter)) this.typeMismatch(actual, expectedParameter, argument.span);
-				const callback = this.arena.get(actual);
-				if (callback.kind === 'function') this.requireEffects(callback.effects.filter(effect => effect !== '*'), argument.span);
-			}
-			const result = this.substitute(callee.result, substitutions); return callee.async ? this.arena.future(result) : result;
-		}
-		const calleeTypeId = this.checkExpression(expression.right, scope); const callee = this.arena.get(calleeTypeId);
-		if (callee.kind !== 'function' || callee.parameters.length !== 1) { this.diagnostics.error('L2019', 'Pipeline target must be a function accepting the piped value', expression.right.span); return this.arena.error; }
-		this.requireEffects(callee.effects.filter(effect => effect !== '*'), expression.right.span);
-		if (!this.isAssignable(leftType, callee.parameters[0]!)) this.typeMismatch(leftType, callee.parameters[0]!, expression.left.span);
-		return callee.async ? this.arena.future(callee.result) : callee.result;
 	}
 
 	private checkTry(expression: A.TryExpression, scope: Scope): TypeId {
@@ -2335,7 +2345,8 @@ export class TypeChecker {
 				const parameters = declaration?.typeParameters ?? [];
 				if (parameters.length !== args.length) this.diagnostics.error('L2041', `${reference.name} expects ${parameters.length} type arguments, received ${args.length}`, reference.span);
 				const substitutions = new Map(parameters.map((item, index) => [item.name, args[index] ?? this.arena.error]));
-				typeId = this.arena.add({ ...named, arguments: args, ...(named.fields === undefined ? {} : { fields: new Map([...named.fields].map(([field, fieldType]) => [field, this.substitute(fieldType, substitutions)])) }), ...(named.variants === undefined ? {} : { variants: new Map([...named.variants].map(([variant, values]) => [variant, values.map(value => this.substitute(value, substitutions))])) }), ...(named.underlying === undefined ? {} : { underlying: this.substitute(named.underlying, substitutions) }) });
+				if ((named.declarationKind === 'record' && named.fields !== undefined) || (named.declarationKind === 'enum' && named.variants !== undefined)) typeId = this.#types.applyNamed(typeId, args, substitutions);
+				else typeId = this.arena.add({ ...named, arguments: args, ...(named.fields === undefined ? {} : { fields: new Map([...named.fields].map(([field, fieldType]) => [field, this.substitute(fieldType, substitutions)])) }), ...(named.variants === undefined ? {} : { variants: new Map([...named.variants].map(([variant, values]) => [variant, values.map(value => this.substitute(value, substitutions))])) }), ...(named.underlying === undefined ? {} : { underlying: this.substitute(named.underlying, substitutions) }) });
 			}
 		}
 		const resolvedNamed = this.arena.get(typeId);
@@ -2345,60 +2356,147 @@ export class TypeChecker {
 		reference.resolvedTypeId = typeId; return typeId;
 	}
 
-	private containsForeignType(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return false;
-		seen.add(typeId);
-		const type = this.arena.get(typeId);
-		switch (type.kind) {
-			case 'foreign': return true;
-			case 'function': return type.parameters.some(item => this.containsForeignType(item, seen)) || this.containsForeignType(type.result, seen);
-			case 'list': case 'set': return this.containsForeignType(type.element, seen);
-			case 'map': return this.containsForeignType(type.key, seen) || this.containsForeignType(type.value, seen);
-			case 'tuple': return type.items.some(item => this.containsForeignType(item, seen));
-			case 'option': case 'future': return this.containsForeignType(type.value, seen);
-			case 'result': return this.containsForeignType(type.value, seen) || this.containsForeignType(type.error, seen);
-			case 'named': return type.arguments.some(item => this.containsForeignType(item, seen)) || (type.underlying !== undefined && this.containsForeignType(type.underlying, seen));
-			default: return false;
-		}
-	}
-
-	private containsOpenEffect(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		if (seen.has(typeId)) return false;
-		seen.add(typeId);
-		const type = this.arena.get(typeId);
-		switch (type.kind) {
-			case 'function': return type.effects.includes('*') || type.parameters.some(item => this.containsOpenEffect(item, seen)) || this.containsOpenEffect(type.result, seen);
-			case 'list': case 'set': return this.containsOpenEffect(type.element, seen);
-			case 'map': return this.containsOpenEffect(type.key, seen) || this.containsOpenEffect(type.value, seen);
-			case 'tuple': return type.items.some(item => this.containsOpenEffect(item, seen));
-			case 'option': case 'future': return this.containsOpenEffect(type.value, seen);
-			case 'result': return this.containsOpenEffect(type.value, seen) || this.containsOpenEffect(type.error, seen);
-			case 'named': return type.arguments.some(item => this.containsOpenEffect(item, seen)) || (type.underlying !== undefined && this.containsOpenEffect(type.underlying, seen)) || [...(type.fields?.values() ?? [])].some(item => this.containsOpenEffect(item, seen)) || [...(type.variants?.values() ?? [])].flat().some(item => this.containsOpenEffect(item, seen));
-			default: return false;
-		}
-	}
-
-	private isSafeFfiType(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		const type = this.arena.get(typeId);
-		if (type.kind === 'primitive') return type.name !== 'Never' && type.name !== 'InvalidType';
-		if (seen.has(typeId)) return false;
-		seen.add(typeId);
-		switch (type.kind) {
-			case 'function': case 'foreign': case 'typeVariable': return false;
-			case 'list': return this.isSafeFfiType(type.element, seen);
-			case 'tuple': return type.items.every(item => this.isSafeFfiType(item, new Set(seen)));
-			case 'option': case 'future': return this.isSafeFfiType(type.value, seen);
-			case 'result': return this.isSafeFfiType(type.value, new Set(seen)) && this.isSafeFfiType(type.error, new Set(seen));
-			case 'map': return this.isSafeFfiPrimitiveKey(type.key) && this.isSafeFfiType(type.value, seen);
-			case 'set': return this.isSafeFfiPrimitiveKey(type.element);
-			case 'named': {
-				if (type.arguments.some(item => this.arena.get(item).kind === 'typeVariable')) return false;
-				if (type.underlying !== undefined) return this.isSafeFfiType(type.underlying, seen);
-				if (type.fields !== undefined) return [...type.fields.values()].every(item => this.isSafeFfiType(item, new Set(seen)));
-				if (type.variants !== undefined) return [...type.variants.values()].flat().every(item => this.isSafeFfiType(item, new Set(seen)));
-				return false;
+	private containsForeignType(typeId: TypeId): boolean {
+		const seen = new Set<TypeId>();
+		const pending = [typeId];
+		while (pending.length > 0) {
+			const id = pending.pop()!;
+			if (seen.has(id)) continue;
+			seen.add(id);
+			const type = this.arena.get(id);
+			switch (type.kind) {
+				case 'foreign': return true;
+				case 'function':
+					pending.push(type.result);
+					for (const parameter of type.parameters) pending.push(parameter);
+					break;
+				case 'list': case 'set': pending.push(type.element); break;
+				case 'map': pending.push(type.key, type.value); break;
+				case 'tuple': for (const item of type.items) pending.push(item); break;
+				case 'option': case 'future': pending.push(type.value); break;
+				case 'result': pending.push(type.value, type.error); break;
+				case 'named':
+					for (const argument of type.arguments) pending.push(argument);
+					if (type.underlying !== undefined) pending.push(type.underlying);
+					break;
 			}
 		}
+		return false;
+	}
+
+	private containsOpenEffect(typeId: TypeId): boolean {
+		const seen = new Set<TypeId>();
+		const pending = [typeId];
+		let complete = true;
+		while (pending.length > 0) {
+			const id = pending.pop()!;
+			if (seen.has(id) || this.#noOpenEffect.has(id)) continue;
+			seen.add(id);
+			const type = this.arena.get(id);
+			switch (type.kind) {
+				case 'function':
+					if (type.effects.includes('*')) return true;
+					pending.push(type.result);
+					for (const parameter of type.parameters) pending.push(parameter);
+					break;
+				case 'list': case 'set': pending.push(type.element); break;
+				case 'map': pending.push(type.key, type.value); break;
+				case 'tuple': for (const item of type.items) pending.push(item); break;
+				case 'option': case 'future': pending.push(type.value); break;
+				case 'result': pending.push(type.value, type.error); break;
+				case 'named': {
+					for (const argument of type.arguments) pending.push(argument);
+					const base = this.#types.appliedNamedBase(id);
+					if (base !== undefined) { pending.push(base); break; }
+					if (!this.#declarationsFinalized && !this.#finalizedTypeIds.has(id)) complete = false;
+					if (type.underlying !== undefined) pending.push(type.underlying);
+					for (const field of type.fields?.values() ?? []) pending.push(field);
+					for (const values of type.variants?.values() ?? []) for (const value of values) pending.push(value);
+					break;
+				}
+			}
+		}
+		// A false result is reusable only when the entire reached graph is
+		// finalized. Recursive or forward declarations can still add members.
+		if (complete) for (const id of seen) this.#noOpenEffect.add(id);
+		return false;
+	}
+
+	private safeFfiTypeName(typeId: TypeId, annotation: string, problem: SafeFfiProblem): string {
+		return problem === 'depth' ? `${annotation} (Safe FFI descriptor depth exceeds ${maximumSafeFfiDescriptorDepth})` : this.arena.display(typeId);
+	}
+
+	private safeFfiProblem(typeId: TypeId, descriptorType = typeId): SafeFfiProblem | undefined {
+		if (!this.safeFfiDescriptorDepth(descriptorType)) return 'depth';
+		return this.isSafeFfiType(typeId) ? undefined : 'unsafe';
+	}
+
+	private safeFfiDescriptorDepth(typeId: TypeId): boolean {
+		const pending = [{ id: typeId, depth: 0, exit: false }];
+		const active = new Set<TypeId>();
+		const deepest = new Map<TypeId, number>();
+		while (pending.length > 0) {
+			const { id, depth, exit } = pending.pop()!;
+			if (exit) { active.delete(id); continue; }
+			// Type cycles are rejected by the semantic boundary check below.
+			if (active.has(id)) continue;
+			if (depth > maximumSafeFfiDescriptorDepth) return false;
+			if ((deepest.get(id) ?? -1) >= depth) continue;
+			deepest.set(id, depth);
+			active.add(id);
+			pending.push({ id, depth, exit: true });
+			const type = this.arena.get(id);
+			const child = (id: TypeId): void => { pending.push({ id, depth: depth + 1, exit: false }); };
+			switch (type.kind) {
+				case 'list': case 'set': child(type.element); break;
+				case 'tuple': for (const item of type.items) child(item); break;
+				case 'map': child(type.key); child(type.value); break;
+				case 'option': child(type.value); break;
+				case 'result': child(type.value); child(type.error); break;
+				case 'named':
+					if (type.definitionId === 'std:Bytes') break;
+					if ((type.declarationKind === 'alias' || type.declarationKind === 'newtype') && type.underlying !== undefined) pending.push({ id: type.underlying, depth, exit: false });
+					else if (type.declarationKind === 'record') for (const field of type.fields?.values() ?? []) child(field);
+					else if (type.declarationKind === 'enum') for (const values of type.variants?.values() ?? []) for (const value of values) child(value);
+					break;
+			}
+		}
+		return true;
+	}
+
+	private isSafeFfiType(typeId: TypeId): boolean {
+		const active = new Set<TypeId>();
+		const pending: { id: TypeId; exit: boolean }[] = [{ id: typeId, exit: false }];
+		while (pending.length > 0) {
+			const { id, exit } = pending.pop()!;
+			if (exit) { active.delete(id); continue; }
+			const type = this.arena.get(id);
+			if (type.kind === 'primitive') {
+				if (type.name === 'Never' || type.name === 'InvalidType') return false;
+				continue;
+			}
+			if (active.has(id)) return false;
+			active.add(id);
+			pending.push({ id, exit: true });
+			const child = (id: TypeId): void => { pending.push({ id, exit: false }); };
+			switch (type.kind) {
+				case 'function': case 'foreign': case 'typeVariable': return false;
+				case 'list': child(type.element); break;
+				case 'tuple': for (const item of type.items) child(item); break;
+				case 'option': case 'future': child(type.value); break;
+				case 'result': child(type.value); child(type.error); break;
+				case 'map': if (!this.isSafeFfiPrimitiveKey(type.key)) return false; child(type.value); break;
+				case 'set': if (!this.isSafeFfiPrimitiveKey(type.element)) return false; break;
+				case 'named':
+					if (type.arguments.some(item => this.arena.get(item).kind === 'typeVariable')) return false;
+					if (type.underlying !== undefined) child(type.underlying);
+					else if (type.fields !== undefined) for (const field of type.fields.values()) child(field);
+					else if (type.variants !== undefined) for (const values of type.variants.values()) for (const value of values) child(value);
+					else return false;
+					break;
+			}
+		}
+		return true;
 	}
 
 	private isSafeFfiPrimitiveKey(typeId: TypeId): boolean {
