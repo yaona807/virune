@@ -113,6 +113,25 @@ test('project emitter canonicalizes modules and metadata independently of reques
 			request.exportedSymbols[1],
 			request.exportedSymbols[0],
 		]);
+
+		// Module paths compare component-by-component. Metadata compares the
+		// full delimited key, so a longer prefix can sort before its parent.
+		const names = ['a', 'ab', 'aa', 'b', 'ba'];
+		const paths = names.map(sourcePath => ({
+			sourcePath, outputPath: sourcePath + '.js', preamble: [], statements: [], sourceMap: '',
+		}));
+		const dependency = (specifier: string) => ({
+			modulePath: 'a', sourceKind: 'javascript', specifier, resolvedPath: null, public: false, typeOnly: false,
+		});
+		const symbol = (name: string) => ({ modulePath: 'a', name, declarationKind: 'FunctionDeclaration' });
+		const canonical = emit(loaded.module, {
+			entryPath: 'a', modules: paths, dependencies: names.map(dependency), exportedSymbols: names.map(symbol),
+		});
+		assert.equal(canonical.accepted, true);
+		assert.deepEqual(canonical.emittedModules.map(item => item.sourcePath), ['a', 'aa', 'ab', 'b', 'ba']);
+		const metadata = ['aa', 'ab', 'a', 'ba', 'b'];
+		assert.deepEqual(canonical.dependencies, metadata.map(dependency));
+		assert.deepEqual(canonical.exportedSymbols, metadata.map(symbol));
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -313,6 +332,26 @@ test('project emitter rejects dangling and duplicate metadata deterministically'
 			'src/main.virune',
 			'src/ghost.virune',
 			'src/main.virune',
+		]);
+
+		// These distinct entries have the same serialized key. The original
+		// order decides which paths receive the second and third diagnostics.
+		const short = { modulePath: 'a', name: 'b|c', declarationKind: 'd' };
+		const long = { modulePath: 'a|b', name: 'c', declarationKind: 'd' };
+		const ties = emit(loaded.module, {
+			entryPath: 'a',
+			modules: ['a', 'a|b'].map(sourcePath => ({
+				sourcePath, outputPath: sourcePath + '.js', preamble: [], statements: [], sourceMap: '',
+			})),
+			dependencies: [validDependency, validDependency, validDependency].map(item => ({
+				...item, modulePath: 'a', resolvedPath: 'a|b',
+			})),
+			exportedSymbols: [short, { ...short, name: 'z' }, long, short],
+		});
+		assert.equal(ties.accepted, false);
+		assert.deepEqual(ties.emittedModules, []);
+		assert.deepEqual(ties.diagnostics.map(item => [item.code, item.sourcePath]), [
+			['SHP4012', 'a'], ['SHP4012', 'a'], ['SHP4013', 'a|b'], ['SHP4013', 'a'],
 		]);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
