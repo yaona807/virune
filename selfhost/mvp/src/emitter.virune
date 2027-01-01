@@ -1,5 +1,5 @@
 //! Readable ES2022 emitter for the checked MVP HIR.
-import { MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
+import { charAtOrEmpty, MvpCompilation, MvpDiagnostic, MvpExport, MvpHirExpression, MvpHirFunction, MvpHirModule, MvpHirStatement, MvpParameter, MvpType, boundaryDescriptor, isRepresentableMvpJsExport } from "./model.virune"
 import { isUrlMember } from "./builtin-names.virune"
 
 record MvpCheckTransport derives Json {
@@ -506,7 +506,8 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 		return "true"
 	}
 	if pattern.kind == "patternLiteral" {
-		return "viruneEquals(" + valueCode + ", " + pattern.text + ")"
+		let literal = if pattern.valueType == MvpType.StringType then escapeJavaScriptText(pattern.text, false) else pattern.text
+		return "viruneEquals(" + valueCode + ", " + literal + ")"
 	}
 	if pattern.kind == "patternTuple" {
 		let arity = Debug.format(List.length(pattern.children))
@@ -591,9 +592,53 @@ fn emitTry(expression: MvpHirExpression, context: EmitContext) -> String {
 	return "propagate(" + value + ")"
 }
 
+// Protect both JavaScript strings and template text when embedding a
+// module in a script. Only checked interpolation children produce code.
+fn escapeJavaScriptText(value: String, template: Bool) -> String {
+	let chars = String.codePoints(value)
+	let mut index = 0
+	let mut escaped = ""
+	for character in chars {
+		let special = character == "\\" || character == "`" || character == "$" && charAtOrEmpty(chars, index + 1) == "{"
+		if template && special {
+			escaped = escaped + "\\" + character
+		} else {
+			if template && character == "\r" {
+				escaped = escaped + "\\r"
+			} else {
+				let text = if character == "/" then "\\u002F" else if character == "<" then "\\u003C" else if character == ">" then "\\u003E" else if character == " " then "\\u2028" else if character == " " then "\\u2029" else character
+				escaped = escaped + text
+			}
+		}
+		index = index + 1
+	}
+	return escaped
+}
+
+fn emitInterpolation(expression: MvpHirExpression, context: EmitContext) -> String {
+	let mut code = "`"
+	let mut literal = true
+	for childId in expression.children {
+		if literal {
+			let value = expressionAt(context.expressions, childId)
+			code = code + escapeJavaScriptText(value.text, true)
+		} else {
+			code = code + "${" + emitExpression(childId, context) + "}"
+		}
+		literal = !literal
+	}
+	return code + "`"
+}
+
 fn emitExpression(expressionId: Int, context: EmitContext) -> String {
 	let expression = expressionAt(context.expressions, expressionId)
-	if expression.kind == "bool" || expression.kind == "number" || expression.kind == "string" {
+	if expression.kind == "string" {
+		return escapeJavaScriptText(Debug.format(expression.text), false)
+	}
+	if expression.kind == "interpolation" {
+		return emitInterpolation(expression, context)
+	}
+	if expression.kind == "bool" || expression.kind == "number" {
 		return expression.text
 	}
 	if expression.kind == "unit" {

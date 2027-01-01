@@ -3882,6 +3882,27 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 	return facts
 }
 
+// An inference error from a lowered interpolation path has the path's
+// own code-point span. Keep unrelated L2020 projection unchanged.
+fn interpolationPathSpan(moduleValue: MvpModule, location: MvpSpan) -> Bool {
+	for function in moduleValue.functions {
+		for expression in function.expressions {
+			if expression.kind != "interpolation" {
+				continue
+			}
+			for id in expression.children {
+				if match List.get(function.expressions, id) {
+					Some(child) => child.kind == "identifier" && child.span == location
+					None => false
+				} {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 fn validationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String? {
 	let expression = List.get(expressions, id)?
 	if expression.kind == "identifier" {
@@ -4320,7 +4341,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
