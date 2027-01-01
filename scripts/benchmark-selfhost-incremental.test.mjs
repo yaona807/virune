@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { benchmarkRevisions, legacyProduct, measureBenchmarkWorkload, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
+import { benchmarkRevisions, benchmarkWorkloads, legacyProduct, measureBenchmarkWorkload, measureRevisions, runIncrementalBenchmark } from './benchmark-selfhost-incremental.mjs';
 
 const counts = {
 	parsedModules: 2, reusedParsedModules: 0, checkedModules: 2, reusedCheckedModules: 0,
@@ -225,6 +225,37 @@ test('removing a module with or without a remaining import agrees with fresh bui
 		assert.equal(rows[0].productSha256, rows[1].productSha256);
 		assert.equal(new Set([rows[0], rows[2], rows[3]].map(row => row.productSha256)).size, 3);
 	}
+});
+
+test('record provider edits preserve fresh products, paths and unaffected checks', async () => {
+	assert.equal(benchmarkWorkloads.includes('record'), false, 'keep the candidate workload list unchanged');
+	const report = await runIncrementalBenchmark({ samples: 1, workload: 'record' });
+	assert.equal(report.productionEligible, false);
+	assert.equal(report.workloadVersion, 'record-provider-edits-v1');
+	const { legacy, selfhost } = report.records[0];
+	assert.deepEqual(selfhost.map(row => row.sourceSha256), legacy.map(row => row.sourceSha256));
+	const revisions = benchmarkRevisions('record');
+	for (const rows of [legacy, selfhost]) {
+		assert.deepEqual(rows.map(row => row.revision), [
+			'cold', 'rename-provider', 'undo-rename', 'field-type-break', 'repair-constructor',
+			'undo-both', 'unchanged-after-undo', 'rename-field', 'restore-field',
+		]);
+		assert.deepEqual(rows.map(row => row.diagnosticCount), [0, 0, 0, 1, 0, 0, 0, 2, 0]);
+		for (const [index, row] of rows.entries()) {
+			assert.equal(row.productSha256, row.freshProductSha256, row.revision);
+			const { input, accepted } = revisions[index];
+			if (accepted) assert.deepEqual(row.emittedSourcePaths, input.sources.map(source => source.path));
+			else assert.ok(!row.emittedSourcePaths.includes(input.entryPath), row.revision);
+		}
+		assert.notEqual(rows[0].productSha256, rows[1].productSha256);
+		for (const index of [2, 5, 6, 8]) assert.equal(rows[index].productSha256, rows[0].productSha256);
+	}
+	// Only base is independent of the changed field. The constructor must
+	// be rechecked even when its source is byte-identical.
+	assert.deepEqual(selfhost.map(row => row.stats.reusedParsedModules), [0, 1, 1, 2, 2, 1, 3, 2, 2]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedCheckedModules), [0, 1, 1, 1, 2, 1, 3, 1, 1]);
+	assert.deepEqual(selfhost.map(row => row.stats.invalidatedModules), [0, 1, 1, 2, 1, 2, 0, 2, 2]);
+	assert.deepEqual(selfhost.map(row => row.stats.reusedEmittedModules), [0, 0, 0, 0, 0, 0, 3, 0, 0]);
 });
 
 test('a malformed dependency does not leave stale diagnostics or output after repair', async () => {

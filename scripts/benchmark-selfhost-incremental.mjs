@@ -8,12 +8,19 @@ import { isDeepStrictEqual } from 'node:util';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const virtualProject = resolve('/__virune_experimental_incremental_benchmark__');
-const workloads = Object.freeze({
+const sharedWorkloads = Object.freeze({
 	linked: 'linked-module-edits-v1',
 	chain: 'transitive-module-edits-v1',
 	membership: 'module-removal-and-restoration-v2',
 	recovery: 'malformed-module-recovery-v1',
 	configuration: 'entry-configuration-changes-v1',
+});
+// The promotion candidate consumes the shared set. Extra experiments do
+// not change its workload list or the evidence accepted by its validator.
+export const benchmarkWorkloads = Object.freeze(Object.keys(sharedWorkloads));
+const workloads = Object.freeze({
+	...sharedWorkloads,
+	record: 'record-provider-edits-v1',
 });
 const paths = ['src/helper.virune', 'src/main.virune'];
 const main = 'import { value } from "./helper.virune"\npub fn main() -> Unit {\n\tlet result = value()\n\treturn Unit\n}\n';
@@ -104,7 +111,33 @@ function configurationRevisions() {
 	];
 }
 
-export const benchmarkWorkloads = Object.freeze(Object.keys(workloads));
+function recordRevisions() {
+	function revision(name, file, type, literal, accepted = true, field = 'value') {
+		const sources = [
+			{ path: 'src/base.virune', text: 'pub fn base() -> Int => 1\n' },
+			{ path: 'src/' + file + '.virune', text: `pub record Box { ${field}: ${type} }\n` },
+			{ path: paths[1], text: `import { Box } from "./${file}.virune"
+import { base } from "./base.virune"
+pub fn main() -> Int {
+	let box = Box { value: ${literal} }
+	return base()
+}
+` },
+		];
+		return { name, input: requestSources(sources), accepted };
+	}
+	return [
+		revision('cold', 'data', 'Int', '42'),
+		revision('rename-provider', 'items', 'Int', '42'),
+		revision('undo-rename', 'data', 'Int', '42'),
+		revision('field-type-break', 'data', 'String', '42', false),
+		revision('repair-constructor', 'data', 'String', '"42"'),
+		revision('undo-both', 'data', 'Int', '42'),
+		revision('unchanged-after-undo', 'data', 'Int', '42'),
+		revision('rename-field', 'data', 'Int', '42', false, 'renamed'),
+		revision('restore-field', 'data', 'Int', '42'),
+	];
+}
 
 export function benchmarkRevisions(workload = 'linked') {
 	assert(Object.hasOwn(workloads, workload), 'unknown benchmark workload');
@@ -112,6 +145,7 @@ export function benchmarkRevisions(workload = 'linked') {
 	if (workload === 'membership') return membershipRevisions();
 	if (workload === 'recovery') return recoveryRevisions();
 	if (workload === 'configuration') return configurationRevisions();
+	if (workload === 'record') return recordRevisions();
 	return [
 		{ name: 'cold', accepted: true, input: request(initial) },
 		{ name: 'unchanged', accepted: true, input: request(initial) },
@@ -441,6 +475,9 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 	assert(Number.isSafeInteger(samples) && samples >= 1 && samples <= 10, 'samples must be 1–10');
 	const revisions = benchmarkRevisions(workload);
 	const workloadVersion = workloads[workload];
+	// Retain the fresh product identity and output paths across a file
+	// rename. Each implementation is compared to its own clean build.
+	const artifactEvidence = workload === 'record';
 	const c = await loadCompiler();
 	const build = await c.buildProject(join(root, 'selfhost/mvp'), { write: false });
 	const compiler = await c.compileWithLegacyKernel(c.kernelInputFromProjectBuild(build));
@@ -459,9 +496,9 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 			if (typeof open !== 'function') throw new Error('Checked session unavailable; use --parse-only for the explicitly labeled baseline');
 			const records = [];
 			for (let sample = 0; sample < samples; sample++) {
-				const runLegacy = () => measureBenchmarkWorkload({ mode: 'legacy', revisions, compiler: c });
+				const runLegacy = () => measureBenchmarkWorkload({ mode: 'legacy', revisions, compiler: c, artifactEvidence });
 				const runSelfhost = () => measureBenchmarkWorkload({
-					mode, revisions, open, compileFresh: input => loaded.compiler.compile(input),
+					mode, revisions, open, artifactEvidence, compileFresh: input => loaded.compiler.compile(input),
 				});
 				let legacyRows;
 				let selfhostRows;
@@ -501,10 +538,10 @@ export async function runIncrementalBenchmark({ samples = 3, parseOnly = false, 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
 	const args = process.argv.slice(2);
 	const sampleFlags = args.filter(arg => /^--samples=\d+$/u.test(arg));
-	const workloadFlags = args.filter(arg => /^--workload=(?:linked|chain|membership|recovery|configuration)$/u.test(arg));
+	const workloadFlags = args.filter(arg => arg.startsWith('--workload=') && Object.hasOwn(workloads, arg.slice('--workload='.length)));
 	if (args.some(arg => arg !== '--parse-only' && !sampleFlags.includes(arg) && !workloadFlags.includes(arg))
 		|| sampleFlags.length > 1 || workloadFlags.length > 1 || args.filter(arg => arg === '--parse-only').length > 1) {
-		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain|membership|recovery|configuration] [--parse-only]');
+		throw new Error('Usage: node scripts/benchmark-selfhost-incremental.mjs [--samples=1..10] [--workload=linked|chain|membership|recovery|configuration|record] [--parse-only]');
 	}
 	const result = await runIncrementalBenchmark({
 		samples: sampleFlags.length ? Number(sampleFlags[0].slice('--samples='.length)) : 3,

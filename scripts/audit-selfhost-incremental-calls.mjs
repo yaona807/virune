@@ -53,35 +53,6 @@ function measure(session, input) {
 	}
 }
 
-function recordRevisions() {
-	const base = benchmarkRevisions()[0].input;
-	function revision(name, file, type, literal, accepted = true, field = 'value') {
-		const sources = [
-			{ path: 'src/base.virune', text: 'pub fn base() -> Int => 1\n' },
-			{ path: 'src/' + file + '.virune', text: `pub record Box { ${field}: ${type} }\n` },
-			{ path: base.entryPath, text: `import { Box } from "./${file}.virune"
-import { base } from "./base.virune"
-pub fn main() -> Int {
-	let box = Box { value: ${literal} }
-	return base()
-}
-` },
-		];
-		return { name, input: { ...base, sources }, accepted };
-	}
-	return [
-		revision('cold', 'data', 'Int', '42'),
-		revision('rename-provider', 'items', 'Int', '42'),
-		revision('undo-rename', 'data', 'Int', '42'),
-		revision('field-type-break', 'data', 'String', '42', false),
-		revision('repair-constructor', 'data', 'String', '"42"'),
-		revision('undo-both', 'data', 'Int', '42'),
-		revision('unchanged-after-undo', 'data', 'Int', '42'),
-		revision('rename-field', 'data', 'Int', '42', false, 'renamed'),
-		revision('restore-field', 'data', 'Int', '42'),
-	];
-}
-
 function assertFieldRename(warm, fresh) {
 	// This fixture never reads the missing field. Before recovery only the
 	// two providers reach assembly. With recovery the consumer does too.
@@ -135,5 +106,5 @@ function audit(workload, revisions) {
 	}
 }
 
-audit('record', recordRevisions());
+audit('record', benchmarkRevisions('record'));
 for (const workload of benchmarkWorkloads) audit(workload, benchmarkRevisions(workload));
