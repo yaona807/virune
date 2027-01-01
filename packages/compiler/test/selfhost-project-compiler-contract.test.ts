@@ -1102,6 +1102,51 @@ test('private result inference rechecks typed importers when a provider starts i
 	});
 });
 
+test('private result inference rechecks callback implementations across value imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const [params, value, args, local] of [
+			['f: fn(Int?) -> Int', '42', 'read', 'fn read(x: Int?) @ => Option.unwrapOr(x, 0)'],
+			['get: fn() -> Int, f: fn(Int?) -> Int', 'get()', 'answer, read', 'fn answer() @ => 42\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)'],
+			['x: Int, f: fn(Int?) -> Int', 'x', 'answer(), read', 'fn answer() @ => 42\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)'],
+		] as const) {
+			for (const [infer, wrap] of [[false, false], [true, false], [true, true], [true, false], [false, false]] as const) {
+				const argument = wrap ? 'Some(' + value + ')' : value;
+				const helper = 'pub fn apply(' + params + ') -> Int => f(' + argument + ')\n';
+				const text = 'import { apply } from "./helper.virune"\n' + local.replace(' @', infer ? '' : ' -> Int')
+					+ '\npub fn main() -> Int => apply(' + args + ')\n';
+				const project = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: helper },
+					{ path: entryPath, text },
+				] };
+				const fresh = await kernel.compile(project);
+				const cached = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.equal(cached.accepted, fresh.accepted);
+				assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+				assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+				if (infer && !wrap) {
+					assert.equal(fresh.accepted, false, text);
+					assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', 'src/helper.virune']]);
+					assert.deepEqual(fresh.emittedModules, []);
+				} else if (wrap) {
+					assert.equal(fresh.accepted, true, text);
+					assert.equal((await executeKernelOutputWithNode(project, cached)).returnValue, 42);
+				}
+			}
+		}
+	});
+});
+
 test('private result inference rechecks every call in a recursive group', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -3997,10 +3997,10 @@ fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity>
 	return facts
 }
 
-// An inferred result can cross a written public signature without
-// changing its type. Follow value imports, including forwarding modules,
-// so those callers cannot rely on an implicit Option representation.
-fn privateResultConsumers(sources: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>) -> List<String> {
+// An imported function can return an inferred value to its caller or
+// receive one as an argument or callback. Follow value imports both
+// ways, including through forwarding modules. Type-only edges carry no values.
+fn privateResultComponent(sources: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>) -> List<String> {
 	let mut pending: List<String> = []
 	for source in sources {
 		for item in source.moduleValue.functions {
@@ -4012,14 +4012,19 @@ fn privateResultConsumers(sources: List<ParsedMvpProjectSource>, dependencies: L
 	}
 	let mut index = 0
 	while index < List.length(pending) {
-		let provider = match List.get(pending, index) {
+		let current = match List.get(pending, index) {
 			Some(value) => value
 			None => ""
 		}
 		index = index + 1
 		for dependency in dependencies {
-			if dependency.sourceKind == "virune" && !dependency.typeOnly && dependency.resolvedPath == Some(provider) && !hasFieldName(pending, dependency.modulePath) {
-				pending = List.append(pending, dependency.modulePath)
+			if dependency.sourceKind != "virune" || dependency.typeOnly {
+				continue
+			}
+			let provider = optionText(dependency.resolvedPath)
+			let next = if current == provider then dependency.modulePath else if current == dependency.modulePath then provider else ""
+			if next != "" && !hasFieldName(pending, next) {
+				pending = List.append(pending, next)
 			}
 		}
 	}
@@ -4031,7 +4036,7 @@ fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
-	// A provider can gain an inferred result without a signature change.
+	// Either side of an import can start inferring a private result.
 	// The check and any associated emitted body must then be revalidated.
 	if inferredDependency {
 		witnesses = List.append(witnesses, "explicit-option:v1")
@@ -4163,9 +4168,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
-	let consumers = privateResultConsumers(parsedSources, dependencies)
+	let inferencePaths = privateResultComponent(parsedSources, dependencies)
 	for source in parsedSources {
-		let inferredDependency = hasFieldName(consumers, source.path)
+		let inferredDependency = hasFieldName(inferencePaths, source.path)
 		let declaredRecords = projectRecordNames(frontendModules, source.path)
 		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks, declaredRecords)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
