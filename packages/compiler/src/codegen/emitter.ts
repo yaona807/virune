@@ -224,17 +224,19 @@ export class JavaScriptEmitter {
 	}
 
 	private emitEnumDeclaration(declaration: A.EnumDeclaration): void {
+		// A source binding named Object can be initialized after a hoisted enum.
+		// Resolve the constructor from a literal, as for pattern intrinsics.
 		this.#writer.line(`// enum ${declaration.name}`);
 		for (const variant of declaration.variants) {
 			const prefix = this.moduleExported(declaration) ? 'export ' : '';
 			const name = this.nameOf(variant.symbolId, variant.name);
-			if (variant.values.length === 0) this.#writer.line(`${prefix}const ${name} = Object.freeze(makeVariant(${JSON.stringify(variant.name)}, [], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}));`);
+			if (variant.values.length === 0) this.#writer.line(`${prefix}const ${name} = ({}).constructor.freeze(makeVariant(${JSON.stringify(variant.name)}, [], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}));`);
 			else {
 				const args = variant.values.map((_, index) => `$value${index}`).join(', ');
 				this.#writer.line(`${prefix}function ${name}(${args}) { return makeVariant(${JSON.stringify(variant.name)}, [${args}], ${JSON.stringify(this.declarationTypeId(declaration.symbolId, declaration.definitionId ?? declaration.name))}); }`);
 			}
 		}
-		this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : ''}const ${safeName(declaration.name)} = Object.freeze({ ${declaration.variants.map(variant => safeName(variant.name)).join(', ')} });`);
+		this.#writer.line(`${this.moduleExported(declaration) ? 'export ' : ''}const ${safeName(declaration.name)} = ({}).constructor.freeze({ ${declaration.variants.map(variant => safeName(variant.name)).join(', ')} });`);
 	}
 
 	private emitNewtypeDeclaration(declaration: A.NewtypeDeclaration): void {

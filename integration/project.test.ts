@@ -599,6 +599,38 @@ test('sync functions propagate the caller task context to futures they create', 
 	assert.match(js, /load\(\$ctx\)/u);
 });
 
+test('a List.map callback can create a Future without the array index becoming its task context', async () => {
+	const root = await project({
+		'main.virune': `
+async fn identity(n: Int) -> Int => n
+
+async fn load(n: Int) -> Int {
+	let result = await parallel {
+		value: identity(n),
+	}
+	return result.value
+}
+
+fn work(n: Int) {
+	return load(n)
+}
+
+pub async fn run() -> Int {
+	let jobs = List.map([42], work)
+	let first = match List.first(jobs) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): Promise<number> };
+	assert.equal(await api.run(), 42);
+});
+
 test('public function signatures retain transitive nominal types without explicit imports', async () => {
 	const root = await project({
 		'domain.virune': 'pub record User {\n\tname: String\n}\n\npub fn userName(user: User) -> String {\n\treturn user.name\n}\n',
@@ -726,4 +758,20 @@ test('binary file APIs round-trip Bytes through paths and handles', async () => 
 	assert.deepEqual(errors(result), []);
 	const module = await import(`${pathToFileURL(join(root, 'dist/main.js')).href}?test=${Date.now()}`) as { roundTrip(path: string): Promise<{ $tag: string; $values: readonly unknown[] }> };
 	assert.deepEqual(await module.roundTrip(output), { $tag: 'Ok', $values: ['566972756e65'] });
+});
+
+test('hoisting enums does not read a later Object source binding', async () => {
+	const root = await project({ 'main.virune': `record Mock { freeze: fn(Unknown) -> Unknown }
+let Object = Mock { freeze: fn(x: Unknown) -> Unknown => x }
+pub enum Kind { On, Off }
+pub fn flag() -> Bool => match Kind.On { On => true, Off => false }
+pub fn fromObject() -> Unknown => Object.freeze("kept")
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.flag(), true);
+	assert.equal(api.fromObject(), 'kept');
+	assert.equal(Object.isFrozen(api.Kind), true);
+	assert.equal(Object.isFrozen(api.Kind.On), true);
 });

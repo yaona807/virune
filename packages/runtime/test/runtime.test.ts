@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listGet, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
+import { Err, None, Ok, Some, encodeFfiValue, intAdd, intDivide, listAll, listAny, listFilter, listFind, listFlatMap, listFold, listGet, listMap, parallelTry, rootTaskContext, validateFfiValue, viruneEquals } from '../src/index.js';
 
 test('Int checks safe arithmetic', () => {
 	assert.equal(intAdd(1, 2), 3);
@@ -10,6 +10,87 @@ test('Int checks safe arithmetic', () => {
 test('List access returns Option', () => {
 	assert.deepEqual(listGet([1], 0), Some(1));
 	assert.equal(listGet([1], 2).$tag, 'None');
+});
+
+test('List callbacks receive only the values in their Virune signatures', () => {
+	const input = Object.freeze([1, 2, 3]);
+	const calls: number[][] = [];
+	const matches = (...args: number[]) => {
+		calls.push(args);
+		return args[0] === 2;
+	};
+	assert.deepEqual(listFilter(input, matches), [2]);
+	assert.deepEqual(calls.splice(0), [[1], [2], [3]]);
+	assert.equal(listAny(input, matches), true);
+	assert.deepEqual(calls.splice(0), [[1], [2]]);
+	assert.equal(listAll(input, matches), false);
+	assert.deepEqual(calls.splice(0), [[1]]);
+	assert.deepEqual(listFind(input, matches), Some(2));
+	assert.deepEqual(calls.splice(0), [[1], [2]]);
+	assert.deepEqual(listFlatMap(input, (...args) => args), [1, 2, 3]);
+	assert.equal(listFold(input, 0, (total, n, scale = 2) => total + n * scale), 12);
+});
+
+test('List.map does not supply array indices as an optional radix', () => {
+	assert.deepEqual(listMap(['11', '12', '13', '14'], Number.parseInt), [11, 12, 13, 14]);
+});
+
+test('List.map and List.flatMap visit present indices once and retain the initial range', () => {
+	const input = [1, 2, 3];
+	delete input[1];
+	const indices: number[] = [];
+	const mapped = listMap(input, value => {
+		indices.push(value);
+		if (value === 1) input.push(4);
+		return value * 2;
+	});
+	assert.deepEqual(indices, [1, 3]);
+	assert.equal(mapped.length, 3);
+	assert.equal(1 in mapped, false);
+	assert.equal(mapped[0], 2);
+	assert.equal(mapped[2], 6);
+
+	const nested = [1, 2, 3];
+	delete nested[1];
+	const flatInput = [2, 4, 6];
+	delete flatInput[1];
+	assert.deepEqual(listFlatMap(flatInput, value => {
+		if (value === 2) flatInput.push(5);
+		return value === 2 ? nested : [value];
+	}), [1, 3, 6]);
+});
+
+test('List.find distinguishes a matching Unit from no match', () => {
+	const units = [undefined, undefined] as const;
+	assert.deepEqual(listFind(units, () => true), Some(undefined));
+	assert.deepEqual(listFind(units, () => false), None);
+	assert.deepEqual(listFind([], () => assert.fail('empty list')), None);
+	assert.deepEqual(listFind([None], () => true), Some(None));
+});
+
+test('List.find keeps its initial range and the value seen by the predicate', () => {
+	const values = [1, 2];
+	const result = listFind(values, value => {
+		if (value === 1) values.push(3);
+		return value === 3;
+	});
+	assert.equal(result, None);
+	assert.deepEqual(listFind(values, value => {
+		values[0] = 4;
+		return value === 1;
+	}), Some(1));
+});
+
+test('List.find calls its predicate in order and stops at the first match', () => {
+	const visited: (number | undefined)[] = [];
+	const values = [1, 2, undefined, 3];
+	const found = listFind(values, value => {
+		visited.push(value);
+		return value === undefined || value === 3;
+	});
+	assert.deepEqual(visited, [1, 2, undefined]);
+	assert.deepEqual(found, Some(undefined));
+	assert.throws(() => listFind(values, () => { throw new Error('stop'); }), /stop/);
 });
 
 test('equality preserves primitive identity before structural comparison', () => {
@@ -914,4 +995,63 @@ test('deep JSON tuple visits a descriptor slot before reading its corresponding 
 		for (let i = 0; i < depth; i++) output = (output as { value: unknown }).value;
 		assert.deepEqual(output, [42]);
 	}
+});
+
+test('List callback wrappers preserve native Array traversal and result construction', () => {
+	class Items<T> extends Array<T> {}
+	const subclass = new Items(1, 2);
+	assert.ok(listMap(subclass, value => value) instanceof Items);
+	assert.ok(listFlatMap(subclass, value => [value]) instanceof Items);
+
+	const truncated = new Proxy([1, 2], {
+		get(target, key, receiver) {
+			return key === 'length' ? 1.7 : Reflect.get(target, key, receiver);
+		},
+	});
+	assert.deepEqual(listMap(truncated, value => value), [1]);
+	assert.deepEqual(listFlatMap(truncated, value => [value]), [1]);
+	assert.deepEqual(listFind(truncated, value => value === 2), None);
+	assert.deepEqual(listFlatMap([1], () => truncated), [1]);
+});
+
+test('List wrappers retain receivers supplied by custom array methods', () => {
+	const context = { name: 'receiver' };
+	const values = [1, 2];
+	const hook = new Proxy(values, {
+		get(target, key, receiver) {
+			const method = Reflect.get(target, key, receiver);
+			if (['map', 'filter', 'some', 'every', 'find', 'flatMap'].includes(String(key))) {
+				return (callback: (...args: unknown[]) => unknown) => Reflect.apply(method, target, [callback, context]);
+			}
+			if (key === 'reduce') {
+				return (callback: (...args: unknown[]) => unknown, initial: unknown) => target.reduce((state, item, index, all) => callback.call(context, state, item, index, all), initial);
+			}
+			return method;
+		},
+	});
+	function matches(this: unknown, ...args: number[]) {
+		return this === context && args.length === 1;
+	}
+	assert.deepEqual(listMap(hook, matches), [true, true]);
+	assert.deepEqual(listFilter(hook, matches), [1, 2]);
+	assert.equal(listAny(hook, matches), true);
+	assert.equal(listAll(hook, matches), true);
+	assert.deepEqual(listFind(hook, matches), Some(1));
+	assert.deepEqual(listFlatMap(hook, function(this: unknown, ...args: number[]) {
+		return this === context && args.length === 1 ? args : [];
+	}), [1, 2]);
+	assert.equal(listFold(hook, 0, function(this: unknown, state, value) {
+		assert.equal(this, context);
+		assert.equal(arguments.length, 2);
+		return state + value;
+	}), 3);
+	const customFind = new Proxy([42], {
+		get(target, key, receiver) {
+			return key === 'find' ? (predicate: (value: number) => boolean) => {
+				assert.equal(predicate(42), true);
+				return undefined;
+			} : Reflect.get(target, key, receiver);
+		},
+	});
+	assert.deepEqual(listFind(customFind, () => true), None);
 });

@@ -981,3 +981,128 @@ test('repeated private type imports do not relax alias and public export conflic
 		}
 	});
 });
+
+test('in-place builds preserve an existing JavaScript input and its source map', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src/.' }));
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 7\n');
+		const file = join(root, 'src/main.js');
+		const original = 'export function main() { return 42 }\n';
+		await writeFile(file, original);
+		const result = await buildProject(root);
+		assert.deepEqual(result.diagnostics.map(d => d.code), ['L4022']);
+		assert.equal(await readFile(file, 'utf8'), original);
+		await assert.rejects(readFile(file + '.map'), { code: 'ENOENT' });
+	});
+});
+
+test('in-place builds replace only their own unchanged outputs', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ sourceDir: 'src', outDir: 'src' }));
+		const entry = join(root, 'src/main.virune');
+		const file = join(root, 'src/main.js');
+		const emit = async (value: number) => {
+			await writeFile(entry, 'pub fn main() -> Int => ' + value + '\n');
+			return buildProject(root);
+		};
+		for (const value of [1, 1, 2]) {
+			const result = await emit(value);
+			assert.deepEqual(result.diagnostics, []);
+			assert.equal(await readFile(file, 'utf8'), result.modules[0]!.output!.code);
+			assert.equal(await readFile(file + '.map', 'utf8'), result.modules[0]!.output!.map);
+		}
+		const prior = await readFile(file, 'utf8');
+		await writeFile(file + '.map', 'edited\n');
+		const rejected = await emit(3);
+		assert.deepEqual(rejected.diagnostics.map(d => d.code), ['L4022']);
+		assert.equal(await readFile(file, 'utf8'), prior);
+		assert.equal(await readFile(file + '.map', 'utf8'), 'edited\n');
+	});
+});
+
+test('in-place output planning preserves files edited between compilation and writing', async () => {
+	for (const rebuild of [false, true]) {
+		await withProject(async root => {
+			await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src', sourceMap: false }));
+			const entry = join(root, 'src/main.virune');
+			const output = join(root, 'src/main.js');
+			if (rebuild) {
+				await writeFile(entry, 'pub fn main() -> Int => 1\n');
+				assert.deepEqual((await buildProject(root)).diagnostics, []);
+			}
+			await writeFile(entry, 'pub fn main() -> Int => 2\n');
+			const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+			const options = { write: false, [key]: true };
+			const result = await buildProject(root, options);
+			const plan = await (result as typeof result & { readonly [key]: () => Promise<{ readonly diagnostics: readonly unknown[]; readonly write: () => Promise<void> }> })[key]();
+			assert.deepEqual(plan.diagnostics, []);
+			await writeFile(output, 'local edit\n');
+			await assert.rejects(plan.write(), rebuild ? /Output changed during the build/u : { code: 'EEXIST' });
+			assert.equal(await readFile(output, 'utf8'), 'local edit\n');
+		});
+	}
+});
+
+test('in-place builds can recover an invalid receipt without replacing edits', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src', sourceMap: false }));
+		const source = join(root, 'src/main.virune');
+		const file = join(root, 'src/main.js');
+		const cache = join(root, '.virune-cache/in-place-v1.json');
+		await writeFile(source, 'pub fn main() -> Int => 1\n');
+		assert.deepEqual((await buildProject(root)).diagnostics, []);
+		const first = await readFile(file, 'utf8');
+		for (const invalid of ['{', '[]', '{"key":3}']) {
+			await writeFile(cache, invalid);
+			await writeFile(source, 'pub fn main() -> Int => 2\n');
+			assert.deepEqual((await buildProject(root)).diagnostics.map(d => d.code), ['L4022']);
+			assert.equal(await readFile(file, 'utf8'), first);
+			assert.equal(await readFile(cache, 'utf8'), invalid);
+			await writeFile(source, 'pub fn main() -> Int => 1\n');
+			assert.deepEqual((await buildProject(root)).diagnostics, []);
+		}
+		await writeFile(source, 'pub fn main() -> Int => 3\n');
+		assert.deepEqual((await buildProject(root)).diagnostics, []);
+		assert.notEqual(await readFile(file, 'utf8'), first);
+	});
+});
+
+test('a parent outDir protects files that fall back inside the source tree through the project API', async () => {
+	await withProject(async root => {
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: '.' }));
+		await mkdir(join(root, 'src/src'));
+		const entry = join(root, 'src/main.virune');
+		const dependency = join(root, 'src/src/value.virune');
+		await writeFile(entry, 'import { value } from "./src/value.virune"\npub fn main() -> Int => value()\n');
+		await writeFile(dependency, 'pub fn value() -> Int => 7\n');
+		const file = join(root, 'src/value.js');
+		const original = 'export function value() { return 42 }\n';
+		await writeFile(file, original);
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		for (let i = 0; i < 2; i++) {
+			const result = await builder.build(root, { write: true });
+			assert.deepEqual(result.diagnostics.map(item => item.code), ['L4022']);
+			assert.equal(await readFile(file, 'utf8'), original);
+			await assert.rejects(readFile(join(root, 'main.js')), { code: 'ENOENT' });
+		}
+	});
+});
+
+test('experimental project wrapper forwards its private output-plan capability', async () => {
+	const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+	await withProject(async root => {
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+		const { buildProject: experimentalBuild } = await import('../src/interop/checked-api.js');
+		const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+		assert.equal((experimentalBuild as typeof experimentalBuild & { readonly [key]?: boolean })[key], true);
+		const result = await experimentalBuild(root, { write: false, [key]: true } as { write: false; [key]: boolean });
+		const descriptor = Object.getOwnPropertyDescriptor(result, key);
+		assert.ok(descriptor);
+		assert.equal(descriptor.enumerable, false);
+		const plan = await descriptor.value();
+		assert.deepEqual(plan.diagnostics, []);
+		await plan.write();
+		assert.match(await readFile(join(root, 'dist/main.js'), 'utf8'), /export function main/u);
+	});
+});

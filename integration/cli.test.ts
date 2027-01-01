@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -151,6 +154,107 @@ export function optional(value?: string | null): Promise<string | undefined>;
 	assert.deepEqual(compiled.diagnostics.filter(item => item.severity === 'error'), []);
 });
 
+test('CLI interop detects a conflicting runtime asset before writing an adapter or its ABI', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src/lib'), { recursive: true });
+	await writeFile(join(root, 'virune.json'), '{}');
+	await writeFile(join(root, 'src/lib/text.interop.ts'), 'export function format(value: string): string { return value.trim() }\n');
+	await writeFile(join(root, 'src/lib/text.interop.mjs'), 'export function format(value) { return value.toUpperCase() }\n');
+	for (const command of ['check', 'build']) {
+		await assert.rejects(runCli(['interop', command, root]), error => {
+			const { stderr } = error as { stderr: string };
+			assert.match(stderr, /error\[INTEROP_ADAPTER\]/u);
+			assert.ok(stderr.includes(join('src', 'lib', 'text.interop.mjs')));
+			assert.ok(stderr.includes(join('dist', 'lib', 'text.interop.mjs')));
+			return true;
+		});
+	}
+	await assert.rejects(stat(join(root, 'dist')), { code: 'ENOENT' });
+});
+
+test('a JavaScript asset and a Virune module cannot share the same output', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src/lib'), { recursive: true });
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'build' }));
+	await writeFile(join(root, 'src/main.virune'), `extern js "./lib/value.js" {
+	fn ext() -> Result<Int, JsError> = "value"
+}
+pub fn read() -> Result<Int, JsError> => ext()
+`);
+	const asset = join(root, 'src/lib/value.js');
+	const provider = join(root, 'src/lib/value.virune');
+	const output = join(root, 'build/lib/value.js');
+	const original = 'export function value() { return 42 }\n';
+	await writeFile(asset, original);
+	await runCli(['build', root]);
+	assert.equal(await readFile(output, 'utf8'), original);
+
+	await writeFile(asset, 'export function value() { return 43 }\n');
+	await writeFile(provider, 'pub fn value() -> Int => 7\n');
+	await assert.rejects(runCli(['check', root, '--diagnostic-format=json']), error => {
+		const { diagnostics } = JSON.parse((error as { stdout: string }).stdout);
+		assert.equal(diagnostics.length, 1);
+		assert.equal(diagnostics[0].code, 'L4021');
+		assert.equal(diagnostics[0].severity, 'error');
+		assert.equal(diagnostics[0].file, provider);
+		assert.ok(diagnostics[0].message.includes(join('build', 'lib', 'value.js')));
+		assert.ok(diagnostics[0].message.includes(join('src', 'lib', 'value.js')));
+		return true;
+	});
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L4021\]/u);
+		return true;
+	});
+	assert.equal(await readFile(output, 'utf8'), original);
+	await assert.rejects(stat(output + '.map'), { code: 'ENOENT' });
+
+	// A failed type check removes the module's output path. It must not
+	// let the copy replace the last successful file in that case either.
+	await writeFile(provider, 'pub fn value() -> Int => "wrong"\n');
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L2\d{3}\]/u);
+		return true;
+	});
+	assert.equal(await readFile(output, 'utf8'), original);
+});
+
+test('an ancestor outDir cannot turn a generated module into a JavaScript input', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src/src'), { recursive: true });
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: '.' }));
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 0\n');
+	await writeFile(join(root, 'src/src/value.virune'), 'pub fn value() -> Int => 7\n');
+	const asset = join(root, 'src/value.js');
+	const original = 'export function value() { return 42 }\n';
+	for (const command of ['check', 'build']) {
+		// Also reject the first build when no asset exists yet. Its output
+		// would otherwise become a runtime input on the next build.
+		if (command === 'build') await writeFile(asset, original);
+		await assert.rejects(runCli([command, root]), error => {
+			const { stderr } = error as { stderr: string };
+			assert.match(stderr, /error\[L4021\]/u);
+			assert.ok(stderr.includes(join('src', 'value.js')));
+			return true;
+		});
+	}
+	assert.equal(await readFile(asset, 'utf8'), original);
+	await assert.rejects(stat(join(root, 'value.js')), { code: 'ENOENT' });
+	await assert.rejects(stat(join(root, 'main.js')), { code: 'ENOENT' });
+});
+
+test('a reference to a generated JavaScript module does not itself claim its output', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), '{}');
+	await writeFile(join(root, 'src/main.virune'), 'extern js "../dist/value.js" {}\npub fn read() -> Int => 1\n');
+	await writeFile(join(root, 'src/value.virune'), 'pub fn value() -> Int => 7\n');
+	const asset = 'export function value() { return 42 }\n';
+	await writeFile(join(root, 'src/value.mjs'), asset);
+	await runCli(['build', root]);
+	assert.equal(await readFile(join(root, 'dist/value.mjs'), 'utf8'), asset);
+	assert.match(await readFile(join(root, 'dist/value.js'), 'utf8'), /function value\(/u);
+});
+
 test('CLI interop check validates project adapters and fails closed on invalid ABI', async () => {
 	const root = await makeCliProject();
 	await runCli(['init', root]);
@@ -207,4 +311,126 @@ test('CLI check JSON presents the same must-use fix as the API, without adding p
 	const visibility = (await checkJson()).filter(item => item.code === 'L4010' || item.code === 'L4011');
 	assert.deepEqual([...new Set(visibility.map(item => item.code))].sort(), ['L4010', 'L4011']);
 	assert.ok(visibility.every(item => item.help === null && item.fixIds.length === 0));
+});
+
+async function plannedImportProject() {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	await mkdir(join(root, 'src/lib'));
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { load } from "../dist/lib/library.js"',
+		'pub fn main() -> Unit uses JavaScript {',
+		'	discard load()',
+		'	return Unit',
+		'}',
+		'',
+	].join('\n'));
+	await writeFile(join(root, 'src/lib/library.js'), 'export { load } from "./value.mjs"\n');
+	await writeFile(join(root, 'src/lib/value.mjs'), 'export function load() { console.log("planned value") }\n');
+	return root;
+}
+
+test('CLI build resolves a planned JavaScript import on a clean output tree', async () => {
+	const root = await plannedImportProject();
+	await runCli(['build', root]);
+	assert.equal(await readFile(join(root, 'dist/lib/library.js'), 'utf8'), 'export { load } from "./value.mjs"\n');
+});
+
+test('CLI check leaves planned imports unwritten and run resolves them on its first build', async () => {
+	const root = await plannedImportProject();
+	await runCli(['check', root]);
+	assert.ok(!(await readdir(root)).includes('dist'));
+	assert.match((await runCli(['run', root])).stdout, /planned value/u);
+});
+
+test('CLI checks source assets in preference to stale copies and preserves the last good output on failure', async () => {
+	const root = await plannedImportProject();
+	const output = join(root, 'dist/lib/value.mjs');
+	await mkdir(join(root, 'dist/lib'), { recursive: true });
+	await writeFile(join(root, 'dist/lib/library.js'), 'export { load } from "./value.mjs"\n');
+	const prior = 'export function load() { console.log("old value") }\n';
+	await writeFile(output, prior);
+	await writeFile(join(root, 'src/lib/value.mjs'), 'export const load = 42\n');
+	for (const command of ['check', 'build']) {
+		await assert.rejects(runCli([command, root]), error => {
+			assert.match((error as { stderr: string }).stderr, /error\[L4204\].*\b42\b/u);
+			return true;
+		});
+		assert.equal(await readFile(output, 'utf8'), prior);
+	}
+});
+
+test('in-place CLI check and build preserve edited JavaScript without source maps', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src', sourceMap: false }));
+	const entry = join(root, 'src/main.virune');
+	const file = join(root, 'src/main.js');
+	await writeFile(entry, 'pub fn main() -> Int => 1\n');
+	await runCli(['check', root]);
+	assert.deepEqual(await readdir(join(root, 'src')), ['main.virune']);
+	await assert.rejects(stat(join(root, '.virune-cache')), { code: 'ENOENT' });
+	await runCli(['build', root]);
+	const first = await readFile(file, 'utf8');
+	await writeFile(entry, 'pub fn main() -> Int => 2\n');
+	await runCli(['build', root]);
+	assert.notEqual(await readFile(file, 'utf8'), first);
+	const original = 'export const original = 3\n';
+	await writeFile(file, original);
+	for (const command of ['check', 'build']) {
+		await assert.rejects(runCli([command, root]), error => {
+			assert.match((error as { stderr: string }).stderr, /error\[L4022\]/u);
+			return true;
+		});
+		assert.equal(await readFile(file, 'utf8'), original);
+	}
+});
+
+test('a failed CLI build preserves the previous module together with its runtime assets', async () => {
+	const root = await plannedImportProject();
+	await runCli(['build', root]);
+	const mainOutput = join(root, 'dist/main.js');
+	const before = await readFile(mainOutput, 'utf8');
+	await writeFile(join(root, 'src/lib/new.js'), 'export function load() { console.log("new") }\n');
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { load } from "../dist/lib/new.js"',
+		'pub fn main() -> Unit uses JavaScript {',
+		' discard load()',
+		' return Unit',
+		'}',
+		'',
+	].join('\n'));
+	await writeFile(join(root, 'src/bad.virune'), 'pub fn invalid() -> Int => "not an Int"\n');
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L2043\]/u);
+		return true;
+	});
+	assert.equal(await readFile(mainOutput, 'utf8'), before);
+	await assert.rejects(stat(join(root, 'dist/lib/new.js')), { code: 'ENOENT' });
+});
+
+test('a mixed CLI pair refuses shared output writes before running an adapter', async () => {
+	const main = join(repositoryRoot, 'packages/cli/dist/src/main.js');
+	for (const [specifier, implementation, exportName] of [
+		['@virune/compiler/experimental', 'packages/compiler/dist/src/experimental-api.js', 'buildProject'],
+		['@virune/js-interop', 'packages/js-interop/dist/src/index.js', 'buildInteropAdapters'],
+	]) {
+		const root = await makeCliProject();
+		await mkdir(join(root, 'src'));
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src', sourceMap: false }));
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 42\n');
+		await writeFile(join(root, 'src/main.js'), 'handwritten\n');
+		await writeFile(join(root, 'src/extra.interop.ts'), 'export function invoke(): number { return 1 }\n');
+		const url = pathToFileURL(join(repositoryRoot, implementation!)).href;
+		const wrapper = `export * from ${JSON.stringify(url)}; import { ${exportName} as original } from ${JSON.stringify(url)}; export const ${exportName} = (...args) => original(...args);`;
+		const wrapperUrl = 'data:text/javascript;base64,' + Buffer.from(wrapper).toString('base64');
+		const hook = `import { registerHooks } from 'node:module'; registerHooks({ resolve(s, c, next) { return s === ${JSON.stringify(specifier)} ? { url: ${JSON.stringify(wrapperUrl)}, shortCircuit: true } : next(s,c); } });`;
+		const hookUrl = 'data:text/javascript;base64,' + Buffer.from(hook).toString('base64');
+		await assert.rejects(promisify(execFile)(process.execPath, ['--import', hookUrl, main, 'build', root]), error => {
+			assert.match((error as { stderr: string }).stderr, /requires matching compiler and JS-interop build protection/u);
+			return true;
+		});
+		assert.equal(await readFile(join(root, 'src/main.js'), 'utf8'), 'handwritten\n');
+		await assert.rejects(stat(join(root, 'src/extra.interop.mjs')), { code: 'ENOENT' });
+	}
 });
