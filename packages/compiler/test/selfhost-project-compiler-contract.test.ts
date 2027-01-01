@@ -1061,6 +1061,47 @@ test('private result inference checks optional destinations in callers with writ
 	});
 });
 
+test('private result inference rechecks typed importers when a provider starts inferring a private result', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const text = 'import { get } from "./bridge.virune"\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)\npub fn main() -> Int => read(get())\n';
+		for (const [inferred, wrapped] of [[false, false], [true, false], [true, true], [true, false], [false, false]] as const) {
+			const type = wrapped ? 'Int?' : 'Int';
+			const provider = 'fn plain()' + (inferred ? '' : ' -> ' + type) + ' => ' + (wrapped ? 'Some(42)' : '42')
+				+ '\npub fn seed() -> ' + type + ' => plain()\n';
+			const bridge = 'import { seed } from "./helper.virune"\npub fn get() -> ' + type + ' => seed()\n';
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: provider },
+				{ path: 'src/bridge.virune', text: bridge },
+				{ path: entryPath, text },
+			] };
+			const fresh = await kernel.compile(project);
+			const cached = projectCompilerResultToKernelOutput(session.compile(project));
+			assert.equal(cached.accepted, fresh.accepted);
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+			if (inferred && !wrapped) {
+				assert.equal(fresh.accepted, false);
+				assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', entryPath]]);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else if (wrapped) {
+				assert.equal(fresh.accepted, true);
+				assert.equal((await executeKernelOutputWithNode(project, cached)).returnValue, 42);
+			}
+		}
+	});
+});
+
 test('private result inference rechecks every call in a recursive group', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
