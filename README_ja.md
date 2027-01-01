@@ -65,6 +65,8 @@ pub fn main() -> Unit uses Console {
 
 `outDir` には `dist` などの専用ディレクトリを指定してください。手書きのJavaScriptとViruneのモジュールがどちらも `dist/value.js` に出力される場合は、片方のファイル名とインポート先を変更してください。ソースと同じ場所に出力する場合、Viruneは編集を検出するために生成物のハッシュ値を `.virune-cache` に記録します。編集済みのファイルを別の場所に保存するか、出力先を変更してから再実行してください。
 
+`virune clean` は `virune.json` または既定の `src/main.virune` があるプロジェクトで実行してください。`outDir` と `.virune-cache` の両方に設定で指定した入力や Virune ソースがないかを確認してから、両ディレクトリを削除します。手書きの JavaScript はその外に置いてください。ソースと出力先が同じ場合は、生成物を手動で整理してください。
+
 ### VS Code拡張機能
 
 npmのCLIに拡張機能は含まれていません。[GitHubの最新安定版](https://github.com/yaona807/virune/releases/latest)から `.vsix` をダウンロードし、VS Codeのコマンドパレットで **Extensions: Install from VSIX...** を選びます。拡張機能を入れると、`.virune` ファイルの色分け、入力補完、型情報の表示、整形などを使えます。

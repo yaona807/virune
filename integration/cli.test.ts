@@ -471,6 +471,93 @@ test('clean refuses source, ancestor and outside-project output directories befo
 	}
 });
 
+test('clean needs a project even when the default output and cache already exist', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'dist'));
+	await mkdir(join(root, '.virune-cache'));
+	const file = join(root, 'dist/keep.js');
+	const cache = join(root, '.virune-cache/keep');
+	await writeFile(file, 'keep');
+	await writeFile(cache, 'cache');
+	await assert.rejects(runCli(['clean', root]), /Cannot clean without virune\.json/u);
+	assert.equal(await readFile(file, 'utf8'), 'keep');
+	assert.equal(await readFile(cache, 'utf8'), 'cache');
+
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+	await runCli(['clean', root]);
+	assert.deepEqual(await readdir(root), ['src']);
+});
+
+test('clean preserves configured paths below existing directory aliases', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'dist'));
+	const file = join(root, 'dist/keep.js');
+	await writeFile(file, 'keep');
+	await symlink(join(root, 'dist'), join(root, 'input'), process.platform === 'win32' ? 'junction' : 'dir');
+	for (const config of [{ entry: 'input/future/main.virune' }, { sourceDir: 'input/future' }]) {
+		await writeFile(join(root, 'virune.json'), JSON.stringify(config));
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(file, 'utf8'), 'keep');
+	}
+});
+
+test('clean protects the settings file behind a symlink before removing either directory', async () => {
+	for (const directory of ['dist', '.virune-cache']) {
+		const root = await makeCliProject();
+		await mkdir(join(root, 'dist'));
+		await mkdir(join(root, '.virune-cache'));
+		const file = join(root, directory, 'project.json');
+		await writeFile(file, '{}');
+		await symlink(file, join(root, 'virune.json'), 'file');
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(join(root, 'virune.json'), 'utf8'), '{}');
+		assert.deepEqual((await readdir(root)).sort(), ['.virune-cache', 'dist', 'virune.json']);
+	}
+});
+
+test('clean preserves every link required to read project settings', async () => {
+	for (const directory of ['dist', '.virune-cache', 'config']) {
+		const root = await makeCliProject();
+		for (const name of ['dist', '.virune-cache', 'config', 'src']) await mkdir(join(root, name));
+		const settings = join(root, 'virune.json');
+		const contents = JSON.stringify({ outDir: 'dist' });
+		await writeFile(join(root, 'settings.json'), contents);
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+		await writeFile(join(root, 'dist/main.js'), 'generated');
+		await writeFile(join(root, '.virune-cache/keep'), 'cache');
+		await symlink(join('..', 'settings.json'), join(root, directory, 'settings-link'), 'file');
+		await symlink(join(directory, 'settings-link'), settings, 'file');
+		assert.equal(await readFile(settings, 'utf8'), contents);
+		if (directory === 'config') {
+			await runCli(['clean', root]);
+			await assert.rejects(stat(join(root, 'dist')), { code: 'ENOENT' });
+			await assert.rejects(stat(join(root, '.virune-cache')), { code: 'ENOENT' });
+		} else {
+			await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+			assert.equal(await readFile(join(root, 'dist/main.js'), 'utf8'), 'generated');
+			assert.equal(await readFile(join(root, '.virune-cache/keep'), 'utf8'), 'cache');
+		}
+		assert.equal(await readFile(settings, 'utf8'), contents);
+	}
+});
+
+test('clean preserves directory links needed by existing and future source paths', async () => {
+	const root = await makeCliProject();
+	for (const name of ['dist', 'src', '.virune-cache']) await mkdir(join(root, name));
+	const type = process.platform === 'win32' ? 'junction' : 'dir';
+	await symlink(join(root, 'src'), join(root, '.virune-cache/to-source'), type);
+	await symlink(join(root, '.virune-cache/to-source'), join(root, 'input'), type);
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+	await writeFile(join(root, 'dist/main.js'), 'generated');
+	for (const config of [{ entry: 'input/main.virune' }, { sourceDir: 'input/future' }]) {
+		await writeFile(join(root, 'virune.json'), JSON.stringify(config));
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(join(root, 'dist/main.js'), 'utf8'), 'generated');
+		assert.equal(await readFile(join(root, 'input/main.virune'), 'utf8'), 'pub fn main() -> Int => 1\n');
+	}
+});
+
 test('clean validates config and still removes dedicated generated directories', async () => {
 	const root = await makeCliProject();
 	await mkdir(join(root, 'src'));
