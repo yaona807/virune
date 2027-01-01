@@ -50,7 +50,7 @@ interface RefinementBranch {
 	readonly writes: BindingWrite[];
 	readonly undo: (() => void)[];
 	deferred?: DeferredReads | undefined;
-	readonly lambdas: NodeId[];
+	readonly readers: NodeId[];
 	returns: boolean;
 	jumps: boolean;
 }
@@ -710,11 +710,11 @@ export class TypeChecker {
 		if (derives.includes('Json')) for (const component of components) if (!this.supportsJson(component)) { this.diagnostics.error('L2062', `${typeName} cannot derive Json because ${this.arena.display(component)} is not JSON-compatible`, span); break; }
 	}
 
-	private checkBranch(node: A.BlockStatement | A.IfStatement, scope: Scope): RefinementBranch | undefined {
+	private checkBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, loop?: NodeId): RefinementBranch | undefined {
 		const parent = this.#branch;
 		const owner = this.#currentFunction;
 		const branch: RefinementBranch | undefined = owner?.typeParameters.size
-			? { scope, owner, loopDepth: this.#loopDepth, writes: [], undo: [], lambdas: [], returns: false, jumps: false }
+			? { scope, owner, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], returns: false, jumps: false }
 			: undefined;
 		const incoming = owner?.deferred;
 		if (branch && incoming) branch.owner.deferred = new Set(incoming);
@@ -731,12 +731,34 @@ export class TypeChecker {
 		// A lambda's return can leave a reader in the caller's hands.
 		if (branch.returns && !branch.jumps && !branch.owner.exportsCapture) {
 			const declaration = branch.owner.declaration;
-			this.#types.endReaders(branch.lambdas, declaration.kind === 'LambdaExpression' ? declaration.id : undefined);
+			this.#types.endReaders(branch.readers, declaration.kind === 'LambdaExpression' ? declaration.id : undefined);
 			branch.writes.length = 0;
 		} else if (parent) {
-			for (const id of branch.lambdas) parent.lambdas.push(id);
+			for (const id of branch.readers) parent.readers.push(id);
 		}
 		return branch;
+	}
+
+	private joinRefinements(...branches: (RefinementBranch | undefined)[]): void {
+		for (const branch of branches) {
+			if (branch) for (const write of branch.writes) this.refineBinding(write);
+		}
+		// Merge cleanups after replaying writes. A sibling's writes
+		// cannot be observed by a cleanup registered in the other arm.
+		for (const branch of branches) {
+			if (!branch?.deferred) continue;
+			const reads = branch.owner.deferred ??= new Set();
+			for (const slot of branch.deferred) reads.add(slot);
+		}
+	}
+
+	private checkLoopBody(statement: A.ForStatement | A.WhileStatement, scope: Scope): void {
+		// A loop can be skipped. If its body returns on every path, neither
+		// the body's assignments nor its readers can reach the next statement.
+		this.#loopDepth++;
+		const body = this.checkBranch(statement.body, scope, statement.id);
+		this.#loopDepth--;
+		this.joinRefinements(body);
 	}
 
 	private recordReturn(value?: TypeId): void {
@@ -829,15 +851,7 @@ export class TypeChecker {
 				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
 				const thenBranch = this.checkBranch(statement.thenBlock, scope);
 				const elseBranch = statement.elseBranch && this.checkBranch(statement.elseBranch, scope);
-				if (thenBranch) for (const write of thenBranch.writes) this.refineBinding(write);
-				if (elseBranch) for (const write of elseBranch.writes) this.refineBinding(write);
-				// Merge cleanups after both arms. Replaying a sibling's writes
-				// is not another execution of those writes.
-				for (const branch of [thenBranch, elseBranch]) {
-					if (!branch?.deferred) continue;
-					const reads = branch.owner.deferred ??= new Set();
-					for (const slot of branch.deferred) reads.add(slot);
-				}
+				this.joinRefinements(thenBranch, elseBranch);
 				if (thenBranch?.returns && elseBranch?.returns) this.recordReturn();
 				break;
 			}
@@ -854,7 +868,7 @@ export class TypeChecker {
 				const previousRegions = this.#repetitionRegions;
 				this.#loopScope = scope;
 				this.#repetitionRegions = [...previousRegions, statement.id];
-				this.#loopDepth++; this.checkBlock(statement.body, child); this.#loopDepth--;
+				this.checkLoopBody(statement, child);
 				this.#loopScope = previous;
 				this.#repetitionRegions = previousRegions;
 				break;
@@ -865,7 +879,7 @@ export class TypeChecker {
 				this.#loopScope = scope;
 				this.#repetitionRegions = [...previousRegions, statement.id];
 				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
-				this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--;
+				this.checkLoopBody(statement, scope);
 				this.#loopScope = previous;
 				this.#repetitionRegions = previousRegions;
 				break;
@@ -2129,7 +2143,7 @@ export class TypeChecker {
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
-		if (expected !== undefined) this.unify(calleeType.result, expected, substitutions);
+		if (expected !== undefined) this.#types.unify(calleeType.result, expected, substitutions, 'result');
 		const result = this.substitute(calleeType.result, substitutions);
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression' && expression.callee.target.name === 'Json') {
 			const resultType = this.arena.get(result);
@@ -2491,7 +2505,7 @@ export class TypeChecker {
 		const effects = expression.effects.length > 0 ? expression.effects : expectedType?.kind === 'function' ? expectedType.effects : [];
 		const previous = this.#currentFunction;
 		const previousRegions = this.#repetitionRegions;
-		this.#branch?.lambdas.push(expression.id);
+		this.#branch?.readers.push(expression.id);
 		this.#repetitionRegions = [...previousRegions, expression.id];
 		const context: FunctionContext = { ...(previous === undefined ? {} : { enclosing: previous }), declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
 		this.#currentFunction = context;

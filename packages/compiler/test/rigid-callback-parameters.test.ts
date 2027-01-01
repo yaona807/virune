@@ -292,6 +292,52 @@ test('deferred reads can cross iterations only for bindings shared by those iter
 	assert.deepEqual(valid.run(false), { $tag: 'None', $values: [] });
 });
 
+test('returning loop paths leave the skipped path with its original factory', async () => {
+	for (const loop of ['while flag', 'for n in items(flag)']) {
+		for (const [body, rest] of [
+			['f = fn() => Some(x)\n  return None', 'return f()'],
+			['return f()', 'f = fn() => Some(x)\n return None'],
+			['f = fn() => Some(x)\n  if flag {\n   return None\n  } else {\n   return None\n  }', 'return f()'],
+		]) {
+			const api = await execute(`fn items(flag: Bool) -> List<Int> => if flag then [1] else []
+fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ ${loop} {
+  ${body}
+ }
+ ${rest}
+}
+pub fn run(flag: Bool) -> Int? => choose("other", flag)`);
+			assert.deepEqual(api.run(false), { $tag: 'None', $values: [] });
+			assert.deepEqual(api.run(true), api.run(false));
+		}
+	}
+});
+
+test('a captured result may keep a bound that accepts the enclosing parameter', async () => {
+	const api = await execute(`fn choose<T>(x: T) -> Unknown? {
+ let mut f = fn() => None
+ let read = fn() -> Unknown? => f()
+ f = fn() => Some(x)
+ return read()
+}
+pub fn run() -> Unknown? => choose("text")`);
+	assert.deepEqual(api.run(), { $tag: 'Some', $values: ['text'] });
+	const saved = await execute(deferredReader('let mut f = fn() => None', 'defer save(f())\n f = fn() => Some(x)', 'Unknown?'));
+	assert.deepEqual(saved.run(true), { $tag: 'Some', $values: ['text'] });
+
+	// A wider element bound does not make an invariant list assignable.
+	const result = compile(`fn empty<T>() -> List<T> => []
+fn bad<T>(x: T) -> List<Unknown> {
+ let mut f = fn() => empty()
+ let read = fn() -> List<Unknown> => f()
+ f = fn() => [x]
+ return read()
+}`);
+	assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043']);
+	assert.equal(result.output, undefined);
+});
+
 test('a jump out of a branch can carry a write beyond the loop', () => {
 	for (const jump of ['break', 'continue']) rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut make = fn() => None

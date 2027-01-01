@@ -291,10 +291,10 @@ export class TypeOperations {
 		return false;
 	}
 
-	// Lambdas created on a returning arm cannot be called on its
+	// Readers created on a returning path cannot be called on its
 	// sibling. A binding from an outer activation can still be read.
-	public endReaders(lambdas: readonly NodeId[], owner: NodeId | undefined): void {
-		for (const id of lambdas) this.#endedReaders.set(id, owner);
+	public endReaders(readers: readonly NodeId[], owner: NodeId | undefined): void {
+		for (const id of readers) this.#endedReaders.set(id, owner);
 	}
 
 	public hasMutableCapture(typeId: TypeId): boolean {
@@ -395,7 +395,7 @@ export class TypeOperations {
 		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred) : new Map();
 	}
 
-	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void {
+	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>, position: 'argument' | 'result' = 'argument'): void {
 		const call = substitutions instanceof CallSubstitutions ? substitutions : undefined;
 		this.matchVariables(pattern, actual, (name, slot, value) => {
 			if (call?.isFixed(slot, name)) return;
@@ -405,12 +405,15 @@ export class TypeOperations {
 				if (capture && value !== capture.parameter) {
 					// The contextual result of another inferred factory is
 					// still open. Keep the identity of the binding it reads.
-					const actual = this.#arena.get(value);
-					if (actual.kind === 'typeVariable' && actual.name === name) return;
-					// A repeated call constrains only bindings that survive that
-					// loop iteration or lambda activation.
-					for (const region of call.repetitionRegions) capture.specializeAcross(region);
-					if (call.deferred) capture.deferRead(call.deferred);
+					const bound = this.#arena.get(value);
+					if (bound.kind === 'typeVariable' && bound.name === name) return;
+					// A result already assignable to its destination needs no
+					// constraint on later writes. Check the complete type here:
+					// T? can flow to Unknown?, but List<T> is invariant.
+					if (position !== 'result' || !this.isAssignable(pattern, actual)) {
+						for (const region of call.repetitionRegions) capture.specializeAcross(region);
+						if (call.deferred) capture.deferRead(call.deferred);
+					}
 				}
 			}
 			const existing = substitutions.get(name);
