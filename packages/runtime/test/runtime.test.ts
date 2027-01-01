@@ -513,6 +513,48 @@ test('Map and Set construction distinguish hash collisions without reordering du
 	assert.equal(new ViruneSet([first, other, last]).values().next().value, last);
 });
 
+test('Map iteration preserves distinct signed zero keys through updates and equality', async () => {
+	const { ViruneMap, mapEntries, mapKeys, mapRemove, mapSet, mapValues } = await import('../src/collections.js');
+	const map = new ViruneMap([[0, 12], [-0, 34]]);
+	assert.equal(map.size, 2);
+	assert.equal(map.get(0), 12);
+	assert.equal(map.get(-0), 34);
+	assert.deepEqual(mapEntries(map), [[0, 12], [-0, 34]]);
+	assert.deepEqual(mapKeys(map), [0, -0]);
+	assert.deepEqual(mapValues(map), [12, 34]);
+	const seen: number[] = [];
+	map.forEach((value, key, source) => {
+		assert.equal(source, map);
+		assert.equal(value, map.get(key));
+		seen.push(key);
+	});
+	assert.deepEqual(seen, [0, -0]);
+	assert.deepEqual([...mapSet(map, 1, 56)], [[0, 12], [-0, 34], [1, 56]]);
+	assert.deepEqual([...mapRemove(map, 0)], [[-0, 34]]);
+	assert.equal(viruneEquals(map, new ViruneMap(map)), true);
+	assert.equal(viruneEquals(map, new ViruneMap([[0, 34], [-0, 12]])), false);
+});
+
+test('Set iteration retains signed zero identity and order through derived sets', async () => {
+	const { setAdd, setFrom, setRemove, setToList } = await import('../src/collections.js');
+	const set = setFrom([-0, 0, -0]);
+	assert.equal(set.size, 2);
+	assert.deepEqual(setToList(set), [-0, 0]);
+	assert.deepEqual([...set.keys()], [-0, 0]);
+	assert.deepEqual([...set.values()], [-0, 0]);
+	assert.deepEqual([...set.entries()], [[-0, -0], [0, 0]]);
+	const seen: number[] = [];
+	set.forEach((value, key, source) => {
+		assert.equal(source, set);
+		assert.equal(value, key);
+		seen.push(value);
+	});
+	assert.deepEqual(seen, [-0, 0]);
+	assert.deepEqual([...setAdd(set, 1)], [-0, 0, 1]);
+	assert.deepEqual([...setRemove(set, 0)], [-0]);
+	assert.deepEqual([...setFrom([-0])], [-0]);
+});
+
 test('Task.timeout cancels and settles the child before returning', async () => {
 	const { durationMilliseconds, taskTimeoutBuiltin } = await import('../src/index.js');
 	let aborted = false;

@@ -3,10 +3,26 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { loadConfig } from '../packages/compiler/dist/src/project/project.js';
 import { buildDemoIdentity, runDemo, snapshotDemoSource } from './demo-semantic-evidence.mjs';
 
 const demo = runDemo();
 const identity = demo.before.closure;
+
+test('both single-file profiles use the compiler language version and bind the lockfile separately', async () => {
+	const defaults = await loadConfig('fixture', { readFile: async () => '{"platform":"neutral"}' });
+	const lock = readFileSync(new URL('../package-lock.json', import.meta.url));
+	const digest = createHash('sha256').update(lock).digest('hex');
+	for (const [profile, name] of [['single-file-public-function-demo', 'read'], ['official-hello-example', 'main']]) {
+		const source = 'pub fn ' + name + '() -> Int => 1\n';
+		const metadata = buildDemoIdentity(profile);
+		const { closure } = snapshotDemoSource(source, metadata, profile);
+		assert.equal(closure.languageVersion, defaults.languageVersion);
+		assert.equal(closure.dependencyArtifactsSha256, digest);
+		assert.throws(() => snapshotDemoSource(source, { ...metadata, languageVersion: '1.1.0' }, profile),
+			/identity does not match/);
+	}
+});
 
 test('compiler reports newly used Network permission without claiming a public signature change', () => {
 	const [change] = demo.comparisons;

@@ -14,6 +14,7 @@ export interface EmitOptions {
 	readonly sourcesContent?: boolean;
 	readonly sourcePath?: string;
 	readonly repetitionHost?: RepetitionHostEmitBinding;
+	readonly nativeLinks?: { readonly imports: ReadonlySet<string>; readonly exports: ReadonlySet<string> };
 }
 
 // Unit must not read a JavaScript identifier that a Virune binding can shadow.
@@ -28,6 +29,9 @@ const runtimeBindings = BASE_RUNTIME_IMPORT_LINE.slice(
 const moduleBindings = new Set([...runtimeBindings, 'Intl']);
 function moduleBinding(name: string): string {
 	return moduleBindings.has(name) ? `$v_${name}` : safeName(name);
+}
+function nativeBinding(name: string): string {
+	return `$virune_native_${name}`;
 }
 function exportBinding(name: string): string {
 	const local = moduleBinding(name);
@@ -49,6 +53,7 @@ export class JavaScriptEmitter {
 	readonly #componentParameterReads = new Map<SymbolId, string>();
 	readonly #repetitionReads = new Map<SymbolId, string>();
 	readonly #repetitionHost: RepetitionHostEmitBinding | undefined;
+	readonly #nativeLinks: EmitOptions['nativeLinks'];
 	readonly #sourceMap: boolean;
 	#contextName = '$ctx';
 	#temporary = 0;
@@ -60,6 +65,7 @@ export class JavaScriptEmitter {
 		this.#source = source;
 		this.#outputFile = outputFile;
 		this.#repetitionHost = options.repetitionHost;
+		this.#nativeLinks = options.nativeLinks;
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
@@ -155,15 +161,30 @@ export class JavaScriptEmitter {
 				return true;
 			});
 		}
+		const exports: string[] = [];
+		const wrappers: string[] = [];
 		const items = bindings.map(item => {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
-			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
+			const visible = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
+			const native = declaration.sourceKind === 'virune' && this.#nativeLinks?.imports.has(item.local);
+			const imported = native ? nativeBinding(item.imported) : visible;
 			const local = this.importBinding(item.local);
+			if (declaration.public) {
+				if (!native) exports.push(exportBinding(item.local));
+				else {
+					// Keep the JS wrapper under the public name and pass the original
+					// implementation on only to Virune callers that need it.
+					const alias = safeName(item.local);
+					wrappers.push(visible === alias ? visible : `${visible} as ${alias}`);
+					if (this.#nativeLinks?.exports.has(item.local)) exports.push(`${local} as ${nativeBinding(item.local)}`);
+				}
+			}
 			return imported === local ? imported : `${imported} as ${local}`;
 		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
-		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => exportBinding(item.local)).join(', ')} };`);
+		if (exports.length > 0) this.#writer.line(`export { ${exports.join(', ')} };`);
+		if (wrappers.length > 0) this.#writer.line(`export { ${wrappers.join(', ')} } from ${JSON.stringify(source)};`);
 	}
 
 	private emitExternImports(declarations: readonly A.Declaration[]): void {
@@ -251,7 +272,10 @@ export class JavaScriptEmitter {
 		this.#writer.line('}');
 		this.#currentAsync = previousAsync;
 		this.#contextName = previousContextName;
-		if (jsExport) this.emitJsExportWrapper(declaration, name);
+		if (jsExport) {
+			this.emitJsExportWrapper(declaration, name);
+			if (this.#nativeLinks?.exports.has(declaration.name)) this.#writer.line(`export { ${name} as ${nativeBinding(declaration.name)} };`);
+		}
 		if (alias) this.#writer.line(`export { ${exportBinding(declaration.name)} };`);
 	}
 
@@ -824,7 +848,7 @@ export class JavaScriptEmitter {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const key = `${expression.target.name}.${expression.field}`;
 			const mapped: Record<string, string> = {
-				'Console.print': 'console.log', 'Int.toFloat': 'Number', 'Float.toInt': 'floatToInt',
+				'Console.print': 'console.log', 'Int.toFloat': '(0).constructor', 'Float.toInt': 'floatToInt',
 				'Duration.milliseconds': 'durationMilliseconds', 'Duration.seconds': 'durationSeconds', 'Duration.minutes': 'durationMinutes', 'Duration.hours': 'durationHours', 'Duration.toMilliseconds': 'durationToMilliseconds',
 				'List.length': 'listLength', 'List.isEmpty': 'listIsEmpty', 'List.isNotEmpty': 'listIsNotEmpty', 'List.first': 'listFirst', 'List.last': 'listLast', 'List.get': 'listGet',
 				'List.append': 'listAppend', 'List.prepend': 'listPrepend', 'List.concat': 'listConcat', 'List.take': 'listTake', 'List.drop': 'listDrop', 'List.reverse': 'listReverse',
@@ -987,16 +1011,18 @@ export class JavaScriptEmitter {
 				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`, bind); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
-			case 'RangePattern': return { condition: `Number.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
+			// Array, Number and globalThis can all be source bindings. Resolve
+			// the constructors from literals, never from a matched value.
+			case 'RangePattern': return { condition: `(0).constructor.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
 			case 'ListPattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
 				const bindings: string[] = [];
 				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				if (pattern.rest?.kind === 'BindingPattern') bindings.push(bind(pattern.rest, `${target}.slice(${pattern.items.length})`));
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'TuplePattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
 				const bindings: string[] = [];
 				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };

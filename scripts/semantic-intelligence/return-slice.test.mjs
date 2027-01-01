@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { compileSource } from '@virune/compiler/experimental';
 import { returnCases } from './return-cases.mjs';
-import { returnDependencies, sliceReturns } from './return-slice.mjs';
+import { returnDependencies, sliceAt, sliceReturns } from './return-slice.mjs';
 
 function check(source) {
 	return compileSource({ id: 1, path: 'returns.virune', text: source + '\n' }, { emit: false });
@@ -33,6 +35,50 @@ test('the loop body receives both the initial and loop-carried values', () => {
 	const add = result.facts.find(site => site.line === 5);
 	assert.deepEqual(lines(add.definitions), [2, 3, 5, 6]);
 	assert.deepEqual(lines(add.predicates), [4]);
+});
+
+test('slicing a loop update includes the earlier predicate on the next iteration', () => {
+	const [result] = returnDependencies(check(returnCases.find(c => c.name === 'carry').source));
+	const update = result.facts.find(site => site.line === 6);
+	const forward = sliceAt(result, update, 'forward');
+	assert.deepEqual(forward.sites.map(s => s.line), [4, 5, 6, 8, 9]);
+	assert.equal('parameters' in forward, false);
+	const backward = sliceAt(result, update, 'backward');
+	assert.deepEqual(backward.sites.map(s => s.line), [2, 4, 6]);
+	assert.deepEqual(backward.parameters, ['limit']);
+});
+
+test('do not propagate a killed value or include unrelated prior assignments', () => {
+	const [result] = returnDependencies(check(returnCases.find(c => c.name === 'overwrite').source));
+	const [killed, , replacement, returned] = result.facts;
+	assert.deepEqual(sliceAt(result, killed, 'forward').sites, [killed]);
+	const value = sliceAt(result, returned, 'backward');
+	assert.deepEqual(value.sites, [replacement, returned]);
+	assert.deepEqual(value.parameters, ['x']);
+});
+
+test('forward and backward selection agree on all pairs, with or without control', () => {
+	for (const { source } of returnCases) {
+		const [result] = returnDependencies(check(source));
+		for (const includeControl of [true, false]) {
+			for (const a of result.facts) {
+				const forward = sliceAt(result, a, 'forward', { includeControl });
+				for (const b of result.facts) {
+					const backward = sliceAt(result, b, 'backward', { includeControl });
+					assert.equal(forward.sites.includes(b), backward.sites.includes(a));
+				}
+			}
+		}
+	}
+});
+
+test('reject criteria from another check even if the compiler reused the ID', () => {
+	const [one] = returnDependencies(check(returnCases[0].source));
+	const [two] = returnDependencies(check(returnCases[0].source));
+	assert.equal(one.facts[0].id, two.facts[0].id);
+	assert.throws(() => sliceAt(one, two.facts[0], 'backward'), /site from this function/);
+	assert.throws(() => sliceAt(one, undefined, 'forward'), /site from this function/);
+	assert.throws(() => sliceAt(one, one.facts[0], 'sideways'), /direction/);
 });
 
 test('two explicit returns share a predicate despite the unreachable merge', () => {
@@ -80,6 +126,7 @@ fn value(x: Int) -> Int {
 	for (const row of results.slice(0, -1)) {
 		assert.equal(row.status, 'unknown');
 		assert.deepEqual(sliceReturns(row), row);
+		assert.deepEqual(sliceAt(row, undefined, 'forward'), row);
 		assert.equal('sites' in row, false);
 	}
 	assert.equal(results.at(-1).status, 'normal-returns');
@@ -128,5 +175,15 @@ test('check 125 three-guard programs against explicit path enumeration', () => {
 		const [result] = returnDependencies(check(source));
 		const selected = sliceReturns(result).sites.map(site => site.line);
 		assert.deepEqual(selected, [...expected].sort((x, y) => x - y), source);
+	}
+});
+
+test('site measurement requires exactly one explicit pinned source directory', () => {
+	const script = fileURLToPath(new URL('./measure-sites.mjs', import.meta.url));
+	for (const args of [[], ['one', 'two']]) {
+		const result = spawnSync(process.execPath, [script, ...args], { encoding: 'utf8' });
+		assert.equal(result.status, 1, result.stderr);
+		assert.match(result.stderr, /Expected the pinned selfhost\/mvp directory from 666d3ac/u);
+		assert.equal(result.stdout, '');
 	}
 });
