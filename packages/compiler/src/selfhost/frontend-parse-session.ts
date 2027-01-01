@@ -132,14 +132,18 @@ function spanValidator(source: string): (value: unknown) => void {
 	let offset = 0;
 	let previousCR = false;
 	for (const character of source) {
-		if (character === '\n' && previousCR) {
-			starts[starts.length - 1] = offset + 1;
-		} else if (character === '\r' || character === '\n') {
-			ends.push(offset);
+		if (character === '\n') {
+			ends.push(previousCR ? offset - 1 : offset);
 			starts.push(offset + 1);
 		}
 		previousCR = character === '\r';
 		offset++;
+	}
+	// A final CR pairs with the implicit LF. Other bare CRs are lexical
+	// errors on the current line and have a normal one-character span.
+	if (previousCR) {
+		ends.push(offset - 1);
+		starts.push(offset);
 	}
 	ends.push(offset);
 

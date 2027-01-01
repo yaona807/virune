@@ -211,3 +211,90 @@ pub async fn run() -> Int {
 }`);
 	assert.equal(await api.run(), 0);
 });
+
+test('awaited match loop bindings survive until the enclosing async callable defers run', async () => {
+	const api = await compileAndLoad(`
+pub async fn run(report: fn(Int) -> Unit) -> Unit {
+	let mut i = 0
+	while match i {
+		n if await decide(true) => n < 2
+		_ => false
+	} {
+		let captured = i
+		defer report(match await value(captured) { n => n })
+		i = i + 1
+	}
+	report(42)
+}`);
+	const observed: number[] = [];
+	await api.run((value: number) => { observed.push(value); });
+	assert.deepEqual(observed, [42, 1, 0]);
+});
+
+test('nested async lambda match locals and deferred registrations remain invocation-local', async () => {
+	const api = await compileAndLoad(`
+pub fn make(report: fn(Int) -> Unit) -> async fn(Int) -> Int {
+	return async fn(base: Int) -> Int {
+		let mut i = 0
+		while match i {
+			n if await decide(true) => n < 2
+			_ => false
+		} {
+			let captured = base + i
+			defer report(match await value(captured) { n => n })
+			i = i + 1
+		}
+		report(base + 10)
+		return base
+	}
+}`);
+	const observed: number[] = [];
+	const run = api.make((value: number) => { observed.push(value); });
+	assert.deepEqual(await Promise.all([run(0), run(100)]), [0, 100]);
+	assert.deepEqual(observed.filter(value => value < 100), [10, 1, 0]);
+	assert.deepEqual(observed.filter(value => value >= 100), [110, 101, 100]);
+});
+
+test('unreached async defer registrations do not add a suspension point', async () => {
+	const api = await compileAndLoad(`
+pub async fn loop(n: Int) -> Int {
+	let mut i = 0
+	while i < n {
+		defer panic("unexpected")
+		i = i + 1
+	}
+	return 42
+}
+pub fn make(flag: Bool) -> async fn() -> Int {
+	return async fn() -> Int {
+		if flag {
+			defer panic("unexpected")
+		}
+		return 42
+	}
+}`);
+	for (const run of [() => api.loop(0), api.make(false)]) {
+		const order: string[] = [];
+		const result = run().then((value: number) => { order.push('settled'); return value; });
+		queueMicrotask(() => { order.push('queued'); });
+		assert.equal(await result, 42);
+		assert.deepEqual(order, ['settled', 'queued']);
+	}
+});
+
+test('checked primitive match patterns preserve integer and boolean literals', async () => {
+	const api = await compileAndLoad(`
+pub async fn choose(n: Int, flag: Bool) -> Int {
+	return match await value(n) {
+		0 => match flag { true => 1, false => 2 }
+		9007199254740991 => 3
+		_ => 4
+	}
+}`);
+	assert.equal(await api.choose(0, true), 1);
+	assert.equal(await api.choose(0, false), 2);
+	// The existing Runtime equality distinguishes host-provided negative zero.
+	assert.equal(await api.choose(-0, false), 4);
+	assert.equal(await api.choose(Number.MAX_SAFE_INTEGER, true), 3);
+	assert.equal(await api.choose(7, false), 4);
+});

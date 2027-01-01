@@ -341,6 +341,12 @@ fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> Pars
 		let span = parserSpan(legacyDiagnosticPosition(text, start, false), legacyDiagnosticPosition(text, end, false))
 		return parserDiagnostic(value.code, value.message, span)
 	}
+	if value.code == "L0001" && value.message == "Unexpected character \r" {
+		let first = legacyDiagnosticPosition(text, start, false)
+		let last = legacyDiagnosticPosition(text, end, false)
+		let message = "unexpected character: ->\r<- at offset: " + Debug.format(first.offset) + ", skipped " + Debug.format(last.offset - first.offset) + " characters."
+		return parserDiagnostic(value.code, message, parserSpan(first, last))
+	}
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
 	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
@@ -3882,6 +3888,27 @@ fn localNominalDeclarations(modules: List<ProjectLinkModulePayload>, path: Strin
 	return facts
 }
 
+// An inference error from a lowered interpolation path has the path's
+// own code-point span. Keep unrelated L2020 projection unchanged.
+fn interpolationPathSpan(moduleValue: MvpModule, location: MvpSpan) -> Bool {
+	for function in moduleValue.functions {
+		for expression in function.expressions {
+			if expression.kind != "interpolation" {
+				continue
+			}
+			for id in expression.children {
+				if match List.get(function.expressions, id) {
+					Some(child) => child.kind == "identifier" && child.span == location
+					None => false
+				} {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 fn validationQualifiedName(expressions: List<MvpExpression>, id: Int) -> String? {
 	let expression = List.get(expressions, id)?
 	if expression.kind == "identifier" {
@@ -4312,7 +4339,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				if value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4320,7 +4347,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)

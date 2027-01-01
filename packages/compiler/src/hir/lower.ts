@@ -1,4 +1,5 @@
 import type * as A from '../ast/nodes.js';
+import { pipelineCall } from '../ast/pipeline.js';
 import type { SemanticModel } from '../checker/checker.js';
 import type { NodeId, SymbolId, TypeId } from '../source.js';
 import { lowerFunctionToMir } from '../mir/lower.js';
@@ -8,12 +9,7 @@ export type HirModule = TypedHirModule;
 
 function lowerExpression(expression: A.Expression): A.Expression {
 	switch (expression.kind) {
-		case 'PipelineExpression': {
-			const left = lowerExpression(expression.left);
-			const right = lowerExpression(expression.right);
-			if (right.kind === 'CallExpression') return { ...right, arguments: [left, ...right.arguments.map(lowerExpression)] };
-			return { id: expression.id, kind: 'CallExpression', span: expression.span, callee: right, typeArguments: [], arguments: [left], ...(expression.inferredTypeId === undefined ? {} : { inferredTypeId: expression.inferredTypeId }) };
-		}
+		case 'PipelineExpression': return lowerExpression(pipelineCall(expression));
 		case 'CallExpression': return { ...expression, callee: lowerExpression(expression.callee), arguments: expression.arguments.map(lowerExpression) };
 		case 'FieldExpression': return { ...expression, target: lowerExpression(expression.target) };
 		case 'IndexExpression': return { ...expression, target: lowerExpression(expression.target), index: lowerExpression(expression.index) };
