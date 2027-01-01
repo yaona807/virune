@@ -8,7 +8,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, internalRecordNames, publicRecordNames, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -258,11 +258,11 @@ function bindFrontend(parseSession: FrontendParseSession) {
 
 function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendParseSession['parseRevision']>) {
 	const request = projectCompilerRequest(input);
-	const packetsByPath = new Map(revision.modules.map(module => [module.path, module.parseJson]));
+	const packetsByPath = new Map(revision.modules.map(module => [module.path, module]));
 	const packets = request.sources.map(source => {
-		const parseJson = packetsByPath.get(source.path);
-		if (parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
-		return { ...source, parseJson };
+		const packet = packetsByPath.get(source.path);
+		if (packet?.parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
+		return { ...source, parseJson: packet.parseJson, [internalRecordNames]: packet[internalRecordNames], [publicRecordNames]: packet[publicRecordNames] };
 	});
 	return {
 		schema: 'virune.selfhost.project-frontend.v1',
@@ -539,6 +539,23 @@ export function createCheckedProjectSession(
 				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
 				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
 				const nextBodies: BodyPacket[] = [];
+				const records = new Map<string, Set<string>>();
+				const addRecord = (path: string, name: string) => {
+					let names = records.get(path);
+					if (names === undefined) {
+						names = new Set();
+						records.set(path, names);
+					}
+					names.add(name);
+				};
+				for (const symbol of result.exportedSymbols) {
+					if (symbol.declarationKind === 'RecordDeclaration') addRecord(symbol.modulePath, symbol.name);
+				}
+				for (const packet of frontend.packets) {
+					for (const names of [packet[internalRecordNames], packet[publicRecordNames]]) {
+						if (names) for (const name of names) addRecord(packet.path, name);
+					}
+				}
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {
 					const current = currentChecks.get(body.path);
@@ -562,7 +579,7 @@ export function createCheckedProjectSession(
 					if (body.reused !== expectedReuse || (expectedReuse && body.codeBody !== cached.codeBody)) {
 						throw new SelfhostMvpError('Module body receipt contradicts the validated session state');
 					}
-					const emittedBody = checkedEmittedBody(emittedCode, body.path);
+					const emittedBody = checkedEmittedBody(emittedCode, body.path, records.get(body.path));
 					if (emittedBody !== undefined && emittedBody !== body.codeBody) {
 						throw new SelfhostMvpError('Module body receipt does not match the full emitted body');
 					}
@@ -581,7 +598,15 @@ export function createCheckedProjectSession(
 	};
 }
 
-function checkedEmittedBody(code: string, path: string): string | undefined {
+// Match the local names reserved by projectBodyStatements, including the
+// base runtime bindings used by the following executable code.
+const reservedRecordLocals = new Set([
+	...BASE_RUNTIME_IMPORT_LINE.slice(BASE_RUNTIME_IMPORT_LINE.indexOf('{') + 1, BASE_RUNTIME_IMPORT_LINE.indexOf('}')).trim().split(', '),
+	'arguments', 'eval', 'implements', 'interface', 'package', 'private', 'protected', 'public', 'enum',
+	'Object', 'Array', 'Error', 'JSON', 'Intl',
+]);
+
+function checkedEmittedBody(code: string, path: string, records: Set<string> | undefined): string | undefined {
 	// emitFunction is the first body line, including for exported/async functions.
 	// Its task-context parameter distinguishes it from the preamble FFI helper.
 	// splitLines/appendLines preserve the LF-terminated body exactly.
@@ -592,18 +617,32 @@ function checkedEmittedBody(code: string, path: string): string | undefined {
 	// Only the known modulePreamble and record declaration shapes may precede
 	// that boundary. A new output shape keeps ordinary output, but cannot mint
 	// a receipt on the strength of a later function with a matching header.
-	let expectedRecordExport: string | undefined;
-	for (const line of preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n')) {
-		const expected = expectedRecordExport;
-		expectedRecordExport = undefined;
+	const lines = preamble.slice(BASE_RUNTIME_IMPORT_LINE.length + 1).split('\n');
+	let comment: string | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const previous = comment;
+		comment = undefined;
 		if (line.startsWith('// record ')) {
-			const name = line.slice('// record '.length);
-			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(name)) return;
-			const identity = JSON.stringify(`project:${path}#${name}`);
-			expectedRecordExport = `export const ${safeName(name)} = Object.freeze({ name: ${JSON.stringify(name)}, typeId: ${identity} });`;
+			comment = line.slice('// record '.length);
+			if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(comment)) return;
 			continue;
 		}
-		if (line === '' || line === expected
+		if (line.startsWith('export const ') || line.startsWith('const $v_')) {
+			// Untagged records have no constructor comment. Match the entire
+			// descriptor and any export alias against this module's declarations.
+			const name = /\{ name: "([A-Za-z_$][A-Za-z0-9_$]*)", typeId: /u.exec(line)?.[1];
+			if (!name || (previous !== undefined && previous !== name) || !records?.delete(name)) return;
+			const visible = safeName(name);
+			const local = reservedRecordLocals.has(name) ? `$v_${name}` : visible;
+			const freeze = line.includes(' = ({}).constructor.freeze(') ? '({}).constructor.freeze' : 'Object.freeze';
+			const identity = JSON.stringify(`project:${path}#${name}`);
+			const prefix = local === visible ? 'export ' : '';
+			if (line !== `${prefix}const ${local} = ${freeze}({ name: ${JSON.stringify(name)}, typeId: ${identity} });`) return;
+			if (local !== visible && lines[++i] !== `export { ${local} as ${visible} };`) return;
+			continue;
+		}
+		if (line === ''
 			|| (line.startsWith('import { ') && line.endsWith(';'))
 			|| line === 'const $viruneEncodeSafeFfiValue = encodeFfiValue;'
 			|| line === 'const $viruneValidateSafeFfiValue = validateFfiValue;'
@@ -611,6 +650,7 @@ function checkedEmittedBody(code: string, path: string): string | undefined {
 			|| line.startsWith('function $viruneExternalizeInteropError($error) { ')) continue;
 		return;
 	}
+	if (records?.size) return;
 	return code.slice(start);
 }
 
