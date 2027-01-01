@@ -80,6 +80,7 @@ interface BuildFingerprintEvidence {
 	readonly configFingerprint: string;
 	readonly hostResolutionFingerprint: string;
 	readonly hasProjectError: boolean;
+	readonly nativeLinkKey: string;
 	readonly buildFingerprint: string;
 }
 
@@ -548,7 +549,8 @@ export async function buildProject(
 			return ast === undefined || modulePackageScope(root, path) !== 'project' ? [] : [{ path, ast }];
 		}),
 	);
-	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
+	const sourceRoot = resolve(root, config.sourceDir);
+	const { moduleInterfaces, reusedInterfaces, nativeLinks } = buildModuleInterfaces(root, sourceRoot, order, parsedByPath, resolvedImports, projectDiagnostics,
 		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	let repetitionHostFingerprint: string | undefined;
@@ -573,14 +575,19 @@ export async function buildProject(
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.
 		const identityRepetitions = repetitionSites.get(parsed) ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
+		const links = nativeLinks.get(path);
 		let cached = cache?.get(path);
 		let evidence: BuildFingerprintEvidence | undefined;
 		if (cache !== undefined) {
 			const sourceHash = sourceHashes.get(path)!;
 			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint!;
+			// Providers can gain consumers without changing source. A re-export
+			// can also cross a package boundary without changing its signature.
+			const nativeLinkKey = links === undefined ? '' : JSON.stringify([[...links.imports].sort(), [...links.exports].sort()]);
 			const previous = cached?.parsed === parsed ? fingerprintEvidence.get(cached) : undefined;
 			if (previous !== undefined && previous.sourceHash === sourceHash && previous.configFingerprint === configFingerprint
 				&& previous.hostResolutionFingerprint === hostResolutionFingerprint && previous.hasProjectError === hasProjectError
+				&& previous.nativeLinkKey === nativeLinkKey
 				&& dependenciesMatch(previous.dependencies, parsed.ast?.imports, resolvedImports, interfaceHashes, moduleInterfaces)) {
 				evidence = previous;
 			} else {
@@ -589,8 +596,8 @@ export async function buildProject(
 					return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
 				});
 				// A change in traversal order can move a cycle error between unchanged sources.
-				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError]));
-				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, buildFingerprint };
+				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError, nativeLinkKey]));
+				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, nativeLinkKey, buildFingerprint };
 			}
 		}
 		let reusable = cached !== undefined && cached.parsed === parsed && evidence !== undefined
@@ -646,7 +653,7 @@ export async function buildProject(
 			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
-			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
+			const inSourceDirectory = isWithin(sourceRoot, path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
 				validateFrontendComponentEmissionBoundary(ast, semantic, semantic.diagnostics);
 			}
@@ -685,7 +692,7 @@ export async function buildProject(
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
 			if (!hasProjectError && !importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
-				const relativePath = relative(resolve(root, config.sourceDir), path);
+				const relativePath = relative(sourceRoot, path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
@@ -696,6 +703,7 @@ export async function buildProject(
 					sourcesContent: config.sourcesContent,
 					sourcePath: relative(root, path).replaceAll('\\', '/'),
 					...(repetitionHost === undefined ? {} : { repetitionHost }),
+					...(links === undefined ? {} : { nativeLinks: links }),
 				});
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
@@ -1003,6 +1011,7 @@ function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry)
 
 function buildModuleInterfaces(
 	root: string,
+	sourceRoot: string,
 	order: readonly string[],
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
@@ -1010,6 +1019,15 @@ function buildModuleInterfaces(
 	cache: WeakMap<ParsedModule, ModuleInterface> | undefined,
 ) {
 	const interfaces = new Map<string, ModuleInterface>();
+	const nativeLinks = new Map<string, { imports: Set<string>; exports: Set<string> }>();
+	function linksFor(path: string) {
+		let links = nativeLinks.get(path);
+		if (links === undefined) {
+			links = { imports: new Set(), exports: new Set() };
+			nativeLinks.set(path, links);
+		}
+		return links;
+	}
 	let reusedInterfaces = 0;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path);
@@ -1038,11 +1056,21 @@ function buildModuleInterfaces(
 		const importedTypes = new Map<string, ExportEntry>();
 		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
 			const dependencyPath = resolvedImports.get(importDeclaration);
-			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
+			if (dependencyPath === undefined) continue;
+			const dependencyInterface = interfaces.get(dependencyPath);
 			if (dependencyInterface === undefined) continue;
 			for (const item of importDeclaration.items) {
 				const exported = dependencyInterface.exports.get(item.imported);
 				const visible = exported !== undefined && exportVisibleTo(root, path, exported);
+				// Only a provider emitted in this build can supply the native name.
+				// A local alias of a package export still carries just its public wrapper.
+				if (!importDeclaration.typeOnly && exported?.visibility === 'public' && !exported.typeOnly
+					&& exported.declaration.kind === 'FunctionDeclaration' && exported.declaration.attributes.some(item => item.name === 'jsExport')
+					&& importDeclaration.source.startsWith('.') && isWithin(sourceRoot, path) && isWithin(sourceRoot, dependencyPath)
+					&& (exported.originPath === dependencyPath || nativeLinks.get(dependencyPath)?.imports.has(item.imported))) {
+					linksFor(dependencyPath).exports.add(item.imported);
+					linksFor(path).imports.add(item.local);
+				}
 				if (visible && exported !== undefined && isTypeDeclaration(exported.declaration)) {
 					const previous = importedTypeVisibilities.get(item.local);
 					if (previous === undefined || exported.visibility === 'internal') importedTypeVisibilities.set(item.local, exported.visibility);
@@ -1065,7 +1093,7 @@ function buildModuleInterfaces(
 		interfaces.set(path, moduleInterface);
 		if (reusable) cache.set(parsed, moduleInterface);
 	}
-	return { moduleInterfaces: interfaces, reusedInterfaces };
+	return { moduleInterfaces: interfaces, reusedInterfaces, nativeLinks };
 }
 
 interface ImportModel {
