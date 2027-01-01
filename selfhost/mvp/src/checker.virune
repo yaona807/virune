@@ -4473,17 +4473,17 @@ fn listResultType(shape: String, receiver: MvpType, element: MvpType, other: Mvp
 	}
 }
 
-fn listCallbackAccepts(parameters: List<String>, index: Int, argument: MvpType) -> Bool {
+fn listCallbackAccepts(parameters: List<String>, index: Int, argument: MvpType, context: CheckContext) -> Bool {
 	let parameter = match List.get(parameters, index) {
 		Some(text) => typeFromName(text)
 		None => MvpType.ErrorType
 	}
-	return parameter != MvpType.ErrorType && (parameter == MvpType.NamedType("Unknown") || assignableValue(argument, parameter, true))
+	return parameter != MvpType.ErrorType && (parameter == MvpType.NamedType("Unknown") || assignableValue(argument, parameter, true, context))
 }
 
 // A callback consumes the element, so its input must accept T. The
 // accumulator is fixed by fold's initial value before its callback is seen.
-fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, actual: MvpType, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, actual: MvpType, location: MvpSpan, context: CheckContext) -> Result<MvpType, MvpDiagnostic> {
 	let signature = match functionTypeText(actual) {
 		Some(value) => value
 		None => ""
@@ -4495,7 +4495,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 	let input = typeName(element)
 	let mut expectedParameters = input
 	let mut expectedResult = "U"
-	let mut compatible = List.length(parameters) == arity && listCallbackAccepts(parameters, arity - 1, element)
+	let mut compatible = List.length(parameters) == arity && listCallbackAccepts(parameters, arity - 1, element, context)
 	let mut inferred = result
 	if reduction {
 		let initial = match accumulator {
@@ -4504,7 +4504,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 		}
 		expectedParameters = typeName(initial) + "," + input
 		expectedResult = typeName(initial)
-		compatible = compatible && initial != MvpType.ErrorType && listCallbackAccepts(parameters, 0, initial) && assignableValue(result, initial, true)
+		compatible = compatible && initial != MvpType.ErrorType && listCallbackAccepts(parameters, 0, initial, context) && assignableValue(result, initial, true, context)
 		inferred = initial
 	}
 	if shape == "fn(T)->Bool" {
@@ -4537,7 +4537,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 
 // T is fixed by the receiver. U is bound at most once, either by a
 // second list, a callback result, or the initial value of a reduction.
-fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, element: MvpType, other: MvpType?, location: MvpSpan) -> Result<MvpType?, MvpDiagnostic> {
+fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, element: MvpType, other: MvpType?, location: MvpSpan, context: CheckContext) -> Result<MvpType?, MvpDiagnostic> {
 	if actual == MvpType.ErrorType {
 		return Err(errorDiagnostic("SHP3310", "Unresolved List argument type", location))
 	}
@@ -4551,7 +4551,7 @@ fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, el
 		}
 	}
 	if parameter == "fn(T)->U" || parameter == "fn(T)->List<U>" || parameter == "fn(T)->Bool" || parameter == "fn(U,T)->U" {
-		let result = listCallbackResult(parameter, element, other, actual, location)?
+		let result = listCallbackResult(parameter, element, other, actual, location, context)?
 		return if parameter == "fn(T)->Bool" then Ok(other) else Ok(Some(result))
 	}
 	let expected = match parameter {
@@ -4563,7 +4563,7 @@ fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, el
 	if expected == MvpType.ErrorType {
 		return Err(errorDiagnostic("SHP3310", "Unsupported List parameter", location))
 	}
-	if !assignableValue(actual, expected, true) && expected != MvpType.NamedType("Unknown") {
+	if !assignableValue(actual, expected, true, context) && expected != MvpType.NamedType("Unknown") {
 		return Err(typeMismatch(actual, expected, location))
 	}
 	return Ok(other)
@@ -4615,6 +4615,9 @@ fn checkListCall(node: MvpExpression, signature: ListCallSignature, context: Che
 	let erased = arity == 1 && (signature.result == "Int" || signature.result == "Bool")
 	let empty = source.kind == "list" && List.isEmpty(source.children)
 	let receiver = if erased && empty then checkExpectedExpression(firstId, MvpType.NamedListType("Never"), context, expressions)? else checkExpression(firstId, context, expressions)?
+	if receiver.valueType == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3313", "Cannot infer the receiver of " + node.text, node.span))
+	}
 	let element = match listElementType(receiver.valueType) {
 		Some(value) => value
 		None => MvpType.ErrorType
@@ -4638,7 +4641,7 @@ fn checkListCall(node: MvpExpression, signature: ListCallSignature, context: Che
 		// expected-value checking; other arguments infer independently.
 		let recordContext = parameter == "T" && (argument.kind == "record" || argument.kind == "if") && listElementHasRecordSpecialization(element, context.localRecordFields)
 		let checked = if recordContext then checkExpectedExpression(id, element, context, arena)? else checkExpression(id, context, arena)?
-		other = listArgumentBinding(parameter, checked.valueType, receiver.valueType, element, other, argument.span)?
+		other = listArgumentBinding(parameter, checked.valueType, receiver.valueType, element, other, argument.span, context)?
 		ids = List.append(ids, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
@@ -4885,7 +4888,7 @@ fn checkPayloadCall(node: MvpExpression, runtimeName: String, context: CheckCont
 	}
 	let filter = node.text == "Option.filter"
 	let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
-	if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || filter && mapped != MvpType.BoolType {
+	if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true, context) || mapped == MvpType.ErrorType || filter && mapped != MvpType.BoolType {
 		let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
 		let expected = "fn(" + typeName(item) + ")->" + resultName
 		return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))
@@ -5131,9 +5134,7 @@ fn rejectedExpectedAcceptsAny(expected: MvpType) -> Bool {
 }
 
 fn assignableExpectedValue(actual: MvpType, expected: MvpType, allowOptional: Bool, context: CheckContext) -> Bool {
-	// An omitted result has no declared destination. Checking an argument
-	// in that body must not hide a bare value behind an Option annotation.
-	return assignableValue(actual, expected, allowOptional && context.returnType != MvpType.ErrorType) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
+	return assignableValue(actual, expected, allowOptional, context) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
 }
 
 // Generic constructor arguments are inferred before the result is unified.
@@ -5541,7 +5542,7 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 // Assignment may introduce an optional layer at the destination. Do not
 // use this directional relation for equality or invariant collection elements.
 // The runtime preserves the original value, just like an explicit annotation.
-fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
+fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool, context: CheckContext) -> Bool {
 	if typesCompatible(actual, expected) {
 		return true
 	} else {
@@ -5551,11 +5552,13 @@ fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> B
 			return true
 		}
 	}
-	if !allowOptional {
+	// An inferred body has no annotated destination. A branch, argument or
+	// callback must already produce the Option representation it promises.
+	if !allowOptional || context.returnType == MvpType.ErrorType {
 		return false
 	}
 	return match checkerOptionalElementType(expected) {
-		Some(element) => element != expected && assignableValue(actual, element, true)
+		Some(element) => element != expected && assignableValue(actual, element, true, context)
 		None => false
 	}
 }
@@ -5864,7 +5867,7 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 		let expectedType = typeFromName(expectedName)
 		let checked = checkExpression(sourceId, context, arena)?
-		if !assignableValue(checked.valueType, expectedType, validation) {
+		if !assignableValue(checked.valueType, expectedType, validation, context) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
@@ -5970,13 +5973,10 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 // Branches share a type when either value is assignable to the other.
 // A surrounding annotation cannot make unrelated branches compatible.
 fn commonValueType(left: MvpType, right: MvpType, context: CheckContext) -> MvpType? {
-	// Inferred branches must already agree on their representation.
-	// Assignment to an optional destination does not construct Some.
-	let allowOptional = context.returnType != MvpType.ErrorType
-	if assignableValue(right, left, allowOptional) {
+	if assignableValue(right, left, true, context) {
 		return Some(preferredType(left, right))
 	}
-	return if assignableValue(left, right, allowOptional) then Some(right) else None
+	return if assignableValue(left, right, true, context) then Some(right) else None
 }
 
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -7248,7 +7248,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 	return match result {
 		Ok(_) => result
 		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
-		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
+		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true, context) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
 		Err(_) => result
 	}
 	}
@@ -7261,7 +7261,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 fn inferredVariantReturnDiagnostics(constructor: String, payload: MvpType, other: MvpType, context: CheckContext, location: MvpSpan, original: MvpDiagnostic) -> List<MvpDiagnostic> {
 	let inferred = if constructor == "Some" then optionalType(payload) else Some(typeFromName(if constructor == "Ok" then "Result<" + typeName(payload) + ", " + typeName(other) + ">" else "Result<" + typeName(other) + ", " + typeName(payload) + ">"))
 	return match inferred {
-		Some(actualType) => if assignableValue(actualType, context.returnType, true) then [original] else [expectedValueMismatch(actualType, context.returnType, location, true, context.localRecordFields)]
+		Some(actualType) => if assignableValue(actualType, context.returnType, true, context) then [original] else [expectedValueMismatch(actualType, context.returnType, location, true, context.localRecordFields)]
 		None => [original]
 	}
 }

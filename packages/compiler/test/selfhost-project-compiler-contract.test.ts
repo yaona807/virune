@@ -974,6 +974,51 @@ test('private result inference keeps ordinary values distinct from explicit Opti
 	});
 });
 
+test('private result inference requires explicit Option values through collection and payload calls', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-arguments', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const lifted of [true, false]) {
+			const value = lifted ? 'Some(42)' : '42';
+			const take = 'fn take(v: Int?) -> Int => Option.unwrapOr(v, 0)';
+			const item = lifted ? 'Int?' : 'Int';
+			const source = 'fn source() -> Result<' + item + ', String> => Ok(' + value + ')';
+			for (const [helper, body, result] of [
+				[take, 'List.map([' + value + '], take)', 'Option.unwrapOr(List.first(f()), 0)'],
+				[take, 'Option.map(Some(' + value + '), take)', 'Option.unwrapOr(f(), 0)'],
+				[source + '\n' + take, 'Result.map(source(), take)', 'Result.unwrapOr(f(), 0)'],
+				['fn keep(x: Int?) -> Bool => Option.unwrapOr(x, 0) == 42', 'List.filter([' + value + '], keep)', 'if List.length(f()) == 1 then 42 else 0'],
+				['', 'List.append([Some(7)], ' + value + ')', 'Option.unwrapOr(Option.unwrapOr(List.last(f()), Some(0)), 0)'],
+				['fn step(z: Int?, x: Int) -> ' + item + ' => ' + value, 'List.fold([1], Some(0), step)', 'Option.unwrapOr(f(), 0)'],
+			]) {
+				const text = [helper, 'fn f() => ' + body, 'pub fn main() -> Int => ' + result, ''].join('\n');
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const output = await kernel.compile(project);
+				const reused = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.deepEqual(reused.diagnostics, output.diagnostics);
+				assert.deepEqual(reused.emittedModules, output.emittedModules);
+				assert.equal(reused.accepted, output.accepted);
+				assert.equal(output.accepted, lifted, text + JSON.stringify(output.diagnostics));
+				if (lifted) {
+					assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, 42);
+				} else {
+					assert.deepEqual(output.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(output.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('private result inference rechecks every call in a recursive group', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
