@@ -2887,42 +2887,6 @@ fn namedFieldType(typeNameValue: String, fieldName: String) -> MvpType {
 	if base == "ResolvedTypes" && fieldName == "state" {
 		return typeFromName("SemanticState")
 	}
-	if base == "ScannedComment" && fieldName == "comment" {
-		return typeFromName("FrontendComment")
-	}
-	if base == "ScannedComment" && fieldName == "state" {
-		return typeFromName("ScannerState")
-	}
-	if base == "ScannedNumber" && fieldName == "diagnostics" {
-		return typeFromName("List" + "<" + "FrontendDiagnostic" + ">")
-	}
-	if base == "ScannedNumber" && fieldName == "kind" {
-		return typeFromName("FrontendTokenKind")
-	}
-	if base == "ScannedNumber" && fieldName == "state" {
-		return typeFromName("ScannerState")
-	}
-	if base == "ScannedNumber" && fieldName == "text" {
-		return typeFromName("String")
-	}
-	if base == "ScannedString" && fieldName == "diagnostics" {
-		return typeFromName("List" + "<" + "FrontendDiagnostic" + ">")
-	}
-	if base == "ScannedString" && fieldName == "state" {
-		return typeFromName("ScannerState")
-	}
-	if base == "ScannedString" && fieldName == "text" {
-		return typeFromName("String")
-	}
-	if base == "ScannerState" && fieldName == "column" {
-		return typeFromName("Int")
-	}
-	if base == "ScannerState" && fieldName == "index" {
-		return typeFromName("Int")
-	}
-	if base == "ScannerState" && fieldName == "line" {
-		return typeFromName("Int")
-	}
 	if base == "SemanticAsyncAwaitDiagnostic" && fieldName == "code" {
 		return typeFromName("String")
 	}
