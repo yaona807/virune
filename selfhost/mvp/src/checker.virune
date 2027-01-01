@@ -4016,7 +4016,9 @@ fn bindVisibleRecord(value: MvpType, fields: List<MvpLocalRecordField>) -> MvpTy
 fn scopedRecordFieldType(name: String, fieldName: String, localFields: List<MvpLocalRecordField>) -> MvpType {
 	let mut hasLocalRecord = false
 	for field in localFields {
-		if field.recordName == name {
+		// A trait-only entry has no type reference and must not hide the
+		// existing compiler model's field types.
+		if field.recordName == name && field.typeReference != "" {
 			hasLocalRecord = true
 			if field.fieldName == fieldName {
 				return typeFromName(field.typeReference)
@@ -4994,7 +4996,7 @@ fn checkInferredArgument(sourceId: Int, expected: MvpType, context: CheckContext
 	let node = sourceExpressionAt(context, sourceId)?
 	let checked = checkExpression(sourceId, context, expressions)?
 	if !assignableValue(checked.valueType, expected, allowOptional) {
-		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false))
+		return Err(expectedValueMismatch(checked.valueType, expected, node.span, false, context.localRecordFields))
 	}
 	return Ok(checked)
 }
@@ -5210,11 +5212,21 @@ fn checkExpectedExpression(expressionId: Int, expectedType: MvpType, context: Ch
 	return checkExpectedValue(expressionId, expectedType, context, expressions, false)
 }
 
+// A bare declaration name can make different providers look identical:
+// Map<Int, Left> and Map<Int, Right> may both contain a record named Token.
+fn scopedMismatchName(value: MvpType, fields: List<MvpLocalRecordField>) -> String {
+	let text = typeName(value)
+	if String.contains(text, "$ProjectRecord$") {
+		return equalityDiagnosticName(text, fields)
+	}
+	return mismatchTypeName(value)
+}
+
 // Preserve the origin of a mismatch until project diagnostics are projected.
 // A failing subexpression (including propagation) may cover the full return span.
-fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, returned: Bool) -> MvpDiagnostic {
-	let mismatch = typeMismatch(actual, expected, location)
-	return if returned then errorDiagnostic("ReturnMismatch", mismatch.message, location) else mismatch
+fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, returned: Bool, fields: List<MvpLocalRecordField>) -> MvpDiagnostic {
+	let message = scopedMismatchName(actual, fields) + " cannot be used as " + scopedMismatchName(expected, fields)
+	return errorDiagnostic(if returned then "ReturnMismatch" else "L2043", message, location)
 }
 
 // Assignment may introduce an optional layer at the destination. Do not
@@ -5283,13 +5295,13 @@ fn checkExpectedValue(expressionId: Int, expectedType: MvpType, context: CheckCo
 	}
 	if node.kind == "match" {
 		return match checkMatch(node, context, expressions) {
-			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+			Ok(checked) => if assignableValue(checked.valueType, expectedType, true) then Ok(checked) else Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned, context.localRecordFields))
 			Err(diagnostic) => if diagnostic.code == "L2020" then checkExpectedMatch(node, expectedType, context, expressions) else Err(diagnostic)
 		}
 	}
 	let checked = checkExpression(expressionId, context, expressions)?
 	if !assignableValue(checked.valueType, expectedType, true) {
-		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned))
+		return Err(expectedValueMismatch(checked.valueType, expectedType, node.span, returned, context.localRecordFields))
 	}
 	return Ok(checked)
 }
@@ -5317,7 +5329,7 @@ fn checkInferredValidation(node: MvpExpression, expected: MvpType, context: Chec
 	}
 	let actual = validationResultType(item, failure)
 	if !typesCompatible(actual, expected) {
-		return Err(expectedValueMismatch(actual, expected, node.span, returned))
+		return Err(expectedValueMismatch(actual, expected, node.span, returned, context.localRecordFields))
 	}
 	return match validationSignature(node.text, item, failure, MvpType.ErrorType) {
 		Some(signature) => finishKnownCall(node, signature, CheckedArguments {
@@ -5610,10 +5622,11 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 	if node.text == "==" || node.text == "!=" {
 		if !typesCompatible(left.valueType, right.valueType) {
 			let source = sourceExpressionAt(context, rightSourceId)?
-			return Err(typeMismatch(right.valueType, left.valueType, source.span))
+			return Err(expectedValueMismatch(right.valueType, left.valueType, source.span, false, context.localRecordFields))
 		}
 		if lacksEquality(left.valueType, context.localRecordFields) {
-			return Err(errorDiagnostic("L2049", "Type " + traitDiagnosticName(left.valueType, context.localRecordFields) + " does not support equality", node.span))
+			let display = equalityDiagnosticName(typeName(left.valueType), context.localRecordFields)
+			return Err(errorDiagnostic("L2049", "Type " + display + " does not support equality", node.span))
 		}
 		return Ok(checkedBinary(node, left, right, MvpType.BoolType))
 	}
@@ -5745,29 +5758,85 @@ fn scopedRecordLacksEquality(name: String, fields: List<MvpLocalRecordField>) ->
 	return !witnessed && String.startsWith(name, "$ProjectRecord$")
 }
 
+pub fn builtinSupportsDerivedEq(name: String) -> Bool {
+	return name == "Bool" || name == "Int" || name == "BigInt" || name == "String" || name == "Unit" || name == "Duration" || name == "Byte" || isFixedIntegerNamespace(name) || name == "Bytes" || name == "ByteOrder" || name == "BytesError" || name == "IntegerRangeError" || name == "HttpBody"
+}
+
+// Map, Set and Result have named representations in the compact model.
+// Structural equality depends on every component, including the value of a Map.
+// Nominal types instead use the traits witnessed at their declaration.
+fn missingEqualityComponent(name: String, fields: List<MvpLocalRecordField>) -> Bool {
+	let shape = decomposeMvpTypeSpelling(name)
+	if shape.kind == "function" || shape.kind == "invalid" || shape.name == "Stream" || shape.name == "$Future" {
+		return true
+	}
+	let arity = builtinGenericTypeArity(shape.name)
+	if arity >= 0 && List.length(shape.components) != arity {
+		return true
+	}
+	if arity >= 0 || shape.kind == "tuple" || shape.kind == "optional" {
+		for part in shape.components {
+			if missingEqualityComponent(part, fields) {
+				return true
+			}
+		}
+		return false
+	}
+	if builtinSourceTypeArity(shape.name) >= 0 {
+		return shape.name != "Float" && !builtinSupportsDerivedEq(shape.name)
+	}
+	// Decomposition strips whitespace inside applications. Use the local
+	// declaration and the same canonical form as a decoded specialization.
+	// Provider identities are opaque named leaves.
+	if shape.kind == "generic" {
+		return scopedRecordLacksEquality(shape.name, fields) || scopedRecordLacksEquality(typeName(typeFromName(name)), fields)
+	}
+	return scopedRecordLacksEquality(name, fields)
+}
+
 fn lacksEquality(value: MvpType, fields: List<MvpLocalRecordField>) -> Bool {
-	// Both Option<T> and T? must consult the same declaration for Eq.
-	return match listElementType(value) {
-		Some(element) => lacksEquality(element, fields)
-		None => match checkerOptionalElementType(value) {
-		Some(inner) => lacksEquality(inner, fields)
-		None => match value {
+	return match value {
+		BoolType => false
+		IntType => false
+		FloatType => false
+		StringType => false
+		UnitType => false
+		ErrorType => false
 		FutureType(_) => true
-		NamedType(name) => scopedRecordLacksEquality(name, fields)
-		TupleType(shape) => tupleLacksEquality(shape, fields)
-		_ => false
-	}
-	}
+		_ => missingEqualityComponent(typeName(value), fields)
 	}
 }
 
-fn tupleLacksEquality(shape: String, fields: List<MvpLocalRecordField>) -> Bool {
-	for element in tupleElementTypes(MvpType.TupleType(shape)) {
-		if lacksEquality(element, fields) {
-			return true
+// Render the complete operand only on failure. Resolve display names at the
+// leaves so nested provider keys retain the aliases visible to the caller.
+fn equalityDiagnosticName(text: String, fields: List<MvpLocalRecordField>) -> String {
+	let shape = decomposeMvpTypeSpelling(text)
+	if shape.kind == "named" || shape.kind == "invalid" {
+		let visible = traitDiagnosticName(MvpType.NamedType(text), fields)
+		if String.startsWith(text, "$ProjectRecord$") && !String.startsWith(visible, "$ProjectRecord$") && String.contains(visible, "<") {
+			return equalityDiagnosticName(visible, fields)
 		}
+		return visible
 	}
-	return false
+	let mut names: List<String> = []
+	for part in shape.components {
+		if shape.kind == "function" && List.length(names) + 1 == List.length(shape.components) {
+			// A callable stores the result of invoking it. Diagnostics display
+			// its declared return type, without the async call's Future layer.
+			let declared = match typeFromName(part) {
+				FutureType(inner) => inner
+				_ => part
+			}
+			return "fn(" + String.join(names, ", ") + ") -> " + equalityDiagnosticName(declared, fields)
+		}
+		names = List.append(names, equalityDiagnosticName(part, fields))
+	}
+	let argumentsText = String.join(names, ", ")
+	if shape.kind == "tuple" {
+		return "(" + argumentsText + ")"
+	}
+	let name = if shape.kind == "optional" then "Option" else shape.name
+	return name + "<" + argumentsText + ">"
 }
 
 fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedPattern, MvpDiagnostic> {
@@ -6740,7 +6809,7 @@ fn failedCallDiagnostics(call: MvpExpression, context: CheckContext, error: MvpD
 		return [error]
 	}
 	return match findSignature(context.signatures, call.text) {
-		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true), error]
+		Some(signature) => if typesCompatible(signature.returnType, context.returnType) then [error] else [expectedValueMismatch(signature.returnType, context.returnType, call.span, true, context.localRecordFields), error]
 		None => [error]
 	}
 }
@@ -6758,7 +6827,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 	return match result {
 		Ok(_) => result
 		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
-		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true))
+		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
 		Err(_) => result
 	}
 	}
@@ -6807,7 +6876,7 @@ fn namedCallMustUse(name: String, fields: List<MvpLocalRecordField>) -> Bool? {
 		return Some(true)
 	}
 	for field in fields {
-		if field.recordName == name {
+		if field.recordName == name && field.typeReference != "" {
 			return Some(field.declaresMustUse)
 		}
 	}
@@ -6900,7 +6969,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		}
 		let mut found = false
 		for field in localRecordFields {
-			if field.recordName == node.text {
+			if field.recordName == node.text && field.typeReference != "" {
 				found = true
 				break
 			}
