@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
@@ -324,7 +324,7 @@ function withinPath(parent: string, path: string): boolean {
 
 // Keep the resolved prefix of a configured path even when an entry or
 // source directory has not been created yet. Broken links are ambiguous.
-async function cleanInputPath(path: string): Promise<{ path: string; exists: boolean }> {
+async function cleanInputPaths(path: string): Promise<{ paths: string[]; exists: boolean }> {
 	let existing = path;
 	for (;;) {
 		try { await lstat(existing); break; }
@@ -334,7 +334,28 @@ async function cleanInputPath(path: string): Promise<{ path: string; exists: boo
 			existing = parent;
 		}
 	}
-	return { path: resolve(await realpath(existing), relative(existing, path)), exists: existing === path };
+	const paths = [resolve(await realpath(existing), relative(existing, path))];
+	// realpath alone loses intermediate links. Keep each directory needed
+	// to reach the input, including the directories of link targets.
+	const pending = [existing];
+	const seen = new Set<string>();
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		const parent = dirname(current);
+		if (parent === current || seen.has(current)) continue;
+		seen.add(current);
+		pending.push(parent);
+		const directory = await realpath(parent);
+		paths.push(directory);
+		const component = join(directory, basename(current));
+		if ((await lstat(component)).isSymbolicLink()) {
+			const target = await readlink(component);
+			// A link can traverse a directory before leaving it via "..".
+			// Preserve that dependency instead of normalizing the target.
+			pending.push(isAbsolute(target) ? target : directory + sep + target);
+		}
+	}
+	return { paths, exists: existing === path };
 }
 
 // Never follow directory symlinks while inspecting what rm would remove.
@@ -360,7 +381,7 @@ async function cleanProject(root: string): Promise<void> {
 	const entry = resolve(root, config.entry);
 	const settings = resolve(root, 'virune.json');
 	const [realRoot, realSource, realEntry, realSettings] = await Promise.all([
-		realpath(root), cleanInputPath(source), cleanInputPath(entry), cleanInputPath(settings),
+		realpath(root), cleanInputPaths(source), cleanInputPaths(entry), cleanInputPaths(settings),
 	]);
 	// loadConfig also supplies defaults in a directory unrelated to Virune.
 	// Only a configured project or a real default entry identifies a project.
@@ -368,7 +389,7 @@ async function cleanProject(root: string): Promise<void> {
 		throw new Error('Cannot clean without virune.json or the default entry ' + config.entry);
 	}
 	const inputs = [source, entry, settings];
-	const realInputs = [realSource.path, realEntry.path, realSettings.path];
+	const realInputs = [...realSource.paths, ...realEntry.paths, ...realSettings.paths];
 	// Validate *both* destinations before deleting either. A clean must
 	// never recursively remove a source directory, its parent, or a path
 	// outside the project. Reject aliased output directories as well.
