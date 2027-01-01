@@ -7422,6 +7422,35 @@ fn diagnosticBuiltinType(name: String) -> MvpType {
 	}
 }
 
+fn checkPrivateExpression(function: MvpFunction, context: CheckContext) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	if function.isPublic || function.isAsync || List.length(function.statements) != 1 || List.length(function.statementIds) != 1 {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let expressionId = match List.first(function.statements) {
+		Some(ReturnValue(id, _)) => id
+		_ => -1
+	}
+	if expressionId < 0 {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let checked = expressionErrors(checkExpression(expressionId, context, []))?
+	if checked.valueType == MvpType.ErrorType {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let node = sourceExpressionErrors(context, expressionId)?
+	return Ok(MvpHirFunction {
+		isPublic: false,
+		isAsync: false,
+		name: function.name,
+		parameters: function.parameters,
+		returnType: checked.valueType,
+		expressions: checked.expressions,
+		statementIds: [0],
+		statements: [MvpHirStatement.HirReturn(checked.expressionId, node.span)],
+		span: function.span,
+	})
+}
+
 fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let mut bindings: List<Binding> = []
 	let mut errors: List<MvpDiagnostic> = []
@@ -7469,7 +7498,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 			return Err(List.append(errors, errorDiagnostic("L2024", "Unknown record type " + node.text, node.span)))
 		}
 	}
-	let checkedBody = checkBlock(function.statementIds, CheckContext {
+	let context = CheckContext {
 		projectDiagnostics: projectDiagnostics,
 		rejectedSignature: List.isNotEmpty(errors),
 		isAsync: function.isAsync,
@@ -7482,7 +7511,14 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		loopDepth: 0,
 		sourceExpressions: function.expressions,
 		sourceStatements: function.statements,
-	}, [], [])
+	}
+	if function.returnType == MvpType.ErrorType {
+		if List.isNotEmpty(errors) {
+			return Err(errors)
+		}
+		return checkPrivateExpression(function, context)
+	}
+	let checkedBody = checkBlock(function.statementIds, context, [], [])
 	if List.isNotEmpty(errors) {
 		return match checkedBody {
 			Ok(value) => Err(List.concat(errors, checkMatchCoverage(value.expressions, 0, declarations, projectDiagnostics)))
@@ -7551,18 +7587,193 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
+record PrivateResultOrder {
+	functions: List<MvpFunction>
+	cycleRoots: List<MvpFunction>
+}
+
+// Resolve private expression bodies before their callers. Each frame waits
+// for one dependency. Keep deep call chains off the JavaScript stack.
+fn privateFunction(functions: List<MvpFunction>, name: String) -> MvpFunction? {
+	for item in functions {
+		if item.name == name {
+			return Some(item)
+		}
+	}
+	return None
+}
+
+fn hasPrivateFunction(functions: List<MvpFunction>, name: String) -> Bool {
+	return match privateFunction(functions, name) {
+		Some(_) => true
+		None => false
+	}
+}
+
+fn privateResultOrder(functions: List<MvpFunction>) -> PrivateResultOrder {
+	let mut cycleRoots: List<MvpFunction> = []
+	let mut pending: List<MvpFunction> = []
+	for item in functions {
+		if item.returnType == MvpType.ErrorType {
+			pending = List.append(pending, item)
+		}
+	}
+	let mut ready: List<MvpFunction> = []
+	for root in pending {
+		if hasPrivateFunction(ready, root.name) {
+			continue
+		}
+		let mut stack = [root]
+		while List.isNotEmpty(stack) {
+			let current = match List.last(stack) {
+				Some(value) => value
+				None => panic("Missing private function frame")
+			}
+			let mut waiting = false
+			for node in current.expressions {
+				if node.kind != "call" && node.kind != "identifier" && node.kind != "typeApply" {
+					continue
+				}
+				if hasPrivateFunction(ready, node.text) {
+					continue
+				}
+				let target = privateFunction(pending, node.text)
+				if match target {
+					None => true
+					Some(_) => false
+				} {
+					continue
+				}
+				if hasPrivateFunction(stack, node.text) {
+					cycleRoots = match target {
+						Some(ancestor) => List.append(cycleRoots, ancestor)
+						None => cycleRoots
+					}
+					continue
+				}
+				stack = match target {
+					Some(next) => List.append(stack, next)
+					None => stack
+				}
+				waiting = true
+				break
+			}
+			if !waiting {
+				ready = List.append(ready, current)
+				stack = List.take(stack, List.length(stack) - 1)
+			}
+		}
+	}
+	return PrivateResultOrder {
+		functions: ready,
+		cycleRoots: cycleRoots,
+	}
+}
+
+fn unresolvedPrivateResult(function: MvpFunction) -> MvpDiagnostic {
+	return errorDiagnostic("SHP3313", "Cannot infer the return type of " + function.name + " in self-host lowering; add a return type", function.span)
+}
+
+fn inferredBody(values: List<MvpHirFunction>, function: MvpFunction) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	for value in values {
+		if value.name == function.name {
+			return Ok(value)
+		}
+	}
+	return Err([unresolvedPrivateResult(function)])
+}
+
+fn inferredSignature(body: MvpHirFunction) -> Signature {
+	return Signature {
+		name: body.name,
+		parameters: parameterTypes(body.parameters),
+		returnType: body.returnType,
+		isPublic: false,
+		span: body.span,
+	}
+}
+
+// Report a real body error before a missing or inconsistent candidate.
+// No function checked against a placeholder can produce output on its own.
+fn confirmPrivateResult(function: MvpFunction, inferred: List<MvpHirFunction>, checked: Result<MvpHirFunction, List<MvpDiagnostic>>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	let body = checked?
+	let prior = inferredBody(inferred, function)?
+	if body.returnType != prior.returnType {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	return Ok(body)
+}
+
 fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>, projectDiagnostics: Bool) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
 	let mut diagnostics = bindingDiagnostics
+	let order = privateResultOrder(functions)
+	let cyclic = List.isNotEmpty(order.cycleRoots)
+	let mut available = signatures
+	let mut inferred: List<MvpHirFunction> = []
+	let mut pending = order.functions
+	if List.isNotEmpty(pending) {
+		available = []
+		let mut placeholders: List<Signature> = []
+		for signature in signatures {
+			if signature.returnType == MvpType.ErrorType {
+				placeholders = List.append(placeholders, signature)
+			} else {
+				available = List.append(available, signature)
+			}
+		}
+		while List.isNotEmpty(pending) {
+			let mut deferred: List<MvpFunction> = []
+			for item in pending {
+				// First-match lookup prefers a completed signature. Only the
+				// inference pass can see a recursive call with an unknown result.
+				let visible = if cyclic then List.concat(available, placeholders) else available
+				let trial = checkFunction(item, visible, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+				deferred = match trial {
+					Ok(_) => deferred
+					Err(_) => List.append(deferred, item)
+				}
+				inferred = match trial {
+					Ok(body) => List.append(inferred, body)
+					Err(_) => inferred
+				}
+				available = match trial {
+					Ok(body) => List.append(available, inferredSignature(body))
+					Err(_) => available
+				}
+			}
+			let stalled = List.length(deferred) == List.length(pending)
+			pending = deferred
+			if stalled || !cyclic {
+				break
+			}
+		}
+		if List.isNotEmpty(pending) {
+			// Preserve names during error recovery. The missing candidates
+			// force rejection, but independent declarations still get checked.
+			available = List.concat(available, placeholders)
+		}
+	}
+	let recheck = cyclic || List.isNotEmpty(pending)
 	for function in functions {
-		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+		let implicit = function.returnType == MvpType.ErrorType
+		let body = if implicit && !recheck then inferredBody(inferred, function) else checkFunction(function, available, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+		let checked = if implicit && recheck then confirmPrivateResult(function, inferred, body) else body
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
 			Err(_) => checkedFunctions
 		}
 		diagnostics = match checked {
 			Ok(value) => List.concat(diagnostics, checkMatchCoverage(value.expressions, 0, declarations, projectDiagnostics))
-			Err(errors) => List.concat(diagnostics, errors)
+			Err(errors) => if List.isNotEmpty(pending) && errors == [unresolvedPrivateResult(function)] && !hasPrivateFunction(order.cycleRoots, function.name) then diagnostics else List.concat(diagnostics, errors)
+		}
+	}
+	// Keep the actual failure or the back edge of each unresolved cycle.
+	// A caller that propagated the missing result adds no new information.
+	if List.isNotEmpty(pending) && List.isEmpty(diagnostics) {
+		diagnostics = match List.first(pending) {
+			Some(blocked) => [unresolvedPrivateResult(blocked)]
+			None => diagnostics
 		}
 	}
 	return MvpCheckResult {

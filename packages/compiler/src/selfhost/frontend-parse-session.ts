@@ -8,6 +8,8 @@ export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-se
 // source-derived names off the serialized Kernel request.
 export const internalRecordNames = Symbol('validated internal records');
 export const publicRecordNames = Symbol('validated public records');
+// Syntactic omission is established independently of a checked reply.
+export const inferredResultNames = Symbol('private expression results');
 
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
@@ -21,6 +23,7 @@ interface FrontendParseRevision {
 		readonly parseJson: string;
 		readonly [internalRecordNames]?: readonly string[] | undefined;
 		readonly [publicRecordNames]?: readonly string[] | undefined;
+		readonly [inferredResultNames]?: readonly string[] | undefined;
 	}>;
 	readonly parsedModules: number;
 	readonly reusedParsedModules: number;
@@ -31,6 +34,7 @@ interface ParsedSource {
 	readonly parseJson: string;
 	readonly internalRecords: readonly string[] | undefined;
 	readonly publicRecords: readonly string[] | undefined;
+	readonly inferredResults: readonly string[] | undefined;
 }
 
 /**
@@ -81,7 +85,7 @@ export function createFrontendParseSession(
 				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
 				modules: Array.from(current, ([path, source]) => ({
-					path, parseJson: source.parseJson, [internalRecordNames]: source.internalRecords, [publicRecordNames]: source.publicRecords,
+					path, parseJson: source.parseJson, [internalRecordNames]: source.internalRecords, [publicRecordNames]: source.publicRecords, [inferredResultNames]: source.inferredResults,
 				})),
 				parsedModules,
 				reusedParsedModules,
@@ -111,6 +115,7 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 	let names: Map<number, { readonly name: string; readonly public: boolean }> | undefined;
 	let internalRecords: string[] | undefined;
 	let publicRecords: string[] | undefined;
+	let inferredResults: string[] | undefined;
 	const nodes: readonly unknown[] = record.nodes;
 	if (nodes.length === 0 || record.root !== nodes.length - 1) {
 		throw new Error('Malformed Self-host frontend AST root');
@@ -127,6 +132,17 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 		if (node.kind === 'RecordDeclaration') {
 			if (publicOffsets?.has(start)) (names ??= new Map()).set(index, { name: node.text, public: true });
 			else if (internal?.has(start)) (names ??= new Map()).set(index, { name: node.text, public: false });
+		}
+		if (index === record.root && record.accepted) {
+			// Node shapes and backward references were validated above.
+			for (const child of node.children) {
+				const declaration = nodes[child] as { kind: string; text: string; children: number[] };
+				if (declaration.kind !== 'FunctionDeclaration' || declaration.children.length !== 2) continue;
+				const [parameters, body] = declaration.children;
+				if ((nodes[parameters!] as { kind: string }).kind === 'Parameters' && (nodes[body!] as { kind: string }).kind !== 'Block') {
+					(inferredResults ??= []).push(declaration.text);
+				}
+			}
 		}
 		if (index === record.root && names) {
 			for (const child of node.children) {
@@ -148,7 +164,7 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 	if (record.accepted !== (diagnostics.length === 0)) {
 		throw new Error('Self-host frontend acceptance contradicts its diagnostics');
 	}
-	return { text: source, parseJson, internalRecords: internalRecords && Object.freeze(internalRecords), publicRecords: publicRecords && Object.freeze(publicRecords) };
+	return { text: source, parseJson, internalRecords: internalRecords && Object.freeze(internalRecords), publicRecords: publicRecords && Object.freeze(publicRecords), inferredResults: inferredResults && Object.freeze(inferredResults) };
 }
 
 function validChildren(children: readonly unknown[], nodeIndex: number, accepted: boolean): boolean {
