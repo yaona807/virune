@@ -1177,6 +1177,8 @@ function buildImportModel(
 	const emissionImports: A.ImportDeclaration[] = [];
 	const runtimeDependencyPaths: string[] = [];
 	const emittedTypeDefinitions = new Set<string>();
+	const runtimeTypes = new Map<string, A.ImportItem>();
+	const redundantItems = new Set<A.ImportItem>();
 	const explicitTypeNames = new Map<string, string>();
 	for (const [local, imported] of moduleInterfaces.get(importerPath)?.importedTypes ?? []) {
 		if (isTypeDeclaration(imported.declaration)) {
@@ -1201,7 +1203,21 @@ function buildImportModel(
 			const group = groups.get(exported.originPath) ?? { module: exported.originModule, entries: [] };
 			group.entries.push({ item, exported });
 			groups.set(exported.originPath, group);
-			if (!importDeclaration.typeOnly && !exported.typeOnly && declarationHasRuntimeExport(exported.declaration)) runtimeItems.push(item);
+			if (!importDeclaration.typeOnly && !exported.typeOnly && declarationHasRuntimeExport(exported.declaration)) {
+				runtimeItems.push(item);
+				if (isTypeDeclaration(exported.declaration)) {
+					// Match the signature binder's declaration identity, even
+					// through a forwarding module or another relative path.
+					const id = typeDefinitionId(root, exported.originPath, exported.declaration.name);
+					const key = `${id}:${item.local}`;
+					const prior = runtimeTypes.get(key);
+					if (prior === undefined || importDeclaration.public) {
+						// The public clause must still export this local binding.
+						if (prior !== undefined) redundantItems.add(prior);
+						runtimeTypes.set(key, item);
+					} else redundantItems.add(item);
+				}
+			}
 		}
 
 		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
@@ -1301,6 +1317,14 @@ function buildImportModel(
 		}
 	}
 
+	// Filter only the emitted items. Preserve diagnostics and dependency
+	// order, including a side-effect import when a clause loses its last item.
+	if (redundantItems.size > 0) {
+		for (const [index, declaration] of emissionImports.entries()) {
+			const items = declaration.items.filter(item => !redundantItems.has(item));
+			if (items.length !== declaration.items.length) emissionImports[index] = { ...declaration, items };
+		}
+	}
 	return { signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, importedDeclarations, emissionImports, runtimeDependencies: Object.freeze(runtimeDependencyPaths), nextId };
 }
 
