@@ -513,6 +513,48 @@ test('Map and Set construction distinguish hash collisions without reordering du
 	assert.equal(new ViruneSet([first, other, last]).values().next().value, last);
 });
 
+test('Map iteration preserves distinct signed zero keys through updates and equality', async () => {
+	const { ViruneMap, mapEntries, mapKeys, mapRemove, mapSet, mapValues } = await import('../src/collections.js');
+	const map = new ViruneMap([[0, 12], [-0, 34]]);
+	assert.equal(map.size, 2);
+	assert.equal(map.get(0), 12);
+	assert.equal(map.get(-0), 34);
+	assert.deepEqual(mapEntries(map), [[0, 12], [-0, 34]]);
+	assert.deepEqual(mapKeys(map), [0, -0]);
+	assert.deepEqual(mapValues(map), [12, 34]);
+	const seen: number[] = [];
+	map.forEach((value, key, source) => {
+		assert.equal(source, map);
+		assert.equal(value, map.get(key));
+		seen.push(key);
+	});
+	assert.deepEqual(seen, [0, -0]);
+	assert.deepEqual([...mapSet(map, 1, 56)], [[0, 12], [-0, 34], [1, 56]]);
+	assert.deepEqual([...mapRemove(map, 0)], [[-0, 34]]);
+	assert.equal(viruneEquals(map, new ViruneMap(map)), true);
+	assert.equal(viruneEquals(map, new ViruneMap([[0, 34], [-0, 12]])), false);
+});
+
+test('Set iteration retains signed zero identity and order through derived sets', async () => {
+	const { setAdd, setFrom, setRemove, setToList } = await import('../src/collections.js');
+	const set = setFrom([-0, 0, -0]);
+	assert.equal(set.size, 2);
+	assert.deepEqual(setToList(set), [-0, 0]);
+	assert.deepEqual([...set.keys()], [-0, 0]);
+	assert.deepEqual([...set.values()], [-0, 0]);
+	assert.deepEqual([...set.entries()], [[-0, -0], [0, 0]]);
+	const seen: number[] = [];
+	set.forEach((value, key, source) => {
+		assert.equal(source, set);
+		assert.equal(value, key);
+		seen.push(value);
+	});
+	assert.deepEqual(seen, [-0, 0]);
+	assert.deepEqual([...setAdd(set, 1)], [-0, 0, 1]);
+	assert.deepEqual([...setRemove(set, 0)], [-0]);
+	assert.deepEqual([...setFrom([-0])], [-0]);
+});
+
 test('Task.timeout cancels and settles the child before returning', async () => {
 	const { durationMilliseconds, taskTimeoutBuiltin } = await import('../src/index.js');
 	let aborted = false;
@@ -770,4 +812,106 @@ test('JSON tagged encoding does not read the payload for an invalid tag', async 
 	const input = { $tag: 4, get $values() { reads++; throw new Error('unexpected payload read'); } };
 	assert.equal(encodeJsonValue(input, descriptor).$tag, 'Err');
 	assert.equal(reads, 0);
+});
+
+
+test('JSON recursive descriptors handle finite records and reject cyclic raw values', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	const fields: Record<string, Descriptor> = {};
+	const descriptor: Descriptor = { kind: 'record', name: 'Node', fields };
+	fields.next = { kind: 'option', value: descriptor };
+	const finite = decodeJsonValue({ next: { next: null } }, descriptor);
+	assert.equal(finite.$tag, 'Ok');
+	assert.deepEqual(encodeJsonValue(finite.$values[0], descriptor), Ok('{"next":{"next":null}}'));
+	const cyclic: { next?: unknown } = {};
+	cyclic.next = cyclic;
+	const rejected = decodeJsonValue(cyclic, descriptor);
+	assert.equal(rejected.$tag, 'Err');
+	assert.ok(rejected.$values[0][0]?.path.startsWith('$.next'));
+	const cyclicTyped: { next?: unknown } = {};
+	cyclicTyped.next = Some(cyclicTyped);
+	const rejectedEncoding = encodeJsonValue(cyclicTyped, descriptor);
+	assert.equal(rejectedEncoding.$tag, 'Err');
+	assert.ok(rejectedEncoding.$values[0][0]?.path.startsWith('$.next'));
+});
+
+
+test('JSON direct and deep descriptor walks preserve accessor and custom array callback behavior', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	for (const depth of [0, 80]) {
+		const wrap = (descriptor: Descriptor, value: unknown) => {
+			for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+			return { descriptor, value };
+		};
+		const unwrap = (input: unknown): unknown => {
+			for (let i = 0; i < depth; i++) input = (input as { value: unknown }).value;
+			return input;
+		};
+		const list = [1, 2];
+		list.forEach = callback => callback(7, 0, list);
+		for (const direction of ['decode', 'encode'] as const) {
+			let reads = 0;
+			const listDescriptor: Descriptor = { get kind(): 'list' { assert.equal(++reads, 1); return 'list'; }, item: { kind: 'int' } };
+			const wrapped = wrap(listDescriptor, list);
+			const result = direction === 'decode' ? decodeJsonValue(wrapped.value, wrapped.descriptor) : encodeJsonValue(wrapped.value, wrapped.descriptor);
+			assert.equal(result.$tag, 'Ok');
+			assert.equal(reads, 1);
+			assert.deepEqual(unwrap(direction === 'encode' ? JSON.parse(result.$values[0] as string) : result.$values[0]), [7]);
+			const tupleItems: Descriptor[] = [{ kind: 'int' }, { kind: 'int' }];
+			tupleItems.forEach = callback => callback(tupleItems[1]!, 1, tupleItems);
+			const tuple = wrap({ kind: 'tuple', items: tupleItems }, [10, 20]);
+			const tupleResult = direction === 'decode' ? decodeJsonValue(tuple.value, tuple.descriptor) : encodeJsonValue(tuple.value, tuple.descriptor);
+			assert.equal(tupleResult.$tag, 'Ok');
+			assert.deepEqual(unwrap(direction === 'encode' ? JSON.parse(tupleResult.$values[0] as string) : tupleResult.$values[0]), [20]);
+		}
+	}
+});
+
+
+test('deep JSON arrays retain native forEach ToLength semantics for proxies', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	const withLength = (length: number | bigint) => new Proxy([1, 2, 3], { get(target, key, receiver) { return key === 'length' ? length : Reflect.get(target, key, receiver); } });
+	for (const depth of [0, 80]) {
+		const wrap = (value: unknown) => {
+			let descriptor: Descriptor = { kind: 'list', item: { kind: 'int' } };
+			for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+			return { descriptor, value };
+		};
+		const unwrap = (input: unknown): unknown => {
+			for (let i = 0; i < depth; i++) input = (input as { value: unknown }).value;
+			return input;
+		};
+		const fraction = wrap(withLength(2.5));
+		const decoded = decodeJsonValue(fraction.value, fraction.descriptor);
+		assert.equal(decoded.$tag, 'Ok');
+		assert.deepEqual(unwrap(decoded.$values[0]), [1, 2]);
+		const encoded = encodeJsonValue(fraction.value, fraction.descriptor);
+		assert.equal(encoded.$tag, 'Ok');
+		assert.deepEqual(unwrap(JSON.parse(encoded.$values[0])), [1, 2]);
+		const bigint = wrap(withLength(2n));
+		assert.throws(() => decodeJsonValue(bigint.value, bigint.descriptor), TypeError);
+		assert.throws(() => encodeJsonValue(bigint.value, bigint.descriptor), TypeError);
+	}
+});
+
+
+test('deep JSON tuple visits a descriptor slot before reading its corresponding value', async () => {
+	const { decodeJsonValue, encodeJsonValue } = await import('../src/json.js');
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	for (const depth of [0, 80]) for (const direction of ['decode', 'encode'] as const) {
+		const values = [1];
+		const items: Descriptor[] = [];
+		Object.defineProperty(items, 0, { get() { values[0] = 42; return { kind: 'int' }; } });
+		let descriptor: Descriptor = { kind: 'tuple', items };
+		let value: unknown = values;
+		for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+		const result = direction === 'decode' ? decodeJsonValue(value, descriptor) : encodeJsonValue(value, descriptor);
+		assert.equal(result.$tag, 'Ok');
+		let output: unknown = direction === 'encode' ? JSON.parse(result.$values[0] as string) : result.$values[0];
+		for (let i = 0; i < depth; i++) output = (output as { value: unknown }).value;
+		assert.deepEqual(output, [42]);
+	}
 });

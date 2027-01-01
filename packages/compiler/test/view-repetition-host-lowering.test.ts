@@ -126,7 +126,80 @@ component Page() uses JavaScript {
 		const result = await buildProject(root, { write: false, jsInteropProvider: jsxValidationProvider });
 		assert.ok(errors(result).some(item => item.code === 'L2135' && item.message.includes('requires exactly one project @repetitionHost locator')));
 		assert.equal(moduleOutput(result, root), undefined);
+
+		const cache = new ProjectBuildCache();
+		const first = join(root, 'src/first.virune');
+		const second = join(root, 'src/second.virune');
+		const locator = '@repetitionHost("first", 1)\nextern js "./first.js" {}\n';
+		await writeFile(second, locator);
+		async function revision(additionalEntries: string[]) {
+			const options = { write: false, jsInteropProvider: jsxValidationProvider, additionalEntries };
+			const warm = await buildProject(root, { ...options, incrementalCache: cache });
+			const clean = await buildProject(root, options);
+			assert.deepEqual(warm.diagnostics, clean.diagnostics);
+			assert.deepEqual(warm.modules.map(m => m.output), clean.modules.map(m => m.output));
+			return warm;
+		}
+		await revision([]);
+		assert.ok(errors(await revision([])).some(item => item.code === 'L2135'));
+		await writeFile(first, locator);
+		const ready = await revision([first]);
+		assert.deepEqual(errors(ready), []);
+		assert.ok(moduleOutput(ready, root)?.includes('$viruneRepetitionHostModule["first"]('));
+		const ambiguous = await revision([first, second]);
+		assert.ok(errors(ambiguous).some(item => item.code === 'L2135' && item.message.includes('ambiguous')));
+		assert.equal(moduleOutput(ambiguous, root), undefined);
+		const recovered = await revision([first]);
+		assert.equal(recovered.stats.parsedModules, 0);
+		assert.equal(moduleOutput(recovered, root), moduleOutput(ready, root));
+		await writeFile(first, '// shifted\r\n' + locator);
+		assert.equal(moduleOutput(await revision([first]), root), moduleOutput(ready, root));
+		await writeFile(first, locator.replace('"first"', '"replacement"'));
+		assert.ok(moduleOutput(await revision([first]), root)?.includes('$viruneRepetitionHostModule["replacement"]('));
+		await writeFile(first, '');
+		assert.ok(errors(await revision([first])).some(item => item.code === 'L2135'));
 	});
+});
+
+test('Host ownership follows the current root even when a cached path shares its prefix', async () => {
+	const root = resolve('virtual-project');
+	const sibling = root + '-other';
+	const locator = join(sibling, 'src/node_modules-local/host.virune');
+	const files = new Map([[locator, '@repetitionHost("render", 1)\nextern js "./host.js" {}\n']]);
+	for (const directory of [root, sibling]) {
+		files.set(join(directory, 'virune.json'), config);
+		files.set(join(directory, 'src/main.virune'), `component Page() uses JavaScript {
+	return view {
+		for item in [1, 2] by item {
+			span() {
+				{ item }
+			}
+		}
+	}
+}
+`);
+	}
+	const host = { async readFile(path: string) {
+		const text = files.get(path);
+		assert.notEqual(text, undefined, path);
+		return text!;
+	} };
+	const cache = new ProjectBuildCache();
+	const options = { write: false, host, jsInteropProvider: jsxValidationProvider, additionalEntries: [locator] };
+	// Visit the rejecting root first so its entry has the same file ID as in a clean build.
+	for (const directory of [root, sibling, root]) {
+		const warm = await buildProject(directory, { ...options, incrementalCache: cache });
+		const clean = await buildProject(directory, options);
+		assert.deepEqual(warm.diagnostics, clean.diagnostics);
+		assert.deepEqual(warm.modules.map(m => m.output), clean.modules.map(m => m.output));
+		if (directory === root) {
+			assert.ok(errors(warm).some(item => item.code === 'L2135'));
+			assert.equal(moduleOutput(warm, directory), undefined);
+		} else {
+			assert.deepEqual(errors(warm), []);
+			assert.ok(moduleOutput(warm, directory)?.includes('$viruneRepetitionHostModule["render"]('));
+		}
+	}
 });
 
 test('identity-bearing View repetition fails closed without a project Host locator', async () => {

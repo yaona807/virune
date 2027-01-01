@@ -28,6 +28,8 @@ test('optional extern arguments omit only the trailing undefined suffix', async 
 		}));
 		await writeFile(join(root, 'src/main.virune'), `extern js "ffi-optional-probe" {
 	fn argumentCount(first?: String?, second?: String?) -> Result<Int, JsError> = "argumentCount"
+	fn shadowed(undefined: Int, last?: Int?) -> Result<Int, JsError> = "argumentCount"
+	async fn shadowedAsync(first?: Int?, undefined?: Int?) -> Result<Int, JsError> = "argumentCount"
 	fn acceptUnknown(value?: Unknown) -> Result<Bool, JsError> = "acceptUnknown"
 }
 
@@ -44,6 +46,11 @@ pub fn omittedTrailingArgumentCount() -> Result<Int, JsError> {
 pub fn preservedHoleArgumentCount() -> Result<Int, JsError> {
 	return argumentCount(None, Some("x"))
 }
+
+pub fn omitShadowed() -> Result<Int, JsError> => shadowed(42, None)
+pub fn keepEqualValue() -> Result<Int, JsError> => shadowed(42, Some(42))
+pub async fn omitBoth() -> Result<Int, JsError> => await shadowedAsync(None, None)
+pub async fn keepHole() -> Result<Int, JsError> => await shadowedAsync(None, Some(42))
 
 @jsExport
 pub fn rejectedOptionalUnknown(value: Payload) -> Result<Bool, JsError> {
@@ -63,10 +70,18 @@ pub fn rejectedOptionalUnknown(value: Payload) -> Result<Bool, JsError> {
 		const module = await import(`${pathToFileURL(join(root, 'dist/main.js')).href}?test=${Date.now()}`) as {
 			omittedTrailingArgumentCount(): { readonly $tag: string; readonly $values: readonly unknown[] };
 			preservedHoleArgumentCount(): { readonly $tag: string; readonly $values: readonly unknown[] };
+			omitShadowed(): unknown;
+			keepEqualValue(): unknown;
+			omitBoth(): Promise<unknown>;
+			keepHole(): Promise<unknown>;
 			rejectedOptionalUnknown(value: { readonly value: string }): { readonly $tag: string; readonly $values: readonly unknown[] };
 		};
 		assert.deepEqual(module.omittedTrailingArgumentCount(), { $tag: 'Ok', $values: [0] });
 		assert.deepEqual(module.preservedHoleArgumentCount(), { $tag: 'Ok', $values: [2] });
+		assert.deepEqual(module.omitShadowed(), { $tag: 'Ok', $values: [1] });
+		assert.deepEqual(module.keepEqualValue(), { $tag: 'Ok', $values: [2] });
+		assert.deepEqual(await module.omitBoth(), { $tag: 'Ok', $values: [0] });
+		assert.deepEqual(await module.keepHole(), { $tag: 'Ok', $values: [2] });
 		const rejected = module.rejectedOptionalUnknown({ value: 'native' });
 		assert.equal(rejected.$tag, 'Err');
 		assert.equal((rejected.$values[0] as { readonly name?: unknown }).name, 'ForeignContractError');
