@@ -796,11 +796,11 @@ export class JavaScriptEmitter {
 			if (expression.callee.field === 'decode') {
 				const result = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId);
 				const target = result?.kind === 'result' ? result.value : this.#semantic.arena.unknown;
-				return `decodeJsonValue(${args[0] ?? 'undefined'}, ${this.typeDescriptorFromTypeId(target)})`;
+				return `decodeJsonValue(${args[0] ?? 'undefined'}, ${this.jsonTypeDescriptor(target)})`;
 			}
 			if (expression.callee.field === 'encode') {
 				const target = expression.arguments[0]?.inferredTypeId ?? this.#semantic.arena.unknown;
-				return `encodeJsonValue(${args[0] ?? 'undefined'}, ${this.typeDescriptorFromTypeId(target)})`;
+				return `encodeJsonValue(${args[0] ?? 'undefined'}, ${this.jsonTypeDescriptor(target)})`;
 			}
 		}
 		const callee = this.expression(expression.callee, contextName);
@@ -1073,6 +1073,126 @@ export class JavaScriptEmitter {
 	private typeDescriptorFromTypeId(typeId: TypeId, seen = new Set<TypeId>()): string {
 		if (seen.has(typeId)) return `{ kind: 'unknown' }`;
 		seen.add(typeId);
+		return this.describeTypeDescriptor(typeId, id => this.typeDescriptorFromTypeId(id, new Set(seen)));
+	}
+
+	// Preserve the ordinary literal spelling for shallow JSON descriptors. Deep
+	// type graphs use the same descriptor objects, built in an expression-local
+	// postorder sequence rather than deeply nested JavaScript object literals.
+	// This is a code-generation choice, not a limit on accepted JSON types.
+	private jsonTypeDescriptor(typeId: TypeId): string {
+		const maxInlineDepth = 64;
+		if (!this.needsFlatDescriptor(typeId, maxInlineDepth)) return this.typeDescriptorFromTypeId(typeId);
+		const reusable = this.reusableJsonDescriptors(typeId);
+		const emitted = new Map<TypeId, string>();
+		interface Frame { readonly id: TypeId; readonly binding: string; readonly exit?: string }
+		const declarations: string[] = [];
+		const active = new Set<TypeId>();
+		let next = 1;
+		const pending: Frame[] = [{ id: typeId, binding: '$viruneJsonDescriptor0' }];
+		while (pending.length > 0) {
+			const frame = pending.pop()!;
+			if (frame.exit !== undefined) {
+				declarations.push(`const ${frame.binding} = ${frame.exit};`);
+				active.delete(frame.id);
+				if (reusable.has(frame.id)) emitted.set(frame.id, frame.binding);
+				continue;
+			}
+			const existing = emitted.get(frame.id);
+			if (existing !== undefined) {
+				declarations.push(`const ${frame.binding} = ${existing};`);
+				continue;
+			}
+			if (active.has(frame.id)) {
+				declarations.push(`const ${frame.binding} = { kind: 'unknown' };`);
+				continue;
+			}
+			active.add(frame.id);
+			const children: Frame[] = [];
+			const descriptor = this.describeTypeDescriptor(frame.id, id => {
+				const existing = emitted.get(id);
+				if (existing !== undefined) return existing;
+				const binding = `$viruneJsonDescriptor${next++}`;
+				children.push({ id, binding });
+				return binding;
+			});
+			pending.push({ ...frame, exit: descriptor });
+			for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]!);
+		}
+		return `(() => { ${declarations.join(' ')} return $viruneJsonDescriptor0; })()`;
+	}
+
+	private needsFlatDescriptor(typeId: TypeId, maxDepth: number): boolean {
+		const active = new Set<TypeId>();
+		const pending = [{ id: typeId, depth: 0, exit: false }];
+		// Bound the inline *emission strategy*, not the accepted type graph.
+		// A shallow diamond-shaped graph can otherwise expand exponentially.
+		const maxInlineNodes = 512;
+		let inlineNodes = 0;
+		while (pending.length > 0) {
+			const { id, depth, exit } = pending.pop()!;
+			if (exit) { active.delete(id); continue; }
+			if (++inlineNodes > maxInlineNodes || depth > maxDepth) return true;
+			if (active.has(id)) continue;
+			active.add(id);
+			pending.push({ id, depth, exit: true });
+			for (const child of this.descriptorChildren(id)) pending.push({ id: child, depth: depth + 1, exit: false });
+		}
+		return false;
+	}
+
+	private descriptorChildren(id: TypeId): readonly TypeId[] {
+		const type = this.#semantic.arena.get(id);
+		switch (type.kind) {
+			case 'list': case 'set': return [type.element];
+			case 'tuple': return type.items;
+			case 'map': return [type.key, type.value];
+			case 'option': return [type.value];
+			case 'result': return [type.value, type.error];
+			case 'named':
+				if (type.definitionId === 'std:Bytes') return [];
+				if ((type.declarationKind === 'alias' || type.declarationKind === 'newtype') && type.underlying !== undefined) return [type.underlying];
+				if (type.declarationKind === 'record' && type.fields !== undefined) return [...type.fields.values()];
+				if (type.declarationKind === 'enum' && type.variants !== undefined) return [...type.variants.values()].flat();
+				return [];
+			default: return [];
+		}
+	}
+
+	// A descriptor reachable through a type cycle may depend on its active
+	// ancestor path. A descriptor containing a default may carry an object
+	// that the old literal created afresh per occurrence. Reuse neither.
+	private reusableJsonDescriptors(root: TypeId): ReadonlySet<TypeId> {
+		interface Frame { readonly id: TypeId; readonly children?: readonly TypeId[] }
+		const pending: Frame[] = [{ id: root }];
+		const active = new Set<TypeId>();
+		const finished = new Set<TypeId>();
+		const reusable = new Set<TypeId>();
+		while (pending.length > 0) {
+			const frame = pending.pop()!;
+			if (frame.children !== undefined) {
+				active.delete(frame.id);
+				finished.add(frame.id);
+				const type = this.#semantic.arena.get(frame.id);
+				const hasDefault = type.kind === 'named' && type.declarationKind === 'record'
+					&& this.descriptorRecordDeclaration(type.name)?.fields.some(field => field.attributes.some(attribute => attribute.name === 'jsonDefault'));
+				if (!hasDefault && frame.children.every(id => reusable.has(id))) reusable.add(frame.id);
+				continue;
+			}
+			if (finished.has(frame.id) || active.has(frame.id)) continue;
+			active.add(frame.id);
+			const children = this.descriptorChildren(frame.id);
+			pending.push({ id: frame.id, children });
+			for (let index = children.length - 1; index >= 0; index--) pending.push({ id: children[index]! });
+		}
+		return reusable;
+	}
+
+	private descriptorRecordDeclaration(name: string): A.RecordDeclaration | undefined {
+		return this.#moduleDeclarations.find(item => item.kind === 'RecordDeclaration' && item.name === name) as A.RecordDeclaration | undefined;
+	}
+
+	private describeTypeDescriptor(typeId: TypeId, child: (id: TypeId) => string): string {
 		const type = this.#semantic.arena.get(typeId);
 		switch (type.kind) {
 			case 'primitive':
@@ -1081,21 +1201,21 @@ export class JavaScriptEmitter {
 					case 'Float': return `{ kind: 'float' }`; case 'BigInt': return `{ kind: 'bigint' }`; case 'Unit': return `{ kind: 'unit' }`;
 					default: return `{ kind: 'unknown' }`;
 				}
-			case 'list': return `{ kind: 'list', item: ${this.typeDescriptorFromTypeId(type.element, new Set(seen))} }`;
-			case 'tuple': return `{ kind: 'tuple', items: [${type.items.map(item => this.typeDescriptorFromTypeId(item, new Set(seen))).join(', ')}] }`;
-			case 'map': return `{ kind: 'map', key: ${this.typeDescriptorFromTypeId(type.key, new Set(seen))}, value: ${this.typeDescriptorFromTypeId(type.value, new Set(seen))} }`;
-			case 'set': return `{ kind: 'set', item: ${this.typeDescriptorFromTypeId(type.element, new Set(seen))} }`;
-			case 'option': return `{ kind: 'option', value: ${this.typeDescriptorFromTypeId(type.value, new Set(seen))} }`;
-			case 'result': return `{ kind: 'result', value: ${this.typeDescriptorFromTypeId(type.value, new Set(seen))}, error: ${this.typeDescriptorFromTypeId(type.error, new Set(seen))} }`;
+			case 'list': return `{ kind: 'list', item: ${child(type.element)} }`;
+			case 'tuple': return `{ kind: 'tuple', items: [${type.items.map(item => child(item)).join(', ')}] }`;
+			case 'map': return `{ kind: 'map', key: ${child(type.key)}, value: ${child(type.value)} }`;
+			case 'set': return `{ kind: 'set', item: ${child(type.element)} }`;
+			case 'option': return `{ kind: 'option', value: ${child(type.value)} }`;
+			case 'result': return `{ kind: 'result', value: ${child(type.value)}, error: ${child(type.error)} }`;
 			case 'named': {
 				if (type.definitionId === 'std:Bytes') return `{ kind: 'bytes' }`;
-				if ((type.declarationKind === 'newtype' || type.declarationKind === 'alias') && type.underlying !== undefined) return this.typeDescriptorFromTypeId(type.underlying, new Set(seen));
+				if ((type.declarationKind === 'newtype' || type.declarationKind === 'alias') && type.underlying !== undefined) return child(type.underlying);
 				if (type.declarationKind === 'record' && type.fields !== undefined) {
-					const declaration = this.#moduleDeclarations.find(item => item.kind === 'RecordDeclaration' && item.name === type.name) as A.RecordDeclaration | undefined;
+					const declaration = this.descriptorRecordDeclaration(type.name);
 					const strict = declaration?.attributes.some(attribute => attribute.name === 'json' && attribute.arguments.some(argument => argument.kind === 'IdentifierExpression' && argument.name === 'strict')) === true;
-					return `{ kind: 'record', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, fields: { ${[...type.fields].map(([name, field]) => `[${javascriptStringLiteral(name)}]: ${this.recordFieldDescriptor(name, this.typeDescriptorFromTypeId(field, new Set(seen)), declaration)}`).join(', ')} }${strict ? ', strict: true' : ''} }`;
+					return `{ kind: 'record', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, fields: { ${[...type.fields].map(([name, field]) => `[${javascriptStringLiteral(name)}]: ${this.recordFieldDescriptor(name, child(field), declaration)}`).join(', ')} }${strict ? ', strict: true' : ''} }`;
 				}
-				if (type.declarationKind === 'enum' && type.variants !== undefined) return `{ kind: 'enum', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, variants: { ${[...type.variants].map(([name, values]) => `[${javascriptStringLiteral(name)}]: [${values.map(value => this.typeDescriptorFromTypeId(value, new Set(seen))).join(', ')}]`).join(', ')} } }`;
+				if (type.declarationKind === 'enum' && type.variants !== undefined) return `{ kind: 'enum', name: ${javascriptStringLiteral(type.name)}, typeId: ${javascriptStringLiteral(type.definitionId)}, variants: { ${[...type.variants].map(([name, values]) => `[${javascriptStringLiteral(name)}]: [${values.map(value => child(value)).join(', ')}]`).join(', ')} } }`;
 				return `{ kind: 'unknown' }`;
 			}
 			default: return `{ kind: 'unknown' }`;
