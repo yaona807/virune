@@ -575,7 +575,7 @@ for (const secondLink of [false, true]) {
 		await unlink(output);
 		if (loadable) {
 			await runCli(['check', root]);
-			await assert.rejects(stat(output), { code: 'ENOENT' });
+			assert.ok(!(await readdir(join(root, 'dist/nested'))).includes('worker.interop.mjs'));
 			await runCli(['build', root]);
 			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
 			assert.equal((await probe()).stdout.trim(), '17');
@@ -586,7 +586,7 @@ for (const secondLink of [false, true]) {
 			assert.equal((await probe()).stdout.trim(), '17');
 		} else {
 			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
-			await assert.rejects(stat(output), { code: 'ENOENT' });
+			assert.ok(!(await readdir(join(root, 'dist/nested'))).includes('worker.interop.mjs'));
 			await writeFile(main, source.replace('../view.mjs', '../dist/nested/worker.interop.mjs'));
 			await runCli(['build', root]);
 			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
