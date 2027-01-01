@@ -1607,6 +1607,14 @@ test('tuple construction and nested patterns match the stable compiler', async (
 		const kernel = createSelfhostProjectKernel(module);
 		const cases = [
 			{
+				text: 'pub fn main() -> Int {\n let Array = 2\n return match (40, 1) {\n (n, _) => n + Array\n }\n}\n',
+				expected: 42,
+			},
+			{
+				text: 'fn Array() -> Int => 2\npub fn main() -> Int {\n return match (40, 1) {\n (n, _) => n + Array()\n }\n}\n',
+				expected: 42,
+			},
+			{
 				text: 'fn identity(value: Int) -> Int {\n return value\n}\npub fn main() -> Int {\n return match (identity, 42) {\n (f, value) => f(value)\n }\n}\n',
 				expected: 42,
 			},

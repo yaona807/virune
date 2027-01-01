@@ -510,7 +510,8 @@ fn emitPatternCondition(patternId: Int, valueCode: String, expressions: List<Mvp
 	}
 	if pattern.kind == "patternTuple" {
 		let arity = Debug.format(List.length(pattern.children))
-		let mut conditions = ["Array.isArray(" + valueCode + ")", valueCode + ".length === " + arity]
+		// Neither Array nor globalThis is reserved in Virune.
+		let mut conditions = ["[].constructor.isArray(" + valueCode + ")", valueCode + ".length === " + arity]
 		let mut index = 0
 		for childId in pattern.children {
 			let item = valueCode + "[" + Debug.format(index) + "]"

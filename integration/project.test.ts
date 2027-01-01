@@ -43,6 +43,59 @@ test('buildProject emits an ES module and traceable source map', async () => {
 	assert.equal(original.line, 2);
 });
 
+test('pattern checks cannot capture Array or Number parameters or imports', async () => {
+	const root = await project({
+		'helper.virune': 'pub fn offset() -> Int => 2\n',
+		'main.virune': `import { offset as Array } from "./helper.virune"
+
+pub fn first(values: List<Int>) -> Int {
+	return match values {
+		[head, ..._] => head + Array()
+		[] => 0
+	}
+}
+
+pub fn inRange(n: Int, Number: Int, globalThis: Int) -> Int {
+	return match n {
+		1..=3 => Number + globalThis
+		_ => 0
+	}
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.first([40, 99]), 42);
+	assert.equal(api.first([]), 0);
+	assert.equal(api.inRange(3, 40, 2), 42);
+	assert.equal(api.inRange(4, 40, 2), 0);
+	assert.equal(api.inRange(2.5, 40, 2), 0);
+});
+
+test('Int.toFloat uses the number intrinsic for direct calls and function values', async () => {
+	const root = await project({
+		'helper.virune': 'pub fn other(n: Int) -> Float => -1.0\n',
+		'main.virune': `import { other as Number } from "./helper.virune"
+
+pub fn direct(n: Int) -> Float => Int.toFloat(n)
+
+pub fn indirect(n: Int, globalThis: Int) -> Float {
+	let convert = Int.toFloat
+	return convert(n + globalThis)
+}
+
+pub fn user(n: Int) -> Float => Number(n)
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.user(42), -1);
+	assert.equal(api.direct(42), 42);
+	assert.equal(api.indirect(41, 1), 42);
+});
+
 test('type-only imports are erased from JavaScript', async () => {
 	const root = await project({
 		'domain.virune': 'pub record User {\n\tname: String\n}\n',
