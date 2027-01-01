@@ -89,7 +89,7 @@ export class TypeArena {
 		if (a.kind === 'result' && b.kind === 'result') return this.equals(a.value, b.value) && this.equals(a.error, b.error);
 		if (a.kind === 'future' && b.kind === 'future') return this.equals(a.value, b.value);
 		if (a.kind === 'tuple' && b.kind === 'tuple') return this.arrayEquals(a.items, b.items);
-		if (a.kind === 'function' && b.kind === 'function') return this.arrayEquals(a.parameters, b.parameters) && this.equals(a.result, b.result) && a.async === b.async && a.effects.length === b.effects.length && a.effects.every((effect, index) => effect === b.effects[index]);
+		if (a.kind === 'function' && b.kind === 'function') return a.typeParameters.length === b.typeParameters.length && this.arrayEquals(a.parameters, b.parameters) && this.equals(a.result, b.result) && a.async === b.async && a.effects.length === b.effects.length && a.effects.every((effect, index) => effect === b.effects[index]);
 		if (a.kind === 'foreign' && b.kind === 'foreign') return a.ref.providerId === b.ref.providerId && a.ref.generation === b.ref.generation && a.ref.id === b.ref.id;
 		return false;
 	}

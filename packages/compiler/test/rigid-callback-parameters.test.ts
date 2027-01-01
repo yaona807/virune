@@ -1,0 +1,249 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compileSource } from '../src/compiler.js';
+
+const compile = (text: string) => compileSource({ id: 1, path: 'callbacks.virune', text: text + '\n' }, { sourceMap: false });
+
+function rejected(text: string, mismatch: string) {
+	const result = compile(text);
+	assert.equal(result.output, undefined, text);
+	assert.ok(result.diagnostics.some(d => d.code === 'L2043' && d.message === mismatch), JSON.stringify(result.diagnostics));
+}
+
+async function execute(text: string) {
+	const result = compile(text);
+	assert.deepEqual(result.diagnostics, []);
+	const code = result.output!.code.replaceAll('@virune/runtime/v2/index.js', import.meta.resolve('@virune/runtime/v2/index.js'));
+	return import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+}
+
+test('a callback cannot choose a fresh type for an enclosing type parameter', () => {
+	for (const call of ['f(42)', '42 |> f()', '42 |> f']) {
+		rejected(`fn bad<T>(item: T, f: fn(T) -> T) -> Int => ${call}
+pub fn main() -> Int => bad("input", fn(s: String) -> String => s + "!")`, 'Int cannot be used as T');
+	}
+	rejected('fn nested<T>(f: fn(List<T>) -> Int) -> Int => f([42])', 'List<Int> cannot be used as List<T>');
+	rejected('record Reader<T> { read: fn() -> T }\nfn bad<T>(r: Reader<T>) -> Int => r.read()', 'T cannot be used as Int');
+	rejected('fn named<A>(f: fn(A) -> Int) -> Int {\n let apply = f\n return apply(42)\n}', 'Int cannot be used as A');
+	rejected('async fn later<T>(f: async fn(T) -> Int) -> Int => await f(42)', 'Int cannot be used as T');
+});
+
+test('a callback result cannot be inferred from an incompatible expected type', () => {
+	rejected(`fn bad<T>(read: fn() -> T) -> Int => read()
+pub fn main() -> Int => bad<String>(fn() -> String => "wrong")`, 'T cannot be used as Int');
+	rejected('fn nested<T>(f: fn() -> List<T>) -> List<Int> => f()', 'List<T> cannot be used as List<Int>');
+	rejected('fn both<T, U>(x: T, read: fn(T) -> U) -> T => read(x)', 'U cannot be used as T');
+	rejected('fn consume(n: Int) -> Int => n\nfn bad<T>(read: fn() -> T) -> Int => consume(read())', 'T cannot be used as Int');
+	rejected('fn bad<T>(read: fn() -> T) -> Int {\n let n: Int = read()\n return n\n}', 'T cannot be used as Int');
+});
+
+test('declared generics still specialize at each call', async () => {
+	const api = await execute(`
+enum Box<T> { Put(T) }
+fn identity<T>(value: T) -> T => value
+fn apply<T>(x: T, callback: fn(T) -> T) -> T => callback(x)
+fn forward<T>(x: T, callback: fn(T) -> T) -> T => x |> callback()
+fn read<T>(callback: fn() -> T) -> T => callback()
+fn echo<T>(x: T) -> T => identity(x)
+pub fn first() -> Int => apply<Int>(echo(42), fn(v: Int) -> Int => v)
+pub fn second() -> String => forward<String>(identity("ok"), fn(s: String) -> String => s)
+pub fn third() -> Int => read<Int>(fn() -> Int => 42)
+pub fn plain() -> Box<Int> => Put(42)
+`);
+	assert.equal(api.first(), 42);
+	assert.equal(api.second(), 'ok');
+	assert.equal(api.third(), 42);
+	assert.deepEqual(api.plain(), { $tag: 'Put', $values: [42] });
+});
+
+test('forwarding an enclosing callback through a lambda does not rebind its parameter', () => {
+	rejected(`fn bad<T>(f: fn(T) -> T) -> Int {
+ let call = fn() => f(42)
+ return call()
+}`, 'Int cannot be used as T');
+	rejected(`fn empty<T>() -> T? => None
+fn bad<T>(x: T) -> Int? {
+ let mut f = empty
+ f = fn() => Some(x)
+ return f()
+}`, 'fn() -> Option<T> cannot be used as a generic function with type parameters <T>');
+});
+
+test('a factory can infer open slots but cannot generalize its captures', async () => {
+	rejected(`fn bad<T>(x: T) -> Result<Int, Int> {
+ let make = fn() => Err(x)
+ return make()
+}`, 'Result<Int, T> cannot be used as Result<Int, Int>');
+	const api = await execute(`
+fn wrap<T>(x: T) -> Result<Int, T> {
+ let make = fn() => Err(x)
+ return make()
+}
+fn empty<T>(value: T) -> T? {
+ let make = fn() => None
+ let n: Int? = make()
+ let s: String? = make()
+ return make()
+}
+pub fn fail() -> Result<Int, String> => wrap("why")
+pub fn absent() -> Bool? => empty(false)
+`);
+	assert.deepEqual(api.fail(), { $tag: 'Err', $values: ['why'] });
+	assert.deepEqual(api.absent(), { $tag: 'None', $values: [] });
+});
+
+test('both alternatives contribute fixed slots to a joined callback type', async () => {
+	for (const choice of [
+		'if take then fn() => Ok(x) else fn() => Err(y)',
+		'if !take then fn() => Err(y) else fn() => Ok(x)',
+		'pick(fn() => Ok(x), fn() => Err(y), take)',
+	]) {
+		const source = (result: string) => `fn pick<F>(a: F, b: F, useFirst: Bool) -> F => if useFirst then a else b
+fn select<T, E>(x: T, y: E, take: Bool) -> ${result} {
+ let f = ${choice}
+ return f()
+}`;
+		for (const result of ['Result<Int, E>', 'Result<T, Int>']) rejected(source(result), `Result<T, E> cannot be used as ${result}`);
+		const api = await execute(source('Result<T, E>') + `
+pub fn yes() -> Result<Int, String> => select(42, "no", true)
+pub fn no() -> Result<Int, String> => select(42, "no", false)`);
+		assert.deepEqual(api.yes(), { $tag: 'Ok', $values: [42] });
+		assert.deepEqual(api.no(), { $tag: 'Err', $values: ['no'] });
+	}
+});
+
+test('contextual block lambdas keep captures from every return path', async () => {
+	const source = (result: string) => `fn forward<T>(make: fn() -> T?) -> fn() -> T? => make
+fn read<T>(x: T, empty: Bool) -> ${result} {
+ let make = forward(fn() {
+  if empty {
+   return None
+  }
+  return Some(x)
+ })
+ return make()
+}`;
+	rejected(source('Int?'), 'Option<T> cannot be used as Option<Int>');
+	rejected(`fn read<T>(x: T) -> Int? {
+ let mut make = fn() => None
+ let apply = fn() => make()
+ make = fn() {
+  return Some(x)
+ }
+ return apply()
+}`, 'Option<T> cannot be used as Option<Int>');
+	const api = await execute(source('T?') + `
+pub fn present() -> String? => read("word", false)
+pub fn absent() -> String? => read("word", true)`);
+	assert.deepEqual(api.present(), { $tag: 'Some', $values: ['word'] });
+	assert.deepEqual(api.absent(), { $tag: 'None', $values: [] });
+});
+
+test('a closure sees the type of a later assignment to its captured binding', async () => {
+	const source = (result: string, annotation: string) => `fn read<T>(x: T) -> ${result} {
+ let mut make = fn() => None
+ let apply = fn()${annotation} => make()
+ make = fn() => Some(x)
+ return apply()
+}`;
+	rejected(source('Int?', ''), 'Option<T> cannot be used as Option<Int>');
+	rejected(source('Int?', ' -> Int?'), 'A closure or loop reads make at an incompatible type. Annotate the mutable binding with its intended type');
+	const api = await execute(source('T?', '') + `
+fn before<T>(x: T) -> T? {
+ let mut make = fn() => None
+ let apply = fn() => make()
+ let earlier: Int? = apply()
+ make = fn() => Some(x)
+ return apply()
+}
+pub fn first() -> String? => read("word")
+pub fn second() -> String? => before("word")`);
+	assert.deepEqual(api.first(), { $tag: 'Some', $values: ['word'] });
+	assert.deepEqual(api.second(), api.first());
+});
+
+test('capturing a callable does not expand unrelated recursive members', () => {
+	const result = compile(`
+record Node { next: Node? }
+fn keep<T, E>(node: Node, x: T, y: E) -> T {
+ let mut build = fn() => (node, None)
+ let read = fn() => build()
+ let choose = if true then fn() => (node, Ok(x)) else fn() => (node, Err(y))
+ return x
+}`);
+	assert.deepEqual(result.diagnostics, []);
+});
+
+test('closures keep transitive reads separate from copies of a function value', async () => {
+	for (const which of ['first', 'second']) {
+		rejected(`fn bad<T>(x: T) -> Int? {
+ let mut first = fn() => None
+ let mut second = fn() => first()
+ let read = fn() => if true then second() else first()
+ ${which} = fn() => Some(x)
+ return read()
+}`, 'Option<T> cannot be used as Option<Int>');
+	}
+	const api = await execute(`
+fn snapshot<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let read = fn() => f()
+ let copy = f
+ f = fn() => Some(x)
+ return copy()
+}
+fn captured<T>(x: T) -> T? {
+ let mut f: fn() -> T? = fn() => None
+ let read = fn() -> T? => f()
+ f = fn() => Some(x)
+ return read()
+}
+pub fn earlier() -> Int? => snapshot("text")
+pub fn later() -> String? => captured("text")`);
+	assert.deepEqual(api.earlier(), { $tag: 'None', $values: [] });
+	assert.deepEqual(api.later(), { $tag: 'Some', $values: ['text'] });
+});
+
+test('a loop can read an assignment on the next iteration, unless the binding is recreated', () => {
+	const init = 'let mut f = fn() => None';
+	const program = (local: boolean) => `fn run<T>(x: T) -> Int? {
+ ${local ? '' : init}
+ for n in [0, 1] {
+  ${local ? init : ''}
+  let value: Int? = f()
+  if n == 1 {
+   return value
+  }
+  f = fn() => Some(x)
+ }
+ return None
+}`;
+	rejected(program(false), 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+	assert.deepEqual(compile(program(true)).diagnostics, []);
+});
+
+test('assigning a forwarding closure preserves the dependencies of earlier readers', async () => {
+	const source = (relay: string, result: string) => `fn read<T>(value: T) -> ${result} {
+ let mut first = fn() => None
+ let mut second = fn() => None
+ let get = fn() => second()
+ ${relay}
+ first = fn() => Some(value)
+ return get()
+}`;
+	for (const relay of [
+		'second = fn() => first()',
+		'let forward = fn() => first()\n second = forward',
+		// A later write breaks the cycle before either closure runs.
+		'let forward = fn() => first()\n first = get\n second = forward',
+		'let mut middle = fn() => None\n second = fn() => middle()\n middle = fn() => first()',
+	]) {
+		rejected(source(relay, 'Int?'), 'Option<T> cannot be used as Option<Int>');
+		const api = await execute(source(relay, 'T?') + '\npub fn run() -> String? => read("yes")');
+		assert.deepEqual(api.run(), { $tag: 'Some', $values: ['yes'] });
+	}
+	const fixed = source('second = fn() => first()', 'Int?').replace('fn() => second()', 'fn() -> Int? => second()');
+	rejected(fixed, 'A closure or loop reads first at an incompatible type. Annotate the mutable binding with its intended type');
+	const copy = await execute(source('second = first', 'Int?') + '\npub fn run() -> Int? => read("later")');
+	assert.deepEqual(copy.run(), { $tag: 'None', $values: [] });
+});

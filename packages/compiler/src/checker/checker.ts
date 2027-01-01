@@ -140,6 +140,7 @@ export class TypeChecker {
 		readonly result: TypeId;
 	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
+	readonly #capturedMutable = new Map<SymbolId, TypeId>();
 	readonly #namedTypes = new Map<string, TypeId>();
 	readonly #recordDeclarations = new Map<string, A.RecordDeclaration>();
 	readonly #enumDeclarations = new Map<string, A.EnumDeclaration>();
@@ -149,6 +150,7 @@ export class TypeChecker {
 	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
 	#currentFunction: FunctionContext | undefined;
 	#loopDepth = 0;
+	#loopScope: Scope | undefined;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
@@ -688,7 +690,7 @@ export class TypeChecker {
 	private checkStatement(statement: A.Statement, scope: Scope): void {
 		switch (statement.kind) {
 			case 'LetStatement': {
-				const annotated = statement.annotation === undefined ? undefined : this.resolveTypeReference(statement.annotation, new Map());
+				const annotated = statement.annotation === undefined ? undefined : this.resolveTypeReference(statement.annotation, this.#currentFunction?.typeParameters ?? new Map());
 				const valueType = this.checkExpression(statement.value, scope, annotated);
 				const expected = annotated ?? valueType;
 				if (!this.isAssignable(valueType, expected)) this.typeMismatch(valueType, expected, statement.value.span);
@@ -726,9 +728,20 @@ export class TypeChecker {
 				else this.diagnostics.error('L2004', 'for requires an iterable List, Set, Map, or String value', statement.iterable.span);
 				const child = new Scope(scope); const symbol = this.#factory.create(statement.name, 'variable', itemType, statement.span, { declaration: statement });
 				if (!child.define(symbol)) this.diagnostics.error('L1008', `Loop variable ${statement.name} shadows an existing name`, statement.span); else { statement.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
-				this.#loopDepth++; this.checkBlock(statement.body, child); this.#loopDepth--; break;
+				const previous = this.#loopScope;
+				this.#loopScope = scope;
+				this.#loopDepth++; this.checkBlock(statement.body, child); this.#loopDepth--;
+				this.#loopScope = previous;
+				break;
 			}
-			case 'WhileStatement': this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span); this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--; break;
+			case 'WhileStatement': {
+				const previous = this.#loopScope;
+				this.#loopScope = scope;
+				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
+				this.#loopDepth++; this.checkBlock(statement.body, scope); this.#loopDepth--;
+				this.#loopScope = previous;
+				break;
+			}
 			case 'BreakStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span); break;
 			case 'ContinueStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2096', 'continue can be used only inside a loop', statement.span); break;
 			case 'DiscardStatement': this.checkExpression(statement.expression, scope); break;
@@ -742,7 +755,20 @@ export class TypeChecker {
 				const target = scope.lookup(statement.name);
 				if (target === undefined) this.diagnostics.error('L1009', `Unknown name ${statement.name}`, statement.span);
 				else if (!target.mutable) this.diagnostics.error('L2010', `Cannot assign to immutable name ${statement.name}`, statement.span);
-				else { statement.targetSymbolId = target.id; const valueType = this.checkExpression(statement.value, scope, target.typeId); if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span); if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span); }
+				else {
+					statement.targetSymbolId = target.id;
+					const valueType = this.checkExpression(statement.value, scope, target.typeId);
+					if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span);
+					if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span);
+					else {
+						const refined = this.#types.retainCaptures(target.typeId, valueType, this.#currentFunction?.typeParameters);
+						const captured = this.#capturedMutable.get(target.id);
+						if (refined !== target.typeId && captured !== undefined && !this.#types.refineMutable(captured, refined)) {
+							this.diagnostics.error('L2043', `A closure or loop reads ${statement.name} at an incompatible type. Annotate the mutable binding with its intended type`, statement.value.span);
+						}
+						target.typeId = refined;
+					}
+				}
 				break;
 			}
 			case 'MemberAssignmentStatement': {
@@ -823,6 +849,14 @@ export class TypeChecker {
 						break;
 					}
 					typeId = symbol.typeId;
+					const context = this.#currentFunction;
+					if (symbol.mutable && context?.typeParameters.size && (this.#loopScope?.lookup(symbol.name) === symbol
+						|| (context.declaration.kind === 'LambdaExpression' && context.scope.parent?.lookup(symbol.name) === symbol))) {
+						// A closure or a later iteration can see a subsequent assignment.
+						// A direct copy outside that scope keeps the original value.
+						typeId = this.#capturedMutable.get(symbol.id) ?? this.#types.captureMutable(typeId, context.typeParameters);
+						this.#capturedMutable.set(symbol.id, typeId);
+					}
 					if (symbol.typeOnly) this.diagnostics.error('L1012', `Type-only import ${expression.name} cannot be used as a value`, expression.span);
 					if (this.#currentFunction?.declaration.kind === 'LambdaExpression' && this.containsOpenEffect(symbol.typeId) && symbol.declaration !== this.#currentFunction.declaration) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be captured by lambdas', expression.span);
 					if (expected !== undefined && symbol.kind === 'variant') { const substitutions = new Map<string, TypeId>(); this.unify(typeId, expected, substitutions); typeId = this.substitute(typeId, substitutions); }
@@ -1890,6 +1924,11 @@ export class TypeChecker {
 		}
 	}
 
+	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
+		const repeated = this.#currentFunction?.declaration.kind === 'LambdaExpression' || this.#loopScope !== undefined;
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, repeated);
+	}
+
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
 		const pipelineTarget = source.kind === 'PipelineExpression' ? source.right : undefined;
 		const expression = source.kind === 'PipelineExpression' ? pipelineCall(source) : source;
@@ -1920,7 +1959,7 @@ export class TypeChecker {
 			if (pipelineTarget !== undefined) this.diagnostics.error('L2018', `Pipeline target expects ${calleeType.parameters.length} arguments`, callSpan);
 			else this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, callSpan);
 		}
-		const substitutions = new Map<string, TypeId>();
+		const substitutions = this.callSubstitutions(calleeType.typeParameters);
 		const argumentTypes: TypeId[] = [];
 		if (expression.typeArguments.length > 0) {
 			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, callSpan);
@@ -2252,18 +2291,19 @@ export class TypeChecker {
 	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[]): TypeId {
 		const expectedType = expected === undefined ? undefined : this.arena.get(expected);
 		const child = new Scope(scope); const parameters: TypeId[] = [];
+		const typeParameters = this.#currentFunction?.typeParameters ?? new Map<string, TypeId>();
 		expression.parameters.forEach((parameter, index) => {
 			const contextual = contextualParameters?.[index];
-			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation, new Map());
+			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation, typeParameters);
 			if (typeId === this.arena.error) this.diagnostics.error('L2035', `Cannot infer type of lambda parameter ${parameter.name}`, parameter.span);
 			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration: expression }); if (!child.define(symbol)) this.diagnostics.error('L1012', `Lambda parameter ${parameter.name} shadows an existing name`, parameter.span); else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } parameters.push(typeId);
 		});
 		if (expectedType?.kind === 'function' && expression.async !== expectedType.async) this.diagnostics.error('L2083', `Lambda async mode does not match expected ${expectedType.async ? 'async ' : ''}function`, expression.span);
-		const expectedResult = expression.returnType === undefined ? expectedType?.kind === 'function' ? expectedType.result : undefined : this.resolveTypeReference(expression.returnType, new Map());
+		const expectedResult = expression.returnType === undefined ? expectedType?.kind === 'function' ? expectedType.result : undefined : this.resolveTypeReference(expression.returnType, typeParameters);
 		if (!expression.expressionBody && expectedResult === undefined) this.diagnostics.error('L2084', 'Block lambdas require a return type unless the expected function type supplies one', expression.span);
 		const effects = expression.effects.length > 0 ? expression.effects : expectedType?.kind === 'function' ? expectedType.effects : [];
 		const previous = this.#currentFunction;
-		const context: FunctionContext = { declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters: new Map(), effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
+		const context: FunctionContext = { declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
 		this.#currentFunction = context;
 		let result: TypeId;
 		if (expression.expressionBody) {
@@ -2278,7 +2318,13 @@ export class TypeChecker {
 		}
 		this.#currentFunction = previous;
 		if (expectedResult !== undefined && !this.isAssignable(result, expectedResult)) this.typeMismatch(result, expectedResult, expression.span);
-		return this.arena.function(parameters, expectedResult ?? result, [], expression.async, effects);
+		// An expected type can contain open slots, even for a block lambda.
+		// Every return can tie those slots to an enclosing type parameter.
+		let resultType = expectedResult ?? result;
+		if (expectedResult !== undefined && typeParameters.size > 0) {
+			for (const actual of context.returnTypes) resultType = this.#types.retainCaptures(resultType, actual, typeParameters);
+		}
+		return this.arena.function(parameters, resultType, [], expression.async, effects);
 	}
 
 	private checkParallel(expression: A.ParallelExpression, scope: Scope): TypeId {
@@ -2517,7 +2563,7 @@ export class TypeChecker {
 	private supportsJson(typeId: TypeId, seen = new Set<TypeId>()): boolean { return this.#types.supportsJson(typeId, seen); }
 	private supportsDerivedEq(typeId: TypeId, owner: TypeId, seen = new Set<TypeId>()): boolean { return this.#types.supportsDerivedEq(typeId, owner, seen); }
 	private supportsEq(typeId: TypeId, seen = new Set<TypeId>()): boolean { return this.#types.supportsEq(typeId, seen); }
-	private commonType(types: readonly TypeId[], span: SourceSpan): TypeId { return this.#types.commonType(types, span); }
+	private commonType(types: readonly TypeId[], span: SourceSpan): TypeId { return this.#types.commonType(types, span, this.#currentFunction?.typeParameters); }
 
 	private isConstantExpression(expression: A.Expression): boolean {
 		switch (expression.kind) {
@@ -2536,6 +2582,11 @@ export class TypeChecker {
 	private diagnosticTypeName(type: TypeId): string { return displaySignatureType(this.arena, type, this.#signatureDisplayNames); }
 	private typeMismatch(actual: TypeId, expected: TypeId, span: SourceSpan): void {
 		const [actualName, expectedName] = displaySignatureMismatch(this.arena, actual, expected, this.#signatureDisplayNames);
+		const expectedType = this.arena.get(expected);
+		if (actualName === expectedName && expectedType.kind === 'function' && expectedType.typeParameters.length > 0) {
+			this.diagnostics.error('L2043', `${actualName} cannot be used as a generic function with type parameters <${expectedType.typeParameters.join(', ')}>`, span);
+			return;
+		}
 		this.diagnostics.error('L2043', `${actualName} cannot be used as ${expectedName}`, span);
 	}
 

@@ -10,9 +10,57 @@ export interface TypeOperationsOptions {
 	readonly diagnostics: DiagnosticBag;
 }
 
-/** Pure type-relation and substitution operations shared by checker phases. */
+// A callback can refer to fixed type parameters from its enclosing
+// function. Other slots in the same result (e.g. Err(x)) can still be
+// inferred from a call, even when both variables have the same name.
+class CallSubstitutions extends Map<string, TypeId> {
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repeated: boolean) { super(); }
+
+	public isFixed(id: TypeId, name: string): boolean {
+		return !this.generic && this.enclosing.get(name) === id;
+	}
+}
+
+// Captures are substituted by binder identity, including when an
+// unrelated generic parameter in the same type has the same spelling.
+class CaptureBindings extends Map<TypeId, TypeId> {}
+
+// An earlier closure can read a binding that is later assigned another
+// closure. Assignment adds a directed dependency, even between existing
+// readers. Each fact propagates at most once per slot, including cycles.
+class MutableSlot {
+	readonly #sources = new Set<MutableSlot>();
+	readonly #readers = new Set<MutableSlot>();
+	fixed = false;
+	specialized = false;
+
+	public constructor(readonly parameter: TypeId) {}
+
+	public read(source: MutableSlot): void {
+		if (source === this) return;
+		this.#sources.add(source);
+		source.#readers.add(this);
+		if (source.fixed) this.mark('fixed');
+		if (this.specialized) source.mark('specialized');
+	}
+
+	public mark(fact: 'fixed' | 'specialized'): void {
+		// A fixed parameter constrains readers. A concrete assumption
+		// in a reader constrains all possible sources of that value.
+		const pending: MutableSlot[] = [this];
+		while (pending.length) {
+			const slot = pending.pop()!;
+			if (slot[fact]) continue;
+			slot[fact] = true;
+			for (const other of fact === 'fixed' ? slot.#readers : slot.#sources) pending.push(other);
+		}
+	}
+}
+
+/** Type relations and per-checker inference for calls and closures. */
 export class TypeOperations {
 	readonly #arena: TypeArena;
+	readonly #mutableSlots = new Map<TypeId, MutableSlot>();
 	readonly #diagnostics: DiagnosticBag;
 	readonly #appliedNamed = new Map<TypeId, AppliedNamed>();
 	readonly #specializedNamed = new Map<string, TypeId>();
@@ -33,6 +81,7 @@ export class TypeOperations {
 		const sourceType = this.#arena.get(source);
 		if (sourceType.kind === 'function' && targetType.kind === 'function') {
 			if (sourceType.async !== targetType.async || sourceType.parameters.length !== targetType.parameters.length) return false;
+			if (targetType.typeParameters.length > 0 && sourceType.typeParameters.length !== targetType.typeParameters.length) return false;
 			if (!sourceType.parameters.every((parameter, index) => this.isAssignableAlongAliasPath(targetType.parameters[index]!, parameter, activeAliases))) return false;
 			if (!this.isAssignableAlongAliasPath(sourceType.result, targetType.result, activeAliases)) return false;
 			return targetType.effects.includes('*') || sourceType.effects.every(effect => targetType.effects.includes(effect));
@@ -183,37 +232,124 @@ export class TypeOperations {
 		return false;
 	}
 
-	public commonType(types: readonly TypeId[], span: SourceSpan): TypeId {
+	// A repeated read can see a different value after type refinement.
+	// Give its open slots private identities so an assignment cannot affect
+	// another binding that started out with the same inferred type.
+	public captureMutable(typeId: TypeId, enclosing: ReadonlyMap<string, TypeId>): TypeId {
+		const type = this.#arena.get(typeId);
+		if (type.kind === 'function' && type.typeParameters.length) return typeId;
+		const slots = new CaptureBindings();
+		this.matchVariables(typeId, typeId, (name, id) => {
+			const parameter = enclosing.get(name);
+			if (parameter === undefined || parameter === id || slots.has(id)) return;
+			const slot = this.#arena.variable(name);
+			slots.set(id, slot);
+			// Calling this value can itself read another mutable binding.
+			const capture = new MutableSlot(parameter);
+			const source = this.#mutableSlots.get(id);
+			if (source) capture.read(source);
+			this.#mutableSlots.set(slot, capture);
+		});
+		return this.substitute(typeId, slots);
+	}
+
+	public refineMutable(before: TypeId, after: TypeId): boolean {
+		let valid = true;
+		this.matchVariables(before, after, (_, id, value) => {
+			const slot = this.#mutableSlots.get(id);
+			if (!slot) return;
+			const source = this.#mutableSlots.get(value);
+			if (source) slot.read(source);
+			if (slot.parameter === value) slot.mark('fixed');
+			if (slot.fixed && slot.specialized) valid = false;
+		});
+		return valid;
+	}
+
+	// Equal-looking types may contain different binders. Keep the fixed
+	// parameters from both alternatives, e.g. Ok(x: T) and Err(y: E).
+	public retainCaptures(current: TypeId, actual: TypeId, enclosing?: ReadonlyMap<string, TypeId>): TypeId {
+		if (!enclosing?.size || current === actual || !this.#arena.equals(current, actual)) return current;
+		const additions = new CaptureBindings();
+		this.matchVariables(current, actual, (name, left, right) => {
+			const fixed = enclosing.get(name);
+			const prior = additions.get(left) ?? left;
+			if (prior === right || fixed === undefined || fixed === prior) return;
+			const other = this.#mutableSlots.get(right);
+			if (fixed === right) additions.set(left, right);
+			else if (other) {
+				// Either mutable binding can supply the value at run time.
+				const first = this.#mutableSlots.get(prior);
+				if (!first) additions.set(left, right);
+				else {
+					const joined = this.#arena.variable(name);
+					const capture = new MutableSlot(fixed);
+					capture.read(first);
+					capture.read(other);
+					this.#mutableSlots.set(joined, capture);
+					additions.set(left, joined);
+				}
+			}
+		});
+		return this.substitute(current, additions);
+	}
+
+	public commonType(types: readonly TypeId[], span: SourceSpan, fixed?: ReadonlyMap<string, TypeId>): TypeId {
 		if (types.length === 0) return this.#arena.unit;
 		let current = types[0]!;
 		for (const type of types.slice(1)) {
-			if (this.isAssignable(type, current)) continue;
+			if (this.isAssignable(type, current)) { current = this.retainCaptures(current, type, fixed); continue; }
 			if (this.isAssignable(current, type)) current = type;
 			else { this.#diagnostics.error('L2042', `Incompatible result types ${this.#arena.display(current)} and ${this.#arena.display(type)}`, span); return this.#arena.error; }
 		}
 		return current;
 	}
 
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repeated: boolean): Map<string, TypeId> {
+		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repeated) : new Map();
+	}
+
 	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void {
+		const call = substitutions instanceof CallSubstitutions ? substitutions : undefined;
+		this.matchVariables(pattern, actual, (name, slot, value) => {
+			if (call?.isFixed(slot, name)) return;
+			if (call && !call.generic) {
+				const capture = this.#mutableSlots.get(slot);
+				if (capture?.fixed) return;
+				if (capture && value !== capture.parameter) {
+					// The contextual result of another inferred factory is
+					// still open. Keep the identity of the binding it reads.
+					const actual = this.#arena.get(value);
+					if (actual.kind === 'typeVariable' && actual.name === name) return;
+					// A direct call outside a loop finishes before reassignment.
+					if (call.repeated) capture.mark('specialized');
+				}
+			}
+			const existing = substitutions.get(name);
+			if (existing === undefined) substitutions.set(name, value);
+			else if (call && existing !== value) {
+				const refined = this.retainCaptures(existing, value, call.enclosing);
+				if (refined !== existing) substitutions.set(name, refined);
+			}
+		});
+	}
+
+	private matchVariables(pattern: TypeId, actual: TypeId, visit: (name: string, slot: TypeId, value: TypeId) => void): void {
 		const patternType = this.#arena.get(pattern);
 		const actualType = this.#arena.get(actual);
-		if (patternType.kind === 'typeVariable') {
-			const existing = substitutions.get(patternType.name);
-			if (existing === undefined) substitutions.set(patternType.name, actual);
-			return;
-		}
-		if (patternType.kind === 'list' && actualType.kind === 'list') this.unify(patternType.element, actualType.element, substitutions);
-		else if (patternType.kind === 'set' && actualType.kind === 'set') this.unify(patternType.element, actualType.element, substitutions);
-		else if (patternType.kind === 'map' && actualType.kind === 'map') { this.unify(patternType.key, actualType.key, substitutions); this.unify(patternType.value, actualType.value, substitutions); }
-		else if (patternType.kind === 'tuple' && actualType.kind === 'tuple' && patternType.items.length === actualType.items.length) patternType.items.forEach((item, index) => this.unify(item, actualType.items[index]!, substitutions));
-		else if (patternType.kind === 'option' && actualType.kind === 'option') this.unify(patternType.value, actualType.value, substitutions);
-		else if (patternType.kind === 'result' && actualType.kind === 'result') { this.unify(patternType.value, actualType.value, substitutions); this.unify(patternType.error, actualType.error, substitutions); }
-		else if (patternType.kind === 'future' && actualType.kind === 'future') this.unify(patternType.value, actualType.value, substitutions);
+		if (patternType.kind === 'typeVariable') { visit(patternType.name, pattern, actual); return; }
+		if (patternType.kind === 'list' && actualType.kind === 'list') this.matchVariables(patternType.element, actualType.element, visit);
+		else if (patternType.kind === 'set' && actualType.kind === 'set') this.matchVariables(patternType.element, actualType.element, visit);
+		else if (patternType.kind === 'map' && actualType.kind === 'map') { this.matchVariables(patternType.key, actualType.key, visit); this.matchVariables(patternType.value, actualType.value, visit); }
+		else if (patternType.kind === 'tuple' && actualType.kind === 'tuple' && patternType.items.length === actualType.items.length) patternType.items.forEach((item, index) => this.matchVariables(item, actualType.items[index]!, visit));
+		else if (patternType.kind === 'option' && actualType.kind === 'option') this.matchVariables(patternType.value, actualType.value, visit);
+		else if (patternType.kind === 'result' && actualType.kind === 'result') { this.matchVariables(patternType.value, actualType.value, visit); this.matchVariables(patternType.error, actualType.error, visit); }
+		else if (patternType.kind === 'future' && actualType.kind === 'future') this.matchVariables(patternType.value, actualType.value, visit);
 		else if (patternType.kind === 'function' && actualType.kind === 'function' && patternType.parameters.length === actualType.parameters.length) {
-			patternType.parameters.forEach((item, index) => this.unify(item, actualType.parameters[index]!, substitutions));
-			this.unify(patternType.result, actualType.result, substitutions);
+			patternType.parameters.forEach((item, index) => this.matchVariables(item, actualType.parameters[index]!, visit));
+			this.matchVariables(patternType.result, actualType.result, visit);
 		}
-		else if (patternType.kind === 'named' && actualType.kind === 'named' && patternType.definitionId === actualType.definitionId && patternType.arguments.length === actualType.arguments.length) patternType.arguments.forEach((item, index) => this.unify(item, actualType.arguments[index]!, substitutions));
+		else if (patternType.kind === 'named' && actualType.kind === 'named' && patternType.definitionId === actualType.definitionId && patternType.arguments.length === actualType.arguments.length) patternType.arguments.forEach((item, index) => this.matchVariables(item, actualType.arguments[index]!, visit));
 	}
 
 	/** Apply a nominal declaration without copying its transitive member graph. */
@@ -246,10 +382,16 @@ export class TypeOperations {
 
 	public appliedNamedBase(typeId: TypeId): TypeId | undefined { return this.#appliedNamed.get(typeId)?.base; }
 
-	public substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId>): TypeId {
+	public substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId> | CaptureBindings): TypeId {
 		if (substitutions.size === 0) return typeId;
 		const type = this.#arena.get(typeId);
-		if (type.kind === 'typeVariable') return substitutions.get(type.name) ?? typeId;
+		if (type.kind === 'typeVariable') {
+			if (substitutions instanceof CaptureBindings) return substitutions.get(typeId) ?? typeId;
+			if (substitutions instanceof CallSubstitutions && substitutions.isFixed(typeId, type.name)) return typeId;
+			const capture = this.#mutableSlots.get(typeId);
+			if (capture?.fixed) return capture.parameter;
+			return substitutions.get(type.name) ?? typeId;
+		}
 		if (type.kind === 'list') return this.#arena.list(this.substitute(type.element, substitutions));
 		if (type.kind === 'set') return this.#arena.set(this.substitute(type.element, substitutions));
 		if (type.kind === 'map') return this.#arena.map(this.substitute(type.key, substitutions), this.substitute(type.value, substitutions));
