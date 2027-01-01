@@ -3,6 +3,11 @@ import type { ViruneResultValue } from './mvp-adapter.js';
 
 export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
 
+// Internal record declarations are absent from the public symbol list.
+// As with checked function declarations, the Host keeps this validation
+// data on a symbol so it never enters the serialized Kernel request.
+export const internalRecordNames = Symbol('validated internal records');
+
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
 }
@@ -10,7 +15,11 @@ export interface FrontendParseSession {
 interface FrontendParseRevision {
 	readonly schema: typeof FRONTEND_PARSE_SESSION_VERSION;
 	readonly artifactSha256: string;
-	readonly modules: ReadonlyArray<{ readonly path: string; readonly parseJson: string }>;
+	readonly modules: ReadonlyArray<{
+		readonly path: string;
+		readonly parseJson: string;
+		readonly [internalRecordNames]?: readonly string[] | undefined;
+	}>;
 	readonly parsedModules: number;
 	readonly reusedParsedModules: number;
 }
@@ -18,6 +27,7 @@ interface FrontendParseRevision {
 interface ParsedSource {
 	readonly text: string;
 	readonly parseJson: string;
+	readonly internalRecords: readonly string[] | undefined;
 }
 
 /**
@@ -57,8 +67,7 @@ export function createFrontendParseSession(
 					reusedParsedModules++;
 					continue;
 				}
-				const parseJson = validatedParserJson(parseFrontend(source.text), source.text);
-				current.set(source.path, { text: source.text, parseJson });
+				current.set(source.path, validatedSource(parseFrontend(source.text), source.text));
 				parsedModules++;
 			}
 
@@ -68,7 +77,9 @@ export function createFrontendParseSession(
 			return {
 				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
-				modules: Array.from(current, ([path, source]) => ({ path, parseJson: source.parseJson })),
+				modules: Array.from(current, ([path, source]) => ({
+					path, parseJson: source.parseJson, [internalRecordNames]: source.internalRecords,
+				})),
 				parsedModules,
 				reusedParsedModules,
 			};
@@ -76,7 +87,7 @@ export function createFrontendParseSession(
 	};
 }
 
-function validatedParserJson(result: ViruneResultValue<string>, source: string): string {
+function validatedSource(result: ViruneResultValue<string>, source: string): ParsedSource {
 	if (result?.$tag !== 'Ok' || !Array.isArray(result.$values)
 		|| result.$values.length !== 1 || typeof result.$values[0] !== 'string') {
 		throw new Error('Self-host frontend parser did not return one JSON packet');
@@ -88,7 +99,12 @@ function validatedParserJson(result: ViruneResultValue<string>, source: string):
 		|| !Array.isArray(record.nodes) || !Array.isArray(record.diagnostics)) {
 		throw new Error('Malformed Self-host frontend parser packet');
 	}
-	const validateSpan = spanValidator(source);
+	// hasInternalModifier in packageDeclarations tests the start of each
+	// top-level record. Frontend offsets count code points, including in comments.
+	const internal = record.accepted && source.includes('internal') && source.includes('record') ? new Set<number>() : undefined;
+	const validateSpan = spanValidator(source, internal);
+	let names: Map<number, string> | undefined;
+	let internalRecords: string[] | undefined;
 	const nodes: readonly unknown[] = record.nodes;
 	if (nodes.length === 0 || record.root !== nodes.length - 1) {
 		throw new Error('Malformed Self-host frontend AST root');
@@ -101,7 +117,14 @@ function validatedParserJson(result: ViruneResultValue<string>, source: string):
 			|| !Array.isArray(node.documentation) || !node.documentation.every(line => typeof line === 'string')) {
 			throw new Error('Malformed Self-host frontend AST node');
 		}
-		validateSpan(node.span);
+		const start = validateSpan(node.span);
+		if (node.kind === 'RecordDeclaration' && internal?.has(start)) (names ??= new Map()).set(index, node.text);
+		if (index === record.root && names) {
+			for (const child of node.children) {
+				const name = names.get(child);
+				if (name !== undefined) (internalRecords ??= []).push(name);
+			}
+		}
 	}
 	const diagnostics: readonly unknown[] = record.diagnostics;
 	for (const value of diagnostics) {
@@ -115,7 +138,7 @@ function validatedParserJson(result: ViruneResultValue<string>, source: string):
 	if (record.accepted !== (diagnostics.length === 0)) {
 		throw new Error('Self-host frontend acceptance contradicts its diagnostics');
 	}
-	return parseJson;
+	return { text: source, parseJson, internalRecords: internalRecords && Object.freeze(internalRecords) };
 }
 
 function validChildren(children: readonly unknown[], nodeIndex: number, accepted: boolean): boolean {
@@ -126,10 +149,11 @@ function validChildren(children: readonly unknown[], nodeIndex: number, accepted
 
 // Frontend offsets count code points. CRLF consumes two positions but starts
 // one new line. A token boundary cannot fall between its two characters.
-function spanValidator(source: string): (value: unknown) => void {
+function spanValidator(source: string, internal: Set<number> | undefined): (value: unknown) => number {
 	const starts = [0];
 	const ends: number[] = [];
 	let offset = 0;
+	let utf16 = 0;
 	let previousCR = false;
 	for (const character of source) {
 		if (character === '\n' && previousCR) {
@@ -139,6 +163,8 @@ function spanValidator(source: string): (value: unknown) => void {
 			starts.push(offset + 1);
 		}
 		previousCR = character === '\r';
+		if (internal && character === 'i' && source.startsWith('internal', utf16)) internal.add(offset);
+		utf16 += character.length;
 		offset++;
 	}
 	ends.push(offset);
@@ -154,7 +180,9 @@ function spanValidator(source: string): (value: unknown) => void {
 	}
 	return value => {
 		const span = exactRecord(value, ['start', 'end']);
-		if (position(span.start) > position(span.end)) throw new Error('Malformed Self-host frontend parser span');
+		const start = position(span.start);
+		if (start > position(span.end)) throw new Error('Malformed Self-host frontend parser span');
+		return start;
 	};
 }
 

@@ -137,6 +137,14 @@ fn localBindingName(name: String) -> String {
 	return moduleBindingName(name)
 }
 
+// Metadata shares the module scope with generated calls to JS intrinsics.
+pub fn recordMetadataBindingName(name: String) -> String {
+	if name == "Object" || name == "Array" || name == "JSON" || name == "Error" {
+		return "$v_" + name
+	}
+	return localBindingName(name)
+}
+
 // Preserve the public spelling while keeping runtime helpers in scope.
 pub fn moduleBindingName(name: String) -> String {
 	let imports = runtimeImportLine()
