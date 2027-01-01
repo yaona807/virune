@@ -1019,6 +1019,48 @@ test('private result inference requires explicit Option values through collectio
 	});
 });
 
+test('private result inference checks optional destinations in callers with written signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const result of ['Some(42)', '42', 'Some(42)']) {
+			const valid = result === 'Some(42)';
+			const head = 'fn read(x: Int?) -> Int => Option.unwrapOr(x, 0)\nfn plain() => ' + result + '\n';
+			for (const body of [
+				'=> read(plain())',
+				'{\n let x = plain()\n return read(x)\n}',
+				'=> Option.unwrapOr(if true then plain() else Some(7), 0)',
+				'=> Option.unwrapOr(List.first(List.map([plain()], read)), 0)',
+				'=> Option.unwrapOr(forward(), 0)\nfn forward() -> Int? => plain()',
+			]) {
+				const text = head + 'pub fn main() -> Int ' + body + '\n';
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const fresh = await kernel.compile(project);
+				const reused = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.equal(fresh.accepted, valid, text + JSON.stringify(fresh.diagnostics));
+				assert.equal(reused.accepted, valid);
+				assert.deepEqual(reused.diagnostics, fresh.diagnostics);
+				assert.deepEqual(reused.emittedModules, fresh.emittedModules);
+				if (valid) {
+					assert.equal((await executeKernelOutputWithNode(project, fresh)).returnValue, 42);
+				} else {
+					assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('private result inference rechecks every call in a recursive group', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -60,6 +60,7 @@ pub record MvpVisibleTypeArity {
 record CheckContext {
 	projectDiagnostics: Bool
 	rejectedSignature: Bool
+	infersPrivateResults: Bool
 	declarations: List<MvpNominalDeclaration>
 	validationTypeArities: List<MvpVisibleTypeArity>
 	isAsync: Bool
@@ -5465,6 +5466,7 @@ fn matchArmContext(context: CheckContext, bindings: List<Binding>) -> CheckConte
 	return CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -5552,9 +5554,7 @@ fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool, cont
 			return true
 		}
 	}
-	// An inferred body has no annotated destination. A branch, argument or
-	// callback must already produce the Option representation it promises.
-	if !allowOptional || context.returnType == MvpType.ErrorType {
+	if !allowOptional || context.infersPrivateResults {
 		return false
 	}
 	return match checkerOptionalElementType(expected) {
@@ -6235,6 +6235,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(child, element, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				rejectedSignature: context.rejectedSignature,
+				infersPrivateResults: context.infersPrivateResults,
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				validationTypeArities: context.validationTypeArities,
@@ -6274,6 +6275,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				rejectedSignature: context.rejectedSignature,
+				infersPrivateResults: context.infersPrivateResults,
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				validationTypeArities: context.validationTypeArities,
@@ -6964,6 +6966,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		let checked = checkStatement(sourceStatementId, CheckContext {
 			projectDiagnostics: context.projectDiagnostics,
 			rejectedSignature: context.rejectedSignature,
+			infersPrivateResults: context.infersPrivateResults,
 			isAsync: context.isAsync,
 			declarations: context.declarations,
 			validationTypeArities: context.validationTypeArities,
@@ -7049,6 +7052,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 	let loopContext = CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -7077,6 +7081,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 	let loopContext = CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -7461,7 +7466,7 @@ fn checkPrivateExpression(function: MvpFunction, context: CheckContext) -> Resul
 	})
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool, infersPrivateResults: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let mut bindings: List<Binding> = []
 	let mut errors: List<MvpDiagnostic> = []
 	for parameter in function.parameters {
@@ -7511,6 +7516,7 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 	let context = CheckContext {
 		projectDiagnostics: projectDiagnostics,
 		rejectedSignature: List.isNotEmpty(errors),
+		infersPrivateResults: infersPrivateResults,
 		isAsync: function.isAsync,
 		declarations: declarations,
 		validationTypeArities: validationTypeArities,
@@ -7725,6 +7731,11 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	let mut checkedFunctions: List<MvpHirFunction> = []
 	let mut diagnostics = bindingDiagnostics
 	let order = privateResultOrder(functions)
+	// A result can reach a written caller through copies, aggregates and
+	// forwarding functions. Require explicit Option values throughout a
+	// module that needs private result inference. Fully annotated modules
+	// keep their previous assignment rules.
+	let infersPrivateResults = List.isNotEmpty(order.functions)
 	let cyclic = List.isNotEmpty(order.cycleRoots)
 	let mut available = signatures
 	let mut inferred: List<MvpHirFunction> = []
@@ -7745,7 +7756,7 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 				// First-match lookup prefers a completed signature. Only the
 				// inference pass can see a recursive call with an unknown result.
 				let visible = if cyclic then List.concat(available, placeholders) else available
-				let trial = checkFunction(item, visible, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+				let trial = checkFunction(item, visible, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, infersPrivateResults)
 				deferred = match trial {
 					Ok(_) => deferred
 					Err(_) => List.append(deferred, item)
@@ -7774,7 +7785,7 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	let recheck = cyclic || List.isNotEmpty(pending)
 	for function in functions {
 		let implicit = function.returnType == MvpType.ErrorType
-		let body = if implicit && !recheck then inferredBody(inferred, function) else checkFunction(function, available, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+		let body = if implicit && !recheck then inferredBody(inferred, function) else checkFunction(function, available, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, infersPrivateResults)
 		let checked = if implicit && recheck then confirmPrivateResult(function, inferred, body) else body
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
