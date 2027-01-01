@@ -4312,7 +4312,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				if value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
