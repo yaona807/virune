@@ -1010,7 +1010,11 @@ export class JavaScriptEmitter {
 			case 'WildcardPattern': return { condition: 'true', bindings: [] };
 			case 'BindingPattern': return { condition: 'true', bindings: [bind(pattern, target)] };
 			case 'LiteralPattern': {
-				const literal = typeof pattern.value === 'string' ? javascriptStringLiteral(pattern.value) : JSON.stringify(pattern.value);
+				// Emit only primitive syntax after discriminating the checked value.
+				const value = pattern.value;
+				const literal = typeof value === 'string' ? javascriptStringLiteral(value)
+					: typeof value === 'boolean' ? (value ? 'true' : 'false')
+					: Number.isFinite(value) ? Number(value).toString() : 'null';
 				return { condition: `viruneEquals(${target}, ${literal})`, bindings: [] };
 			}
 			case 'VariantPattern': {

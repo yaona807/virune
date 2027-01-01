@@ -281,3 +281,20 @@ pub fn make(flag: Bool) -> async fn() -> Int {
 		assert.deepEqual(order, ['settled', 'queued']);
 	}
 });
+
+test('checked primitive match patterns preserve integer and boolean literals', async () => {
+	const api = await compileAndLoad(`
+pub async fn choose(n: Int, flag: Bool) -> Int {
+	return match await value(n) {
+		0 => match flag { true => 1, false => 2 }
+		9007199254740991 => 3
+		_ => 4
+	}
+}`);
+	assert.equal(await api.choose(0, true), 1);
+	assert.equal(await api.choose(0, false), 2);
+	// The existing Runtime equality distinguishes host-provided negative zero.
+	assert.equal(await api.choose(-0, false), 4);
+	assert.equal(await api.choose(Number.MAX_SAFE_INTEGER, true), 3);
+	assert.equal(await api.choose(7, false), 4);
+});
