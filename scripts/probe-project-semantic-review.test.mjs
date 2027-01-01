@@ -71,6 +71,122 @@ test('an unimported public addition stays outside the declared entry closure', a
 	assert.match(result.scope, /A missing path is not proof of no impact/u);
 });
 
+test('src entries discover detached public functions independently on both sides', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	await mkdir(join(after, 'src', 'ffi'));
+	const binding = 'extern js "node:os" {\n\tfn nativeHostname() -> Result<String, JsError> uses JavaScript = "hostname"\n}\n'
+		+ 'pub fn hostname() -> Result<String, JsError> uses JavaScript => nativeHostname()\n';
+	await writeFile(join(after, 'src', 'ffi', 'node-os.virune'), binding);
+	await writeFile(join(after, 'src', 'ffi', 'ignored.virune.example'), 'invalid');
+	const options = { includeSrcEntries: true };
+	const result = await compareExperimentalProjectReview(before, after, options);
+	const key = 'src/ffi/node-os.virune#hostname';
+	assert.deepEqual(result.publicFunctionMembershipChanged, [key]);
+	assert.deepEqual(result.added, [key]);
+	assert.deepEqual(result.headPaths, [[key]]);
+	assert.deepEqual(result.coverage.head.unresolvedCallSites, { extern: 1 });
+	assert.match(result.scope, /Partial project scope/);
+	assert.doesNotMatch(result.scope, /only the configured entry/);
+	const paths = ['src/helper.virune', 'src/main.virune'];
+	assert.deepEqual(result.experimentalSrcEntries, {
+		profile: 'src-virune-v1', scope: 'partial',
+		base: { configuredEntry: 'src/main.virune', discovered: paths },
+		head: { configuredEntry: 'src/main.virune', discovered: ['src/ffi/node-os.virune', ...paths] },
+	});
+	const closure = result.experimentalCheckedSourceClosure;
+	assert.deepEqual(closure.entered, ['src/ffi/node-os.virune']);
+	assert.deepEqual(closure.head[0], ['src/ffi/node-os.virune', createHash('sha256').update(binding).digest('hex')]);
+	assert.equal(result.experimentalProjectConfiguration.head.platform, 'node');
+	const reverse = await compareExperimentalProjectReview(after, before, options);
+	assert.deepEqual(reverse.removed, [key]);
+	assert.deepEqual(reverse.experimentalCheckedSourceClosure.exited, closure.entered);
+	assert.deepEqual(reverse.experimentalSrcEntries.base, result.experimentalSrcEntries.head);
+	const cli = ['scripts/probe-project-semantic-review.mjs', before, after, '--src-entries'];
+	assert.deepEqual(JSON.parse(execFileSync(process.execPath, cli, { encoding: 'utf8' })), result);
+	assert.throws(() => execFileSync(process.execPath, [...cli, '--src-entries'], { stdio: 'pipe' }),
+		error => error.status !== 0 && error.stdout.length === 0);
+});
+
+test('src entries are independent of sourceDir and enumeration order, including non-function inputs', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	const files = ['z.spec.virune', 'A.virune'];
+	for (const root of [before, after]) {
+		for (const file of root === before ? files : [...files].reverse()) {
+			await writeFile(join(root, 'src', file), 'pub record Item { value: Int }\n');
+		}
+	}
+	const options = { includeSrcEntries: true };
+	const control = await compareExperimentalProjectReview(before, after, options);
+	assert.deepEqual(control, await compareExperimentalProjectReview(after, before, options));
+	assert.deepEqual(control.experimentalSrcEntries.head.discovered,
+		['src/A.virune', 'src/helper.virune', 'src/main.virune', 'src/z.spec.virune']);
+	await writeFile(join(after, 'virune.json'), '{"sourceDir":"other"}');
+	await writeFile(join(after, 'src', 'z.spec.virune'), 'pub record Item { value: String }\n');
+	const result = await compareExperimentalProjectReview(before, after, options);
+	assert.deepEqual(result.experimentalSrcEntries, control.experimentalSrcEntries);
+	assert.notEqual(result.sourceSha256.base, result.sourceSha256.head);
+	assert.deepEqual(result.implementationTextChanged, []);
+	assert.deepEqual(result.publicFunctionMembershipChanged, []);
+	assert.notEqual(result.experimentalProjectConfiguration.base.manifestSha256,
+		result.experimentalProjectConfiguration.head.manifestSha256);
+});
+
+test('src entries reject unusable detached inputs instead of falling back to the entry closure', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	const options = { includeSrcEntries: true };
+	await writeFile(join(after, 'src', 'helper.virune'), 'pub fn bad() -> Int => false\n');
+	assert.deepEqual((await compareExperimentalProjectReview(before, after)).added, []);
+	await assert.rejects(compareExperimentalProjectReview(before, after, options), /Invalid project/);
+	const cli = ['scripts/probe-project-semantic-review.mjs', before, after, '--src-entries'];
+	assert.throws(() => execFileSync(process.execPath, cli, { stdio: 'pipe' }),
+		error => error.status !== 0 && error.stdout.length === 0);
+	await writeFile(join(after, 'src', 'helper.virune'), Buffer.from([0xff]));
+	await assert.rejects(compareExperimentalProjectReview(before, after, options), /valid UTF-8/);
+	await writeFile(join(after, 'src', 'helper.virune'), helper(1));
+	await symlink(before, join(after, 'src', 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+	await assert.rejects(compareExperimentalProjectReview(before, after, options), /link/);
+});
+
+test('src entries retain a configured entry elsewhere and its imports separately from discovery', async t => {
+	const root = await project(t, helper(1), 'pub fn main() -> Int => 0\n');
+	await writeFile(join(root, 'virune.json'), '{"entry":"outside.virune"}');
+	await writeFile(join(root, 'outside.virune'), 'import { read } from "./lib.virune"\npub fn run() -> Int => read()\n');
+	await writeFile(join(root, 'lib.virune'), 'pub fn read() -> Int => 1\n');
+	await writeFile(join(root, 'detached.virune'), 'invalid');
+	const report = await compareExperimentalProjectReview(root, root, { includeSrcEntries: true });
+	assert.deepEqual(report.experimentalSrcEntries.head, {
+		configuredEntry: 'outside.virune', discovered: ['src/helper.virune', 'src/main.virune'],
+	});
+	assert.deepEqual(report.experimentalCheckedSourceClosure.head.map(([path]) => path),
+		['lib.virune', 'outside.virune', 'src/helper.virune', 'src/main.virune']);
+	assert.equal(report.coverage.head.functions, 4);
+	assert.deepEqual(report.added, []);
+});
+
+test('src entries reject ambiguous source names and a linked src root', async t => {
+	const entry = 'pub fn main() -> Int => 0\n';
+	const before = await project(t, helper(1), entry);
+	const after = await project(t, helper(1), entry);
+	const options = { includeSrcEntries: true };
+	const source = join(after, 'src');
+	const alias = join(source, 'Helper.virune');
+	// Create the second spelling only on a case-sensitive filesystem.
+	const created = await writeFile(alias, helper(2), { flag: 'wx' }).then(() => true, error => {
+		if (error.code !== 'EEXIST') throw error;
+		return false;
+	});
+	if (created) await assert.rejects(compareExperimentalProjectReview(before, after, options), /Ambiguous/);
+	await fsPromises.rename(source, join(after, 'original'));
+	await symlink(join(after, 'original'), source, process.platform === 'win32' ? 'junction' : 'dir');
+	await assert.rejects(compareExperimentalProjectReview(before, after, options), /link/);
+});
+
 test('project evidence rejects malformed UTF-8 rather than hashing replacement text', async t => {
 	// Two invalid encodings and the valid replacement character would all
 	// decode to the same string with Buffer.toString('utf8').

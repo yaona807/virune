@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { prepareSemanticReviewPilot } from './prepare-semantic-review-pilot.mjs';
-import { createSemanticReviewPilotSubmissionTemplate, scoreSemanticReviewPilot } from './score-semantic-review-pilot.mjs';
+import {
+	createSemanticReviewPilotSubmissionTemplate,
+	scoreSemanticReviewPilot,
+	scoreSemanticReviewPilotWindow,
+} from './score-semantic-review-pilot.mjs';
 
 const keyBytes = readFileSync(new URL('./fixtures/semantic-evidence/review-pilot-key-v1.json', import.meta.url));
 
@@ -131,6 +135,13 @@ test('CLI issues blank templates and emits no report for an incomplete submissio
 	const scored = invoke(path);
 	assert.equal(scored.status, 0, scored.stderr);
 	assert.deepEqual(JSON.parse(scored.stdout), scoreSemanticReviewPilot(complete));
+
+	const timed = invoke('--window-ms', '90000', path);
+	assert.equal(timed.status, 0, timed.stderr);
+	assert.deepEqual(JSON.parse(timed.stdout), scoreSemanticReviewPilotWindow(complete, 90_000));
+	const invalid = invoke('--window-ms', '1.5', path);
+	assert.notEqual(invalid.status, 0);
+	assert.equal(invalid.stdout, '');
 });
 
 test('boundary comprehension is coded separately from decision correctness', () => {
@@ -166,4 +177,52 @@ test('a wrong finding in the right category does not count as detection', () => 
 	finding.findingCategory = 'modeled';
 	noFinding.matchesExpectedFinding = false;
 	assert.throws(() => scoreSemanticReviewPilot(response), /null/u);
+});
+
+test('a fast first report does not make a missed outside-model defect instantaneous', () => {
+	const input = submission();
+	const result = scoreSemanticReviewPilotWindow(input, 500);
+	assert.deepEqual(result.score, scoreSemanticReviewPilot(input));
+	const { withEvidence, withoutEvidence } = result.timing;
+	assert.deepEqual(withEvidence.all, {
+		opportunities: 2, matchedByWindow: 1, matchedAfterWindow: 0, reviewsPastWindow: 2,
+		totalWithoutMatchMs: 650, meanWithoutMatchMs: 325, meanAmongMatchesByWindowMs: 150,
+	});
+	assert.equal(withEvidence['outside-model'].meanAmongMatchesByWindowMs, null);
+	assert.equal(withEvidence['outside-model'].meanWithoutMatchMs, 500);
+	assert.equal(withoutEvidence.all.opportunities, 1);
+	assert.equal(withoutEvidence['outside-model'].opportunities, 0);
+	assert.equal(withoutEvidence['outside-model'].meanWithoutMatchMs, null);
+	assert.equal(withoutEvidence['outside-model'].meanAmongMatchesByWindowMs, null);
+});
+
+test('a deadline tie, a later match, an incorrect report and a clean control remain distinct', () => {
+	const input = submission('2');
+	const outside = input.observations.find(row => row.id === 'p03');
+	Object.assign(outside, { findingCategory: 'outside-model', matchesExpectedFinding: true, firstFindingMs: 151 });
+	const clean = input.observations.find(row => row.id === 'p02');
+	Object.assign(clean, { findingCategory: 'modeled', matchesExpectedFinding: false, firstFindingMs: 0 });
+	const { score, timing } = scoreSemanticReviewPilotWindow(input, 150);
+	assert.equal(timing.withoutEvidence.all.matchedByWindow, 1);
+	assert.equal(timing.withoutEvidence.all.matchedAfterWindow, 1);
+	assert.equal(timing.withoutEvidence.all.meanWithoutMatchMs, 150);
+	assert.equal(timing.withoutEvidence['outside-model'].meanAmongMatchesByWindowMs, null);
+	assert.equal(timing.withEvidence.all.opportunities, 1);
+	assert.equal(score.buckets.withEvidence.none.incorrectFindings, 1);
+	outside.matchesExpectedFinding = false;
+	outside.firstFindingMs = 0;
+	const wrong = scoreSemanticReviewPilotWindow(input, 150);
+	assert.equal(wrong.timing.withoutEvidence.all.matchedAfterWindow, 0);
+	assert.equal(wrong.timing.withoutEvidence['outside-model'].meanWithoutMatchMs, 150);
+	assert.equal(wrong.score.buckets.withoutEvidence['outside-model'].incorrectFindings, 1);
+});
+
+test('the optional time window keeps packet validation and rejects inexact totals', () => {
+	const input = submission();
+	for (const value of [0, -1, 0.5, NaN, Infinity, null, '90000', Number.MAX_SAFE_INTEGER + 1]) {
+		assert.throws(() => scoreSemanticReviewPilotWindow(input, value), /window/u);
+	}
+	assert.throws(() => scoreSemanticReviewPilotWindow(input, Number.MAX_SAFE_INTEGER), /total/u);
+	input.packetSha256 = 'a'.repeat(64);
+	assert.throws(() => scoreSemanticReviewPilotWindow(input, 500), /packet/u);
 });
