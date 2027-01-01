@@ -3,10 +3,11 @@ import type { ViruneResultValue } from './mvp-adapter.js';
 
 export const FRONTEND_PARSE_SESSION_VERSION = 'virune.selfhost.frontend-parse-session.v1' as const;
 
-// Internal record declarations are absent from the public symbol list.
-// As with checked function declarations, the Host keeps this validation
-// data on a symbol so it never enters the serialized Kernel request.
+// Independently validate expected record metadata even when the emitted
+// reply and its public symbol list omit the same descriptor. Keep the
+// source-derived names off the serialized Kernel request.
 export const internalRecordNames = Symbol('validated internal records');
+export const publicRecordNames = Symbol('validated public records');
 
 export interface FrontendParseSession {
 	readonly parseRevision: (input: unknown) => FrontendParseRevision;
@@ -19,6 +20,7 @@ interface FrontendParseRevision {
 		readonly path: string;
 		readonly parseJson: string;
 		readonly [internalRecordNames]?: readonly string[] | undefined;
+		readonly [publicRecordNames]?: readonly string[] | undefined;
 	}>;
 	readonly parsedModules: number;
 	readonly reusedParsedModules: number;
@@ -28,6 +30,7 @@ interface ParsedSource {
 	readonly text: string;
 	readonly parseJson: string;
 	readonly internalRecords: readonly string[] | undefined;
+	readonly publicRecords: readonly string[] | undefined;
 }
 
 /**
@@ -78,7 +81,7 @@ export function createFrontendParseSession(
 				schema: FRONTEND_PARSE_SESSION_VERSION,
 				artifactSha256,
 				modules: Array.from(current, ([path, source]) => ({
-					path, parseJson: source.parseJson, [internalRecordNames]: source.internalRecords,
+					path, parseJson: source.parseJson, [internalRecordNames]: source.internalRecords, [publicRecordNames]: source.publicRecords,
 				})),
 				parsedModules,
 				reusedParsedModules,
@@ -101,10 +104,13 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 	}
 	// hasInternalModifier in packageDeclarations tests the start of each
 	// top-level record. Frontend offsets count code points, including in comments.
-	const internal = record.accepted && source.includes('internal') && source.includes('record') ? new Set<number>() : undefined;
-	const validateSpan = spanValidator(source, internal);
-	let names: Map<number, string> | undefined;
+	const records = record.accepted && source.includes('record');
+	const internal = records && source.includes('internal') ? new Set<number>() : undefined;
+	const publicOffsets = records && source.includes('pub') ? new Set<number>() : undefined;
+	const validateSpan = spanValidator(source, internal, publicOffsets);
+	let names: Map<number, { readonly name: string; readonly public: boolean }> | undefined;
 	let internalRecords: string[] | undefined;
+	let publicRecords: string[] | undefined;
 	const nodes: readonly unknown[] = record.nodes;
 	if (nodes.length === 0 || record.root !== nodes.length - 1) {
 		throw new Error('Malformed Self-host frontend AST root');
@@ -118,11 +124,15 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 			throw new Error('Malformed Self-host frontend AST node');
 		}
 		const start = validateSpan(node.span);
-		if (node.kind === 'RecordDeclaration' && internal?.has(start)) (names ??= new Map()).set(index, node.text);
+		if (node.kind === 'RecordDeclaration') {
+			if (publicOffsets?.has(start)) (names ??= new Map()).set(index, { name: node.text, public: true });
+			else if (internal?.has(start)) (names ??= new Map()).set(index, { name: node.text, public: false });
+		}
 		if (index === record.root && names) {
 			for (const child of node.children) {
-				const name = names.get(child);
-				if (name !== undefined) (internalRecords ??= []).push(name);
+				const recordName = names.get(child);
+				if (recordName?.public === true) (publicRecords ??= []).push(recordName.name);
+				else if (recordName !== undefined) (internalRecords ??= []).push(recordName.name);
 			}
 		}
 	}
@@ -138,7 +148,7 @@ function validatedSource(result: ViruneResultValue<string>, source: string): Par
 	if (record.accepted !== (diagnostics.length === 0)) {
 		throw new Error('Self-host frontend acceptance contradicts its diagnostics');
 	}
-	return { text: source, parseJson, internalRecords: internalRecords && Object.freeze(internalRecords) };
+	return { text: source, parseJson, internalRecords: internalRecords && Object.freeze(internalRecords), publicRecords: publicRecords && Object.freeze(publicRecords) };
 }
 
 function validChildren(children: readonly unknown[], nodeIndex: number, accepted: boolean): boolean {
@@ -149,23 +159,28 @@ function validChildren(children: readonly unknown[], nodeIndex: number, accepted
 
 // Frontend offsets count code points. CRLF consumes two positions but starts
 // one new line. A token boundary cannot fall between its two characters.
-function spanValidator(source: string, internal: Set<number> | undefined): (value: unknown) => number {
+function spanValidator(source: string, internal: Set<number> | undefined, publicOffsets: Set<number> | undefined): (value: unknown) => number {
 	const starts = [0];
 	const ends: number[] = [];
 	let offset = 0;
 	let utf16 = 0;
 	let previousCR = false;
 	for (const character of source) {
-		if (character === '\n' && previousCR) {
-			starts[starts.length - 1] = offset + 1;
-		} else if (character === '\r' || character === '\n') {
-			ends.push(offset);
+		if (character === '\n') {
+			ends.push(previousCR ? offset - 1 : offset);
 			starts.push(offset + 1);
 		}
 		previousCR = character === '\r';
 		if (internal && character === 'i' && source.startsWith('internal', utf16)) internal.add(offset);
+		if (publicOffsets && character === 'p' && (source.startsWith('pub ', utf16) || source.startsWith('pub\t', utf16))) publicOffsets.add(offset);
 		utf16 += character.length;
 		offset++;
+	}
+	// A final CR pairs with the implicit LF. Other bare CRs are lexical
+	// errors on the current line and have a normal one-character span.
+	if (previousCR) {
+		ends.push(offset - 1);
+		starts.push(offset);
 	}
 	ends.push(offset);
 

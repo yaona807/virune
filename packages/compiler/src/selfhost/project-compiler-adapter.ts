@@ -8,7 +8,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import { FRONTEND_PARSE_SESSION_VERSION, internalRecordNames, type FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, internalRecordNames, publicRecordNames, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -262,7 +262,7 @@ function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendPars
 	const packets = request.sources.map(source => {
 		const packet = packetsByPath.get(source.path);
 		if (packet?.parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
-		return { ...source, parseJson: packet.parseJson, [internalRecordNames]: packet[internalRecordNames] };
+		return { ...source, parseJson: packet.parseJson, [internalRecordNames]: packet[internalRecordNames], [publicRecordNames]: packet[publicRecordNames] };
 	});
 	return {
 		schema: 'virune.selfhost.project-frontend.v1',
@@ -552,8 +552,9 @@ export function createCheckedProjectSession(
 					if (symbol.declarationKind === 'RecordDeclaration') addRecord(symbol.modulePath, symbol.name);
 				}
 				for (const packet of frontend.packets) {
-					const names = packet[internalRecordNames];
-					if (names) for (const name of names) addRecord(packet.path, name);
+					for (const names of [packet[internalRecordNames], packet[publicRecordNames]]) {
+						if (names) for (const name of names) addRecord(packet.path, name);
+					}
 				}
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {

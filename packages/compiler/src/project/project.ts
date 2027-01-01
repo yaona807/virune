@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type * as A from '../ast/nodes.js';
 import { checkModule, type SemanticModel } from '../checker/checker.js';
+import { referencedTypeNames, type TypeDeclaration } from '../checker/type-declarations.js';
 import { emitJavaScript, type EmitResult } from '../codegen/emitter.js';
 import { DiagnosticBag, type Diagnostic } from '../diagnostics/diagnostic.js';
 import { lowerToHir } from '../hir/lower.js';
@@ -13,9 +14,10 @@ import { collectIdentityViewRepetitions, discoverRepetitionHostLocator, type Rep
 import { validateRepetitionHostTypeScriptUsage } from '../interop/repetition-host-usage-validation.js';
 import { buildAst } from '../syntax/cst-to-ast.js';
 import { attachDocumentation } from '../syntax/documentation.js';
+import { FormattingSyntax } from '../syntax/formatting-syntax.js';
 import { parse } from '../syntax/parser.js';
 import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax/syntax-metadata.js';
-import { lex } from '../syntax/tokens.js';
+import { lex, type LexResult } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
 import { ImportOrigins, refreshImports, rememberImports } from './import-locations.js';
@@ -80,6 +82,7 @@ interface BuildFingerprintEvidence {
 	readonly configFingerprint: string;
 	readonly hostResolutionFingerprint: string;
 	readonly hasProjectError: boolean;
+	readonly nativeLinkKey: string;
 	readonly buildFingerprint: string;
 }
 
@@ -303,8 +306,24 @@ export async function loadConfig(root: string, host: ProjectHost = nodeProjectHo
 }
 
 export function parseSource(source: SourceFile): ParsedModule {
-	const diagnostics = new DiagnosticBag();
+	return parseLexedSource(source, lex(source.text));
+}
+
+interface FormattingParseResult extends ParsedModule {
+	readonly lexed: LexResult;
+	readonly syntax: FormattingSyntax;
+}
+
+/** Retain grouping information for formatting without changing the compiler AST. */
+export function parseSourceForFormatting(source: SourceFile): FormattingParseResult {
 	const lexed = lex(source.text);
+	const syntax = new FormattingSyntax(lexed.tokens, lexed.comments);
+	const parsed = parseLexedSource(source, lexed, lexed.comments.length === 0 ? undefined : syntax);
+	return { ...parsed, lexed, syntax };
+}
+
+function parseLexedSource(source: SourceFile, lexed: LexResult, formatting?: FormattingSyntax): ParsedModule {
+	const diagnostics = new DiagnosticBag();
 	for (const error of lexed.errors) diagnostics.error('L0001', error.message, spanAt(source.id, error.offset, error.length, error.line ?? 1, error.column ?? 1));
 	const parsed = parse(lexed.tokens);
 	for (const error of parsed.errors) {
@@ -323,7 +342,7 @@ export function parseSource(source: SourceFile): ParsedModule {
 	}
 	if (diagnostics.hasErrors) return { source, diagnostics: diagnostics.items };
 	try {
-		const ast = attachDocumentation(buildAst(source.id, parsed.cst), source, lexed.comments, lexed.tokens, diagnostics);
+		const ast = attachDocumentation(buildAst(source.id, parsed.cst, formatting), source, lexed.comments, lexed.tokens, diagnostics);
 		return { source, ast, diagnostics: diagnostics.items };
 	}
 	catch (error) { diagnostics.error('L9001', `AST construction failed: ${error instanceof Error ? error.message : String(error)}`, spanAt(source.id, 0, 1, 1, 1)); return { source, diagnostics: diagnostics.items }; }
@@ -548,7 +567,8 @@ export async function buildProject(
 			return ast === undefined || modulePackageScope(root, path) !== 'project' ? [] : [{ path, ast }];
 		}),
 	);
-	const { moduleInterfaces, reusedInterfaces } = buildModuleInterfaces(root, order, parsedByPath, resolvedImports, projectDiagnostics,
+	const sourceRoot = resolve(root, config.sourceDir);
+	const { moduleInterfaces, reusedInterfaces, nativeLinks } = buildModuleInterfaces(root, sourceRoot, order, parsedByPath, resolvedImports, projectDiagnostics,
 		cache === undefined ? undefined : leafInterfaces);
 	const internalSignatures = createInternalSignatureResolver(root, moduleInterfaces);
 	let repetitionHostFingerprint: string | undefined;
@@ -573,14 +593,19 @@ export async function buildProject(
 		// Repetition sites belong to the parse. The project-wide Host locator
 		// and its fingerprint still come from the current build.
 		const identityRepetitions = repetitionSites.get(parsed) ?? (parsed.ast === undefined ? [] : collectIdentityViewRepetitions(parsed.ast));
+		const links = nativeLinks.get(path);
 		let cached = cache?.get(path);
 		let evidence: BuildFingerprintEvidence | undefined;
 		if (cache !== undefined) {
 			const sourceHash = sourceHashes.get(path)!;
 			const hostResolutionFingerprint = identityRepetitions.length === 0 ? '' : repetitionHostFingerprint!;
+			// Providers can gain consumers without changing source. A re-export
+			// can also cross a package boundary without changing its signature.
+			const nativeLinkKey = links === undefined ? '' : JSON.stringify([[...links.imports].sort(), [...links.exports].sort()]);
 			const previous = cached?.parsed === parsed ? fingerprintEvidence.get(cached) : undefined;
 			if (previous !== undefined && previous.sourceHash === sourceHash && previous.configFingerprint === configFingerprint
 				&& previous.hostResolutionFingerprint === hostResolutionFingerprint && previous.hasProjectError === hasProjectError
+				&& previous.nativeLinkKey === nativeLinkKey
 				&& dependenciesMatch(previous.dependencies, parsed.ast?.imports, resolvedImports, interfaceHashes, moduleInterfaces)) {
 				evidence = previous;
 			} else {
@@ -589,8 +614,8 @@ export async function buildProject(
 					return target === undefined ? null : [target, interfaceHashes.get(target), moduleInterfaces.get(target)?.hasComponent];
 				});
 				// A change in traversal order can move a cycle error between unchanged sources.
-				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError]));
-				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, buildFingerprint };
+				const buildFingerprint = contentHash(JSON.stringify([sourceHash, dependencies, configFingerprint, hostResolutionFingerprint, hasProjectError, nativeLinkKey]));
+				evidence = { sourceHash, dependencies, configFingerprint: configFingerprint!, hostResolutionFingerprint, hasProjectError, nativeLinkKey, buildFingerprint };
 			}
 		}
 		let reusable = cached !== undefined && cached.parsed === parsed && evidence !== undefined
@@ -646,7 +671,7 @@ export async function buildProject(
 			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
 			mutableStats.checkedModules++;
-			const inSourceDirectory = isWithin(resolve(root, config.sourceDir), path);
+			const inSourceDirectory = isWithin(sourceRoot, path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
 				validateFrontendComponentEmissionBoundary(ast, semantic, semantic.diagnostics);
 			}
@@ -685,7 +710,7 @@ export async function buildProject(
 			const diagnostics = [...parsed.diagnostics, ...semantic.diagnostics.items];
 			let output: EmitResult | undefined; let outputPath: string | undefined;
 			if (!hasProjectError && !importDiagnostics.hasErrors && !diagnostics.some(item => item.severity === 'error') && inSourceDirectory) {
-				const relativePath = relative(resolve(root, config.sourceDir), path);
+				const relativePath = relative(sourceRoot, path);
 				outputPath = resolve(root, config.outDir, relativePath.replace(/\.virune$/u, hasComponent ? '.jsx' : '.js'));
 				const emissionModule: A.ModuleNode = { ...ast, imports: emissionImports };
 				const repetitionHost = identityRepetitions.length > 0 && repetitionHostLocator.status === 'ready'
@@ -696,6 +721,7 @@ export async function buildProject(
 					sourcesContent: config.sourcesContent,
 					sourcePath: relative(root, path).replaceAll('\\', '/'),
 					...(repetitionHost === undefined ? {} : { repetitionHost }),
+					...(links === undefined ? {} : { nativeLinks: links }),
 				});
 				mutableStats.emittedModules++;
 				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
@@ -988,7 +1014,6 @@ interface ExportEntry {
 	readonly visibility: ExportVisibility;
 }
 
-type TypeDeclaration = A.RecordDeclaration | A.EnumDeclaration | A.NewtypeDeclaration | A.TypeAliasDeclaration;
 
 interface ModuleInterface {
 	readonly hasComponent: boolean;
@@ -1003,6 +1028,7 @@ function exportVisibleTo(root: string, importerPath: string, entry: ExportEntry)
 
 function buildModuleInterfaces(
 	root: string,
+	sourceRoot: string,
 	order: readonly string[],
 	parsedByPath: ReadonlyMap<string, ParsedModule>,
 	resolvedImports: ReadonlyMap<A.ImportDeclaration, string>,
@@ -1010,6 +1036,15 @@ function buildModuleInterfaces(
 	cache: WeakMap<ParsedModule, ModuleInterface> | undefined,
 ) {
 	const interfaces = new Map<string, ModuleInterface>();
+	const nativeLinks = new Map<string, { imports: Set<string>; exports: Set<string> }>();
+	function linksFor(path: string) {
+		let links = nativeLinks.get(path);
+		if (links === undefined) {
+			links = { imports: new Set(), exports: new Set() };
+			nativeLinks.set(path, links);
+		}
+		return links;
+	}
 	let reusedInterfaces = 0;
 	for (const path of order) {
 		const parsed = parsedByPath.get(path);
@@ -1038,11 +1073,21 @@ function buildModuleInterfaces(
 		const importedTypes = new Map<string, ExportEntry>();
 		for (const importDeclaration of module.imports.filter(item => item.sourceKind === 'virune' && item.internal !== true)) {
 			const dependencyPath = resolvedImports.get(importDeclaration);
-			const dependencyInterface = dependencyPath === undefined ? undefined : interfaces.get(dependencyPath);
+			if (dependencyPath === undefined) continue;
+			const dependencyInterface = interfaces.get(dependencyPath);
 			if (dependencyInterface === undefined) continue;
 			for (const item of importDeclaration.items) {
 				const exported = dependencyInterface.exports.get(item.imported);
 				const visible = exported !== undefined && exportVisibleTo(root, path, exported);
+				// Only a provider emitted in this build can supply the native name.
+				// A local alias of a package export still carries just its public wrapper.
+				if (!importDeclaration.typeOnly && exported?.visibility === 'public' && !exported.typeOnly
+					&& exported.declaration.kind === 'FunctionDeclaration' && exported.declaration.attributes.some(item => item.name === 'jsExport')
+					&& importDeclaration.source.startsWith('.') && isWithin(sourceRoot, path) && isWithin(sourceRoot, dependencyPath)
+					&& (exported.originPath === dependencyPath || nativeLinks.get(dependencyPath)?.imports.has(item.imported))) {
+					linksFor(dependencyPath).exports.add(item.imported);
+					linksFor(path).imports.add(item.local);
+				}
 				if (visible && exported !== undefined && isTypeDeclaration(exported.declaration)) {
 					const previous = importedTypeVisibilities.get(item.local);
 					if (previous === undefined || exported.visibility === 'internal') importedTypeVisibilities.set(item.local, exported.visibility);
@@ -1065,7 +1110,7 @@ function buildModuleInterfaces(
 		interfaces.set(path, moduleInterface);
 		if (reusable) cache.set(parsed, moduleInterface);
 	}
-	return { moduleInterfaces: interfaces, reusedInterfaces };
+	return { moduleInterfaces: interfaces, reusedInterfaces, nativeLinks };
 }
 
 interface ImportModel {
@@ -1173,7 +1218,7 @@ function buildImportModel(
 				return typeReferenceCloner(rename, next, signatureTypeBindings, parameters);
 			};
 
-			for (const [name, declaration] of orderImportedAliases(requiredTypes)) {
+			for (const [name, declaration] of requiredTypes) {
 				const definitionId = typeDefinitionId(root, originPath, name);
 				const emittedKey = `${definitionId}:${rename.get(name)}`;
 				if (emittedTypeDefinitions.has(emittedKey)) continue;
@@ -1323,64 +1368,6 @@ function collectTypeClosure(module: A.ModuleNode, roots: ReadonlySet<string>, on
 		result.set(name, declaration);
 		for (const dependency of [...referencedTypeNames(declaration)].reverse()) pending.push(dependency);
 	}
-	return result;
-}
-
-function orderImportedAliases(types: ReadonlyMap<string, TypeDeclaration>): Iterable<readonly [string, TypeDeclaration]> {
-	// Alias targets need their dependencies first, but the checker finalizes
-	// nominal declarations in separate phases whose existing order must stay.
-	const seen = new Set<string>();
-	const ordered = new Set<string>();
-	const visit = (name: string): boolean => {
-		const declaration = types.get(name);
-		if (declaration?.kind !== 'TypeAliasDeclaration') return true;
-		if (seen.has(name)) return ordered.has(name);
-		seen.add(name);
-		for (const dependency of referencedTypeNames(declaration)) {
-			if (!visit(dependency)) return false;
-		}
-		ordered.add(name);
-		return true;
-	};
-	for (const name of types.keys()) visit(name);
-	if (ordered.size < 2) return types;
-	const aliases = ordered.values();
-	// Aliases in or depending on cycles keep their old slots.
-	return [...types].map(([name, declaration]) => {
-		if (!ordered.has(name)) return [name, declaration] as const;
-		const alias = aliases.next().value!;
-		return [alias, types.get(alias)!] as const;
-	});
-}
-
-function referencedTypeNames(declaration: A.Declaration): ReadonlySet<string> {
-	const result = new Set<string>();
-	const addReference = (reference: A.TypeReferenceNode, typeParameters: ReadonlySet<string>): void => {
-		if (reference.functionType !== undefined) {
-			for (const parameter of reference.functionType.parameters) addReference(parameter, typeParameters);
-			addReference(reference.functionType.result, typeParameters);
-			return;
-		}
-		// The parser uses $Tuple for structural syntax. Only its elements
-		// can name declarations in the owning module.
-		if (reference.name !== '$Tuple' && !typeParameters.has(reference.name)) result.add(reference.name);
-		for (const argument of reference.arguments) addReference(argument, typeParameters);
-	};
-	if (declaration.kind === 'FunctionDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const parameter of declaration.parameters) addReference(parameter.type, parameters);
-		if (declaration.returnType !== undefined) addReference(declaration.returnType, parameters);
-	} else if (declaration.kind === 'ComponentDeclaration') {
-		for (const parameter of declaration.parameters) addReference(parameter.type, new Set());
-	} else if (declaration.kind === 'RecordDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const field of declaration.fields) addReference(field.type, parameters);
-	} else if (declaration.kind === 'EnumDeclaration') {
-		const parameters = new Set(declaration.typeParameters.map(item => item.name));
-		for (const variant of declaration.variants) for (const value of variant.values) addReference(value, parameters);
-	} else if (declaration.kind === 'NewtypeDeclaration') addReference(declaration.underlying, new Set());
-	else if (declaration.kind === 'TypeAliasDeclaration') addReference(declaration.target, new Set(declaration.typeParameters.map(item => item.name)));
-	else if (declaration.kind === 'TopLevelLetDeclaration' && declaration.annotation !== undefined) addReference(declaration.annotation, new Set());
 	return result;
 }
 
