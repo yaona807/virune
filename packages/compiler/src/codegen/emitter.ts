@@ -58,7 +58,6 @@ export class JavaScriptEmitter {
 	#contextName = '$ctx';
 	#temporary = 0;
 	#currentAsync = false;
-	readonly #deferStacks: string[] = [];
 
 	public constructor(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}) {
 		this.#semantic = hir.semantic;
@@ -260,7 +259,7 @@ export class JavaScriptEmitter {
 			this.#writer.line('try {');
 			this.#writer.indent(() => {
 				if (declaration.expressionBody) this.#writer.line(`return ${this.expression(declaration.body as A.Expression)};`);
-				else this.emitBlock(declaration.body as A.BlockStatement);
+				else this.emitCallableBody(declaration.body as A.BlockStatement);
 			});
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
@@ -285,7 +284,7 @@ export class JavaScriptEmitter {
 		this.#componentParameterReads.clear();
 		for (const parameter of declaration.parameters) {
 			if (parameter.symbolId === undefined) return panicEmitter(`Component parameter ${parameter.name} reached emission without a symbol`);
-			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${JSON.stringify(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)})`);
+			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${javascriptStringLiteral(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)})`);
 		}
 		const previousAsync = this.#currentAsync;
 		const previousContextName = this.#contextName;
@@ -295,7 +294,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
 			this.#writer.line('try {');
-			this.#writer.indent(() => this.emitBlock(declaration.body));
+			this.#writer.indent(() => this.emitCallableBody(declaration.body));
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
 				this.#writer.line('if (isPropagation($error)) return $error.value;');
@@ -315,7 +314,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			const validated = declaration.parameters.map((parameter, index) => {
 				const local = `$arg_${safeName(parameter.name)}`;
-				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)});`);
+				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)});`);
 				return local;
 			});
 			const call = `${implementationName}(${[...validated, 'rootTaskContext()'].join(', ')})`;
@@ -387,54 +386,64 @@ export class JavaScriptEmitter {
 		const previousAsync = this.#currentAsync; this.#currentAsync = declaration.async;
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
-			this.emitBlock(declaration.body);
+			this.emitCallableBody(declaration.body);
 		});
 		this.#currentAsync = previousAsync;
 		this.#writer.line('});');
 	}
 
-	private emitBlock(block: A.BlockStatement): void {
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) { for (const statement of block.statements) this.emitStatement(statement); return; }
+	private emitCallableBody(block: A.BlockStatement): void {
+		if (!registersDefer(block)) return this.emitBlock(block);
 		const stack = `$defers${this.#temporary++}`;
 		const primary = `$primary${this.#temporary++}`;
 		this.#writer.line(`const ${stack} = [];`);
 		this.#writer.line(`let ${primary};`);
 		this.#writer.line('try {');
-		this.#deferStacks.push(stack);
-		this.#writer.indent(() => { for (const statement of block.statements) this.emitStatement(statement); });
-		this.#deferStacks.pop();
+		this.#writer.indent(() => this.emitBlock(block, stack));
 		this.#writer.line('} catch ($error) {');
 		this.#writer.indent(() => { this.#writer.line(`${primary} = $error;`); this.#writer.line('throw $error;'); });
 		this.#writer.line('} finally {');
-		this.#writer.indent(() => this.#writer.line(`${this.#currentAsync ? 'await runDefersAsync' : 'runDefers'}(${stack}, ${primary});`));
+		this.#writer.indent(() => this.#writer.line(this.cleanupStatement(stack, primary, this.#currentAsync)));
 		this.#writer.line('}');
 	}
 
-	private emitStatement(statement: A.Statement): void {
+	private cleanupStatement(stack: string, primary: string, async: boolean): string {
+		// Empty cleanup stacks must not create a suspension point.
+		return async ? `if (${stack}.length !== 0) await runDefersAsync(${stack}, ${primary});` : `runDefers(${stack}, ${primary});`;
+	}
+
+	private emitBlock(block: A.BlockStatement, deferStack?: string): void {
+		for (const statement of block.statements) this.emitStatement(statement, deferStack);
+	}
+
+	private emitStatement(statement: A.Statement, deferStack?: string): void {
 		this.#writer.mark(statement.span);
 		switch (statement.kind) {
 			case 'LetStatement': this.#writer.line(`${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value)};`); break;
 			case 'ReturnStatement': this.#writer.line(this.returnStatement(statement)); break;
-			case 'IfStatement': this.emitIf(statement); break;
+			case 'IfStatement': this.emitIf(statement, deferStack); break;
 			case 'ForStatement': {
 				this.#writer.line(`for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable)}) {`);
-				this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+				this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			}
-			case 'WhileStatement': this.#writer.line(this.whileHeader(statement.condition, this.#contextName)); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+			case 'WhileStatement': this.#writer.line(this.whileHeader(statement.condition, this.#contextName)); this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			case 'AssignmentStatement':
 				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
 				this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`);
 				break;
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				this.#writer.line(`${this.expression(statement.target)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value)};`);
+				this.#writer.line(`${this.expression(statement.target)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value)};`);
 				break;
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				this.#writer.line(`${this.expression(statement.target)}[${this.expression(statement.index)}] = ${this.expression(statement.value)};`);
 				break;
-			case 'DeferStatement': { const stack = this.#deferStacks.at(-1); if (stack === undefined) throw new Error('defer emitted outside deferred block'); this.#writer.line(`${stack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`); break; }
+			case 'DeferStatement': {
+				if (deferStack === undefined) throw new Error('defer emitted outside a callable cleanup scope');
+				this.#writer.line(`${deferStack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`);
+				break;
+			}
 			case 'BreakStatement': this.#writer.line('break;'); break;
 			case 'ContinueStatement': this.#writer.line('continue;'); break;
 			case 'DiscardStatement': this.#writer.line(`void ${this.expression(statement.expression)};`); break;
@@ -442,11 +451,11 @@ export class JavaScriptEmitter {
 		}
 	}
 
-	private emitIf(statement: A.IfStatement): void {
-		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock));
+	private emitIf(statement: A.IfStatement, deferStack?: string): void {
+		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock, deferStack));
 		if (statement.elseBranch === undefined) this.#writer.line('}');
-		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement)); this.#writer.line('}'); }
-		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement)); this.#writer.line('}'); }
+		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement, deferStack)); this.#writer.line('}'); }
+		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement, deferStack)); this.#writer.line('}'); }
 	}
 
 	private returnStatement(statement: A.ReturnStatement, contextName = this.#contextName): string {
@@ -623,7 +632,7 @@ export class JavaScriptEmitter {
 		if (evidence.sourceKind === 'external-array') lines.push(`\t\t\tif (!Object.prototype.hasOwnProperty.call(${sourceName}, ${sourceIndexName})) continue;`);
 		lines.push(`\t\t\tconst ${itemName} = ${sourceName}[${sourceIndexName}];`);
 		if (indexName !== undefined) lines.push(`\t\t\tconst ${indexName} = ${sourceIndexName};`);
-		lines.push(`\t\t\tconst ${identityName} = ${JSON.stringify(tag)} + (${this.expression(identity, snapshotContextName)});`);
+		lines.push(`\t\t\tconst ${identityName} = ${javascriptStringLiteral(tag)} + (${this.expression(identity, snapshotContextName)});`);
 		lines.push(`\t\t\tif (${identitySeenName}.has(${identityName})) throw new Error('Duplicate View repetition identity');`);
 		lines.push(`\t\t\t${identitySeenName}.add(${identityName});`);
 		lines.push(`\t\t\t${entriesName}.push({ id: ${identityName}, index: ${sourceIndexName}, value: ${itemName} });`);
@@ -664,7 +673,7 @@ export class JavaScriptEmitter {
 			const projectedSyncExternal = entry.value.kind === 'LambdaExpression' && projection?.descriptor.version === 'virune-callable-shim/v2' && projection.descriptor.async === false;
 			const raw = projectedSyncExternal ? this.lambdaExpression(entry.value, contextName, true) : this.expression(entry.value, contextName);
 			const value = projection === undefined ? raw : this.callableProjection(raw, projection.descriptor);
-			return `[${JSON.stringify(entry.name)}]: ${value}`;
+			return `[${javascriptStringLiteral(entry.name)}]: ${value}`;
 		});
 		return `({ ${entries.join(', ')} })`;
 	}
@@ -677,25 +686,24 @@ export class JavaScriptEmitter {
 		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
 		if (expression.expressionBody) lines.push(...this.inlineScope(2, () => [`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`]));
-		else lines.push(...this.inlineBlock(expression.body as A.BlockStatement, contextName, expression.async, 2));
+		else lines.push(...this.inlineCallableBody(expression.body as A.BlockStatement, contextName, expression.async, 2));
 		lines.push('\t} catch ($error) {', '\t\tif (isPropagation($error)) return $error.value;', '\t\tthrow $error;', '\t}', '}');
 		return `(${lines.join('\n')})`;
 	}
 
-	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
-		return this.inlineScope(indent, () => this.inlineBlockBody(block, contextName, async, indent));
-	}
-
-	private inlineBlockBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineCallableBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+		if (!registersDefer(block)) return this.inlineBlock(block, contextName, async, indent);
 		const prefix = '\t'.repeat(indent);
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) return block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent));
 		const stack = `$lambdaDefers${this.#temporary++}`;
 		const primary = `$lambdaPrimary${this.#temporary++}`;
 		const lines = [`${prefix}const ${stack} = [];`, `${prefix}let ${primary};`, `${prefix}try {`];
-		for (const statement of block.statements) lines.push(...this.inlineStatement(statement, contextName, async, indent + 1, stack));
-		lines.push(`${prefix}} catch ($error) {`, `${prefix}\t${primary} = $error;`, `${prefix}\tthrow $error;`, `${prefix}} finally {`, `${prefix}\t${async ? 'await runDefersAsync' : 'runDefers'}(${stack}, ${primary});`, `${prefix}}`);
+		lines.push(...this.inlineBlock(block, contextName, async, indent + 1, stack));
+		lines.push(`${prefix}} catch ($error) {`, `${prefix}\t${primary} = $error;`, `${prefix}\tthrow $error;`, `${prefix}} finally {`, `${prefix}\t${this.cleanupStatement(stack, primary, async)}`, `${prefix}}`);
 		return lines;
+	}
+
+	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
+		return this.inlineScope(indent, () => block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent, deferStack)));
 	}
 
 	private inlineStatement(statement: A.Statement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
@@ -708,7 +716,7 @@ export class JavaScriptEmitter {
 				return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				return [`${prefix}${this.expression(statement.target, contextName)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value, contextName)};`];
+				return [`${prefix}${this.expression(statement.target, contextName)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value, contextName)};`];
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				return [`${prefix}${this.expression(statement.target, contextName)}[${this.expression(statement.index, contextName)}] = ${this.expression(statement.value, contextName)};`];
@@ -720,18 +728,18 @@ export class JavaScriptEmitter {
 				if (deferStack === undefined) throw new Error('defer emitted without an inline defer stack');
 				return [`${prefix}${deferStack}.push(${async ? 'async ' : ''}() => ${this.expression(statement.expression, contextName)});`];
 			}
-			case 'WhileStatement': return [prefix + this.whileHeader(statement.condition, contextName), ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent);
+			case 'WhileStatement': return [prefix + this.whileHeader(statement.condition, contextName), ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent, deferStack);
 		}
 	}
 
-	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
 		const prefix = '\t'.repeat(indent);
-		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1)];
+		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1, deferStack)];
 		if (statement.elseBranch === undefined) return [...lines, `${prefix}}`];
-		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
-		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
+		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
+		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
 	}
 
 	private literal(expression: A.LiteralExpression): string {
@@ -858,7 +866,7 @@ export class JavaScriptEmitter {
 				'Set.empty': 'setEmpty', 'Set.from': 'setFrom', 'Set.add': 'setAdd', 'Set.has': 'setHas', 'Set.remove': 'setRemove', 'Set.size': 'setSize', 'Set.toList': 'setToList', 'Set.union': 'setUnion', 'Set.intersection': 'setIntersection', 'Set.difference': 'setDifference',
 				'Queue.empty': 'queueEmpty', 'Queue.enqueue': 'queueEnqueue', 'Queue.dequeue': 'queueDequeue', 'Stack.empty': 'stackEmpty', 'Stack.push': 'stackPush', 'Stack.pop': 'stackPop',
 				'String.codePoints': 'stringCodePoints', 'String.graphemes': 'stringGraphemes', 'String.graphemeLength': 'stringGraphemeLength', 'String.normalizeNfc': 'stringNormalizeNfc', 'String.normalizeNfd': 'stringNormalizeNfd', 'String.normalizeNfkc': 'stringNormalizeNfkc', 'String.normalizeNfkd': 'stringNormalizeNfkd', 'String.length': 'stringLength', 'String.trim': 'stringTrim', 'String.trimStart': 'stringTrimStart', 'String.trimEnd': 'stringTrimEnd', 'String.contains': 'stringContains', 'String.startsWith': 'stringStartsWith', 'String.endsWith': 'stringEndsWith', 'String.toLowerCase': 'stringToLowerCase', 'String.toUpperCase': 'stringToUpperCase', 'String.split': 'stringSplit', 'String.slice': 'stringSlice', 'String.join': 'stringJoin', 'String.replace': 'stringReplace', 'String.at': 'stringAt', 'String.isEmpty': 'stringIsEmpty', 'String.isNotEmpty': 'stringIsNotEmpty',
-				'ByteOrder.BigEndian': JSON.stringify('BigEndian'), 'ByteOrder.LittleEndian': JSON.stringify('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
+				'ByteOrder.BigEndian': javascriptStringLiteral('BigEndian'), 'ByteOrder.LittleEndian': javascriptStringLiteral('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
 				'Debug.format': 'debugValue',
 				'Option.map': 'optionMap', 'Option.andThen': 'optionAndThen', 'Option.filter': 'optionFilter', 'Option.unwrapOr': 'optionUnwrapOr', 'Option.toResult': 'optionToResult', 'Option.collect': 'optionCollect',
 				'Result.map': 'resultMap', 'Result.mapError': 'resultMapError', 'Result.andThen': 'resultAndThen', 'Result.orElse': 'resultOrElse', 'Result.unwrapOr': 'resultUnwrapOr', 'Result.toOption': 'resultToOption', 'Result.collect': 'resultCollect', 'Result.collectErrors': 'resultCollectErrors',
@@ -1001,9 +1009,16 @@ export class JavaScriptEmitter {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return { condition: 'true', bindings: [] };
 			case 'BindingPattern': return { condition: 'true', bindings: [bind(pattern, target)] };
-			case 'LiteralPattern': return { condition: `viruneEquals(${target}, ${JSON.stringify(pattern.value)})`, bindings: [] };
+			case 'LiteralPattern': {
+				// Emit only primitive syntax after discriminating the checked value.
+				const value = pattern.value;
+				const literal = typeof value === 'string' ? javascriptStringLiteral(value)
+					: typeof value === 'boolean' ? (value ? 'true' : 'false')
+					: Number.isFinite(value) ? Number(value).toString() : 'null';
+				return { condition: `viruneEquals(${target}, ${literal})`, bindings: [] };
+			}
 			case 'VariantPattern': {
-				const conditions = [`${target}.$tag === ${JSON.stringify(pattern.name)}`]; const bindings: string[] = [];
+				const conditions = [`${target}.$tag === ${javascriptStringLiteral(pattern.name)}`]; const bindings: string[] = [];
 				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
@@ -1141,6 +1156,19 @@ export class JavaScriptEmitter {
 	private exportPrefix(attributes: readonly A.AttributeNode[]): string { return attributes.some(item => item.name === 'jsExport') ? 'export ' : ''; }
 }
 
+
+// Only statement blocks inherit the enclosing cleanup stack. Expressions
+// can contain lambdas, each with its own registrations and exit paths.
+function registersDefer(node: A.BlockStatement | A.Statement): boolean {
+	switch (node.kind) {
+		case 'DeferStatement': return true;
+		case 'BlockStatement': return node.statements.some(registersDefer);
+		case 'ForStatement':
+		case 'WhileStatement': return registersDefer(node.body);
+		case 'IfStatement': return registersDefer(node.thenBlock) || (node.elseBranch !== undefined && registersDefer(node.elseBranch));
+		default: return false;
+	}
+}
 
 export function emitJavaScript(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}): EmitResult {
 	return new JavaScriptEmitter(hir, source, outputFile, options).emit(hir.module);
