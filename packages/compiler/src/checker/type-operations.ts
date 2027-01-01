@@ -34,7 +34,7 @@ class MutableSlot {
 	readonly #specializations = new Set<NodeId>();
 	fixed = false;
 
-	public constructor(readonly parameter: TypeId, readonly activationRegions?: readonly NodeId[]) {}
+	public constructor(readonly parameter: TypeId, private readonly endedReaders: ReadonlyMap<NodeId, NodeId | undefined>, readonly activationRegions?: readonly NodeId[]) {}
 
 	public get specialized(): boolean {
 		if (this.activationRegions === undefined) return false; // A join is not mutable storage.
@@ -43,14 +43,24 @@ class MutableSlot {
 	}
 
 	private survives(region: NodeId): boolean {
+		if (this.endedReaders.has(region)) {
+			const owner = this.endedReaders.get(region);
+			if (owner === undefined || this.activationRegions?.includes(owner)) return false;
+		}
 		return this.activationRegions === undefined || !this.activationRegions.includes(region);
 	}
 
-	public read(source: MutableSlot): boolean {
+	public read(source: MutableSlot, undo?: (() => void)[]): boolean {
 		if (source === this) return !(this.fixed && this.specialized);
+		// The same source may already be visible on entry to the arm.
+		// Undo only newly introduced dependencies and fixed slots.
+		if (undo && !this.#sources.has(source)) undo.push(() => {
+			this.#sources.delete(source);
+			source.#readers.delete(this);
+		});
 		this.#sources.add(source);
 		source.#readers.add(this);
-		let valid = !source.fixed || this.markFixed();
+		let valid = !source.fixed || this.markFixed(undo);
 		// Later assignments affect a prior repeated call only if the binding
 		// survives that repetition. Existing reads still see their sources.
 		for (const region of this.#specializations) {
@@ -59,13 +69,14 @@ class MutableSlot {
 		return valid;
 	}
 
-	public markFixed(): boolean {
+	public markFixed(undo?: (() => void)[]): boolean {
 		let valid = true;
 		const pending: MutableSlot[] = [this];
 		while (pending.length) {
 			const slot = pending.pop()!;
 			if (slot.specialized) valid = false;
 			if (slot.fixed) continue;
+			undo?.push(() => { slot.fixed = false; });
 			slot.fixed = true;
 			for (const reader of slot.#readers) pending.push(reader);
 		}
@@ -90,6 +101,7 @@ class MutableSlot {
 export class TypeOperations {
 	readonly #arena: TypeArena;
 	readonly #mutableSlots = new Map<TypeId, MutableSlot>();
+	readonly #endedReaders = new Map<NodeId, NodeId | undefined>();
 	readonly #diagnostics: DiagnosticBag;
 	readonly #appliedNamed = new Map<TypeId, AppliedNamed>();
 	readonly #specializedNamed = new Map<string, TypeId>();
@@ -261,6 +273,19 @@ export class TypeOperations {
 		return false;
 	}
 
+	// Lambdas created on a returning arm cannot be called on its
+	// sibling. A binding from an outer activation can still be read.
+	public endReaders(lambdas: readonly NodeId[], owner: NodeId | undefined): void {
+		for (const id of lambdas) this.#endedReaders.set(id, owner);
+	}
+
+	public hasMutableCapture(typeId: TypeId): boolean {
+		if (!this.#mutableSlots.size) return false;
+		let found = false;
+		this.matchVariables(typeId, typeId, (_, id) => { if (this.#mutableSlots.has(id)) found = true; });
+		return found;
+	}
+
 	// A repeated read can see a different value after type refinement.
 	// Give its open slots private identities so an assignment cannot affect
 	// another binding that started out with the same inferred type.
@@ -274,7 +299,7 @@ export class TypeOperations {
 			const slot = this.#arena.variable(name);
 			slots.set(id, slot);
 			// Calling this value can itself read another mutable binding.
-			const capture = new MutableSlot(parameter, activationRegions);
+			const capture = new MutableSlot(parameter, this.#endedReaders, activationRegions);
 			const source = this.#mutableSlots.get(id);
 			if (source) capture.read(source);
 			this.#mutableSlots.set(slot, capture);
@@ -282,14 +307,14 @@ export class TypeOperations {
 		return this.substitute(typeId, slots);
 	}
 
-	public refineMutable(before: TypeId, after: TypeId): boolean {
+	public refineMutable(before: TypeId, after: TypeId, undo?: (() => void)[]): boolean {
 		let valid = true;
 		this.matchVariables(before, after, (_, id, value) => {
 			const slot = this.#mutableSlots.get(id);
 			if (!slot) return;
 			const source = this.#mutableSlots.get(value);
-			if (source && !slot.read(source)) valid = false;
-			if (slot.parameter === value && !slot.markFixed()) valid = false;
+			if (source && !slot.read(source, undo)) valid = false;
+			if (slot.parameter === value && !slot.markFixed(undo)) valid = false;
 			if (slot.fixed && slot.specialized) valid = false;
 		});
 		return valid;
@@ -312,7 +337,7 @@ export class TypeOperations {
 				if (!first) additions.set(left, right);
 				else {
 					const joined = this.#arena.variable(name);
-					const capture = new MutableSlot(fixed);
+					const capture = new MutableSlot(fixed, this.#endedReaders);
 					capture.read(first);
 					capture.read(other);
 					this.#mutableSlots.set(joined, capture);

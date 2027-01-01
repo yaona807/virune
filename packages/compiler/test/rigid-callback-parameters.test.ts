@@ -162,6 +162,86 @@ pub fn second() -> String? => before("word")`);
 	assert.deepEqual(api.second(), api.first());
 });
 
+test('only assignments on paths reaching a call fix its result type', async () => {
+	const program = (reader: string, body: string) => `fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut make = fn() => None
+ ${reader}
+ ${body}
+}
+pub fn first() -> Int? => choose("text", true)
+pub fn second() -> Int? => choose("text", false)`;
+	const write = 'make = fn() => Some(x)';
+	const branch = (yes: string, no?: string) => `if flag {\n${yes}\n}` + (no ? ` else {\n${no}\n}` : '');
+	for (const [reader, call] of [['', 'return make()'], ['let read = fn() => make()', 'return read()']] as const) {
+		for (const body of [
+			branch(`${write}\nreturn None`) + '\n' + call,
+			branch(write, call) + '\nreturn None',
+			branch(`let safe = fn() -> Int? => make()\nreturn safe()`, write) + '\nreturn None',
+			branch(call) + ` else if !flag {\n${write}\nreturn None\n}\n${call}`,
+		]) {
+			const api = await execute(program(reader, body));
+			assert.deepEqual(api.first(), { $tag: 'None', $values: [] });
+			assert.deepEqual(api.second(), api.first());
+		}
+		for (const body of [
+			branch(write) + '\n' + call,
+			branch(`${write}\n${call}`) + '\nreturn None',
+			branch('return None', write) + '\n' + call,
+		]) rejected(program(reader, body), 'Option<T> cannot be used as Option<Int>');
+	}
+});
+
+test('a jump out of a branch can carry a write beyond the loop', () => {
+	for (const jump of ['break', 'continue']) rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut make = fn() => None
+ for n in [1] {
+  if flag {
+   make = fn() => Some(x)
+   if flag {
+    ${jump}
+   }
+   return None
+  }
+ }
+ return make()
+}`, 'Option<T> cannot be used as Option<Int>');
+});
+
+test('returning from a callback preserves its writes and escaping readers', () => {
+	rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut saved = fn() => None
+ let update = fn() -> Unit {
+  let mut make = fn() => None
+  let save = fn() -> Unit {
+   saved = fn() => make()
+  }
+  discard save()
+  if flag {
+   make = fn() => Some(x)
+   return Unit
+  }
+ }
+ discard update()
+ return saved()
+}`, 'Option<T> cannot be used as Option<Int>');
+	rejected(`fn forward<T>(f: fn() -> fn() -> T?) -> fn() -> fn() -> T? => f
+fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut source = fn() => None
+ let create = forward(fn() {
+  let mut make = fn() => None
+  let read = fn() => make()
+  if flag {
+   make = fn() => source()
+   return read
+  }
+  return read
+ })
+ let saved = create()
+ source = fn() => Some(x)
+ return saved()
+}`, 'Option<T> cannot be used as Option<Int>');
+});
+
 test('capturing a callable does not expand unrelated recursive members', () => {
 	const result = compile(`
 record Node { next: Node? }

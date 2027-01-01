@@ -34,7 +34,29 @@ import { TypeOperations } from './type-operations.js';
 const maximumSafeFfiDescriptorDepth = 64;
 type SafeFfiProblem = 'depth' | 'unsafe';
 
+interface BindingWrite {
+	readonly target: SymbolInfo;
+	readonly value: TypeId;
+	readonly span: SourceSpan;
+	diagnosed?: boolean;
+}
+
+// Check each arm from the same incoming bindings. Only changes to
+// pre-existing storage need to be unwound before checking its sibling.
+interface RefinementBranch {
+	readonly scope: Scope;
+	readonly owner: FunctionContext;
+	readonly loopDepth: number;
+	readonly writes: BindingWrite[];
+	readonly undo: (() => void)[];
+	readonly lambdas: NodeId[];
+	returns: boolean;
+	jumps: boolean;
+}
+
 interface FunctionContext {
+	readonly enclosing?: FunctionContext;
+	exportsCapture?: boolean;
 	readonly declaration: A.FunctionDeclaration | A.ComponentDeclaration | A.TestDeclaration | A.LambdaExpression;
 	readonly scope: Scope;
 	readonly async: boolean;
@@ -151,6 +173,7 @@ export class TypeChecker {
 	readonly #effects = new EffectRegistry();
 	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
 	#currentFunction: FunctionContext | undefined;
+	#branch: RefinementBranch | undefined;
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
 	#currentComponentChildrenSlots = 0;
@@ -684,6 +707,76 @@ export class TypeChecker {
 		if (derives.includes('Json')) for (const component of components) if (!this.supportsJson(component)) { this.diagnostics.error('L2062', `${typeName} cannot derive Json because ${this.arena.display(component)} is not JSON-compatible`, span); break; }
 	}
 
+	private checkBranch(node: A.BlockStatement | A.IfStatement, scope: Scope): RefinementBranch | undefined {
+		const parent = this.#branch;
+		const owner = this.#currentFunction;
+		const branch: RefinementBranch | undefined = owner?.typeParameters.size
+			? { scope, owner, loopDepth: this.#loopDepth, writes: [], undo: [], lambdas: [], returns: false, jumps: false }
+			: undefined;
+		this.#branch = branch;
+		if (node.kind === 'BlockStatement') this.checkBlock(node, scope);
+		else this.checkStatement(node, scope);
+		this.#branch = parent;
+		if (!branch) return;
+		for (let i = branch.undo.length - 1; i >= 0; i--) branch.undo[i]!();
+		if (branch.jumps && parent?.owner === branch.owner && parent.loopDepth === branch.loopDepth) parent.jumps = true;
+		// A loop jump can reach the next iteration or leave the loop.
+		// A lambda's return can leave a reader in the caller's hands.
+		if (branch.returns && !branch.jumps && !branch.owner.exportsCapture) {
+			const declaration = branch.owner.declaration;
+			this.#types.endReaders(branch.lambdas, declaration.kind === 'LambdaExpression' ? declaration.id : undefined);
+			branch.writes.length = 0;
+		} else if (parent) {
+			for (const id of branch.lambdas) parent.lambdas.push(id);
+		}
+		return branch;
+	}
+
+	private recordReturn(value?: TypeId): void {
+		const branch = this.#branch;
+		if (!branch || branch.owner !== this.#currentFunction) return;
+		if (branch.loopDepth === this.#loopDepth) branch.returns = true;
+		if (value !== undefined && this.#types.hasMutableCapture(value)) branch.owner.exportsCapture = true;
+	}
+
+	private refineBinding(write: BindingWrite): void {
+		const { target, value, span } = write;
+		const before = target.typeId;
+		const context = this.#currentFunction;
+		if (!context?.typeParameters.size) return;
+		const refined = this.#types.retainCaptures(before, value, context.typeParameters);
+		if (before === refined) return;
+		// A callback can save a local reader outside several enclosing
+		// lambdas. Returning from those lambdas does not end its lifetime.
+		for (let fn: FunctionContext | undefined = context; fn?.declaration.kind === 'LambdaExpression'; fn = fn.enclosing) {
+			if (fn.scope.parent?.lookup(target.name) !== target) break;
+			fn.exportsCapture = true;
+		}
+		const branch = this.#branch?.scope.lookup(target.name) === target ? this.#branch : undefined;
+		if (branch) {
+			branch.writes.push(write);
+			branch.undo.push(() => { target.typeId = before; });
+		}
+		// A reader first seen after a conditional write must still
+		// refer to the original storage when the write is unwound.
+		const captured = branch ? this.captureBinding(target, context) : this.#capturedMutable.get(target.id);
+		// Replaying a live write can expose a new conflict with a loop
+		// reader in the other arm. Report each source assignment once.
+		if (captured !== undefined && !this.#types.refineMutable(captured, refined, branch?.undo) && !write.diagnosed) {
+			write.diagnosed = true;
+			this.diagnostics.error('L2043', `A closure or loop reads ${target.name} at an incompatible type. Annotate the mutable binding with its intended type`, span);
+		}
+		target.typeId = refined;
+	}
+
+	private captureBinding(symbol: SymbolInfo, context: FunctionContext): TypeId {
+		const prior = this.#capturedMutable.get(symbol.id);
+		if (prior !== undefined) return prior;
+		const captured = this.#types.captureMutable(symbol.typeId, context.typeParameters, this.#mutableActivationRegions.get(symbol.id) ?? []);
+		this.#capturedMutable.set(symbol.id, captured);
+		return captured;
+	}
+
 	private checkBlock(block: A.BlockStatement, parent: Scope): void {
 		const scope = new Scope(parent);
 		for (const statement of block.statements) this.checkStatement(statement, scope);
@@ -714,16 +807,20 @@ export class TypeChecker {
 					break;
 				}
 				const typeId = statement.value === undefined ? this.arena.unit : this.checkExpression(statement.value, scope, this.#currentFunction?.returnType);
+				this.recordReturn(typeId);
 				this.#currentFunction?.returnTypes.push(typeId);
 				if (this.#currentFunction?.returnType !== undefined && !this.isAssignable(typeId, this.#currentFunction.returnType)) this.typeMismatch(typeId, this.#currentFunction.returnType, statement.span);
 				break;
 			}
-			case 'IfStatement':
+			case 'IfStatement': {
 				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
-				this.checkBlock(statement.thenBlock, scope);
-				if (statement.elseBranch?.kind === 'BlockStatement') this.checkBlock(statement.elseBranch, scope);
-				else if (statement.elseBranch !== undefined) this.checkStatement(statement.elseBranch, scope);
+				const thenBranch = this.checkBranch(statement.thenBlock, scope);
+				const elseBranch = statement.elseBranch && this.checkBranch(statement.elseBranch, scope);
+				if (thenBranch) for (const write of thenBranch.writes) this.refineBinding(write);
+				if (elseBranch) for (const write of elseBranch.writes) this.refineBinding(write);
+				if (thenBranch?.returns && elseBranch?.returns) this.recordReturn();
 				break;
+			}
 			case 'ForStatement': {
 				const iterableType = this.arena.get(this.checkExpression(statement.iterable, scope));
 				let itemType = this.arena.error;
@@ -753,8 +850,13 @@ export class TypeChecker {
 				this.#repetitionRegions = previousRegions;
 				break;
 			}
-			case 'BreakStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span); break;
-			case 'ContinueStatement': if (this.#loopDepth === 0) this.diagnostics.error('L2096', 'continue can be used only inside a loop', statement.span); break;
+			case 'BreakStatement': case 'ContinueStatement':
+				if (this.#branch && this.#branch.owner === this.#currentFunction && this.#branch.loopDepth === this.#loopDepth) this.#branch.jumps = true;
+				if (this.#loopDepth === 0) {
+					if (statement.kind === 'BreakStatement') this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span);
+					else this.diagnostics.error('L2096', 'continue can be used only inside a loop', statement.span);
+				}
+				break;
 			case 'DiscardStatement': this.checkExpression(statement.expression, scope); break;
 			case 'AssignmentStatement': {
 				if (statement.invalidTarget !== undefined) {
@@ -771,14 +873,7 @@ export class TypeChecker {
 					const valueType = this.checkExpression(statement.value, scope, target.typeId);
 					if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span);
 					if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span);
-					else {
-						const refined = this.#types.retainCaptures(target.typeId, valueType, this.#currentFunction?.typeParameters);
-						const captured = this.#capturedMutable.get(target.id);
-						if (refined !== target.typeId && captured !== undefined && !this.#types.refineMutable(captured, refined)) {
-							this.diagnostics.error('L2043', `A closure or loop reads ${statement.name} at an incompatible type. Annotate the mutable binding with its intended type`, statement.value.span);
-						}
-						target.typeId = refined;
-					}
+					else this.refineBinding({ target, value: valueType, span: statement.value.span });
 				}
 				break;
 			}
@@ -865,8 +960,7 @@ export class TypeChecker {
 						|| (context.declaration.kind === 'LambdaExpression' && context.scope.parent?.lookup(symbol.name) === symbol))) {
 						// A closure or a later iteration can see a subsequent assignment.
 						// A direct copy outside that scope keeps the original value.
-						typeId = this.#capturedMutable.get(symbol.id) ?? this.#types.captureMutable(typeId, context.typeParameters, this.#mutableActivationRegions.get(symbol.id) ?? []);
-						this.#capturedMutable.set(symbol.id, typeId);
+						typeId = this.captureBinding(symbol, context);
 					}
 					if (symbol.typeOnly) this.diagnostics.error('L1012', `Type-only import ${expression.name} cannot be used as a value`, expression.span);
 					if (this.#currentFunction?.declaration.kind === 'LambdaExpression' && this.containsOpenEffect(symbol.typeId) && symbol.declaration !== this.#currentFunction.declaration) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be captured by lambdas', expression.span);
@@ -2358,8 +2452,9 @@ export class TypeChecker {
 		const effects = expression.effects.length > 0 ? expression.effects : expectedType?.kind === 'function' ? expectedType.effects : [];
 		const previous = this.#currentFunction;
 		const previousRegions = this.#repetitionRegions;
+		this.#branch?.lambdas.push(expression.id);
 		this.#repetitionRegions = [...previousRegions, expression.id];
-		const context: FunctionContext = { declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
+		const context: FunctionContext = { ...(previous === undefined ? {} : { enclosing: previous }), declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
 		this.#currentFunction = context;
 		let result: TypeId;
 		if (expression.expressionBody) {
