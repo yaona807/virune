@@ -1,5 +1,5 @@
 import { isUtf8 } from 'node:buffer';
-import { lstat, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { constants, lstat, mkdir, open, readdir, stat, writeFile, type FileHandle } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { buildProject, loadConfig, type AttributeNode, type Declaration, type ModuleNode, type RecordFieldNode, type TypeReferenceNode } from '@virune/compiler/experimental';
 import { TypeScriptInteropProvider } from '@virune/js-interop';
@@ -55,25 +55,61 @@ export async function createApiSnapshot(options: ApiSnapshotOptions): Promise<{ 
 		.sort((left, right) => compareNames(left.path, right.path));
 	const snapshot: ApiSnapshot = { schemaVersion: 1, languageVersion: result.config.languageVersion, modules };
 	const path = resolve(root, options.output ?? 'virune.api.json');
-	const text = `${JSON.stringify(snapshot, null, 2)}\n`;
-	const refused = () => new Error('Cannot overwrite ' + path + '. Choose another snapshot path with --out.');
-	let previous: Buffer | undefined;
-	try {
-		const info = await lstat(path);
-		if (!options.check && (!info.isFile() || info.nlink !== 1)) throw refused();
-		previous = await readFile(path);
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-	}
-	const changed = previous === undefined || !previous.equals(Buffer.from(text));
-	if (options.check) {
-		if (changed) throw new Error(`Public API snapshot is out of date: ${path}`);
-	} else if (changed) {
-		if (previous !== undefined && !isSnapshot(previous)) throw refused();
-		await mkdir(dirname(path), { recursive: true });
-		await writeFile(path, text, { encoding: 'utf8', flag: previous === undefined ? 'wx' : 'w' });
-	}
+	const changed = await syncSnapshot(path, Buffer.from(JSON.stringify(snapshot, null, 2) + '\n'), options.check === true);
 	return { path, snapshot, changed };
+}
+
+// Inspect, compare and update the same open file. No existing path is
+// opened with truncation, and creating a missing snapshot is exclusive.
+async function syncSnapshot(path: string, contents: Buffer, check: boolean): Promise<boolean> {
+	const refused = () => new Error('Cannot overwrite ' + path + '. Choose another snapshot path with --out.');
+	const stale = () => new Error('Public API snapshot is out of date: ' + path);
+	const flags = (constants.O_NONBLOCK ?? 0) | (check ? 0 : constants.O_NOFOLLOW ?? 0);
+	let file: FileHandle;
+	let writable = !check;
+	try {
+		file = await open(path, flags | (check ? constants.O_RDONLY : constants.O_RDWR));
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === 'ENOENT') {
+			if (check) throw stale();
+			await mkdir(dirname(path), { recursive: true });
+			await writeFile(path, contents, { flag: 'wx' });
+			return true;
+		}
+		if (!check && (code === 'ELOOP' || code === 'EMLINK' || code === 'EISDIR')) throw refused();
+		// An exact match still succeeds on a read-only checkout.
+		if (check || (code !== 'EACCES' && code !== 'EPERM' && code !== 'EROFS')) throw error;
+		file = await open(path, flags | constants.O_RDONLY);
+		writable = false;
+	}
+	try {
+		const info = await file.stat({ bigint: true });
+		if (!info.isFile()) throw check ? stale() : refused();
+		if (!check) {
+			if (info.nlink !== 1n) throw refused();
+			// Platforms without O_NOFOLLOW must also check the directory entry.
+			if (!constants.O_NOFOLLOW) {
+				const entry = await lstat(path, { bigint: true });
+				if (!entry.isFile() || entry.ino !== info.ino || entry.dev !== info.dev) throw refused();
+			}
+		}
+		const previous = await file.readFile();
+		if (previous.equals(contents)) return false;
+		if (check) throw stale();
+		if (!writable || !isSnapshot(previous)) throw refused();
+		// readFile left the cursor at EOF. Use explicit byte offsets and
+		// remove any old suffix only after writing the complete replacement.
+		for (let offset = 0; offset < contents.length;) {
+			const { bytesWritten } = await file.write(contents, offset, contents.length - offset, offset);
+			if (bytesWritten === 0) throw new Error('Could not finish writing ' + path);
+			offset += bytesWritten;
+		}
+		if (previous.length > contents.length) await file.truncate(contents.length);
+		return true;
+	} finally {
+		await file.close();
+	}
 }
 
 function hasFields(value: unknown, ...fields: string[]): value is Record<string, unknown> {

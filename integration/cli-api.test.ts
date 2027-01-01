@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { link, readdir, readFile, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { link, open, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { makeCliProject, runCli } from './cli-test-helpers.js';
@@ -134,7 +134,7 @@ test('CLI api checks a linked snapshot without overwriting it or creating missin
 	const target = join(root, 'virune.api.json');
 	await runCli(['api', root, '--out', source]);
 	await assert.rejects(runCli(['api', root, '--check']), /snapshot is out of date/u);
-	await assert.rejects(stat(target), { code: 'ENOENT' });
+	assert.ok(!(await readdir(root)).includes('virune.api.json'));
 	const prior = await readFile(source);
 	// A file symlink requires special privileges on some Windows runners.
 	if (process.platform === 'win32') await link(source, target);
@@ -170,12 +170,37 @@ test('CLI api updates a snapshot copied from another checkout without rewriting 
 	const generated = await readFile(output, 'utf8');
 	assert.match(generated, /main\.virune/u);
 	await utimes(output, 1, 1);
-	const before = await stat(output);
+	const read = async () => {
+		const file = await open(output, 'r');
+		try {
+			const { mtimeMs, dev, ino } = await file.stat();
+			return { mtimeMs, dev, ino, text: await file.readFile('utf8') };
+		} finally {
+			await file.close();
+		}
+	};
+	const before = await read();
 	await runCli(args, root);
-	assert.equal((await stat(output)).mtimeMs, before.mtimeMs);
+	assert.deepEqual(await read(), before);
 	await writeFile(join(root, 'src/main.virune'), 'pub fn answer() -> Int => 42\n');
 	await runCli(args, root);
 	assert.match(await readFile(output, 'utf8'), /fn answer/u);
+});
+
+test('CLI api replaces a longer snapshot using UTF-8 byte lengths', async () => {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	const source = join(root, 'src/main.virune');
+	const record = (name: string) => 'pub record Label derives Json {\n @jsonName("' + name + '")\n value: String\n}\n';
+	await writeFile(source, record('旧ラベル'.repeat(32)));
+	await runCli(['api', root]);
+	await writeFile(source, record('新しい名前'));
+	await runCli(['api', root]);
+	const snapshot = await readFile(join(root, 'virune.api.json'), 'utf8');
+	assert.match(snapshot, /新しい名前/u);
+	assert.doesNotMatch(snapshot, /旧ラベル/u);
+	assert.equal(JSON.parse(snapshot).schemaVersion, 1);
+	await runCli(['api', root, '--check']);
 });
 
 test('CLI api accepts --out without mistaking its value for the project root', async () => {
