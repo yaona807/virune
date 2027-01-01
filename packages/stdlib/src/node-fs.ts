@@ -37,7 +37,16 @@ export async function openHandle(path: string, flags: string, context: TaskConte
 	try {
 		if (context.signal.aborted) throw context.signal.reason;
 		const fs = await import('node:fs/promises');
-		return Ok(await fs.open(path, flags));
+		// The import yields. A cancelled task must not start a truncating open.
+		if (context.signal.aborted) throw context.signal.reason;
+		const handle = await fs.open(path, flags);
+		// Native open is not abortable. Until ownership passes to the caller,
+		// this adapter must release a handle acquired after cancellation.
+		if (context.signal.aborted) {
+			await handle.close();
+			throw context.signal.reason;
+		}
+		return Ok(handle);
 	} catch (error) { return Err(toJsError(error)); }
 }
 
@@ -74,7 +83,7 @@ export async function writeHandleBytes(handle: FileHandle, content: Uint8Array, 
 
 export async function closeHandle(handle: FileHandle, context: TaskContext): Promise<Result<undefined, JsError>> {
 	try {
-		if (context.signal.aborted) throw context.signal.reason;
+		// Deferred cleanup must still release the descriptor after cancellation.
 		await handle.close();
 		return Ok(undefined);
 	} catch (error) { return Err(toJsError(error)); }
