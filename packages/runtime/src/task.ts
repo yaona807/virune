@@ -56,11 +56,12 @@ function throwIfCancelled(context: TaskContext): void {
 	if (context.signal.aborted) throw new TaskCancelledError(context.signal.reason);
 }
 
-export async function sleep(context: TaskContext, duration: Duration): Promise<void> {
-	throwIfCancelled(context);
-	await new Promise<void>((resolve, reject) => {
+const maxTimerDelay = 2_147_483_647;
+
+function waitForTimer(context: TaskContext, delay: number): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
 		const cleanup = (): void => context.signal.removeEventListener('abort', abort);
-		const timer = setTimeout(() => { cleanup(); resolve(); }, duration.milliseconds);
+		const timer = setTimeout(() => { cleanup(); resolve(); }, delay);
 		const abort = () => {
 			clearTimeout(timer);
 			cleanup();
@@ -68,6 +69,22 @@ export async function sleep(context: TaskContext, duration: Duration): Promise<v
 		};
 		context.signal.addEventListener('abort', abort, { once: true });
 	});
+}
+
+export async function sleep(context: TaskContext, duration: Duration): Promise<void> {
+	throwIfCancelled(context);
+	let remaining = duration.milliseconds;
+	if (!Number.isFinite(remaining) || remaining < 0 || remaining > Number.MAX_SAFE_INTEGER) {
+		throw new RangeError('Task sleep must be a finite non-negative duration within the safe integer range');
+	}
+	// Node reduces an oversized timeout to 1 ms. Schedule one timer at a
+	// time and check for cancellation after the previous listener is gone.
+	while (remaining > maxTimerDelay) {
+		await waitForTimer(context, maxTimerDelay);
+		throwIfCancelled(context);
+		remaining -= maxTimerDelay;
+	}
+	await waitForTimer(context, remaining);
 }
 
 export async function parallel<T extends Record<string, (context: TaskContext) => Promise<unknown>>>(
@@ -151,20 +168,24 @@ export async function parallelTry<T extends Record<string, (context: TaskContext
 
 export async function withTimeout<T>(context: TaskContext, milliseconds: number, operation: (context: TaskContext) => Promise<T>): Promise<T> {
 	throwIfCancelled(context);
-	if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > 2_147_483_647) {
+	if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > maxTimerDelay) {
 		throw new RangeError('Task timeout must be a finite value between 0 and 2147483647 milliseconds');
 	}
 	const linked = linkedController(context.signal);
 	const timeoutError = new TaskTimeoutError(milliseconds);
 	const childContext = { signal: linked.controller.signal };
-	const operationInFlight = Promise.resolve().then(() => operation(childContext));
+	const operationInFlight = Promise.resolve().then(() => {
+		throwIfCancelled(childContext);
+		return operation(childContext);
+	});
 	const timer = setTimeout(() => linked.controller.abort(timeoutError), milliseconds);
 	let abortListener: (() => void) | undefined;
 	try {
 		const cancellation = new Promise<T>((_, reject) => {
 			abortListener = () => {
 				const reason = linked.controller.signal.reason;
-				reject(reason instanceof TaskTimeoutError ? reason : new TaskCancelledError(reason));
+				// An enclosing deadline cancels this scope even when both timers have the same duration.
+				reject(reason === timeoutError ? timeoutError : new TaskCancelledError(reason));
 			};
 			linked.controller.signal.addEventListener('abort', abortListener, { once: true });
 		});
@@ -245,7 +266,7 @@ export async function retry<T, E>(
 		const factor = policy.backoffFactor ?? 1;
 		if (!Number.isFinite(factor) || factor < 0) throw new RangeError('Retry backoffFactor must be a finite non-negative number');
 		const delay = policy.delay.milliseconds * factor ** (attempt - 1);
-		if (!Number.isFinite(delay) || delay < 0 || delay > 2_147_483_647) throw new RangeError('Retry delay exceeds the supported timer range');
+		if (!Number.isFinite(delay) || delay < 0 || delay > maxTimerDelay) throw new RangeError('Retry delay exceeds the supported timer range');
 		await sleep(context, { milliseconds: delay });
 	}
 	return last as Result<T, E>;
