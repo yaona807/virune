@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import ts from 'typescript';
+import { nodeTypeRoots } from './node-type-roots.js';
 
 export interface InteropAdapterBuildOptions {
 	readonly projectRoot: string;
@@ -81,7 +82,26 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 		checkJs: false,
 		types: ['node'],
 	};
-	const program = ts.createProgram({ rootNames: files, options: compilerOptions });
+	const host = ts.createCompilerHost(compilerOptions);
+	host.getCurrentDirectory = () => root;
+	// Prefer the project's declarations. Only an unresolved Node type
+	// reference falls back to the provider, not arbitrary module imports.
+	const providerRoots = nodeTypeRoots(undefined);
+	if (providerRoots !== undefined) {
+		const referenceCache = ts.createTypeReferenceDirectiveResolutionCache(root, host.getCanonicalFileName, compilerOptions);
+		const fallbackOptions = { ...compilerOptions, typeRoots: providerRoots };
+		const fallbackCache = ts.createTypeReferenceDirectiveResolutionCache(root, host.getCanonicalFileName, fallbackOptions);
+		host.resolveTypeReferenceDirectiveReferences = (references, containingFile, redirectedReference, options, containingSourceFile) =>
+			references.map(reference => {
+				const name = typeof reference === 'string' ? reference : reference.fileName;
+				const mode = ts.getModeForFileReference(reference, containingSourceFile?.impliedNodeFormat);
+				const resolved = ts.resolveTypeReferenceDirective(name, containingFile, options, host, redirectedReference, referenceCache, mode);
+				return name === 'node' && resolved.resolvedTypeReferenceDirective === undefined
+					? ts.resolveTypeReferenceDirective(name, containingFile, fallbackOptions, host, redirectedReference, fallbackCache, mode)
+					: resolved;
+			});
+	}
+	const program = ts.createProgram({ rootNames: files, options: compilerOptions, host });
 	const checker = program.getTypeChecker();
 	const diagnostics = ts.getPreEmitDiagnostics(program).map(formatDiagnostic);
 	const artifacts: InteropAdapterArtifact[] = [];

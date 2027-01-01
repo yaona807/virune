@@ -1,4 +1,4 @@
-import { Err, Ok, makeRecord, makeVariant, type Result } from './core.js';
+import { Err, None, Ok, Some, makeRecord, makeVariant, type Result } from './core.js';
 import { ViruneMap, ViruneSet } from './collections.js';
 
 export interface JsError {
@@ -214,14 +214,16 @@ function decodeValue(value: unknown, descriptor: FfiTypeDescriptor, path: string
 				return new ViruneSet(entries.map((item, index) => decodeValue(item, descriptor.item, `${path}[${index}]`, depth + 1, state)));
 			});
 		}
+		// Built-in variants must match native values for equality, hashing and
+		// collection lookup. Declared enums keep their nominal IDs below.
 		case 'option': {
 			const noneAs = descriptor.noneAs ?? 'nullish';
-			if ((noneAs === 'undefined' && value === undefined) || (noneAs === 'null' && value === null) || (noneAs === 'nullish' && (value === null || value === undefined))) return Object.freeze({ $tag: 'None', $values: [] });
-			return makeVariant('Some', [decodeValue(value, descriptor.value, path, depth + 1, state)], 'std:Option');
+			if ((noneAs === 'undefined' && value === undefined) || (noneAs === 'null' && value === null) || (noneAs === 'nullish' && (value === null || value === undefined))) return None;
+			return Some(decodeValue(value, descriptor.value, path, depth + 1, state));
 		}
 		case 'result': {
-			if (isTaggedValue(value) && value.$tag === 'Ok' && value.$values.length === 1) return makeVariant('Ok', [decodeValue(value.$values[0], descriptor.value, `${path}.Ok`, depth + 1, state)], 'std:Result');
-			if (isTaggedValue(value) && value.$tag === 'Err' && value.$values.length === 1) return makeVariant('Err', [decodeValue(value.$values[0], descriptor.error, `${path}.Err`, depth + 1, state)], 'std:Result');
+			if (isTaggedValue(value) && value.$tag === 'Ok' && value.$values.length === 1) return Ok(decodeValue(value.$values[0], descriptor.value, `${path}.Ok`, depth + 1, state));
+			if (isTaggedValue(value) && value.$tag === 'Err' && value.$values.length === 1) return Err(decodeValue(value.$values[0], descriptor.error, `${path}.Err`, depth + 1, state));
 			break;
 		}
 		case 'record': {
@@ -237,7 +239,7 @@ function decodeValue(value: unknown, descriptor: FfiTypeDescriptor, path: string
 					const property = readOwnDataProperty(source, externalName, `${path}.${externalName}`);
 					if (!property.exists) {
 						if (metadata?.missingAsNone === true && recordFieldType(field).kind === 'option') {
-							defineDataProperty(output, name, makeVariant('None', [], 'std:Option'));
+							defineDataProperty(output, name, None);
 							continue;
 						}
 						throw new ForeignDecodeError(`${path}.${externalName}`, 'required own data property is missing');
