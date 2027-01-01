@@ -86,7 +86,7 @@ export class JavaScriptEmitter {
 		this.emitExternImports(module.declarations);
 		if (this.#repetitionHost !== undefined) this.#writer.line(`import * as $viruneRepetitionHostModule from ${JSON.stringify(this.#repetitionHost.moduleSpecifier)};`);
 		if (module.imports.length > 0 || module.declarations.some(item => item.kind === 'ExternDeclaration') || this.#repetitionHost !== undefined) this.#writer.line();
-		for (const declaration of module.declarations) {
+		for (const declaration of declarationEmissionOrder(module.declarations)) {
 			this.emitDeclaration(declaration);
 			this.#writer.line();
 		}
@@ -1288,6 +1288,21 @@ function registersDefer(node: A.BlockStatement | A.Statement): boolean {
 		case 'IfStatement': return registersDefer(node.thenBlock) || (node.elseBranch !== undefined && registersDefer(node.elseBranch));
 		default: return false;
 	}
+}
+
+// Enum namespaces and nullary variants are JavaScript const bindings.
+// Initialize them before the first module value, keeping the relative
+// order of both the enum definitions and the user initializers.
+function declarationEmissionOrder(declarations: readonly A.Declaration[]): readonly A.Declaration[] {
+	const firstValue = declarations.findIndex(item => item.kind === 'TopLevelLetDeclaration');
+	if (firstValue < 0) return declarations;
+	const laterEnums = declarations.filter((item, index) => index > firstValue && item.kind === 'EnumDeclaration');
+	if (laterEnums.length === 0) return declarations;
+	return [
+		...declarations.slice(0, firstValue),
+		...laterEnums,
+		...declarations.slice(firstValue).filter(item => item.kind !== 'EnumDeclaration'),
+	];
 }
 
 export function emitJavaScript(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}): EmitResult {
