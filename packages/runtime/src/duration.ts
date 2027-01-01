@@ -4,6 +4,7 @@ export interface Duration { readonly milliseconds: number; }
 
 function create(milliseconds: number): Duration {
 	if (!Number.isFinite(milliseconds) || milliseconds < 0) return panic('Duration must be a finite non-negative number');
+	if (milliseconds > Number.MAX_SAFE_INTEGER) return panic('Duration exceeds the safe integer range in milliseconds');
 	return Object.freeze({ milliseconds });
 }
 
