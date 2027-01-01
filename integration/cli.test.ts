@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -221,6 +221,47 @@ test('CLI bind keeps distinct scoped packages with the same basename separate', 
 	const other = join(root, 'src/ffi/b-codec.virune');
 	await runCli(['bind', '@b/codec', '--out', other], root);
 	assert.match(await readFile(other, 'utf8'), /@b\/codec/u);
+});
+
+test('CLI bind distinguishes packages that share a declaration file', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'shared'));
+	await writeFile(join(root, 'shared/index.d.ts'), 'export function parse(value: string): string;\n');
+	for (const scope of ['a', 'b']) {
+		const directory = join(root, 'node_modules', '@' + scope, 'codec');
+		await mkdir(directory, { recursive: true });
+		await writeFile(join(directory, 'package.json'), JSON.stringify({ name: '@' + scope + '/codec', types: '../../../shared/index.d.ts' }));
+	}
+	const output = join(root, 'src/ffi/codec.virune');
+	await runCli(['bind', '@a/codec'], root);
+	const first = await readFile(output, 'utf8');
+	await assert.rejects(runCli(['bind', '@b/codec'], root), /Cannot overwrite/u);
+	assert.equal(await readFile(output, 'utf8'), first);
+	await writeFile(join(root, 'shared/index.d.ts'), 'export function convert(value: string): string;\n');
+	await runCli(['bind', '@a/codec'], root);
+	assert.match(await readFile(output, 'utf8'), /pub fn convert/u);
+});
+
+test('CLI bind reserves metadata paths regardless of case', async () => {
+	const root = await makeCliProject();
+	await writeFile(join(root, 'lib.d.ts'), 'export function parse(value: string): string;\n');
+	for (const output of ['.VIRUNE-CACHE/in-place-v1.json', '.Virune-Cache/IN-PLACE-V1.JSON/child.virune']) {
+		await assert.rejects(runCli(['bind', 'lib.d.ts', '--out', output], root), /Cannot overwrite/u);
+		assert.deepEqual(await readdir(root), ['lib.d.ts']);
+	}
+});
+
+test('CLI bind does not publish when its receipt cannot be staged', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+	const root = await makeCliProject();
+	const destination = await makeCliProject();
+	await writeFile(join(root, 'lib.d.ts'), 'export function parse(value: string): string;\n');
+	await chmod(root, 0o555);
+	try {
+		await assert.rejects(runCli(['bind', 'lib.d.ts', '--out', join(destination, 'lib.virune')], root), /EACCES|permission denied/ui);
+		assert.deepEqual(await readdir(destination), []);
+	} finally {
+		await chmod(root, 0o755);
+	}
 });
 
 test('CLI bind generates type-checkable Virune FFI declarations from TypeScript declarations', async () => {

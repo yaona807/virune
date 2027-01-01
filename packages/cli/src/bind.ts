@@ -140,7 +140,7 @@ export async function generateBindings(options: BindOptions): Promise<BindResult
 	const generated = renderBindings(resolved.moduleSpecifier, validRecords, validFunctions, warnings);
 	const formatted = formatSource(generated);
 	if (formatted.errors.length > 0) throw new Error(`Generated bindings could not be formatted after declaration filtering: ${formatted.errors.join(', ')}`);
-	await writeBindings(options.cwd, resolved.path, outputPath, formatted.text);
+	await writeBindings(options.cwd, resolved.path, resolved.moduleSpecifier, outputPath, formatted.text);
 	return { declarationPath: resolved.path, outputPath, moduleSpecifier: resolved.moduleSpecifier, generatedFunctions: validFunctions.length, generatedRecords: validRecords.length, warnings, unknownMappings: warnings.filter(warning => warning.includes('Unknown')).length };
 }
 
@@ -160,7 +160,7 @@ async function bindingLocation(path: string): Promise<string> {
 	return resolve(await realpath(parent), relative(parent, path));
 }
 
-async function writeBindings(root: string, sourcePath: string, path: string, text: string): Promise<void> {
+async function writeBindings(root: string, sourcePath: string, moduleSpecifier: string, path: string, text: string): Promise<void> {
 	const cache = resolve(root, '.virune-cache');
 	const receipt = join(cache, 'in-place-v1.json');
 	const [source, target, directory, record] = await Promise.all([
@@ -176,11 +176,13 @@ async function writeBindings(root: string, sourcePath: string, path: string, tex
 	const refused = () => new Error('Cannot overwrite ' + path + '. Choose another path with --out.');
 	if (conflicts(target)) throw refused();
 	const realCache = join(await realpath(root), '.virune-cache');
-	const first = relative(realCache, await bindingLocation(path)).split(sep)[0];
-	if (!first || first.toLowerCase() === basename(receipt)) throw refused();
-	const plan = await planGeneratedFiles(root, [{ sourcePath, path, text }], () => true);
+	// Reserve the metadata path under case-folding too: a missing
+	// directory may later be created on a case-insensitive volume.
+	const first = relative(realCache.toLowerCase(), (await bindingLocation(path)).toLowerCase()).split(sep)[0];
+	if (!first || first === basename(receipt)) throw refused();
+	const plan = await planGeneratedFiles(root, [{ sourcePath, path, text, producerIdentity: `binding:${moduleSpecifier}` }], () => true);
 	if (plan.conflicts.length > 0) throw refused();
-	await plan.write();
+	await plan.write(true);
 }
 
 function bindingFromSignature(
