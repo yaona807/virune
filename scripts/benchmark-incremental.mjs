@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -37,13 +38,32 @@ async function benchmark(moduleCount) {
 		}
 		await writeFile(join(sourceDirectory, 'main.virune'), `${imports.join('\n')}\n\npub fn main() -> Unit {\n\treturn Unit\n}\n`, 'utf8');
 		const builder = new IncrementalProjectBuilder();
-		const clean = await measure(() => builder.build(project, { write: false }));
-		const unchanged = await measure(() => builder.build(project, { write: false }));
+		// This private fixture has one writer and no external resolution inputs.
+		let previous;
+		async function build(changed = []) {
+			const token = {};
+			let profile;
+			const measurement = await measure(() => builder.build(project, {
+				write: false, sourceSnapshot: { token, previous, changed }, onProfile: value => { profile = value; },
+			}));
+			assert.equal(profile.sourceReads, previous ? changed.length : moduleCount);
+			assert.equal(profile.dfsVisits, previous ? 0 : moduleCount);
+			const expectedBuilds = previous ? 1 + changed.length : moduleCount;
+			assert.equal(profile.builtInterfaces, expectedBuilds);
+			assert.equal(profile.reusedInterfaces, moduleCount - expectedBuilds);
+			assert.equal(measurement.result.modules.length, moduleCount);
+			assert.deepEqual(measurement.result.diagnostics.filter(item => item.severity === 'error'), []);
+			previous = token;
+			return { ...measurement, profile };
+		}
+		const clean = await build();
+		const unchanged = await build();
 		const target = Math.max(1, Math.floor(moduleCount / 2));
+		const changed = [join(sourceDirectory, `module${target}.virune`)];
 		await writeFile(join(sourceDirectory, `module${target}.virune`), `pub fn value${target}() -> Int => ${target + 1}\n`, 'utf8');
-		const implementationChange = await measure(() => builder.build(project, { write: false }));
+		const implementationChange = await build(changed);
 		await writeFile(join(sourceDirectory, `module${target}.virune`), `pub fn value${target}() -> String => "${target}"\n`, 'utf8');
-		const signatureChange = await measure(() => builder.build(project, { write: false }));
+		const signatureChange = await build(changed);
 		return {
 			moduleCount,
 			clean: summarize(clean),
@@ -65,6 +85,7 @@ async function measure(action) {
 function summarize(measurement) {
 	return {
 		milliseconds: measurement.milliseconds,
+		profile: measurement.profile,
 		diagnostics: measurement.result.diagnostics.length,
 		stats: measurement.result.stats,
 	};

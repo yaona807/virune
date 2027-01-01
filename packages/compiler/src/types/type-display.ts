@@ -4,22 +4,57 @@ import type { Type, TypeArena } from './types.js';
 type NamedType = Extract<Type, { readonly kind: 'named' }>;
 export interface SignatureDisplayBinding { readonly definitionId: string; readonly displayName: string; }
 
+type DisplayPart = string | TypeId;
+
+function commaSeparated(items: readonly TypeId[]): DisplayPart[] {
+	const parts: DisplayPart[] = [];
+	for (const item of items) {
+		if (parts.length > 0) parts.push(', ');
+		parts.push(item);
+	}
+	return parts;
+}
+
+function displayParts(type: Type, displayNamed: (type: NamedType) => string): DisplayPart[] {
+	switch (type.kind) {
+		case 'primitive': return [type.name === 'InvalidType' ? '<invalid>' : type.name];
+		case 'named': { const name = displayNamed(type); return type.arguments.length === 0 ? [name] : [name, '<', ...commaSeparated(type.arguments), '>']; }
+		case 'function': return ['fn(', ...commaSeparated(type.parameters), ') -> ', type.result, ...(type.effects.length === 0 ? [] : [` uses ${type.effects.join(', ')}`])];
+		case 'list': return ['List<', type.element, '>'];
+		case 'map': return ['Map<', type.key, ', ', type.value, '>'];
+		case 'set': return ['Set<', type.element, '>'];
+		case 'tuple': return ['(', ...commaSeparated(type.items), ')'];
+		case 'option': return ['Option<', type.value, '>'];
+		case 'result': return ['Result<', type.value, ', ', type.error, '>'];
+		case 'future': return ['Future<', type.value, '>'];
+		case 'typeVariable': return [type.name];
+		case 'foreign': return [`js ${type.snapshot.display}`];
+	}
+}
+
 // Keep the recursion policy of the caller, including TypeArena.display overrides.
 export function displayTypeNode(type: Type, display: (id: TypeId) => string, displayNamed: (type: NamedType) => string = item => item.name): string {
-	switch (type.kind) {
-		case 'primitive': return type.name === 'InvalidType' ? '<invalid>' : type.name;
-		case 'named': { const name = displayNamed(type); return type.arguments.length === 0 ? name : `${name}<${type.arguments.map(item => display(item)).join(', ')}>`; }
-		case 'function': return `fn(${type.parameters.map(item => display(item)).join(', ')}) -> ${display(type.result)}${type.effects.length === 0 ? '' : ` uses ${type.effects.join(', ')}`}`;
-		case 'list': return `List<${display(type.element)}>`;
-		case 'map': return `Map<${display(type.key)}, ${display(type.value)}>`;
-		case 'set': return `Set<${display(type.element)}>`;
-		case 'tuple': return `(${type.items.map(item => display(item)).join(', ')})`;
-		case 'option': return `Option<${display(type.value)}>`;
-		case 'result': return `Result<${display(type.value)}, ${display(type.error)}>`;
-		case 'future': return `Future<${display(type.value)}>`;
-		case 'typeVariable': return type.name;
-		case 'foreign': return `js ${type.snapshot.display}`;
+	return displayParts(type, displayNamed).map(part => typeof part === 'string' ? part : display(part)).join('');
+}
+
+// Canonical display is a depth-first token walk, not recursive string assembly.
+export function displayTypeGraph(arena: TypeArena, root: TypeId, displayNamed: (type: NamedType) => string = item => item.name): string {
+	const pending: (DisplayPart | { readonly exit: TypeId })[] = [root];
+	const output: string[] = [];
+	const active = new Set<TypeId>();
+	while (pending.length > 0) {
+		const part = pending.pop()!;
+		if (typeof part === 'string') output.push(part);
+		else if (typeof part === 'object') active.delete(part.exit);
+		else {
+			if (active.has(part)) throw new RangeError('Cyclic structural type display');
+			active.add(part);
+			pending.push({ exit: part });
+			const children = displayParts(arena.get(part), displayNamed);
+			for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]!);
+		}
 	}
+	return output.join('');
 }
 
 // Render an entire diagnostic using the same projection decision for every type.
@@ -32,7 +67,7 @@ function displaySignature<T>(arena: TypeArena, hidden: ReadonlyMap<string, Signa
 		projected = true;
 		return binding.displayName;
 	};
-	const render = (id: TypeId): string => displayTypeNode(arena.get(id), render, spelling);
+	const render = (id: TypeId): string => displayTypeGraph(arena, id, spelling);
 	const diagnostic = renderDiagnostic(render);
 	// Preserve source spelling parity even when different definitions share a name.
 	// This projection affects diagnostic text only, never nominal identity.

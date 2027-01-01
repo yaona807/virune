@@ -4,9 +4,14 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { compileSource } from '../packages/compiler/dist/src/compiler.js';
 import { createExperimentalSemanticSnapshot } from '../packages/compiler/dist/src/semantic-evidence/snapshot.js';
+import { FatArrow, LBrace, lex, NewLine, RBrace } from '../packages/compiler/dist/src/syntax/tokens.js';
+import { syntaxStartOf } from '../packages/compiler/dist/src/syntax/syntax-metadata.js';
 import { compiledJsTreeSha256 } from './semantic-compiled-identity.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+// compileSource uses the single Virune 1.0 language profile. The workspace
+// package release has its own version and remains covered by the lock digest.
+const languageVersion = '1.0';
 const demoProfile = 'single-file-public-function-demo';
 const profiles = {
 	[demoProfile]: { sourcePath: 'example.virune', functionName: 'read' },
@@ -39,6 +44,37 @@ function evidenceSpan(node, sourcePath) {
 	return { sourcePath, startOffset: node.span.start.offset, endOffset: node.span.end.offset };
 }
 
+// Function and block spans can be just a return type and first statement.
+// The checked declaration supplies the start, body form and sibling boundary.
+// Use compiler tokens to exclude leading attributes, comments and line ends.
+function functionEvidence(source, sourcePath, ast, declaration) {
+	const { tokens, errors } = lex(source);
+	const startOffset = syntaxStartOf(declaration);
+	const next = ast.declarations[ast.declarations.indexOf(declaration) + 1];
+	const limit = next ? next.attributes[0]?.span.start.offset ?? syntaxStartOf(next) : source.length;
+	const typeEnd = declaration.returnType?.span.end.offset ?? startOffset;
+	const delimiter = declaration.expressionBody ? FatArrow : LBrace;
+	const split = tokens.findIndex(t => t.startOffset > typeEnd && t.tokenType === delimiter);
+	const endOffset = tokens[split - 1]?.endOffset;
+	const first = tokens[declaration.expressionBody ? split + 1 : split];
+	const last = tokens.findLast(t => t.startOffset < limit && t.tokenType !== NewLine);
+	const bodyStart = first?.startOffset;
+	const bodyEnd = last?.endOffset;
+	if (errors.length || split < 1 || !tokens.some(t => t.startOffset === startOffset && t.image === 'pub')
+		|| ![startOffset, endOffset, bodyStart, bodyEnd, limit].every(Number.isSafeInteger)
+		|| startOffset < 0 || startOffset > endOffset || endOffset >= bodyStart || bodyStart > bodyEnd
+		|| bodyEnd >= limit || limit > source.length
+		|| (!declaration.expressionBody && last.tokenType !== RBrace)
+		|| (declaration.expressionBody && (bodyStart !== declaration.expressionBodySpan?.start.offset
+			|| bodyEnd !== declaration.expressionBodySpan?.end.offset))) {
+		throw new Error('Cannot bind the checked function to its syntax.');
+	}
+	return {
+		header: { sourcePath, startOffset, endOffset },
+		body: { sourcePath, startOffset: bodyStart, endOffset: bodyEnd },
+	};
+}
+
 function modeled(sourceEvidence, assumptions = []) {
 	return { coverage: 'modeled', sourceEvidence, assumptions, reasons: [] };
 }
@@ -47,15 +83,21 @@ function limited(coverage, sourceEvidence, reasons, assumptions = []) {
 	return { coverage, sourceEvidence, assumptions, reasons };
 }
 
-function inspectBody(body, semantic, externModules, sourcePath) {
+function inspectBody(body, semantic, externModules, sourcePath, source) {
 	const requiredEffects = new Set();
 	const boundaries = new Set();
 	const gaps = new Set();
 	const locations = new Map();
-	let discarded = false;
-	function recordLocation(node) {
+	const unresolved = new Map();
+	const discards = [];
+	function recordLocation(node, reason) {
 		const span = evidenceSpan(node, sourcePath);
-		locations.set(`${span.startOffset}:${span.endOffset}`, span);
+		const key = `${span.startOffset}:${span.endOffset}`;
+		locations.set(key, span);
+		if (reason !== undefined) {
+			gaps.add(reason);
+			unresolved.set(key, span);
+		}
 	}
 	function visit(node) {
 		switch (node.kind) {
@@ -90,10 +132,19 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				visit(node.left);
 				visit(node.right);
 				return;
-			case 'DiscardStatement':
-				discarded = true;
+			case 'DiscardStatement': {
+				// The AST anchor ends at the operand, but skips the keyword.
+				const startOffset = syntaxStartOf(node);
+				const endOffset = node.span.end.offset;
+				if (!Number.isSafeInteger(startOffset) || startOffset < 0 || !source.startsWith('discard', startOffset)
+					|| node.span.start.offset < startOffset + 'discard'.length || endOffset < node.span.start.offset
+					|| endOffset >= source.length) {
+					throw new Error('Missing checked discard range.');
+				}
+				discards.push({ sourcePath, startOffset, endOffset });
 				visit(node.expression);
 				return;
+			}
 			case 'LiteralExpression':
 			case 'IdentifierExpression':
 				return;
@@ -104,8 +155,7 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				const type = symbol && semantic.arena.get(symbol.typeId);
 				const module = symbol && externModules.get(symbol.id);
 				if (typeof module !== 'string' || type?.kind !== 'function' || type.effects.includes('*')) {
-					gaps.add('Call target is outside the demo’s modeled external declarations.');
-					recordLocation(node);
+					recordLocation(node, 'Call target is outside the demo’s modeled external declarations.');
 					return;
 				}
 				for (const effect of type.effects) requiredEffects.add(effect);
@@ -114,17 +164,19 @@ function inspectBody(body, semantic, externModules, sourcePath) {
 				return;
 			}
 			default:
-				gaps.add(`Unsupported syntax in demo: ${node.kind}.`);
-				recordLocation(node);
+				recordLocation(node, `Unsupported syntax in demo: ${node.kind}.`);
 		}
 	}
 	visit(body);
-	return { effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps], locations: [...locations.values()], discarded };
+	return {
+		effects: [...requiredEffects], boundaries: [...boundaries], gaps: [...gaps],
+		locations: [...locations.values()], discards, unresolved: [...unresolved.values()],
+	};
 }
 
 export function snapshotDemoSource(source, identity, profile = demoProfile) {
 	const { sourcePath, functionName } = resolveProfile(profile);
-	if (identity.projectManifestSha256 !== profileDigest(profile, sourcePath)) {
+	if (identity.languageVersion !== languageVersion || identity.projectManifestSha256 !== profileDigest(profile, sourcePath)) {
 		throw new Error('Experimental identity does not match the selected single-file profile.');
 	}
 	const compiled = compileSource({ id: 1, path: sourcePath, text: source }, { emit: false, platform: 'neutral' });
@@ -145,8 +197,9 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 	const externModules = new Map(ast.declarations
 		.filter(item => item.kind === 'ExternDeclaration')
 		.flatMap(item => item.functions.map(binding => [binding.symbolId, item.module])));
-	const body = inspectBody(declaration.body, semantic, externModules, sourcePath);
-	const bodySource = [evidenceSpan(declaration.body, sourcePath)];
+	const body = inspectBody(declaration.body, semantic, externModules, sourcePath, source);
+	const ranges = functionEvidence(source, sourcePath, ast, declaration);
+	const bodySource = [ranges.body];
 	const effectSource = body.locations.length === 0 ? bodySource : body.locations;
 	const gapAssumptions = body.gaps.length > 0
 		? ['Source ranges mark both checked calls and places where analysis did not model the code.'] : [];
@@ -161,7 +214,7 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 			root: declaration.name,
 			implementationSha256: sha256(source),
 			dimensions: {
-				publicAbi: modeled([evidenceSpan(declaration, sourcePath)], [`Only the checked signature of ${functionName}() is compared.`]),
+				publicAbi: modeled([ranges.header], [`Only the checked signature of ${functionName}() is compared.`]),
 				directEffects: body.gaps.length === 0 ? modeled(effectSource, assumptions) : limited('partial', effectSource, body.gaps, assumptions),
 				transitiveEffects: hasBoundary
 					? limited('partial', effectSource, ['External implementation and its transitive effects are opaque.', ...body.gaps], assumptions)
@@ -171,7 +224,10 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 					: body.gaps.length > 0 ? limited('unknown', effectSource, body.gaps, gapAssumptions) : modeled(effectSource),
 				reachableFailures: unknown,
 				panic: unknown,
-				discard: body.gaps.length > 0 ? limited('unknown', bodySource, body.gaps) : modeled(bodySource),
+				discard: body.gaps.length > 0
+					? limited('unknown', [...body.discards, ...body.unresolved], body.gaps,
+						['Locations mark visited discard statements or gaps in the walk.'])
+					: modeled(body.discards.length ? body.discards : bodySource),
 			},
 			publicAbi: [{ symbol: declaration.name, declarationKind: declaration.kind, signature: semantic.arena.display(symbol.typeId) }],
 			directEffects: body.effects,
@@ -179,7 +235,7 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 			interop: body.boundaries.map(name => ({ specifier: name, tier: 'unknown', assumptions: [] })),
 			reachableFailures: [],
 			panic: 'unknown',
-			discard: body.gaps.length > 0 ? 'unknown' : body.discarded ? 'yes' : 'no',
+			discard: body.gaps.length > 0 ? 'unknown' : body.discards.length > 0 ? 'yes' : 'no',
 		}],
 	});
 }
@@ -187,8 +243,12 @@ export function snapshotDemoSource(source, identity, profile = demoProfile) {
 export function buildDemoIdentity(profile = demoProfile) {
 	const { sourcePath } = resolveProfile(profile);
 	const lockfile = readFileSync(join(root, 'package-lock.json'));
+	const release = JSON.parse(lockfile)?.version;
+	if (typeof release !== 'string' || !release.trim() || release.includes('\0')) {
+		throw new Error('Invalid workspace package version.');
+	}
 	return {
-		languageVersion: JSON.parse(lockfile).version,
+		languageVersion,
 		analyzerSha256: sha256(JSON.stringify([compiledJsTreeSha256(root, 'packages/compiler/dist/src'), sha256(readFileSync(fileURLToPath(import.meta.url))), process.version])),
 		projectManifestSha256: profileDigest(profile, sourcePath),
 		stdlibSha256: compiledJsTreeSha256(root, 'packages/stdlib/dist'),
