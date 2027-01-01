@@ -1,5 +1,5 @@
 import { EOF } from 'chevrotain';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type * as A from '../ast/nodes.js';
@@ -20,6 +20,7 @@ import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax
 import { lex, type LexResult } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { planGeneratedFiles, type GeneratedFile } from './generated-files.js';
 import { ImportOrigins, refreshImports, rememberImports } from './import-locations.js';
 import { syntaxForRecheck } from './recheck-ast.js';
 
@@ -649,10 +650,7 @@ export async function buildProject(
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
-			if (cached.built.output !== undefined) {
-				mutableStats.reusedEmittedModules++;
-				if (write && cached.built.outputPath !== undefined) await writeEmitOutput(cached.built.outputPath, cached.built.output, config.sourceMap);
-			}
+			if (cached.built.output !== undefined) mutableStats.reusedEmittedModules++;
 			cache?.retain(cached);
 			continue;
 		}
@@ -724,7 +722,6 @@ export async function buildProject(
 					...(links === undefined ? {} : { nativeLinks: links }),
 				});
 				mutableStats.emittedModules++;
-				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
 			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
@@ -741,6 +738,11 @@ export async function buildProject(
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
+	if (write) {
+		const outputs = await planProjectOutputs({ root, modules, config });
+		if (outputs.diagnostics.length) diagnostics.push(...outputs.diagnostics);
+		else await outputs.write();
+	}
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
 	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
 		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
@@ -882,10 +884,25 @@ function canonicalAst(value: unknown): unknown {
 	return result;
 }
 
-async function writeEmitOutput(outputPath: string, output: EmitResult, sourceMap: boolean): Promise<void> {
-	await mkdir(dirname(outputPath), { recursive: true });
-	await writeFile(outputPath, output.code, 'utf8');
-	if (sourceMap) await writeFile(`${outputPath}.map`, output.map, 'utf8');
+/** Check destinations before the driver copies any runtime assets. */
+export async function planProjectOutputs({ root, modules, config }: Pick<ProjectBuildResult, 'root' | 'modules' | 'config'>) {
+	const files: Array<GeneratedFile & { source: SourceFile }> = [];
+	for (const { source, outputPath, output } of modules) {
+		if (outputPath === undefined || output === undefined) continue;
+		files.push({ source, sourcePath: source.path, path: outputPath, text: output.code });
+		if (config.sourceMap) files.push({ source, sourcePath: source.path, path: outputPath + '.map', text: output.map });
+	}
+	const sourceRoot = resolve(root, config.sourceDir);
+	const outputRoot = resolve(root, config.outDir);
+	const inPlace = relative(sourceRoot, outputRoot) === '';
+	const parent = !inPlace && isWithin(outputRoot, sourceRoot);
+	const plan = await planGeneratedFiles(root, files, file => inPlace || (parent && isWithin(sourceRoot, file.path)));
+	const diagnostics: Diagnostic[] = plan.conflicts.map(({ source, path }) => ({
+		code: 'L4022', severity: 'error', span: spanAt(source.id, 0, 0, 1, 1),
+		message: `Cannot overwrite ${relative(root, path)} inside the source directory`,
+		help: 'Choose a separate outDir or move the existing file before rebuilding.',
+	}));
+	return { diagnostics, write: plan.write };
 }
 
 /**

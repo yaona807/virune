@@ -64,3 +64,62 @@ test('adapter Node declarations follow the project root, not the invocation dire
 	assert.deepEqual(await runAdapter(explicitRoot, otherRoot, 'projectOnly'), []);
 	assert.ok((await runAdapter(projectRoot, projectRoot, 'identity', 'lodash')).some(item => item.includes("Cannot find module 'lodash'")));
 });
+
+test('custom output directories never become runtime inputs on the next build', async () => {
+	const root = await fixtureRoot();
+	const sourceDir = 'src';
+	const outDir = 'src/build';
+	await mkdir(join(root, 'src/build-a'));
+	await writeFile(join(root, 'src/build-a/sub.cjs'), 'module.exports = 1\n');
+	const options = { projectRoot: root, sourceDir, outDir };
+	const first = await copyInteropRuntimeAssets(options);
+	assert.deepEqual(first.files, [join(root, 'src/build-a/sub.cjs'), join(root, 'src/library.js')]);
+	await writeFile(join(root, 'src/library.js'), 'export const current = 2\n');
+	const second = await copyInteropRuntimeAssets(options);
+	assert.deepEqual(second.files, first.files);
+	assert.equal(await readFile(join(root, outDir, 'library.js'), 'utf8'), 'export const current = 2\n');
+	await assert.rejects(readFile(join(root, outDir, 'build/library.js')), { code: 'ENOENT' });
+});
+
+test('an ancestor output cannot copy an asset back into the source tree', async () => {
+	const root = await fixtureRoot();
+	const options = { projectRoot: root, sourceDir: 'src', outDir: 'src/..' };
+	const original = await readFile(join(root, 'src/library.js'), 'utf8');
+	await mkdir(join(root, 'src/src'));
+	await writeFile(join(root, 'src/src/library.js'), 'export const value = 7\n');
+	await assert.rejects(copyInteropRuntimeAssets(options), /source directory/u);
+	assert.equal(await readFile(join(root, 'src/library.js'), 'utf8'), original);
+	// Validate every destination before starting even a non-conflicting copy.
+	await assert.rejects(readFile(join(root, 'library.js')), { code: 'ENOENT' });
+});
+
+test('an adapter cannot overwrite a runtime input under an ancestor outDir', async () => {
+	const root = await fixtureRoot();
+	const source = join(root, 'src/text.interop.mjs');
+	const original = 'export function value() { return 42 }\n';
+	await writeFile(source, original);
+	await mkdir(join(root, 'src/src'));
+	await writeFile(join(root, 'src/src/text.interop.ts'), 'export function value(): number { return 7 }\n');
+	const result = await buildInteropAdapters({ projectRoot: root, outDir: '.', write: true });
+	assert.ok(result.diagnostics.some(item => item.includes('text.interop.mjs') && item.includes('source directory')));
+	assert.equal(await readFile(source, 'utf8'), original);
+	await assert.rejects(readFile(join(root, 'src/text.interop.virune-abi.json')), { code: 'ENOENT' });
+});
+
+test('in-place adapter builds preserve an edited runtime and the last successful ABI', async () => {
+	const root = await fixtureRoot();
+	const file = join(root, 'src/text.interop.ts');
+	const options = { projectRoot: root, outDir: 'src', write: true };
+	await writeFile(file, 'export function read(): number { return 3 }\n');
+	const first = await buildInteropAdapters(options);
+	assert.deepEqual(first.diagnostics, []);
+	const { outputPath, abiPath } = first.artifacts[0]!;
+	const original = 'export function read() { return 42 }\n';
+	const abi = await readFile(abiPath, 'utf8');
+	await writeFile(outputPath, original);
+	await writeFile(file, 'export function read(): string { return "changed" }\n');
+	const second = await buildInteropAdapters(options);
+	assert.ok(second.diagnostics.some(item => item.includes('text.interop.mjs') && item.includes('overwrite')));
+	assert.equal(await readFile(outputPath, 'utf8'), original);
+	assert.equal(await readFile(abiPath, 'utf8'), abi);
+});

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
-import { dirname, extname, join, relative, resolve } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, extname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { nodeTypeRoots } from './node-type-roots.js';
+import { planGeneratedFiles, planInteropFiles, type GeneratedFile } from '@virune/compiler/experimental';
 
 export interface InteropAdapterBuildOptions {
 	readonly projectRoot: string;
@@ -44,16 +45,7 @@ export interface InteropRuntimeAssetCopyResult {
 
 /** Copies local JavaScript runtime modules beside emitted Virune modules. */
 export async function copyInteropRuntimeAssets(options: { readonly projectRoot: string; readonly sourceDir?: string; readonly outDir?: string }): Promise<InteropRuntimeAssetCopyResult> {
-	const root = resolve(options.projectRoot);
-	const sourceRoot = resolve(root, options.sourceDir ?? 'src');
-	const outputRoot = resolve(root, options.outDir ?? 'dist');
-	const files = await collectRuntimeAssetFiles(sourceRoot);
-	for (const file of files) {
-		const output = resolve(outputRoot, relative(sourceRoot, file));
-		await mkdir(dirname(output), { recursive: true });
-		await copyFile(file, output);
-	}
-	return { files };
+	return (await planInteropFiles(options)).copyRuntimeAssets();
 }
 
 /**
@@ -62,11 +54,9 @@ export async function copyInteropRuntimeAssets(options: { readonly projectRoot: 
  * intentionally not used as it does not perform type checking.
  */
 export async function buildInteropAdapters(options: InteropAdapterBuildOptions): Promise<InteropAdapterBuildResult> {
-	const root = resolve(options.projectRoot);
-	const sourceRoot = resolve(root, options.sourceDir ?? 'src');
-	const outputRoot = resolve(root, options.outDir ?? 'dist');
-	const files = await collectAdapterFiles(sourceRoot);
-	if (files.length === 0) return { files: [], artifacts: [], diagnostics: [] };
+	const { root, sourceRoot, outputRoot, adapters: files, outputConflict, copyErrors } = await planInteropFiles(options);
+	const write = options.write === true;
+	if (files.length === 0) return { files: [], artifacts: [], diagnostics: copyErrors };
 
 	const compilerOptions: ts.CompilerOptions = {
 		target: ts.ScriptTarget.ES2022,
@@ -103,7 +93,7 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 	}
 	const program = ts.createProgram({ rootNames: files, options: compilerOptions, host });
 	const checker = program.getTypeChecker();
-	const diagnostics = ts.getPreEmitDiagnostics(program).map(formatDiagnostic);
+	const diagnostics = [...copyErrors, ...ts.getPreEmitDiagnostics(program).map(formatDiagnostic)];
 	const artifacts: InteropAdapterArtifact[] = [];
 
 	for (const file of files) {
@@ -112,11 +102,15 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 		const validation = validateAdapterSource(sourceFile, checker);
 		diagnostics.push(...validation.errors);
 		const outputPath = resolve(outputRoot, relative(sourceRoot, file).replace(/\.interop\.ts$/u, '.interop.mjs'));
+		const conflict = outputConflict(outputPath);
+		if (conflict !== undefined) diagnostics.push(`Cannot emit ${relative(root, outputPath)} from ${relative(root, file)} because ${conflict}`);
 		const abiPath = `${outputPath.slice(0, -4)}.virune-abi.json`;
 		artifacts.push({ sourcePath: file, outputPath, abiPath, exports: validation.exports });
 	}
 
-	if (diagnostics.length > 0 || options.write !== true) return { files, artifacts, diagnostics };
+	const inPlace = relative(sourceRoot, outputRoot) === '';
+	if (diagnostics.length > 0 || (!write && !inPlace)) return { files, artifacts, diagnostics };
+	const outputs: GeneratedFile[] = [];
 
 	for (const artifact of artifacts) {
 		const sourceText = await readFile(artifact.sourcePath, 'utf8');
@@ -131,15 +125,15 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 				verbatimModuleSyntax: true,
 			},
 		});
-		await mkdir(dirname(artifact.outputPath), { recursive: true });
 		const mapName = `${artifact.outputPath.split(/[\\/]/u).at(-1)}.map`;
 		const code = transpiled.outputText.replace(/\/\/# sourceMappingURL=.*$/mu, `//# sourceMappingURL=${mapName}`);
-		await writeFile(artifact.outputPath, code, 'utf8');
-		if (transpiled.sourceMapText !== undefined) await writeFile(`${artifact.outputPath}.map`, transpiled.sourceMapText, 'utf8');
+		const { sourcePath, outputPath } = artifact;
+		outputs.push({ sourcePath, path: outputPath, text: code });
+		if (transpiled.sourceMapText !== undefined) outputs.push({ sourcePath, path: outputPath + '.map', text: transpiled.sourceMapText });
 		const normalizedExports = [...artifact.exports].sort((left, right) => left.name.localeCompare(right.name));
 		const sourceHash = digest(sourceText);
 		const abiHash = digest(JSON.stringify(normalizedExports));
-		await writeFile(artifact.abiPath, `${JSON.stringify({
+		const abi = `${JSON.stringify({
 			schemaVersion: 1,
 			abiVersion: INTEROP_ABI_VERSION,
 			provider: { id: 'typescript', version: ts.version },
@@ -148,8 +142,14 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 			sourceHash,
 			abiHash,
 			exports: normalizedExports,
-		}, null, 2)}\n`, 'utf8');
+		}, null, 2)}\n`;
+		outputs.push({ sourcePath, path: artifact.abiPath, text: abi });
 	}
+	const plan = await planGeneratedFiles(root, outputs, () => inPlace);
+	for (const file of plan.conflicts) {
+		diagnostics.push(`Cannot overwrite ${relative(root, file.path)} inside the source directory. Choose a separate outDir or move the existing file.`);
+	}
+	if (write && diagnostics.length === 0) await plan.write();
 	return { files, artifacts, diagnostics };
 }
 
@@ -248,38 +248,6 @@ function abiTypeProblem(type: ts.Type, checker: ts.TypeChecker, location: ts.Nod
 function awaitedType(checker: ts.TypeChecker, type: ts.Type): ts.Type | undefined {
 	const awaited = checker.getAwaitedType(type);
 	return awaited === undefined || awaited === type ? undefined : awaited;
-}
-
-async function collectRuntimeAssetFiles(root: string): Promise<string[]> {
-	const output: string[] = [];
-	const visit = async (directory: string): Promise<void> => {
-		let entries;
-		try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
-		for (const entry of entries) {
-			if (['node_modules', 'dist', '.git', '.virune-cache'].includes(entry.name)) continue;
-			const path = join(directory, entry.name);
-			if (entry.isDirectory()) await visit(path);
-			else if (['.js', '.mjs', '.cjs'].includes(extname(entry.name))) output.push(path);
-		}
-	};
-	await visit(root);
-	return output.sort();
-}
-
-async function collectAdapterFiles(root: string): Promise<string[]> {
-	const output: string[] = [];
-	const visit = async (directory: string): Promise<void> => {
-		let entries;
-		try { entries = await readdir(directory, { withFileTypes: true }); } catch { return; }
-		for (const entry of entries) {
-			if (['node_modules', 'dist', '.git', '.virune-cache'].includes(entry.name)) continue;
-			const path = join(directory, entry.name);
-			if (entry.isDirectory()) await visit(path);
-			else if (entry.name.endsWith('.interop.ts')) output.push(path);
-		}
-	};
-	await visit(root);
-	return output.sort();
 }
 
 function formatDiagnostic(diagnostic: ts.Diagnostic): string {

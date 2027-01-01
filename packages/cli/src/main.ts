@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
-import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
+import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, planInteropFiles, planProjectOutputs, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
 import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider } from '@virune/js-interop';
 import { generateBindings } from './bind.js';
@@ -57,16 +57,39 @@ function ignoreExisting(error: unknown): void { if ((error as NodeJS.ErrnoExcept
 
 async function prepareInteropAdapters(root: string, write: boolean) {
 	const config = await loadConfig(root);
-	const result = await buildInteropAdapters({ projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir, write });
+	const paths = { projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir };
+	const result = await buildInteropAdapters({ ...paths, write });
 	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
-	if (write) await copyInteropRuntimeAssets({ projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir });
-	return result;
+	return { ...result, paths };
 }
 
-async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]) {
-	await prepareInteropAdapters(root, write);
+async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
+	const { paths } = await prepareInteropAdapters(root, write);
 	const jsInteropProvider = new TypeScriptInteropProvider({ projectRoot: root });
-	return buildProject(root, { write, additionalEntries, jsInteropProvider });
+	const result = await buildProject(root, { write: false, additionalEntries, jsInteropProvider });
+	// Compare actual emit paths, including JSX and custom output directories.
+	// An extern reference alone can legitimately target a generated module.
+	const plan = await planInteropFiles(paths);
+	const conflicts: Diagnostic[] = [];
+	for (const { source, outputPath } of result.modules) {
+		if (outputPath === undefined) continue;
+		const conflict = plan.outputConflict(outputPath);
+		if (conflict !== undefined) conflicts.push({
+			code: 'L4021', severity: 'error', span: zeroSpan(source.id),
+			message: `Cannot emit ${relative(root, outputPath)} because ${conflict}`,
+			help: 'Choose a separate outDir or rename the conflicting module or asset and update its imports.',
+		});
+	}
+	if (conflicts.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...conflicts] };
+	const outputs = await planProjectOutputs(result);
+	if (outputs.diagnostics.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...outputs.diagnostics] };
+	if (write) {
+		// A rejected module can lack an output path. Copying an asset to that
+		// destination would still replace its last successful JavaScript.
+		if (!result.diagnostics.some(item => item.severity === 'error')) await plan.copyRuntimeAssets();
+		await outputs.write();
+	}
+	return result;
 }
 
 function requireDirectExecutionReadiness(modules: readonly BuiltModule[]): boolean {
@@ -229,6 +252,7 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 	const root = resolve(commandArgs[1] ?? '.');
 	try {
 		const result = await prepareInteropAdapters(root, subcommand === 'build');
+		if (subcommand === 'build') await copyInteropRuntimeAssets(result.paths);
 		console.log(`${subcommand === 'build' ? 'Built' : 'Checked'} ${result.files.length} TypeScript interop adapter(s).`);
 		return 0;
 	} catch (error) {
