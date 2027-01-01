@@ -1,6 +1,6 @@
 import type { ForeignTypeRef, ForeignTypeSnapshot } from '../interop/types.js';
 import type { TypeId } from '../source.js';
-import { displayTypeNode } from './type-display.js';
+import { displayTypeGraph, displayTypeNode } from './type-display.js';
 import { PendingNamed } from './pending-named.js';
 
 export type Type =
@@ -70,7 +70,10 @@ export class TypeArena {
 		return id;
 	}
 
-	public display(id: TypeId): string { return displayTypeNode(this.get(id), item => this.display(item)); }
+	public display(id: TypeId): string {
+		// Extension overrides must still receive nested nodes.
+		return this.display === TypeArena.prototype.display ? displayTypeGraph(this, id) : displayTypeNode(this.get(id), item => this.display(item));
+	}
 
 	public equals(left: TypeId, right: TypeId): boolean {
 		if (left === right) return true;

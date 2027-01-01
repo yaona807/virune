@@ -500,6 +500,12 @@ test('a bare CR cannot hide the next declaration in a comment during lowering', 
 			['// 😀\r\r\n' + body, false],
 			['// 😀\n' + body, true],
 			['// 😀\r\npub fn main() -> Int => (20 +\r22)', false],
+			['record X { a: Int\r b: Int }\n' + body, false],
+			['record X { a: Int,\r\n b: Int }\n' + body, true],
+			['enum X { A,\r B }\n' + body, false],
+			['enum X { A,\r\n B }\n' + body, true],
+			['@jsExport\r' + body, false],
+			['@jsExport\r\n' + body, true],
 			[body + '\r\t', false],
 			// Legacy appends an LF at EOF, completing this last CRLF.
 			[body + '\r', true],
@@ -1258,6 +1264,88 @@ test('project resolves primitive local record fields and emits stable nominal re
 	});
 });
 
+test('Result constructors and propagation require the outer Result type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const header = 'record JobResult<A, B> { value: A, error: B }\r\n'
+			+ 'record Pair<A, B> { first: A, second: B }\r\n// 🌱\r\n';
+		const cases: [string, string[]][] = [];
+		for (const target of [
+			'JobResult<Int, String>', 'Pair<Int, Result<Int, String>>',
+			'Pair<Result<Int, String>, String>', 'fn(Int) -> Result<Int, String>',
+			'List<Result<Int, String>>',
+		]) {
+			cases.push(
+				[`fn make() -> ${target} => Ok(42)`, ['L2043']],
+				[`fn make() -> ${target} => Err("bad")`, ['L2043']],
+				[`fn make() -> ${target} {\n return Ok(42)\n}`, ['L2043', 'L2043']],
+				[`fn useLocal() -> Int {\n let x: ${target} = Err("bad")\n return 42\n}`, ['L2043']],
+				[`fn take(x: ${target}) -> Int => 42\nfn call() -> Int => take(Ok(1))`, ['L2043']],
+				[`fn read(x: ${target}) -> Result<Int, String> {\n let n = x?\n return Ok(1)\n}`, ['L2021']],
+				[`fn read(x: Result<Int, String>, fallback: ${target}) -> ${target} {\n let n = x?\n return fallback\n}`, ['L2021']],
+				[`fn identity(x: ${target}) -> ${target} => x`, []],
+			);
+		}
+		cases.push(
+			['fn make() -> Result<Int, String> => Ok(42)', []],
+			['fn make() -> Result<Int, String> => Err("bad")', []],
+			['fn read(x: Result<Result<Int, String>, String>) -> Result<Int, String> => x?', []],
+			['fn read(x: Result<Int, String>) -> Result<Int, String> {\n let n = x?\n return Ok(n)\n}', []],
+			['fn read(x: Int?) -> Result<Int, String> {\n let n = x?\n return Ok(1)\n}', ['L2021']],
+		);
+		for (const [body, codes] of cases) {
+			const text = header + body.replaceAll('\n', '\r\n') + '\r\npub fn main() -> Int => 42\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			assert.equal(candidate.accepted, legacy.accepted, text);
+			assert.deepEqual(candidate.diagnostics, legacy.diagnostics, text);
+			if (!legacy.accepted) assert.deepEqual(candidate.emittedModules, [], text);
+		}
+	});
+});
+
+test('Result propagation diagnostics preserve imported alias spelling', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Token { value: Int }\n' };
+		for (const body of [
+			'fn read(x: Local) -> Result<Int, String> {\n let n = x?\n return Ok(1)\n}',
+			'fn read(x: Result<Int, String>, fallback: Local) -> Local {\n let n = x?\n return fallback\n}',
+		]) {
+			const text = 'import type { Token as Local } from "./model.virune"\n' + body + '\npub fn main() -> Int => 42\n';
+			const request = { ...input, entryPath, sources: [model, { path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(legacy.accepted, false, text);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), ['L2021'], text);
+			assert.deepEqual(candidate.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(candidate.emittedModules, [], text);
+		}
+	});
+});
+
+test('standalone Result operations reject incomplete and overapplied types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const type of ['Result<Int>', 'Result<Int, String, Bool>', 'Result<Int, String>']) {
+			for (const [body, code] of [
+				[`fn make() -> ${type} => Ok(42)`, 'L2043'],
+				[`fn read(x: ${type}) -> Result<Int, String> {\n let n = x?\n return Ok(n)\n}`, 'L2021'],
+				[`fn inc(n: Int) -> Int => n + 1\nfn transform(x: ${type}) -> Result<Int, String> => Result.map(x, inc)`, 'L2043'],
+			] as const) {
+				const text = body + '\npub fn main() -> Int => 42\n';
+				const output = await compileWithSelfhostMvp(module, { ...input, entryPath, sources: [{ path: entryPath, text }] });
+				const valid = type === 'Result<Int, String>';
+				assert.equal(output.accepted, valid, text);
+				assert.deepEqual(output.diagnostics.map(item => item.code), valid ? [] : [code], text);
+				if (!valid) assert.deepEqual(output.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('a propagated error mismatch is not a return value mismatch', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
@@ -1653,6 +1741,14 @@ test('tuple construction and nested patterns match the stable compiler', async (
 		const entryPath = 'src/main.virune';
 		const kernel = createSelfhostProjectKernel(module);
 		const cases = [
+			{
+				text: 'pub fn main() -> Int {\n let Array = 2\n return match (40, 1) {\n (n, _) => n + Array\n }\n}\n',
+				expected: 42,
+			},
+			{
+				text: 'fn Array() -> Int => 2\npub fn main() -> Int {\n return match (40, 1) {\n (n, _) => n + Array()\n }\n}\n',
+				expected: 42,
+			},
 			{
 				text: 'fn identity(value: Int) -> Int {\n return value\n}\npub fn main() -> Int {\n return match (identity, 42) {\n (f, value) => f(value)\n }\n}\n',
 				expected: 42,
@@ -3503,6 +3599,117 @@ test('both lexers reject non-Virune string escapes independently of the consumin
 		const lexed = JSON.parse(exports.lexFrontendContract(braces).$values[0]) as { diagnostics: unknown[]; tokens: { text: string }[] };
 		assert.deepEqual(lexed.diagnostics, []);
 		assert.equal(lexed.tokens[0]!.text, braces);
+	});
+});
+
+test('string lowering resolves interpolation paths and preserves escaped text and source keys', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const patterns = [
+			['before\r{name}\r\nafter', 'before\r世界\r\nafter'],
+			['\\n "{name}"\t\n`{name}`', '\\n "世界"\t\n`世界`'],
+			['{{literal}} {name} {{name}}', '{literal} 世界 {name}'],
+			['{{"inner":{{"value":"{{name}}"}}}}', '{"inner":{"value":"{name}"}}'],
+			['{{{name}}} {{name} {name}}', '{{name}} {name} {name}'],
+			['${{name}} + ${name}', '${name} + $世界'],
+			['</script>\u2028🌱{name}\u2029', '</script>\u2028🌱世界\u2029'],
+			['{name}{name} {name1}/{_2}', '世界世界 41/42'],
+			['{{plain}} </script>\u2028\u2029', '{plain} </script>\u2028\u2029'],
+		] as const;
+		for (const [pattern, expected] of patterns) {
+			const text = 'fn greet(name: String) -> String {\n let name1 = 41\n let _2 = 42\n return ' + JSON.stringify(pattern)
+				+ '\n}\npub fn main() -> String => greet("世界")\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics, [], pattern);
+			assert.deepEqual(fresh.diagnostics, [], pattern);
+			assert.deepEqual(fresh.emittedModules, legacy.emittedModules, pattern);
+			for (const candidate of [fresh, await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(candidate.accepted, true, pattern);
+				assert.doesNotMatch(candidate.emittedModules[0]!.code, /<\/script>|[\u2028\u2029]/iu, pattern);
+				const run = await executeKernelOutputWithNode(request, candidate);
+				assert.equal(run.panic, null, pattern);
+				assert.equal(run.returnValue, expected, pattern);
+			}
+		}
+	});
+});
+
+test('interpolation uses ordinary checked bindings inside records, branches and functions', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [text, expected] of [
+			['record Box { intAdd: Int }\npub fn main() -> String {\n let intAdd = 41\n let viruneEquals = Box { intAdd: intAdd + 1 }\n return "{intAdd}/{viruneEquals.intAdd}"\n}\n', '41/42'],
+			['pub fn main() -> String {\n let mut n = 1\n n = n + 1\n return "{n}"\n}\n', '2'],
+			['pub fn main() -> String => match Some(42) { Some(n) => "n={n}", None => "?" }\n', 'n=42'],
+			['pub fn main() -> String => match "{{x}}" { "{x}" => "yes", _ => "no" }\n', 'yes'],
+			['pub fn main() -> String => match "</script>" { "</script>" => "yes", _ => "no" }\n', 'yes'],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(candidate.diagnostics, [], text);
+			assert.doesNotMatch(candidate.emittedModules[0]!.code, /<\/script>/iu, text);
+			const run = await executeKernelOutputWithNode(request, candidate);
+			assert.deepEqual(run, await executeKernelOutputWithNode(request, legacy), text);
+			assert.equal(run.returnValue, expected, text);
+		}
+	});
+});
+
+test('interpolation rejects missing names, fields and namespace-only values before publishing JavaScript', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [path, code] of [['missing', 'L1010'], ['item.missing', 'L2014'], ['Json', 'L2020'], ['None', 'L2020']] as const) {
+			const text = 'record Item { n: Int }\r\npub fn main() -> String {\r\n let item = Item { n: 2 }\r\n return "🌱\\n{' + path + '}"\r\n}\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const candidate = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(candidate.accepted, false, path);
+			assert.deepEqual(candidate.emittedModules, [], path);
+			assert.deepEqual(candidate.diagnostics.map(item => item.code), [code], path);
+			const location = candidate.diagnostics[0]!.span!;
+			assert.equal(location.start.offset, text.indexOf(path), path);
+			assert.equal(text.slice(location.start.offset, location.end.offset + 1), path, path);
+			if (code === 'L2020') {
+				const standalone = await compileWithSelfhostMvp(module, request);
+				assert.equal(standalone.accepted, false);
+				assert.deepEqual(standalone.diagnostics.map(item => item.code), ['L2020']);
+				assert.deepEqual(standalone.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('interpolation inference diagnostics keep inclusive UTF-16 spans without changing unrelated inference', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const text of [
+			'pub fn main() -> String => "{None}"\n',
+			'pub fn main() -> String => "🌱{None}"\n',
+			'// 🌱\r\npub fn main() -> String => "🌱{None}"\r\n',
+			'pub fn main() -> String => match Some(1) { Some(_) => "🌱{None}", None => "ok" }\n',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const result = await kernel.compile(request);
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.emittedModules, [], text);
+			assert.deepEqual(result.diagnostics.map(d => d.code), ['L2020'], text);
+			const { start, end } = result.diagnostics[0]!.span!;
+			const offset = text.indexOf('{None}') + 1;
+			const line = text.slice(0, offset).split('\n').length;
+			const column = offset - text.lastIndexOf('\n', offset);
+			assert.deepEqual(start, { offset, line, column }, text);
+			assert.deepEqual(end, { offset: offset + 3, line, column: column + 4 }, text);
+		}
+		// Existing non-interpolation projection is outside this change.
+		const text = '// 🌱\r\npub fn main() -> Int {\r\n let x = None\r\n return 1\r\n}\r\n';
+		const result = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		assert.equal(result.accepted, false);
+		assert.deepEqual(result.emittedModules, []);
+		assert.deepEqual(result.diagnostics.map(d => d.code), ['L2020']);
+		assert.equal(result.diagnostics[0]!.message, 'Cannot infer the Optional type of None without an expected type');
 	});
 });
 
@@ -8887,7 +9094,8 @@ test('decoding JSON keeps nested member order and does not overwrite the parsed 
 			'record Envelope derives Json { items: List<Item>, flag: Int? }',
 			'@jsExport',
 			'pub fn main() -> Result<String, List<JsonError>> {',
-			'	let raw = Json.parse(' + JSON.stringify(json) + ')?',
+			// Escape braces in the Virune literal so adjacent object closers survive interpolation.
+			'	let raw = Json.parse(' + JSON.stringify(json.replaceAll('{', '{{').replaceAll('}', '}}')) + ')?',
 			'	let first = Json.decode<Envelope>(raw)?',
 			'	let second = Json.decode<Envelope>(raw)?',
 			'	let a = Json.encode<Envelope>(first)?',
