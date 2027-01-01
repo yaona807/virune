@@ -65,11 +65,11 @@ async function prepareInteropAdapters(root: string, write: boolean) {
 
 async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
 	const { paths } = await prepareInteropAdapters(root, write);
-	const jsInteropProvider = new TypeScriptInteropProvider({ projectRoot: root });
+	const plan = await planInteropFiles(paths);
+	const jsInteropProvider = new TypeScriptInteropProvider(plan.providerOptions);
 	const result = await buildProject(root, { write: false, additionalEntries, jsInteropProvider });
 	// Compare actual emit paths, including JSX and custom output directories.
 	// An extern reference alone can legitimately target a generated module.
-	const plan = await planInteropFiles(paths);
 	const conflicts: Diagnostic[] = [];
 	for (const { source, outputPath } of result.modules) {
 		if (outputPath === undefined) continue;

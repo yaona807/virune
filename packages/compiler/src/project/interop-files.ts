@@ -29,6 +29,18 @@ async function collectInteropFiles(root: string, outputRoot: string): Promise<{ 
 	return { adapters: adapters.sort(), assets: assets.sort() };
 }
 
+// Keep the copy plan on the provider instance that checks this build.
+// A concurrent project (or a normal provider) must see only its own files.
+const runtimeAssetCopies = Symbol.for('virune.project.runtime-assets.v1');
+interface PlannedProviderOptions {
+	readonly projectRoot: string;
+	readonly [runtimeAssetCopies]?: ReadonlyMap<string, string>;
+}
+
+export function plannedRuntimeAssets(options: PlannedProviderOptions): ReadonlyMap<string, string> | undefined {
+	return options[runtimeAssetCopies];
+}
+
 // The adapter emitter and CLI must agree on which files are inputs.
 // Keep the file list and collision checks together until copying finishes.
 export async function planInteropFiles(options: { readonly projectRoot: string; readonly sourceDir?: string; readonly outDir?: string }) {
@@ -58,8 +70,9 @@ export async function planInteropFiles(options: { readonly projectRoot: string; 
 		const asset = copies.get(path);
 		return asset === undefined ? undefined : `the JavaScript asset ${relative(root, asset)} is copied to the same path`;
 	};
+	const providerOptions: PlannedProviderOptions = { projectRoot: root, [runtimeAssetCopies]: copies };
 	return {
-		outputConflict,
+		providerOptions, outputConflict,
 		root, sourceRoot, outputRoot, adapters, copyErrors,
 		async copyRuntimeAssets() {
 			if (copyErrors.length > 0) throw new Error(copyErrors.join('\n'));

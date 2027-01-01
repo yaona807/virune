@@ -2,8 +2,37 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { planInteropFiles } from '@virune/compiler/experimental';
 import { TypeScriptInteropProvider } from '../src/index.js';
 import { fixtureRoot } from './fixture.js';
+
+test('planned runtime assets have the same type and module evidence as the copied files', async () => {
+	const root = await fixtureRoot();
+	await mkdir(join(root, 'src/lib'));
+	await writeFile(join(root, 'src/lib/package.json'), '{"type":"commonjs"}\n');
+	await writeFile(join(root, 'src/lib/value.js'), 'export const value = 42\n');
+	const request = {
+		containingFile: join(root, 'src/main.virune'),
+		moduleSpecifier: '../build/lib/value.js',
+		kind: 'named' as const,
+		importedName: 'value',
+		platform: 'node' as const,
+	};
+	const plan = await planInteropFiles({ projectRoot: root, outDir: 'build' });
+	const planned = new TypeScriptInteropProvider(plan.providerOptions).resolveImport(request);
+	assert.equal(planned.witness.runtimeFormat, 'esm');
+	assert.equal(planned.witness.runtimeEntry, 'build/lib/value.js');
+	assert.ok(planned.witness.declarationGraphHash);
+	assert.equal(planned.type?.display, '42');
+	assert.ok(planned.type.navigation?.declarationPath);
+	assert.throws(() => new TypeScriptInteropProvider({ projectRoot: root }).resolveImport(request), /Cannot find module/u);
+
+	await plan.copyRuntimeAssets();
+	const copied = new TypeScriptInteropProvider({ projectRoot: root }).resolveImport(request);
+	assert.deepEqual(planned.witness, copied.witness);
+	assert.equal(planned.type?.display, copied.type?.display);
+	assert.equal(planned.type?.navigation?.declarationPath, copied.type?.navigation?.declarationPath);
+});
 
 test('runtime package evidence hashes the nearest package scope that determines format', async () => {
 	const root = await fixtureRoot();

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -310,6 +310,53 @@ test('CLI check JSON presents the same must-use fix as the API, without adding p
 	assert.ok(visibility.every(item => item.help === null && item.fixIds.length === 0));
 });
 
+async function plannedImportProject() {
+	const root = await makeCliProject();
+	await runCli(['init', root]);
+	await mkdir(join(root, 'src/lib'));
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { load } from "../dist/lib/library.js"',
+		'pub fn main() -> Unit uses JavaScript {',
+		'	discard load()',
+		'	return Unit',
+		'}',
+		'',
+	].join('\n'));
+	await writeFile(join(root, 'src/lib/library.js'), 'export { load } from "./value.mjs"\n');
+	await writeFile(join(root, 'src/lib/value.mjs'), 'export function load() { console.log("planned value") }\n');
+	return root;
+}
+
+test('CLI build resolves a planned JavaScript import on a clean output tree', async () => {
+	const root = await plannedImportProject();
+	await runCli(['build', root]);
+	assert.equal(await readFile(join(root, 'dist/lib/library.js'), 'utf8'), 'export { load } from "./value.mjs"\n');
+});
+
+test('CLI check leaves planned imports unwritten and run resolves them on its first build', async () => {
+	const root = await plannedImportProject();
+	await runCli(['check', root]);
+	assert.ok(!(await readdir(root)).includes('dist'));
+	assert.match((await runCli(['run', root])).stdout, /planned value/u);
+});
+
+test('CLI checks source assets in preference to stale copies and preserves the last good output on failure', async () => {
+	const root = await plannedImportProject();
+	const output = join(root, 'dist/lib/value.mjs');
+	await mkdir(join(root, 'dist/lib'), { recursive: true });
+	await writeFile(join(root, 'dist/lib/library.js'), 'export { load } from "./value.mjs"\n');
+	const prior = 'export function load() { console.log("old value") }\n';
+	await writeFile(output, prior);
+	await writeFile(join(root, 'src/lib/value.mjs'), 'export const load = 42\n');
+	for (const command of ['check', 'build']) {
+		await assert.rejects(runCli([command, root]), error => {
+			assert.match((error as { stderr: string }).stderr, /error\[L4204\].*\b42\b/u);
+			return true;
+		});
+		assert.equal(await readFile(output, 'utf8'), prior);
+	}
+});
+
 test('in-place CLI check and build preserve edited JavaScript without source maps', async () => {
 	const root = await makeCliProject();
 	await mkdir(join(root, 'src'));
@@ -318,7 +365,7 @@ test('in-place CLI check and build preserve edited JavaScript without source map
 	const file = join(root, 'src/main.js');
 	await writeFile(entry, 'pub fn main() -> Int => 1\n');
 	await runCli(['check', root]);
-	await assert.rejects(stat(file), { code: 'ENOENT' });
+	assert.deepEqual(await readdir(join(root, 'src')), ['main.virune']);
 	await assert.rejects(stat(join(root, '.virune-cache')), { code: 'ENOENT' });
 	await runCli(['build', root]);
 	const first = await readFile(file, 'utf8');
