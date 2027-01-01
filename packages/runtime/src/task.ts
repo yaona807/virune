@@ -52,6 +52,13 @@ function linkedController(parent: AbortSignal): LinkedController {
 	return { controller, dispose: () => parent.removeEventListener('abort', abort) };
 }
 
+function matchesCancellation(signal: AbortSignal, error: unknown): boolean {
+	// A rejection can carry the reason directly or through a cooperative
+	// operation. The reason may be any value, including NaN or signed zero.
+	return signal.aborted && (Object.is(error, signal.reason)
+		|| (error instanceof TaskCancelledError && Object.is(error.reason, signal.reason)));
+}
+
 function throwIfCancelled(context: TaskContext): void {
 	if (context.signal.aborted) throw new TaskCancelledError(context.signal.reason);
 }
@@ -137,15 +144,14 @@ export async function parallelTry<T extends Record<string, (context: TaskContext
 	try {
 		const outcomes = await Promise.all(names.map(async (name, index): Promise<Outcome> => {
 			try {
-				const value = await Promise.resolve().then(() => entries[name]!(childContext));
+				const value = await Promise.resolve().then(() => {
+					throwIfCancelled(childContext);
+					return entries[name]!(childContext);
+				});
 				if (value.$tag === 'Err' && !linked.controller.signal.aborted) linked.controller.abort(value.$values[0]);
 				return { kind: 'result', index, value };
 			} catch (error) {
-				const cancelled = linked.controller.signal.aborted && (
-					error === linked.controller.signal.reason
-					|| (error instanceof TaskCancelledError && error.reason === linked.controller.signal.reason)
-				);
-				if (cancelled) return { kind: 'cancelled', index };
+				if (matchesCancellation(childContext.signal, error)) return { kind: 'cancelled', index };
 				if (!linked.controller.signal.aborted) linked.controller.abort(error);
 				return { kind: 'throw', index, error };
 			}
@@ -216,44 +222,63 @@ export async function taskTimeout<T>(context: TaskContext, duration: Duration, o
 	}
 }
 
-export async function race<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
-	if (operations.length === 0) throw new Error('Task.race requires at least one operation');
+async function selectTask<T>(
+	context: TaskContext,
+	operations: readonly ((context: TaskContext) => Promise<T>)[],
+	mode: 'race' | 'firstOk',
+): Promise<T> {
+	if (operations.length === 0) throw new Error(`Task.${mode} requires at least one operation`);
 	throwIfCancelled(context);
-	const linked = linkedController(context.signal);
-	const childContext = { signal: linked.controller.signal };
-	const operationsInFlight = operations.map(operation => Promise.resolve().then(() => operation(childContext)));
+	// A shared child signal also closes the winner's resources. Keep one
+	// listener on the parent and identify the selected operation by index.
+	const children = operations.map(() => new AbortController());
+	const cancel = (reason: unknown, selected?: number): void => {
+		for (const [index, child] of children.entries()) {
+			if (index !== selected) child.abort(reason);
+		}
+	};
+	const onAbort = (): void => cancel(context.signal.reason);
+	context.signal.addEventListener('abort', onAbort, { once: true });
+	let dispatched = false;
+	const pending = operations.map((operation, index) => Promise.resolve()
+		.then(() => {
+			const child = { signal: children[index]!.signal };
+			throwIfCancelled(child);
+			dispatched = true;
+			return operation(child);
+		})
+		.then(value => ({ index, value }), (error: unknown) => {
+			// race can select a rejection. firstOk needs the original reasons
+			// so Promise.any can aggregate failures in source order.
+			if (mode === 'firstOk') throw error;
+			return { index, error };
+		}));
+	let selected: number | undefined;
+	let reason: unknown = `Task.${mode} completed`;
 	try {
-		const value = await Promise.race(operationsInFlight);
-		linked.controller.abort('Task.race completed');
-		await Promise.allSettled(operationsInFlight);
-		return value;
+		const result = await (mode === 'race' ? Promise.race(pending) : Promise.any(pending));
+		selected = result.index;
+		if ('error' in result) throw result.error;
+		return result.value;
 	} catch (error) {
-		linked.controller.abort(error);
-		await Promise.allSettled(operationsInFlight);
+		// Promise.any aggregates the rejected dispatches even if the parent
+		// cancelled before a single operation could run.
+		if (!dispatched) throwIfCancelled(context);
+		reason = error;
 		throw error;
 	} finally {
-		linked.dispose();
+		context.signal.removeEventListener('abort', onAbort);
+		cancel(reason, selected);
+		await Promise.allSettled(pending);
 	}
 }
 
+export async function race<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
+	return selectTask(context, operations, 'race');
+}
+
 export async function firstOk<T>(context: TaskContext, operations: readonly ((context: TaskContext) => Promise<T>)[]): Promise<T> {
-	if (operations.length === 0) throw new Error('Task.firstOk requires at least one operation');
-	throwIfCancelled(context);
-	const linked = linkedController(context.signal);
-	const childContext = { signal: linked.controller.signal };
-	const operationsInFlight = operations.map(operation => Promise.resolve().then(() => operation(childContext)));
-	try {
-		const value = await Promise.any(operationsInFlight);
-		linked.controller.abort('Task.firstOk completed');
-		await Promise.allSettled(operationsInFlight);
-		return value;
-	} catch (error) {
-		linked.controller.abort(error);
-		await Promise.allSettled(operationsInFlight);
-		throw error;
-	} finally {
-		linked.dispose();
-	}
+	return selectTask(context, operations, 'firstOk');
 }
 
 export async function retry<T, E>(
@@ -297,8 +322,7 @@ export async function mapParallel<T, U>(
 			try {
 				output[index] = await mapper(values[index] as T, index, childContext);
 			} catch (error) {
-				const cancellation = childContext.signal.aborted && (error === childContext.signal.reason || (error instanceof TaskCancelledError && error.reason === childContext.signal.reason));
-				if (!cancellation && primaryFailure === undefined) primaryFailure = { index, error };
+				if (!matchesCancellation(childContext.signal, error) && primaryFailure === undefined) primaryFailure = { index, error };
 				if (!childContext.signal.aborted) linked.controller.abort(error);
 				return;
 			}
