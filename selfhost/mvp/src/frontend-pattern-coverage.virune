@@ -459,7 +459,7 @@ fn buildCoverage(check: FrontendPatternCheck, semantics: FrontendSemanticResult,
 				reachable = false
 			} else {
 				let mut knownCaseId = -1
-				if keyValue != "*" && closedSpace(space.kind) {
+				if arm.kind != "wildcard" && closedSpace(space.kind) {
 					knownCaseId = caseId(space.cases, keyValue)
 					if knownCaseId < 0 {
 						diagnostics = List.append(diagnostics, patternError("L2040", "Unknown pattern case " + keyValue + " for " + check.target, arm.span, Some("Use a constructor or literal that belongs to the target pattern space.")))
@@ -467,15 +467,15 @@ fn buildCoverage(check: FrontendPatternCheck, semantics: FrontendSemanticResult,
 					}
 				}
 				if !arm.guarded {
-					if containsString(seen, keyValue) {
-						diagnostics = List.append(diagnostics, patternError("L3002", "Unreachable duplicate pattern " + keyValue, arm.span, Some("Remove the duplicate arm or add a guard that can distinguish it.")))
-						reachable = false
-					} else {
-						seen = List.append(seen, keyValue)
-					}
-					if keyValue == "*" {
+					if arm.kind == "wildcard" {
 						wildcard = true
 					} else {
+						if containsString(seen, keyValue) {
+							diagnostics = List.append(diagnostics, patternError("L3002", "Unreachable duplicate pattern " + keyValue, arm.span, Some("Remove the duplicate arm or add a guard that can distinguish it.")))
+							reachable = false
+						} else {
+							seen = List.append(seen, keyValue)
+						}
 						if knownCaseId >= 0 {
 							coveredCaseId = knownCaseId
 							if !containsInt(covered, coveredCaseId) {

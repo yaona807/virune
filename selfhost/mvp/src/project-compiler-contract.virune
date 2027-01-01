@@ -2544,10 +2544,11 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
-// Legacy anchors incompatible match results to the complete scrutinee CST.
+// Legacy anchors incompatible match results and missing cases to the scrutinee.
 // The MVP expression arena drops grouping parentheses. Recover the range
 // from the matching frontend node using the owning source and match start.
-fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+fn matchTargetDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	let code = if item.code == "MatchResultMismatch" then "L2042" else if item.code == "MatchValueMismatch" then "L2043" else item.code
 	for source in modules {
 		if source.path != path {
 			continue
@@ -2562,14 +2563,14 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 				None => node
 			}
 			let location = recordDiagnosticSpan(text, nodes, target)
-			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+			return sourceDiagnostic(path, parserDiagnostic(code, item.message, location))
 		}
 	}
 	// Always project the internal diagnostic code, even if no frontend
 	// match node is available. Do not invent an unrelated source range.
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
-	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+	return sourceDiagnostic(path, parserDiagnostic(code, item.message, parserSpan(start, end)))
 }
 
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
@@ -4334,9 +4335,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "MatchResultMismatch" {
+			if value.code == "MatchResultMismatch" || value.code == "MatchValueMismatch" || value.code == "L3003" || value.code == "L3004" || value.code == "L3005" {
 				let item = mvpDiagnostic(source.path, value)
-				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
+				diagnostics = List.append(diagnostics, matchTargetDiagnostic(frontendModules, source.path, source.text, item))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
@@ -4344,7 +4345,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2111" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				let patternRange = value.code == "L1011" || value.code == "L2111" || value.code == "L2112"
+				if patternRange || value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4352,7 +4354,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2031" || value.code == "L2032" || value.code == "L3002" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
