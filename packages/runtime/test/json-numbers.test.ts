@@ -205,6 +205,102 @@ test('an encoding reads each numeric descriptor kind once', () => {
 	assert.equal(reads, 1);
 });
 
+test('numeric validation and signed zero cross the deep descriptor walk boundary', () => {
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	for (const depth of [0, 63, 64, 65, 80]) {
+		const wrap = (value: unknown) => {
+			let descriptor: Descriptor = { kind: 'record', name: 'Reading', fields: { samples: { kind: 'list', item: float }, opaque: { kind: 'unknown' } } };
+			for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+			return { descriptor, value };
+		};
+		const prefix = '$' + '.value'.repeat(depth);
+		const good = wrap({ samples: [-0, 0], opaque: { amount: -0 } });
+		const encoded = encodeJsonValue(good.value, good.descriptor);
+		assert.equal(encoded.$tag, 'Ok');
+		assert.match(encoded.$values[0], /"samples":\[-0,0\],"opaque":\{"amount":-0\}/u);
+		const bad = wrap({ samples: [1, Infinity, -Infinity], opaque: { amount: 1 } });
+		assert.deepEqual(errors(encodeJsonValue(bad.value, bad.descriptor)).map(issue => issue.path), [prefix + '.samples[1]', prefix + '.samples[2]']);
+		assert.deepEqual(errors(decodeJsonValue(bad.value, bad.descriptor)).map(issue => issue.path), [prefix + '.samples[1]', prefix + '.samples[2]']);
+		const opaque = wrap({ samples: [1], opaque: { amount: NaN } });
+		assert.deepEqual(errors(encodeJsonValue(opaque.value, opaque.descriptor)).map(issue => issue.path), [prefix + '.opaque.amount']);
+	}
+});
+
+test('Unknown numeric checking does not probe unrelated Proxy metadata', () => {
+	const reads: string[] = [];
+	const target = { x: -0 };
+	const value = new Proxy(target, {
+		has(raw, key) { reads.push(`has ${String(key)}`); if (key === Symbol.toStringTag) raw.x = 42; return Reflect.has(raw, key); },
+		get(raw, key, receiver) { if (key === Symbol.toStringTag) reads.push('get tag'); return Reflect.get(raw, key, receiver); },
+	});
+	assert.deepEqual(encodeJsonValue(value, { kind: 'unknown' }), Ok('{"x":-0}'));
+	assert.deepEqual(reads, []);
+});
+
+test('shallow and deep custom array callbacks preserve index coercion and bracket paths', () => {
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	for (const depth of [0, 80]) {
+		const reads: string[] = [];
+		const input = [1];
+		const index = { toString() { reads.push('index'); return 'custom'; } };
+		input.forEach = callback => Reflect.apply(callback, undefined, [NaN, index, input]);
+		let descriptor: Descriptor = { kind: 'list', item: float };
+		let value: unknown = input;
+		for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+		assert.deepEqual(errors(encodeJsonValue(value, descriptor)).map(error => error.path), ['$' + '.value'.repeat(depth) + '[custom]']);
+		assert.deepEqual(reads, ['index']);
+	}
+});
+
+test('cached NumberData brands never cache or duplicate numeric conversion', () => {
+	const descriptor = { kind: 'unknown' } as const;
+	const original = Number.prototype.valueOf;
+	let conversions = 0;
+	const boxed = new Number(-0);
+	try {
+		Number.prototype.valueOf = function () { conversions++; return Reflect.apply(original, this, []); };
+		assert.deepEqual(encodeJsonValue(boxed, descriptor), Ok('-0'));
+		assert.deepEqual(encodeJsonValue(boxed, descriptor), Ok('-0'));
+		assert.equal(conversions, 2);
+	} finally { Number.prototype.valueOf = original; }
+});
+
+test('typed encoding errors do not write failed members or trigger inherited setters', () => {
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	const key = '__viruneTestInvalidJsonField';
+	let writes = 0;
+	Object.defineProperty(Object.prototype, key, { configurable: true, set() { writes++; throw new Error('invalid field was written'); } });
+	try {
+		for (const depth of [0, 80]) for (const kind of ['record', 'map'] as const) {
+			let descriptor: Descriptor = kind === 'record' ? { kind, name: 'Payload', fields: { [key]: { kind: 'bigint' } } } : { kind, key: { kind: 'string' }, value: { kind: 'bigint' } };
+			let value: unknown = kind === 'record' ? { [key]: 1n } : new Map([[key, 1n]]);
+			for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+			assert.deepEqual(errors(encodeJsonValue(value, descriptor)).map(error => error.path), ['$' + '.value'.repeat(depth) + '.' + key]);
+		}
+		assert.equal(writes, 0);
+	} finally { Reflect.deleteProperty(Object.prototype, key); }
+});
+
+test('shallow and deep custom forEach callbacks return undefined', () => {
+	type Descriptor = import('../src/ffi.js').FfiTypeDescriptor;
+	for (const depth of [0, 80]) for (const kind of ['list', 'tuple'] as const) {
+		const input = [1, 2];
+		const items = [int, int];
+		const owner = kind === 'list' ? input : items;
+		Object.defineProperty(owner, 'forEach', { value(callback: (item: unknown, index: number, array: unknown) => unknown) {
+			if (callback(owner[0], 0, owner) === undefined) callback(owner[1], 1, owner);
+		} });
+		let descriptor: Descriptor = kind === 'list' ? { kind, item: int } : { kind, items };
+		let value: unknown = input;
+		for (let i = 0; i < depth; i++) { descriptor = { kind: 'record', name: 'Outer', fields: { value: descriptor } }; value = { value }; }
+		const encoded = encodeJsonValue(value, descriptor);
+		assert.equal(encoded.$tag, 'Ok');
+		let output: unknown = JSON.parse(encoded.$values[0]);
+		for (let i = 0; i < depth; i++) output = (output as { value: unknown }).value;
+		assert.deepEqual(output, [1, 2]);
+	}
+});
+
 test('nested options preserve numeric validation across both descriptor traversals', () => {
 	function nest(value: unknown, type: FfiTypeDescriptor, depth: number) {
 		for (let i = 0; i < depth; i++) {

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
 import { buildProject } from '../src/project/project.js';
 import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
@@ -477,6 +477,59 @@ test('unsafe placement diagnostics follow the declaring module and retain indepe
 			const actual = await createSelfhostProjectKernel(compiler).compile({ ...request, sources: order });
 			assert.deepEqual(actual.diagnostics, stable.diagnostics);
 			assert.deepEqual(actual.emittedModules, []);
+		}
+	});
+});
+
+test('a bare CR cannot hide the next declaration in a comment during lowering', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('c'.repeat(64), compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const body = 'pub fn main() -> Int => 42';
+		for (const [text, accepted] of [
+			['// 😀\r\n' + body, true],
+			['// 😀\r' + body, false],
+			['// 😀\r\r' + body, false],
+			['// 😀\r\r\n' + body, false],
+			['// 😀\n' + body, true],
+			['// 😀\r\npub fn main() -> Int => (20 +\r22)', false],
+			['record X { a: Int\r b: Int }\n' + body, false],
+			['record X { a: Int,\r\n b: Int }\n' + body, true],
+			['enum X { A,\r B }\n' + body, false],
+			['enum X { A,\r\n B }\n' + body, true],
+			['@jsExport\r' + body, false],
+			['@jsExport\r\n' + body, true],
+			[body + '\r\t', false],
+			// Legacy appends an LF at EOF, completing this last CRLF.
+			[body + '\r', true],
+			['// 😀\r\n' + body, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const cached = session.compile(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			assert.equal(legacy.accepted, accepted);
+			assert.equal(fresh.accepted, accepted);
+			assert.deepEqual({ ...cached, stats: fresh.stats }, fresh);
+			assert.deepEqual(projectCompilerResultToKernelOutput(cached).diagnostics, legacy.diagnostics);
+			assert.equal(standalone.accepted, accepted);
+			if (accepted) {
+				assert.match(cached.emittedModules[0]!.code, /export function main\(/u);
+				assert.match(standalone.emittedModules[0]!.code, /export function main\(/u);
+			} else {
+				assert.equal(cached.diagnostics[0]?.code, 'L0001');
+				assert.equal(standalone.diagnostics[0]?.code, 'L0001');
+				assert.deepEqual(cached.emittedModules, []);
+				assert.deepEqual(standalone.emittedModules, []);
+			}
 		}
 	});
 });
@@ -1454,7 +1507,16 @@ test('forward local record references supply checker facts without adding a reco
 		}
 		const code = preview.emittedModules[0]?.code ?? '';
 		assert.match(code, /child: /u);
-		assert.doesNotMatch(code, /(?:\/\/ record Box|#Box)/u);
+		// The descriptor is public. Constructing a Box must still use the
+		// original representation, independently of the declaration metadata.
+		assert.deepEqual(code.split('\n').filter(line => line.includes('// record Box') || line.includes('#Box')), [
+			'export const Box = Object.freeze({ name: "Box", typeId: "project:src/main.virune#Box" });',
+		]);
+		const privateRecord = await createSelfhostProjectKernel(module).compile(requestFor(
+			request.sources[0]!.text.replace('pub record Box', 'record Box'),
+		));
+		assert.equal(privateRecord.accepted, true, JSON.stringify(privateRecord.diagnostics));
+		assert.doesNotMatch(privateRecord.emittedModules[0]!.code, /(?:\/\/ record Box|#Box)/u);
 
 		for (const [text, code] of [
 			[prefix + 'pub fn main(box: Box) -> Int => box.child.missing\n', 'L2014'],
@@ -1486,6 +1548,9 @@ test('new record field facts do not change existing constructor representation',
 		const code = result.emittedModules.find(item => item.sourcePath === entryPath)?.code ?? '';
 		assert.match(code, /return \(\{value: value\(\$ctx\)\}\);/u);
 		assert.doesNotMatch(code, /\/\/ record Item/u);
+		assert.deepEqual(code.split('\n').filter(line => line.includes('#Item')), [
+			'export const Item = Object.freeze({ name: "Item", typeId: "project:src/main.virune#Item" });',
+		]);
 	});
 });
 
@@ -1559,6 +1624,97 @@ test('type-only record declarations lower without losing frontend export metadat
 		assert.equal(legacy.accepted, true);
 		assert.deepEqual(result.emittedModules, legacy.emittedModules);
 		assert.match(result.emittedModules[0]?.code ?? '', /export const User = Object\.freeze/u);
+	});
+});
+
+test('record metadata in executable modules follows declarations through checked edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub fn answer() -> Int => 42\n' };
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		const descriptors = (code: string) => code.split('\n').filter(line => line.startsWith('export const '));
+		for (const visibility of ['pub ', 'internal ', '', 'pub ']) {
+			const text = 'import { answer } from "./helper.virune"\n'
+				+ 'pub record Empty {}\npub fn main() -> Int => answer()\n'
+				+ visibility + 'record Items<T> { data: List<T> }\n'
+				+ 'pub record class { value: Int }\n';
+			const project = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const result = compileWithProjectCompilerBoundary(module, project);
+			const checked = session.compile(project);
+			assert.equal(stable.accepted, true, JSON.stringify(stable.diagnostics));
+			assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+			assert.deepEqual({ ...checked, stats: result.stats }, result);
+			const expected = descriptors(stable.emittedModules.find(item => item.sourcePath === entryPath)!.code);
+			assert.equal(expected.length, visibility ? 3 : 2);
+			assert.deepEqual(descriptors(result.emittedModules.find(item => item.sourcePath === entryPath)!.code), expected);
+			const run = await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(checked));
+			assert.equal(run.panic, null);
+			assert.equal(run.returnValue, 42);
+		}
+	});
+});
+
+test('record metadata cannot shadow runtime helpers or capture Object', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const names = ['Object', 'Array', 'Error', 'JSON', 'makeRecord', 'arguments', 'rootTaskContext'];
+		const text = 'pub fn main() -> Int => 42\n' + names.map(name => 'pub record ' + name + ' {}\n').join('');
+		const result = compileWithProjectCompilerBoundary(module, { ...input, entryPath, sources: [{ path: entryPath, text }] });
+		assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+		const dir = await mkdtemp(join(temporaryRoot, 'record-exports-'));
+		try {
+			const path = join(dir, 'entry.mjs');
+			await writeFile(path, result.emittedModules[0]!.code);
+			const api = await import(pathToFileURL(path).href) as { main(): number } & Record<string, unknown>;
+			assert.equal(api.main(), 42);
+			assert.deepEqual(Object.keys(api).sort(), [...names, 'main'].sort());
+			for (const name of names) {
+				assert.deepEqual(api[name], { name, typeId: 'project:' + entryPath + '#' + name });
+				assert.equal(Object.isFrozen(api[name]), true);
+			}
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+		const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' };
+		for (const prefix of ['import { value as Object } from "./helper.virune"\n', 'fn Object() -> Int => 42\n']) {
+			const text = prefix + 'pub fn main() -> Int => Object()\npub record Packet {}\n';
+			const project = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const output = await createSelfhostProjectKernel(module).compile(project);
+			assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+			const code = output.emittedModules.find(item => item.sourcePath === entryPath)!.code;
+			assert.match(code, /export const Packet = /u);
+			const run = await executeKernelOutputWithNode(project, output);
+			assert.equal(run.panic, null);
+			assert.equal(run.returnValue, 42);
+		}
+	});
+});
+
+test('record names reserve the local binding of a function import', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub fn value() -> Int => 42\n' };
+		for (const name of ['value', 'Receipt']) {
+			const binding = name === 'value' ? 'value' : 'value as Receipt';
+			const text = 'import { ' + binding + ' } from "./helper.virune"\n'
+				+ 'pub fn main() -> Int => 42\npub record ' + name + ' {}\n';
+			const project = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const result = await createSelfhostProjectKernel(module).compile(project);
+			assert.equal(stable.accepted, false);
+			assert.equal(result.accepted, false);
+			assert.deepEqual(result.diagnostics.map(d => d.code), ['L1005']);
+			assert.deepEqual(result.diagnostics, stable.diagnostics);
+			assert.deepEqual(result.emittedModules, []);
+		}
 	});
 });
 
@@ -6665,6 +6821,94 @@ test('delta replies require exact prior packets in the same checked session', as
 		assert.throws(() => delta.compile(before), /no matching prior packet/);
 		mutate = reply => { reply.loweringParses[0]!.aliasesJson += ' '; };
 		assert.throws(() => delta.compile(before), /no matching prior packet/);
+	});
+});
+
+test('checked sessions only reuse bodies with complete record export metadata', async () => {
+	await withGeneratedCompiler((module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const path = 'src/helper.virune';
+		const entryPath = 'src/main.virune';
+		const helper = [
+			'// 😀 internal record Hidden {}',
+			'record Private { unused: Int }',
+			'internal record Item<T> { value: T }',
+			'internal record Header { value: Int }',
+			'pub record Empty {}',
+			'pub\trecord Tabbed {}',
+			'pub record Box<T> { data: List<T> }',
+			'pub record class {}',
+			'pub record makeRecord {}',
+			'pub fn answer() -> Int => 42',
+		].join('\r\n') + '\r\n';
+		for (const deltaReply of [false, true]) {
+			const compile = deltaReply ? compiler.compileProjectCheckedV4 : compiler.compileProjectCheckedV3;
+			let offered = false;
+			let reused = false;
+			let change: ((code: string) => string) | undefined;
+			let omitPublicSymbol = false;
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('a'.repeat(64), compiler.parseFrontendContract, () => undefined),
+				wire => {
+					const request = JSON.parse(wire) as { frontend: { packets: object[] }; bodies: { path: string }[] };
+					for (const packet of request.frontend.packets) assert.deepEqual(Object.keys(packet).sort(), ['parseJson', 'path', 'text']);
+					offered = request.bodies.some(item => item.path === path);
+					const raw = compile(wire);
+					assert.equal(raw.$tag, 'Ok');
+					const reply = JSON.parse(raw.$values[0] as string) as { resultJson: string; bodies: { path: string; reused: boolean }[] };
+					reused = reply.bodies.find(item => item.path === path)!.reused;
+					if (!change) return raw;
+					const product = JSON.parse(reply.resultJson) as { emittedModules: { sourcePath: string; code: string }[]; exportedSymbols: { modulePath: string; name: string; declarationKind: string }[] };
+					const emitted = product.emittedModules.find(item => item.sourcePath === path)!;
+					const changed = change(emitted.code);
+					assert.notEqual(changed, emitted.code);
+					emitted.code = changed;
+					if (omitPublicSymbol) product.exportedSymbols = product.exportedSymbols.filter(symbol => symbol.modulePath !== path || symbol.name !== 'Tabbed' || symbol.declarationKind !== 'RecordDeclaration');
+					return { ...raw, $values: [JSON.stringify({ ...reply, resultJson: JSON.stringify(product) })] };
+				},
+				{ reuseModuleBodies: true, deltaReply },
+			);
+			let revision = 0;
+			const check = (expectReuse: boolean) => {
+				const text = 'import { answer } from "./helper.virune"\npub fn main() -> Int => answer() + ' + (++revision) + '\n';
+				const project = { ...input, entryPath, sources: [{ path, text: helper }, { path: entryPath, text }] };
+				const result = session.compile(project);
+				assert.equal(result.accepted, true, JSON.stringify(result.diagnostics));
+				assert.equal(offered, expectReuse);
+				assert.equal(reused, expectReuse);
+				if (!change) {
+					const fresh = compileWithProjectCompilerBoundary(module, project);
+					assert.deepEqual({ ...result, stats: fresh.stats }, fresh);
+				}
+			};
+			check(false);
+			check(true);
+			for (const edit of [
+				(code: string) => code.replace(/export const Item = [^\n]+\n/u, ''),
+				(code: string) => code.replace('helper.virune#Empty', 'main.virune#Empty'),
+				(code: string) => code.replace('helper.virune#Item', 'main.virune#Item'),
+				(code: string) => code.replace('as makeRecord };', 'as Other };'),
+				(code: string) => code.replace('name: "Box"', 'name: "Other"'),
+				(code: string) => code.replace(/export const Empty = [^\n]+\n/u, ''),
+			]) {
+				change = edit;
+				check(true);
+				change = undefined;
+				check(false);
+			}
+			// A reply cannot mint a body receipt by omitting both the public
+			// descriptor and its own exported-symbol claim for the same record.
+			change = code => code.replace(/export const Tabbed = [^\n]+\n/u, '');
+			omitPublicSymbol = true;
+			check(true);
+			change = undefined;
+			omitPublicSymbol = false;
+			check(false);
+		}
 	});
 });
 
