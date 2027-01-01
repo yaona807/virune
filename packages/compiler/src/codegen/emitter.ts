@@ -3,7 +3,7 @@ import type { SemanticModel } from '../checker/checker.js';
 import type { NativeCallableBoundaryDescriptor, NativeCallablePrimitiveKind } from '../interop/types.js';
 import type { HirModule } from '../hir/lower.js';
 import type { SourceFile, SymbolId, TypeId } from '../source.js';
-import { escapeTemplate, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
+import { dataPropertyName, escapeTemplate, identifierName, javascriptStringLiteral, panicEmitter, safeName } from './helpers.js';
 import { BASE_RUNTIME_IMPORT_LINE, runtimeImportLines } from './runtime-imports.js';
 import { SourceWriter } from './writer.js';
 
@@ -261,7 +261,7 @@ export class JavaScriptEmitter {
 		this.#componentParameterReads.clear();
 		for (const parameter of declaration.parameters) {
 			if (parameter.symbolId === undefined) return panicEmitter(`Component parameter ${parameter.name} reached emission without a symbol`);
-			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${JSON.stringify(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)})`);
+			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${javascriptStringLiteral(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)})`);
 		}
 		const previousAsync = this.#currentAsync;
 		const previousContextName = this.#contextName;
@@ -291,7 +291,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			const validated = declaration.parameters.map((parameter, index) => {
 				const local = `$arg_${safeName(parameter.name)}`;
-				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)});`);
+				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)});`);
 				return local;
 			});
 			const call = `${implementationName}(${[...validated, 'rootTaskContext()'].join(', ')})`;
@@ -403,7 +403,7 @@ export class JavaScriptEmitter {
 				break;
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				this.#writer.line(`${this.expression(statement.target)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value)};`);
+				this.#writer.line(`${this.expression(statement.target)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value)};`);
 				break;
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
@@ -457,8 +457,12 @@ export class JavaScriptEmitter {
 			case 'PipelineExpression': return panicEmitter('PipelineExpression should be lowered before emission');
 			case 'TryExpression': return `propagate(${this.expression(expression.operand, contextName)})`;
 			case 'AwaitExpression': return `(await ${this.expression(expression.operand, contextName)})`;
-			case 'RecordExpression': { const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId); const typeId = type?.kind === 'named' ? type.definitionId : expression.name; return `makeRecord({ ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} }, ${javascriptStringLiteral(typeId)})`; }
-			case 'RecordUpdateExpression': return `updateRecord(${this.expression(expression.base, contextName)}, { ${expression.entries.map(entry => `${safeName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ')} })`;
+			case 'RecordExpression': {
+				const type = expression.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.inferredTypeId);
+				const typeId = type?.kind === 'named' ? type.definitionId : expression.name;
+				return `makeRecord({ ${this.recordEntries(expression.entries, contextName)} }, ${javascriptStringLiteral(typeId)})`;
+			}
+			case 'RecordUpdateExpression': return `updateRecord(${this.expression(expression.base, contextName)}, { ${this.recordEntries(expression.entries, contextName)} })`;
 			case 'ContextualAggregateExpression': return this.contextualAggregate(expression, contextName);
 			case 'ListExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
 			case 'TupleExpression': return `[${expression.items.map(item => this.expression(item, contextName)).join(', ')}]`;
@@ -598,7 +602,7 @@ export class JavaScriptEmitter {
 		if (evidence.sourceKind === 'external-array') lines.push(`\t\t\tif (!Object.prototype.hasOwnProperty.call(${sourceName}, ${sourceIndexName})) continue;`);
 		lines.push(`\t\t\tconst ${itemName} = ${sourceName}[${sourceIndexName}];`);
 		if (indexName !== undefined) lines.push(`\t\t\tconst ${indexName} = ${sourceIndexName};`);
-		lines.push(`\t\t\tconst ${identityName} = ${JSON.stringify(tag)} + (${this.expression(identity, snapshotContextName)});`);
+		lines.push(`\t\t\tconst ${identityName} = ${javascriptStringLiteral(tag)} + (${this.expression(identity, snapshotContextName)});`);
 		lines.push(`\t\t\tif (${identitySeenName}.has(${identityName})) throw new Error('Duplicate View repetition identity');`);
 		lines.push(`\t\t\t${identitySeenName}.add(${identityName});`);
 		lines.push(`\t\t\t${entriesName}.push({ id: ${identityName}, index: ${sourceIndexName}, value: ${itemName} });`);
@@ -639,7 +643,7 @@ export class JavaScriptEmitter {
 			const projectedSyncExternal = entry.value.kind === 'LambdaExpression' && projection?.descriptor.version === 'virune-callable-shim/v2' && projection.descriptor.async === false;
 			const raw = projectedSyncExternal ? this.lambdaExpression(entry.value, contextName, true) : this.expression(entry.value, contextName);
 			const value = projection === undefined ? raw : this.callableProjection(raw, projection.descriptor);
-			return `[${JSON.stringify(entry.name)}]: ${value}`;
+			return `[${javascriptStringLiteral(entry.name)}]: ${value}`;
 		});
 		return `({ ${entries.join(', ')} })`;
 	}
@@ -679,7 +683,7 @@ export class JavaScriptEmitter {
 				return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				return [`${prefix}${this.expression(statement.target, contextName)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value, contextName)};`];
+				return [`${prefix}${this.expression(statement.target, contextName)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value, contextName)};`];
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				return [`${prefix}${this.expression(statement.target, contextName)}[${this.expression(statement.index, contextName)}] = ${this.expression(statement.value, contextName)};`];
@@ -814,6 +818,10 @@ export class JavaScriptEmitter {
 		}
 	}
 
+	private recordEntries(entries: readonly A.RecordEntryNode[], contextName: string): string {
+		return entries.map(entry => `${dataPropertyName(entry.name)}: ${this.expression(entry.value, contextName)}`).join(', ');
+	}
+
 	private field(expression: A.FieldExpression, contextName: string): string {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const key = `${expression.target.name}.${expression.field}`;
@@ -827,7 +835,7 @@ export class JavaScriptEmitter {
 				'Set.empty': 'setEmpty', 'Set.from': 'setFrom', 'Set.add': 'setAdd', 'Set.has': 'setHas', 'Set.remove': 'setRemove', 'Set.size': 'setSize', 'Set.toList': 'setToList', 'Set.union': 'setUnion', 'Set.intersection': 'setIntersection', 'Set.difference': 'setDifference',
 				'Queue.empty': 'queueEmpty', 'Queue.enqueue': 'queueEnqueue', 'Queue.dequeue': 'queueDequeue', 'Stack.empty': 'stackEmpty', 'Stack.push': 'stackPush', 'Stack.pop': 'stackPop',
 				'String.codePoints': 'stringCodePoints', 'String.graphemes': 'stringGraphemes', 'String.graphemeLength': 'stringGraphemeLength', 'String.normalizeNfc': 'stringNormalizeNfc', 'String.normalizeNfd': 'stringNormalizeNfd', 'String.normalizeNfkc': 'stringNormalizeNfkc', 'String.normalizeNfkd': 'stringNormalizeNfkd', 'String.length': 'stringLength', 'String.trim': 'stringTrim', 'String.trimStart': 'stringTrimStart', 'String.trimEnd': 'stringTrimEnd', 'String.contains': 'stringContains', 'String.startsWith': 'stringStartsWith', 'String.endsWith': 'stringEndsWith', 'String.toLowerCase': 'stringToLowerCase', 'String.toUpperCase': 'stringToUpperCase', 'String.split': 'stringSplit', 'String.slice': 'stringSlice', 'String.join': 'stringJoin', 'String.replace': 'stringReplace', 'String.at': 'stringAt', 'String.isEmpty': 'stringIsEmpty', 'String.isNotEmpty': 'stringIsNotEmpty',
-				'ByteOrder.BigEndian': JSON.stringify('BigEndian'), 'ByteOrder.LittleEndian': JSON.stringify('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
+				'ByteOrder.BigEndian': javascriptStringLiteral('BigEndian'), 'ByteOrder.LittleEndian': javascriptStringLiteral('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
 				'Debug.format': 'debugValue',
 				'Option.map': 'optionMap', 'Option.andThen': 'optionAndThen', 'Option.filter': 'optionFilter', 'Option.unwrapOr': 'optionUnwrapOr', 'Option.toResult': 'optionToResult', 'Option.collect': 'optionCollect',
 				'Result.map': 'resultMap', 'Result.mapError': 'resultMapError', 'Result.andThen': 'resultAndThen', 'Result.orElse': 'resultOrElse', 'Result.unwrapOr': 'resultUnwrapOr', 'Result.toOption': 'resultToOption', 'Result.collect': 'resultCollect', 'Result.collectErrors': 'resultCollectErrors',
@@ -847,7 +855,11 @@ export class JavaScriptEmitter {
 			const type = symbol === undefined ? undefined : this.#semantic.arena.get(symbol.typeId);
 			if (symbol?.kind === 'type' && type?.kind === 'named' && type.declarationKind === 'newtype' && expression.field === 'create') return '(value => value)';
 		}
-		return `${this.expression(expression.target, contextName)}.${safeName(expression.field)}`;
+		const target = expression.target.inferredTypeId === undefined ? undefined : this.#semantic.arena.get(expression.target.inferredTypeId);
+		const property = target?.kind === 'named' && target.fields?.has(expression.field)
+			? identifierName(expression.field)
+			: safeName(expression.field);
+		return `${this.expression(expression.target, contextName)}.${property}`;
 	}
 
 	private binary(expression: A.BinaryExpression, contextName: string): string {
@@ -879,15 +891,18 @@ export class JavaScriptEmitter {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return { condition: 'true', bindings: [] };
 			case 'BindingPattern': return { condition: 'true', bindings: [`const ${this.nameOf(pattern.symbolId, pattern.name)} = ${target};`] };
-			case 'LiteralPattern': return { condition: `viruneEquals(${target}, ${JSON.stringify(pattern.value)})`, bindings: [] };
+			case 'LiteralPattern': {
+				const literal = typeof pattern.value === 'string' ? javascriptStringLiteral(pattern.value) : String(pattern.value);
+				return { condition: `viruneEquals(${target}, ${literal})`, bindings: [] };
+			}
 			case 'VariantPattern': {
-				const conditions = [`${target}.$tag === ${JSON.stringify(pattern.name)}`]; const bindings: string[] = [];
+				const conditions = [`${target}.$tag === ${javascriptStringLiteral(pattern.name)}`]; const bindings: string[] = [];
 				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'RecordPattern': {
 				const conditions: string[] = []; const bindings: string[] = [];
-				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
+				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${identifierName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
 			case 'RangePattern': return { condition: `Number.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
@@ -915,7 +930,7 @@ export class JavaScriptEmitter {
 
 	private parallelExpression(expression: A.ParallelExpression, contextName: string): string {
 		const helper = expression.tryMode ? 'parallelTry' : 'parallel';
-		const entries = expression.entries.map(entry => `${safeName(entry.name)}: async ($child) => ${this.expression(entry.value, '$child')}`).join(', ');
+		const entries = expression.entries.map(entry => `${dataPropertyName(entry.name)}: async ($child) => ${this.expression(entry.value, '$child')}`).join(', ');
 		return `${helper}(${contextName}, { ${entries} })`;
 	}
 

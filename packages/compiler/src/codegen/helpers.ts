@@ -4,9 +4,19 @@ const jsReserved = new Set(['await', 'break', 'case', 'catch', 'class', 'const',
 const javascriptStringEscapes: Readonly<Record<string, string>> = Object.freeze({ '<': '\\u003C', '>': '\\u003E', '/': '\\u002F', '\u2028': '\\u2028', '\u2029': '\\u2029' });
 const javascriptIdentifier = /^[A-Za-z_$][A-Za-z0-9_$]*$/u;
 
-export function safeName(name: string): string {
+export function identifierName(name: string): string {
 	if (!javascriptIdentifier.test(name)) throw new Error(`Invalid JavaScript identifier ${JSON.stringify(name)} reached JavaScript emission`);
+	return name;
+}
+
+export function safeName(name: string): string {
+	identifierName(name);
 	return jsReserved.has(name) ? `$v_${name}` : name;
+}
+
+export function dataPropertyName(name: string): string {
+	// In an object literal even a quoted "__proto__": value is a prototype setter.
+	return name === '__proto__' ? `[${javascriptStringLiteral(name)}]` : identifierName(name);
 }
 
 export function collectBuiltinNamespaces(module: A.ModuleNode): ReadonlySet<string> {
