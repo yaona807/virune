@@ -10551,6 +10551,200 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 	});
 });
 
+test('rejected parameter bindings preserve the original scope and Legacy source ranges', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binding-recovery', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const rejected = [
+			'fn go(Url: Int) -> Unknown => Url',
+			'fn go(Url: Int) -> Unknown => List',
+			'fn go(Url: Int) -> Int {\n discard None\n return 1\n}',
+			'fn go(x: Int, x: String) -> Unknown => None',
+			'fn go(x: Int, x: String) -> Unknown => Some(1)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(1)',
+			'fn go(x: Int, x: String) -> Unknown => Err("bad")',
+			'fn go(x: Int, x: String) -> Unit => expect(true)',
+			'fn go(x: Int, x: String) -> Unit => expect(1)',
+			'fn go(x: Int, x: String) -> Unknown => Some(missing)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(missing)',
+			'fn go(x: Int, x: String) -> String => Some(missing)',
+			'fn go(x: Int, x: String) -> Int => Err(missing)',
+			'fn go(x: Int, x: String) -> String => Ok(missing)',
+			'fn go(x: Int, x: String) -> String => Some(1)',
+			'fn go(x: Int, x: String) -> String => Ok(1)',
+			'fn go(x: Int, x: String) -> String => Err(1)',
+			'fn go(x: Int, x: String) -> Unknown => Some()',
+			'fn go(x: Int, x: String) -> Unknown => Ok()',
+			'fn go(x: Int, x: String) -> Unknown => Err()',
+			'fn go(x: Int, x: String) -> Unknown => Some(1,missing)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(1,missing)',
+			'fn go(x: Int, x: String) -> Unknown => Err(1,missing)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some(missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some("bad")',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok("bad")',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Err(2)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some(1,missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok(1,missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(1)',
+			'fn go(x: Int, x: String) -> Result<Unknown, String> => Ok(1)',
+			'fn go(x: Int, x: String) -> Result<Int, Unknown> => Err(1)',
+			'fn go(Url: Int) -> Int => Url',
+			'fn go(Url: Int) -> Int {\n discard Url\n return 1\n}',
+			'fn go(None: Int) -> Int {\n discard None\n return 1\n}',
+			'fn go(Url: String, List: Int) -> Bool {\n return true\n}',
+			'fn go(Url: String) -> Bool {\n return 12\n}\nfn other() -> Int {\n return false\n}',
+			'fn go(x: Int, x: String) -> Int {\n return x\n}',
+			'fn go(x: Int, x: String) -> String => x',
+			'fn go(x: Int, x: String) -> Unknown => x',
+			'fn go(x: Int, x: String) -> Unknown => 1',
+			'fn go(x: Int, x: String) -> Unknown {\n if true {\n return x\n } else {\n return 2\n }\n}',
+			'fn go(x: Int, x: String) -> Unknown {\n if true {\n return x\n } else {\n return missing\n }\n}',
+			'fn go() -> Bool {\n let s = "🌱"\n let Url = "🌱"\n return true\n}',
+			'fn go() -> Int {\n let Int: List<Int> = [1]\n return 1\n}',
+			'fn go() -> Bool {\n for Debug in [1, 2] {\n  discard Debug\n }\n return true\n}',
+			'fn go(Url: Int) -> Int {\n discard nope\n return 1\n}',
+			'fn go(None: Int) -> Int => None',
+			'fn go(None: Int) -> Unknown => None',
+			'fn go(Some: Int) -> Unknown => Some',
+			'fn go(Ok: Int) -> Unknown => Ok',
+			'fn go(expect: Int) -> Unknown => expect',
+			'fn go(Unit: Int) -> Unit => Unit',
+			'fn go(expect: Int) -> Int {\n discard expect\n return 1\n}',
+			'fn go(expect: Int) -> Unit => expect(true)',
+			'fn go(expect: Int) -> Unit => expect(1)',
+			'fn go(panic: Int) -> Int {\n discard panic\n return 1\n}',
+			'fn go(Some: Int) -> Int {\n discard Some\n return 1\n}',
+			'fn go() -> Bool {\n let s = "🌱"\n let Url = 1 + 2\n return true\n}',
+			'fn go() -> Bool {\r\n let s = "🌱🌱"\r\n let Url = "🌱"\r\n return true\r\n}',
+			'fn go(x: Int, x: String) -> Unknown? => 1',
+			'fn go(x: Int, x: String) -> Unknown? => Some(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Ok(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Err(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Some(missing)',
+			'fn go(x: Int, x: String) -> Unknown? => Ok(missing)',
+			'fn go(x: Int, x: String) -> Unknown? => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => 1',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Ok(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Err(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => 1',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Some(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Ok(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Err(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Some(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Err(missing)',
+			'fn go(x: Int, x: String) -> Unknown => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Unknown => if true then 1 else 2',
+			'fn go(x: Int, x: String) -> Unknown? => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Unknown? => if true then 1 else 2',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => if true then 1 else 2',
+		];
+		const valid = 'pub fn main() -> Int {\n let Bool = 1\n return Bool\n}';
+		for (const text of [valid, ...rejected, valid]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			const expectedAccepted = text === valid;
+			assert.equal(stable.accepted, expectedAccepted, text);
+			assert.equal(fresh.accepted, expectedAccepted, text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			if (!expectedAccepted) assert.deepEqual(fresh.emittedModules, [], text);
+		}
+		// A comparison with an unresolved operand still has Bool type.
+		// Do not claim an invalid outer Option merely from the L1010.
+		const text = 'fn go(x: Int, x: String) -> Option<Bool> => Some(missing == 1)';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(project);
+		const fresh = compileWithProjectCompilerBoundary(module, project);
+		const warm = session.compile(project);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.equal(fresh.accepted, false);
+		assert.deepEqual(fresh.emittedModules, []);
+		const diagnostics = projectCompilerResultToKernelOutput(fresh).diagnostics;
+		assert.deepEqual(diagnostics.filter(d => d.code === 'L1010'), stable.diagnostics.filter(d => d.code === 'L1010'));
+		assert.ok(diagnostics.every(d => !d.message.includes('Option<<invalid>>')));
+	});
+});
+
+test('rejected bindings retain nominal origins in constructor return diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binding-recovery-nominal', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		for (const [resultType, expression] of [
+			['String', 'Some(r)'],
+			['String', 'Ok(r)'],
+			['String', 'Err(r)'],
+			['Result<Left, Int>', 'Ok(r)'],
+			['Option<Left>', 'Some(r)'],
+			['Result<Int, Left>', 'Err(r)'],
+		]) {
+			const text = 'import { Box as Left } from "./left.virune"\nimport { Box as Right } from "./right.virune"\n'
+				+ 'fn f(x: Int, x: String, l: Left, r: Right) -> ' + resultType + ' => ' + expression;
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/left.virune', text: 'pub record Box { value: Int }' },
+				{ path: 'src/right.virune', text: 'pub record Box { value: Int }' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+		}
+		// Same spelling across providers does not make the nominal types equal.
+		for (const [resultType, expression] of [
+			['Token?', 'Some(make())'],
+			['Result<Token, Int>', 'Ok(make())'],
+			['Result<Int, Token>', 'Err(make())'],
+		]) {
+			const text = 'import { Token } from "./left.virune"\nimport { make } from "./right.virune"\n'
+				+ 'fn f(x: Int, x: String) -> ' + resultType + ' => ' + expression;
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/left.virune', text: 'pub record Token { value: Int }' },
+				{ path: 'src/right.virune', text: 'pub record Token { value: Int }\npub fn make() -> Token => Token { value: 1 }' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+		}
+
+	});
+});
+
 test('local bindings honor the same predeclared values as project declarations', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
