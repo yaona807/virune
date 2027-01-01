@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
@@ -317,10 +317,61 @@ async function apiCommand(commandArgs: readonly string[]): Promise<number> {
 	return 0;
 }
 
+function withinPath(parent: string, path: string): boolean {
+	const local = relative(parent, path);
+	return local === '' || (!isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep));
+}
+
+async function existingRealPath(path: string): Promise<string | undefined> {
+	try { return await realpath(path); }
+	catch (error) {
+		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+		throw error;
+	}
+}
+
+// Never follow directory symlinks while inspecting what rm would remove.
+// A nested output can otherwise contain an input other than the entry.
+async function containsCleanProtectedInput(directory: string): Promise<boolean> {
+	const pending = [directory];
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		for (const entry of await readdir(current, { withFileTypes: true })) {
+			const name = entry.name.toLowerCase();
+			if (name === '.git' || name === 'virune.json' || name.endsWith('.virune') || name.endsWith('.interop.ts')) return true;
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(current, entry.name));
+		}
+	}
+	return false;
+}
+
 async function cleanProject(root: string): Promise<void> {
-	let outDir = 'dist';
-	try { const config = JSON.parse(await readFile(join(root, 'virune.json'), 'utf8')) as { outDir?: string }; outDir = config.outDir ?? outDir; } catch {}
-	await Promise.all([rm(resolve(root, outDir), { recursive: true, force: true }), rm(join(root, '.virune-cache'), { recursive: true, force: true })]);
+	const config = await loadConfig(root);
+	const output = resolve(root, config.outDir);
+	const cache = resolve(root, '.virune-cache');
+	const inputs = [resolve(root, config.sourceDir), resolve(root, config.entry)];
+	const realRoot = await realpath(root);
+	const realInputs = (await Promise.all(inputs.map(existingRealPath))).filter((path): path is string => path !== undefined);
+	// Validate *both* destinations before deleting either. A clean must
+	// never recursively remove a source directory, its parent, or a path
+	// outside the project. Reject aliased output directories as well.
+	for (const destination of [output, cache]) {
+		const unsafe = () => new Error(`Cannot clean unsafe output directory ${relative(root, destination) || '.'}. Choose a dedicated outDir inside the project.`);
+		if (relative(root, destination) === '' || !withinPath(root, destination)
+			|| relative(root, destination).split(sep).some(part => part.toLowerCase() === '.git')
+			|| inputs.some(input => withinPath(destination, input))) throw unsafe();
+		let info;
+		try { info = await lstat(destination); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+		if (info === undefined) continue;
+		if (!info.isDirectory() || info.isSymbolicLink()) throw unsafe();
+		const real = await realpath(destination);
+		if (!withinPath(realRoot, real) || relative(realRoot, real) === ''
+			|| relative(resolve(realRoot, relative(root, destination)), real) !== ''
+			|| realInputs.some(input => withinPath(real, input))
+			|| await containsCleanProtectedInput(real)) throw unsafe();
+	}
+	await Promise.all([rm(output, { recursive: true, force: true }), rm(cache, { recursive: true, force: true })]);
 	console.log('Removed Virune build artifacts.');
 }
 

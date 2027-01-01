@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -433,4 +433,87 @@ test('a mixed CLI pair refuses shared output writes before running an adapter', 
 		assert.equal(await readFile(join(root, 'src/main.js'), 'utf8'), 'handwritten\n');
 		await assert.rejects(stat(join(root, 'src/extra.interop.mjs')), { code: 'ENOENT' });
 	}
+});
+
+test('clean refuses source, ancestor and outside-project output directories before deleting anything', async () => {
+	const sandbox = await makeCliProject();
+	const root = join(sandbox, 'project');
+	await mkdir(join(root, 'src', 'nested'), { recursive: true });
+	await mkdir(join(sandbox, 'outside'));
+	await mkdir(join(root, '.virune-cache'));
+	const source = join(root, 'src/nested/main.virune');
+	const outside = join(sandbox, 'outside/keep');
+	const cache = join(root, '.virune-cache/keep');
+	await writeFile(source, 'pub fn main() -> Int => 1\n');
+	await writeFile(outside, 'outside');
+	await writeFile(cache, 'cache');
+	await writeFile(join(root, 'handwritten.txt'), 'keep');
+	for (const outDir of ['src/nested', 'src', '.', '../outside', 'handwritten.txt']) {
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ sourceDir: 'src/nested', entry: 'src/nested/main.virune', outDir }));
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(source, 'utf8'), 'pub fn main() -> Int => 1\n');
+		assert.equal(await readFile(outside, 'utf8'), 'outside');
+		assert.equal(await readFile(cache, 'utf8'), 'cache');
+		assert.equal(await readFile(join(root, 'handwritten.txt'), 'utf8'), 'keep');
+	}
+	// A path with a different spelling must not hide the actual source.
+	await symlink(join(root, 'src/nested'), join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ sourceDir: 'src/nested', entry: 'src/nested/main.virune', outDir: 'linked' }));
+	await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+	assert.equal(await readFile(source, 'utf8'), 'pub fn main() -> Int => 1\n');
+	assert.equal(await readFile(cache, 'utf8'), 'cache');
+	// A broken alias is not a genuinely absent output directory.
+	if (process.platform !== 'win32') {
+		await symlink(join(root, 'missing'), join(root, 'broken'), 'dir');
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'broken' }));
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(cache, 'utf8'), 'cache');
+	}
+});
+
+test('clean validates config and still removes dedicated generated directories', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await mkdir(join(root, 'dist'));
+	await mkdir(join(root, '.virune-cache'));
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+	await writeFile(join(root, 'dist/main.js'), 'generated');
+	await writeFile(join(root, '.virune-cache/keep'), 'cache');
+	await writeFile(join(root, 'virune.json'), '{ bad');
+	await assert.rejects(runCli(['clean', root]), /Invalid virune.json/u);
+	assert.equal(await readFile(join(root, 'dist/main.js'), 'utf8'), 'generated');
+	assert.equal(await readFile(join(root, '.virune-cache/keep'), 'utf8'), 'cache');
+	await writeFile(join(root, 'virune.json'), '{}');
+	await runCli(['clean', root]);
+	await assert.rejects(stat(join(root, 'dist')), { code: 'ENOENT' });
+	await assert.rejects(stat(join(root, '.virune-cache')), { code: 'ENOENT' });
+	assert.equal(await readFile(join(root, 'src/main.virune'), 'utf8'), 'pub fn main() -> Int => 1\n');
+});
+
+
+test('clean protects secondary source files, adapter inputs and nested project metadata', async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src/output/nested'), { recursive: true });
+	await mkdir(join(root, '.virune-cache'));
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+	await writeFile(join(root, '.virune-cache/keep'), 'cache');
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src/output' }));
+	for (const name of ['helper.virune', 'helper.interop.ts', 'virune.json', '.git']) {
+		const path = join(root, 'src/output/nested', name);
+		await writeFile(path, 'input');
+		await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+		assert.equal(await readFile(path, 'utf8'), 'input');
+		assert.equal(await readFile(join(root, '.virune-cache/keep'), 'utf8'), 'cache');
+		await rm(path);
+	}
+	await mkdir(join(root, '.git/objects'), { recursive: true });
+	await writeFile(join(root, '.git/objects/keep'), 'metadata');
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: '.git/objects' }));
+	await assert.rejects(runCli(['clean', root]), /Cannot clean unsafe output directory/u);
+	assert.equal(await readFile(join(root, '.git/objects/keep'), 'utf8'), 'metadata');
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src/output' }));
+	await writeFile(join(root, 'src/output/nested/helper.js'), 'generated');
+	await runCli(['clean', root]);
+	await assert.rejects(stat(join(root, 'src/output')), { code: 'ENOENT' });
+	assert.equal(await readFile(join(root, 'src/main.virune'), 'utf8'), 'pub fn main() -> Int => 1\n');
 });
