@@ -52,11 +52,18 @@ export interface ProjectCompilerDiagnosticV1 {
 	readonly notes: readonly string[];
 }
 
+// Declaration attribute errors point at the @ token in the Stable CST.
+const attributeTokenDiagnostics = new Set([
+	'L2051', 'L2052', 'L2053', 'L2054', 'L2055', 'L2056', 'L2057', 'L2058', 'L2059',
+	'L2090', 'L2091', 'L2130', 'L2131', 'L2132', 'L2133',
+]);
+
 export function projectDiagnosticKernelSpan(diagnostic: ProjectCompilerDiagnosticV1): ProjectCompilerSpanV1 {
 	const { span } = diagnostic;
 	// Legacy CST spans include the last token offset but keep the column
 	// exclusive. Preserve the raw project's half-open ranges until this boundary.
 	const tokenRange = diagnostic.code === 'L2013'
+		|| attributeTokenDiagnostics.has(diagnostic.code)
 		|| (diagnostic.code === 'L1010' && diagnostic.message.startsWith('Unknown name '));
 	const unsafeKeyword = diagnostic.code === 'L4007' || diagnostic.code === 'L4008' || diagnostic.code === 'L4009';
 	const endOffset = diagnostic.sourcePath !== null && (tokenRange || unsafeKeyword) && span.end.offset > span.start.offset

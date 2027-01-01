@@ -435,7 +435,11 @@ function isNumberObject(value: object): boolean {
 // and keep only the active ancestors, even for repeated references.
 function checkUnknownNumbers(errors: JsonError[], typedObjects?: readonly object[]) {
 	// Objects allocated by the typed walk cannot be boxed numbers.
-	const knownJsonObjects = typedObjects && new WeakSet(typedObjects);
+	const knownJsonObjects = typedObjects && new WeakSet<object>();
+	// Do not invoke an iterator installed by a user getter during encoding.
+	if (typedObjects !== undefined && knownJsonObjects !== undefined) {
+		for (let index = 0; index < typedObjects.length; index++) knownJsonObjects.add(typedObjects[index]!);
+	}
 	const holders: object[] = [];
 	const keys: string[] = [];
 	return function (this: object, key: string, item: unknown): unknown {
