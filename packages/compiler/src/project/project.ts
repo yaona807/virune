@@ -125,6 +125,28 @@ const parsedDigests = new WeakMap<ParsedModule, { readonly text: string; readonl
 // protocol is shared, but reuse evidence remains local to each compiler.
 const beginBuild = Symbol.for('virune.project-cache.begin-build.v1');
 
+// Provider handles belong to one checked interop model. Their lifetime is
+// process-local and must stay out of deterministic fingerprints and output.
+const interopScopeKey = Symbol.for('@virune/js-interop/checked-cache-scope/v1');
+const outputPlanKey = Symbol.for('@virune/compiler/project-output-plan/v1');
+const interopScopes = new WeakMap<SemanticModel['interop'], symbol | undefined>();
+
+function interopProviderScope(provider: JsInteropProvider): symbol | undefined {
+	// The token is optional private metadata, not part of the public
+	// JsInteropProvider interface. A custom provider need not expose it.
+	try {
+		if (!Reflect.has(provider, interopScopeKey)) return undefined;
+		const scope: unknown = Reflect.get(provider, interopScopeKey);
+		return typeof scope === 'symbol' ? scope : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function sameInteropScope(semantic: SemanticModel | undefined, scope: symbol | undefined): boolean {
+	return semantic === undefined || !interopScopes.has(semantic.interop) || interopScopes.get(semantic.interop) === scope;
+}
+
 /**
  * Return the exact modules that can be loaded from the supplied roots by emitted
  * Virune-to-Virune runtime imports in this ProjectBuildResult. The dependency
@@ -382,6 +404,7 @@ export async function buildProject(
 	const snapshot = options.sourceSnapshot;
 	const changed = snapshot && new Set(snapshot.changed);
 	const jsInteropProvider = options.jsInteropProvider;
+	const providerScope = cache === undefined || jsInteropProvider === undefined ? undefined : interopProviderScope(jsInteropProvider);
 	const mutableStats = { parsedModules: 0, reusedParsedModules: 0, checkedModules: 0, reusedCheckedModules: 0, emittedModules: 0, reusedEmittedModules: 0, invalidatedModules: 0 };
 	let config: ViruneConfig;
 	try { config = await loadConfig(root, host); }
@@ -623,6 +646,7 @@ export async function buildProject(
 			&& cached.buildFingerprint === evidence.buildFingerprint
 			&& cached.built.source === parsed.source && runtimeDependencies.has(cached.built)
 			&& cached.built.diagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources))
+			&& sameInteropScope(cached.built.semantic, providerScope)
 			&& cached.importDiagnostics.every(diagnostic => diagnosticSourcesUnchanged(diagnostic, unchangedDiagnosticSources));
 		if (reusable && cached !== undefined && origins !== undefined) {
 			const hasImportDiagnostics = cached.importDiagnostics.length > 0;
@@ -668,6 +692,9 @@ export async function buildProject(
 			moduleRuntimeDependencies = importModel.runtimeDependencies;
 			const synthetic: A.ModuleNode = { ...ast, imports: ast.imports.filter(item => item.sourceKind === 'javascript'), declarations: [...importedDeclarations, ...ast.declarations] };
 			const semantic = checkModule(synthetic, { signatureOnlyNodeIds: signatureOnly, typeOnlyNodeIds, signatureDependencyNodeIds, signatureTypeBindings, platform: config.platform, moduleId: moduleIdentity(root, path), containingFile: path, ...(jsInteropProvider === undefined ? {} : { jsInteropProvider }) });
+			if (cache !== undefined && (hasComponent || identityRepetitions.length > 0 || synthetic.imports.length > 0)) {
+				interopScopes.set(semantic.interop, providerScope);
+			}
 			mutableStats.checkedModules++;
 			const inSourceDirectory = isWithin(sourceRoot, path);
 			if (!semantic.diagnostics.hasErrors && hasComponent && inSourceDirectory) {
@@ -748,8 +775,14 @@ export async function buildProject(
 		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
 		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
 	if (transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery)) cache?.publish();
-	return { root, config, modules, diagnostics, stats: mutableStats };
+	const result: ProjectBuildResult = { root, config, modules, diagnostics, stats: mutableStats };
+	if ((options as BuildProjectOptions & { readonly [outputPlanKey]?: boolean })[outputPlanKey]) {
+		Object.defineProperty(result, outputPlanKey, { value: () => planProjectOutputs(result) });
+	}
+	return result;
 }
+
+Object.defineProperty(buildProject, outputPlanKey, { value: true });
 
 function diagnosticSourcesUnchanged(diagnostic: Diagnostic, sources: ReadonlySet<FileId>): boolean {
 	return sources.has(diagnostic.span.fileId)
@@ -885,7 +918,7 @@ function canonicalAst(value: unknown): unknown {
 }
 
 /** Check destinations before the driver copies any runtime assets. */
-export async function planProjectOutputs({ root, modules, config }: Pick<ProjectBuildResult, 'root' | 'modules' | 'config'>) {
+async function planProjectOutputs({ root, modules, config }: Pick<ProjectBuildResult, 'root' | 'modules' | 'config'>) {
 	const files: Array<GeneratedFile & { source: SourceFile }> = [];
 	for (const { source, outputPath, output } of modules) {
 		if (outputPath === undefined || output === undefined) continue;

@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
-import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, planInteropFiles, planProjectOutputs, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
+import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
-import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider } from '@virune/js-interop';
+import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from '@virune/js-interop';
 import { generateBindings } from './bind.js';
 import { createApiSnapshot } from './api.js';
 import { buildGeneratedProjectPackageManifest } from './init-manifest.js';
@@ -13,6 +13,9 @@ import { buildGeneratedProjectPackageManifest } from './init-manifest.js';
 class InteropAdapterBuildError extends Error {
 	public constructor(readonly diagnostics: readonly string[]) { super('TypeScript interop adapter validation failed'); }
 }
+
+const interopPlanKey = Symbol.for('@virune/js-interop/build-plan/v1');
+const outputPlanKey = Symbol.for('@virune/compiler/project-output-plan/v1');
 
 const VERSION = '1.1.0';
 const args = process.argv.slice(2);
@@ -55,19 +58,41 @@ async function initProject(root: string): Promise<void> {
 
 function ignoreExisting(error: unknown): void { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
 
+interface InteropBuildPlan {
+	readonly providerOptions: TypeScriptInteropProviderOptions;
+	readonly outputConflict: (path: string) => string | undefined;
+	readonly copyRuntimeAssets: () => Promise<unknown>;
+}
+
 async function prepareInteropAdapters(root: string, write: boolean) {
 	const config = await loadConfig(root);
 	const paths = { projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir };
-	const result = await buildInteropAdapters({ ...paths, write });
+	const compilerPlan = (buildProject as typeof buildProject & { readonly [outputPlanKey]?: boolean })[outputPlanKey];
+	const adapterPlan = (buildInteropAdapters as typeof buildInteropAdapters & { readonly [interopPlanKey]?: boolean })[interopPlanKey];
+	if (write && (!compilerPlan || !adapterPlan)) {
+		const sourceFromOutput = relative(resolve(root, config.outDir), resolve(root, config.sourceDir));
+		const shared = sourceFromOutput === '' || (!isAbsolute(sourceFromOutput) && sourceFromOutput !== '..' && !sourceFromOutput.startsWith('..' + sep));
+		if (shared) throw new InteropAdapterBuildError(['An in-place or parent output directory requires matching compiler and JS-interop build protection. Choose a separate outDir or update both packages.']);
+		console.error('warning: mixed compiler and JS-interop versions do not provide all build-output protections.');
+	}
+	const options = { ...paths, write, [interopPlanKey]: true };
+	const result = await buildInteropAdapters(options);
 	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
-	return { ...result, paths };
+	const plan = (result as typeof result & { readonly [interopPlanKey]?: InteropBuildPlan })[interopPlanKey];
+	return { ...result, paths, plan };
 }
 
 async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
-	const { paths } = await prepareInteropAdapters(root, write);
-	const plan = await planInteropFiles(paths);
+	const { paths, plan } = await prepareInteropAdapters(root, write);
+	if (plan === undefined) {
+		// Older JS-interop packages do not supply a plan. Keep the original
+		// CLI behavior for those explicitly mixed installations.
+		if (write) await copyInteropRuntimeAssets(paths);
+		return buildProject(root, { write, additionalEntries, jsInteropProvider: new TypeScriptInteropProvider({ projectRoot: root }) });
+	}
 	const jsInteropProvider = new TypeScriptInteropProvider(plan.providerOptions);
-	const result = await buildProject(root, { write: false, additionalEntries, jsInteropProvider });
+	const options = { write: false, additionalEntries, jsInteropProvider, [outputPlanKey]: true };
+	const result = await buildProject(root, options);
 	// Compare actual emit paths, including JSX and custom output directories.
 	// An extern reference alone can legitimately target a generated module.
 	const conflicts: Diagnostic[] = [];
@@ -81,12 +106,22 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 		});
 	}
 	if (conflicts.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...conflicts] };
-	const outputs = await planProjectOutputs(result);
+	interface OutputPlan { readonly diagnostics: readonly Diagnostic[]; readonly write: () => Promise<void> }
+	const outputPlan = (result as ProjectBuildResult & { readonly [outputPlanKey]?: () => Promise<OutputPlan> })[outputPlanKey];
+	if (outputPlan === undefined) {
+		// The old compiler cannot preflight generated files. Do not publish
+		// only half of a rejected project, or assume its protection exists.
+		if (!write || result.diagnostics.some(item => item.severity === 'error')) return result;
+		await plan.copyRuntimeAssets();
+		return buildProject(root, { write: true, additionalEntries, jsInteropProvider });
+	}
+	const outputs = await outputPlan();
 	if (outputs.diagnostics.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...outputs.diagnostics] };
-	if (write) {
-		// A rejected module can lack an output path. Copying an asset to that
-		// destination would still replace its last successful JavaScript.
-		if (!result.diagnostics.some(item => item.severity === 'error')) await plan.copyRuntimeAssets();
+	// Do not emit modules from a rejected build without their runtime
+	// assets. It would replace a previously usable module with one whose
+	// imports are missing, even though both sets were planned together.
+	if (write && !result.diagnostics.some(item => item.severity === 'error')) {
+		await plan.copyRuntimeAssets();
 		await outputs.write();
 	}
 	return result;

@@ -1,7 +1,5 @@
 export * from './compiler.js';
 export * from './project/project.js';
-export { planGeneratedFiles, type GeneratedFile } from './project/generated-files.js';
-export { planInteropFiles, plannedRuntimeAssets } from './project/interop-files.js';
 export * from './ast/nodes.js';
 export * from './diagnostics/codes.js';
 export * from './diagnostics/diagnostic.js';

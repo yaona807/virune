@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { planInteropFiles } from '@virune/compiler/experimental';
+import { planInteropFiles } from '../src/interop-files.js';
 import { TypeScriptInteropProvider } from '../src/index.js';
 import { fixtureRoot } from './fixture.js';
 
@@ -75,4 +75,13 @@ test('runtime package evidence hashes the nearest package scope that determines 
 	assert.equal(commonJsWitness.runtimeFormat, 'commonjs');
 	assert.ok(commonJsWitness.packageJsonHash);
 	assert.notEqual(commonJsWitness.packageJsonHash, moduleWitness.packageJsonHash);
+});
+
+test('planned asset destination comparisons respect the host path casing rules', async () => {
+	const root = await fixtureRoot();
+	await writeFile(join(root, 'src/main.js'), 'export const value = 1\n');
+	const plan = await planInteropFiles({ projectRoot: root, outDir: 'dist' });
+	assert.ok(plan.outputConflict(join(root, 'dist/main.js')));
+	if (process.platform === 'win32') assert.ok(plan.outputConflict(join(root, 'dist/MAIN.js')));
+	else assert.equal(plan.outputConflict(join(root, 'dist/MAIN.js')), undefined);
 });

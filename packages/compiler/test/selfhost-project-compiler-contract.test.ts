@@ -772,6 +772,10 @@ test('project preview preserves the JS-facing Option shape and Virune-facing val
 		for (const [text, value] of [
 			[unannotated, { $tag: 'Some', $values: [42] }],
 			['@jsExport\n' + unannotated, 42],
+			['@jsExport ' + unannotated, 42],
+			['@jsExport()\t' + unannotated, 42],
+			['@jsExport(// )\r\n) ' + unannotated, 42],
+			['@jsExport pub fn value() -> Int? => Some(42)\npub fn main() -> Int? => value()\n', { $tag: 'Some', $values: [42] }],
 			['@jsExport\npub fn main() -> Int? => None\n', { $type: 'undefined' }],
 			['@jsExport\npub fn value() -> Int? => Some(42)\npub fn main() -> Int? => value()\n', { $tag: 'Some', $values: [42] }],
 			[unannotated, { $tag: 'Some', $values: [42] }],
@@ -3068,6 +3072,178 @@ test('private List aliases with primitive elements lower like direct List types'
 				assert.equal(result.accepted, false, text);
 				assert.ok(result.diagnostics.some(diagnostic => diagnostic.code === code), JSON.stringify(result.diagnostics));
 				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('List calls infer their element and result types and use the collection runtime', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, expression, expected] of [
+			['Int?', 'List.first([1, 2])', { $tag: 'Some', $values: [1] }],
+			['Int?', 'List.last(List.drop([1, 2], 2))', { $tag: 'None', $values: [] }],
+			['List<Int>', 'List.prepend(List.reverse([1, 2]), 0)', [0, 2, 1]],
+			['List<Int>', 'List.take(List.append([1, 2], 3), 2)', [1, 2]],
+			['List<Int>', 'List.drop([1, 2, 3], 1)', [2, 3]],
+			['List<Int>', 'List.reverse(List.concat([1, 2], [3]))', [3, 2, 1]],
+			['List<(Int, String)>', 'List.zip([1, 2, 3], ["a", "b"])', [[1, 'a'], [2, 'b']]],
+			['List<(Int, String)>', 'List.enumerate(["a", "b"])', [[0, 'a'], [1, 'b']]],
+			['List<Int>?', 'List.first([[4], [5, 6]])', { $tag: 'Some', $values: [[4]] }],
+			['Bool', 'List.length([]) == 0 && List.isEmpty([]) && List.isNotEmpty([2])', true],
+			['String', 'String.join(List.filter(List.map([" a ", "  ", "🌱"], String.trim), String.isNotEmpty), ",")', 'a,🌱'],
+			['List<String>', 'List.flatMap(["ab", "🌱"], String.codePoints)', ['a', 'b', '🌱']],
+			['List<String>', 'List.uniqueBy(["x", "X", "Y"], String.toLowerCase)', ['x', 'Y']],
+		] as const) {
+			const text = `pub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const project = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(project.emittedModules, stable.emittedModules, text);
+			for (const actual of [project, await compileWithSelfhostMvp(module, request)]) {
+				assert.deepEqual(actual.diagnostics, [], text);
+				assert.equal(actual.accepted, true, text);
+				const runtime = await executeKernelOutputWithNode(request, actual);
+				assert.equal(runtime.panic, null, text);
+				assert.deepEqual(runtime.returnValue, expected, text);
+			}
+		}
+	});
+});
+
+test('List callbacks preserve the input, accumulator and mapped result types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const functions = [
+			'fn positive(value: Int) -> Bool => value > 0',
+			'fn double(value: Int) -> Int => value * 2',
+			'fn show(value: Int) -> String => Debug.format(value)',
+			'fn expand(value: Int) -> List<Int> => [value, value]',
+			'fn add(total: Int, value: Int) -> Int => total + value',
+			'fn wide(value: Int?) -> Bool => true',
+			'fn step(total: String, value: Int) -> String => total + "!"',
+		].join('\n');
+		for (const [type, expression, expected] of [
+			['List<String>', 'List.map([2, 3], show)', ['2', '3']],
+			['List<Int>', 'List.flatMap([1, 2], expand)', [1, 1, 2, 2]],
+			['List<Int>', 'List.filter([0, 1, 2], positive)', [1, 2]],
+			['Int?', 'List.find([0, 1, 2], positive)', { $tag: 'Some', $values: [1] }],
+			['Bool', 'List.any([0, 1], positive) && !List.all([0, 1], positive)', true],
+			['Int', 'List.fold([1, 2, 3], 1, add)', 7],
+			['String', 'List.fold([1, 2, 3], "go", step)', 'go!!!'],
+			['Bool', 'List.all([1, 2], wide)', true],
+			['List<Int>', 'List.unique([2, 1, 2, 1])', [2, 1]],
+			['List<Int>', 'List.uniqueBy([2, 1, 2, 1], double)', [2, 1]],
+		] as const) {
+			const text = `${functions}\npub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			const runtime = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(runtime, await executeKernelOutputWithNode(request, stable), text);
+			assert.deepEqual(runtime.returnValue, expected, text);
+		}
+	});
+});
+
+test('List element arguments preserve contextual generic record specialization', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const member of ['append', 'prepend']) {
+			for (const [constructor, valid] of [
+				['Box { value: 2 }', true],
+				['Box<Int> { value: 2 }', true],
+				['if true then Box { value: 2 } else Box<Int> { value: 3 }', true],
+				['if true then Box { value: 2 } else Box { value: 3 }', true],
+				['if true then Box { value: 2 } else Other { value: 3 }', false],
+				['Box { value: "wrong" }', false],
+				['Other { value: 2 }', false],
+			] as const) {
+				const text = 'pub record Box<T> { value: T }\npub record Other { value: Int }\n'
+					+ 'fn f(xs: List<Box<Int>>) -> List<Box<Int>> => List.' + member + '(xs, ' + constructor + ')\n'
+					+ 'pub fn main() -> Int => List.length(f([Box<Int> { value: 1 }]))\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const stable = await compileWithLegacyKernel(request);
+				const actual = await compiler.compile(request);
+				assert.equal(stable.accepted, valid, text);
+				assert.equal(actual.accepted, valid, text);
+				if (valid) {
+					assert.equal((await executeKernelOutputWithNode(request, actual)).returnValue, 2);
+				} else assert.deepEqual(actual.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('List calls check the receiver and each dependent argument before publishing HIR', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const functions = [
+			'// 🌱',
+			'fn twice(value: Int) -> Int => value * 2',
+			'fn width(value: String) -> Int => String.length(value)',
+			'fn floating(value: Int) -> Float => 1.0',
+		].join('\r\n');
+		for (const [type, expression, code] of [
+			['List<Int>', 'List.concat([1], [])', 'L2043'],
+			['Int?', 'List.get(true, 0)', 'L2043'],
+			['Int?', 'List.last([1], [2])', 'L2013'],
+			['List<Int>', 'List.prepend([1], false)', 'L2043'],
+			['List<Int>', 'List.drop([1], "1")', 'L2043'],
+			['List<Int>', 'List.take([1])', 'L2013'],
+			['List<Int>', 'List.map([1], width)', 'L2043'],
+			['List<Int>', 'List.filter([1], twice)', 'L2043'],
+			['Bool', 'List.any([1], width)', 'L2043'],
+			['Int', 'List.fold([1], 0, twice)', 'L2043'],
+			['List<Float>', 'List.unique([1.0])', 'L2111'],
+			['List<Int>', 'List.uniqueBy([1], floating)', 'L2111'],
+			['List<List<Float>>', 'List.unique([[1.5]])', 'L2111'],
+			['List<Int>', 'List.filter([1], String.isNotEmpty)', 'L2043'],
+			['List<Bool>', 'List.map(["a"], String.endsWith)', 'L2043'],
+			['List<(Int, Int)>', 'List.zip([1], false)', 'L2043'],
+			['List<Int>', 'List.flatMap([1], twice)', 'L2043'],
+			['List<Int>', 'List.map([1], missing)', 'L1010'],
+		] as const) {
+			const text = `${functions}\r\npub fn main() -> ${type} => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), [code], text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
+test('List mapping checks an imported callback under its local binding', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const text = 'import { inc as grow } from "./helper.virune"\npub fn main() -> List<Int> => List.map([1, 2], grow)\n';
+		for (const [helper, valid] of [
+			['pub fn inc(x: Int) -> Int => x + 1\n', true],
+			['pub fn inc(x: String) -> Int => 1\n', false],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: 'src/helper.virune', text: helper }, { path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, valid);
+			assert.equal(actual.accepted, valid);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics);
+			if (valid) {
+				assert.deepEqual(actual.emittedModules, stable.emittedModules);
+				assert.deepEqual((await executeKernelOutputWithNode(request, actual)).returnValue, [2, 3]);
+			} else {
+				assert.deepEqual(actual.diagnostics.map(d => d.code), ['L2043']);
+				assert.deepEqual(actual.emittedModules, []);
 			}
 		}
 	});
@@ -10319,6 +10495,233 @@ test('Debug.format returns a String when a record toJSON returns Unit', async ()
 	});
 });
 
+test('match coverage rejects missing, repeated and invalid cases before emission', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('match-coverage', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseModuleBodies: true },
+		);
+		const cases: [string, string, string[], string?, string?][] = [
+			['Bool', 'true => 1', ['L3003']],
+			['Bool', 'false => 0', ['L3003'], '(flag)'],
+			['Bool', 'true => 1', ['L3003'], 'flag && true'],
+			['Bool', 'true => 1, false => 0', []],
+			['Bool', 'false => 0, other => 1', []],
+			['Bool', 'true => 1, true => 2', ['L3003', 'L3002']],
+			['Bool', 'true => 1, false => 0, true => 2, false => 3', ['L3002', 'L3002']],
+			['Bool', 'true => match flag { false => 0 }, _ => 1', ['L3003']],
+			['Bool', 'true => Some(1)', ['L3003'], 'flag', 'Int?'],
+			['Bool', 'None => 0, _ => 1', ['L2031']],
+			['List<Result<Int, String>>', 'Ok(_) => 0, _ => 1', ['L2031']],
+			['(Bool, Int)', '(true, _) => 1, (false, _) => 0', []],
+			['(Bool, Int)', '(true, _) => 1, (true, n) => n, _ => 0', ['L3002']],
+			['(Bool, Int)?', 'Some((true, _)) => 1, Some((false, _)) => 2, None => 0', []],
+			['Result<Int, String>', 'Ok(n) => n', ['L3004']],
+			['Result<Int, String>', 'Err(_) => 0', ['L3004']],
+			['Result<Int, String>', 'Ok(n) => n, Err(_) => 0', []],
+			['Result<Int, String>', 'Ok(_) => 0, Ok(n) => n, Err(_) => 1', ['L3002']],
+			['Result<Int, String>', 'Ok => 0, Err(_) => 1', ['L2032']],
+			['Result<Int, String>', 'Ok(_, _) => 0, _ => 1', ['L2032']],
+			['Result<Bool, Int>', 'Ok(true) => 1, Ok(false) => 0, Err(n) => n', []],
+			['Result<Bool, Int>?', 'Some(Ok(_)) => 1, Some(Err(_)) => 2, None => 0', []],
+			['Option<Bool>', 'Some(Bad) => 1, None => 0', ['L2031']],
+			['Result<Int, String>?', 'Some(Ok) => 1, Some(Err(_, _)) => 2, None => 0', ['L2032', 'L2032']],
+			['Int?', 'Some(n) => n', ['L3004']],
+			['Option<Int>', 'None => 0', ['L3004']],
+			['Int?', 'Some => 1, None => 0', ['L2032']],
+			['Int?', 'None => 1, None => 2, _ => 0', ['L3002']],
+			['Int?', 'Other => 1, _ => 0', ['L2031']],
+			['Int', '1 => 0', ['L3005']],
+			['Int', '1 => 1, 1 => 2, _ => 0', ['L3002']],
+			['String', '"a" => 1', ['L3005']],
+			['String', '"*" => 1', ['L3005']],
+			['String', '"*" => 1, _ => 2', []],
+			['String', '"*" => 1, "*" => 2, _ => 0', ['L3002']],
+			['String?', 'Some("*") => 1, Some(_) => 2, None => 0', []],
+			['State', 'Open => 0', ['L3004', 'L3004']],
+			['State', 'Open => 0, Open => 1, _ => 2', ['L3002']],
+			['Bool', 'true => 1, false => 0', []], // Revisit a valid case after errors.
+		];
+		for (const [type, arms, codes, target = 'flag', result = 'Int'] of cases) {
+			const prefix = type === 'State' ? 'enum State { Open, Pending, Closed }\r\n' : '';
+			const text = prefix + '// 🌱\r\nfn choose(flag: ' + type + ') -> ' + result
+				+ ' => match ' + target + ' { ' + arms + ' }\r\npub fn main() -> Int => 42\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const checked = session.compile(request);
+			assert.deepEqual({ ...checked, stats: fresh.stats }, fresh, text);
+			const output = projectCompilerResultToKernelOutput(fresh);
+			assert.equal(output.accepted, legacy.accepted, text);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+			if (!legacy.accepted) assert.deepEqual(output.emittedModules, [], text);
+		}
+	});
+});
+
+test('match coverage keeps valid nested constructor patterns executable', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub enum Color { Red, Blue }\n' };
+		for (const text of [
+			'enum Wrap { Value(Int?), Empty }\n'
+				+ 'fn pick(x: Wrap?) -> Int => match x { Some(Value(Some(_))) => 1, Some(Value(None)) => 2, Some(Empty) => 0, None => 42 }\n'
+				+ 'pub fn main() -> Int => pick(None)\n',
+			'import { Color } from "./helper.virune"\n'
+				+ 'fn pick(x: Color?) -> Int => match x { Some(Red) => 1, Some(Blue) => 2, None => 42 }\n'
+				+ 'pub fn main() -> Int => pick(None)\n',
+			'fn pick(x: String?) -> Int => match x { Some("*") => 1, Some(_) => 42, None => 0 }\n'
+				+ 'pub fn main() -> Int => pick(Some("text"))\n',
+			'fn pick(x: Result<Bool, Int>?) -> Int => match x { Some(Ok(true)) => 1, Some(Ok(false)) => 2, Some(Err(n)) => n, None => 0 }\n'
+				+ 'pub fn main() -> Int {\n let error: Result<Bool, Int> = Err(42)\n return pick(Some(error))\n}\n',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper] };
+			const legacy = await compileWithLegacyKernel(request);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(legacy.diagnostics, [], text);
+			assert.deepEqual(output.diagnostics, [], text);
+			for (const result of [legacy, output]) {
+				assert.equal((await executeKernelOutputWithNode(request, result)).returnValue, 42, text);
+			}
+		}
+	});
+});
+
+test('match coverage keeps independent pattern diagnostics after a type error or shadowed binding', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [type, arms, codes] of [
+			['Int', 'true => 1', ['L3005', 'L2043']],
+			['Int', 'true => 1, false => 2, _ => 0', ['L2043', 'L2043']],
+			['Int', 'true => 1, true => 2, _ => 0', ['L2043', 'L2043', 'L3002']],
+			['Int', 'v => 1', ['L1011']],
+			['Int', 'panic => 1', ['L1011']],
+			['Int?', 'Some(v) => 1', ['L3004', 'L1011']],
+			['Int?', 'Some(false) => missing, None => 0', ['L2043', 'L1010']],
+			['(Int, Bool)', '(false, 1) => 1, _ => 0', ['L2043', 'L2043']],
+			['(Int, Bool)', '(n, n) => 1, _ => 0', ['L1011']],
+			['Int', '(n, _) => n, _ => 0', ['L2111', 'L1010']],
+			['Int?', 'Some((1, 2)) => 1', ['L3004', 'L2111']],
+			['(Int, Bool, Int)', '(1, true) => 1', ['L2112']],
+			['(Int, Bool)', '(1, 2, 3) => 1', ['L2112', 'L2043', 'L2043']],
+			['Int?', 'Some(1, 2) => 1, None => 0', ['L2032', 'L2043']],
+			['(Int, Bool)', '(_, true) => 1, ((1, 2), true) => 2', ['L3002', 'L2111']],
+		] as const) {
+			const text = '// 🌱\r\npub fn classify(v: ' + type + ') -> Int => match v { ' + arms + ' }\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(d => d.code), codes, text);
+			const actual = await project.compile(request);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, [], text);
+		}
+	});
+});
+
+test('match coverage retains independent statement and result errors', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [body, codes] of [
+			['let a: Int = match (flag) { true => false }\nreturn 42', ['L2043', 'L3003']],
+			['return match (flag) { true => false }', ['L2043', 'L2043', 'L3003']],
+			['return match flag { true => 1, false => false, false => 1 }', ['L2042', 'L3002']],
+			['let a = match flag { true => 1 }\nlet b = missing\nreturn 42', ['L3003', 'L1010']],
+			['return match flag { true => match flag { false => 1 } }', ['L3003', 'L3003']],
+		] as const) {
+			const text = 'pub fn main() -> Int {\nlet flag = true\n' + body + '\n}\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+			assert.deepEqual(output.emittedModules, [], text);
+		}
+	});
+});
+
+test('match coverage survives failed expressions under the original pattern bindings', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const int = '(match 1 { 1 => 1 })';
+		const bool = '(match true { true => true })';
+		const duplicate = '(match true { true => 42, true => 1, false => 0 })';
+		for (const [expression, invalidOperand] of [
+			[`${int} + missing`, true],
+			[`missing + ${int}`, true],
+			[`${int} + true`],
+			[`if ${bool} then 1 else missing`],
+			[`if true then missing else ${int}`],
+			[`absent(${int})`],
+			['List.append(match true { true => [1] }, missing)'],
+			[`((${int}, missing), ${duplicate})`],
+			[`[missing, ${int}]`],
+			[`match true { true => ${int}, false => missing }`],
+			['match true { true => missing }'],
+			['match Some(true) { Some(x) => (match x { true => 1 }), None => missing }'],
+			['match Some(1) { Some(x) => (match x { 1 => 1 }), None => missing }'],
+			['match (match true { true => 1 }) { 1 => missing }'],
+			[`match (${int} + missing) { 1 => 1 }`, true],
+		] as const) {
+			const text = `pub fn main() -> Int {\nlet n = ${expression}\nreturn 42\n}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			const output = await createSelfhostProjectKernel(module).compile(request);
+			assert.equal(output.accepted, false, text);
+			assert.deepEqual(output.emittedModules, [], text);
+			assert.ok(legacy.diagnostics.some(item => item.code.startsWith('L30')), text);
+			if (invalidOperand) {
+				// The additional type errors on arithmetic with an unknown name
+				// are independent of coverage. Check every other diagnostic.
+				const independent = (item: { code: string }) => item.code !== 'L2043';
+				assert.deepEqual(output.diagnostics.filter(independent), legacy.diagnostics.filter(independent), text);
+			} else {
+				assert.deepEqual(output.diagnostics, legacy.diagnostics, text);
+			}
+		}
+	});
+});
+
+test('match coverage retains typed sibling branches and loop inputs exactly once after a block fails', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const missingInt = 'let x = match 1 { 1 => 1 }';
+		const missingBool = 'let z = match true { true => 2 }';
+		const failure = 'let y = missing';
+		const branch = (yes: string, no: string, condition = 'true') =>
+			`if ${condition} {\n${yes}\n} else {\n${no}\n}`;
+		const condition = '(match 1 { 1 => true })';
+		for (const [body, codes] of [
+			[branch(missingInt, failure), ['L3005', 'L1010']],
+			[branch(failure, missingInt), ['L1010', 'L3005']],
+			[branch(missingBool, failure, condition), ['L3005', 'L3003', 'L1010']],
+			[branch(failure, missingBool, condition), ['L3005', 'L1010', 'L3003']],
+			[branch(failure, 'let v = absent', condition), ['L3005', 'L1010', 'L1010']],
+			[branch(branch(failure, missingInt), missingBool), ['L1010', 'L3005', 'L3003']],
+			[branch(missingInt, branch(failure, missingBool)), ['L3005', 'L1010', 'L3003']],
+			[missingInt + '\n' + branch(missingBool, failure), ['L3005', 'L3003', 'L1010']],
+			[`while ${condition} {\n${failure}\n}`, ['L3005', 'L1010']],
+			[`for i in (match 1 { 1 => [1] }) {\n${failure}\n}`, ['L3005', 'L1010']],
+		] as const) {
+			const text = 'pub fn main() -> Int {\n' + body + '\nreturn 42\n}\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const legacy = await compileWithLegacyKernel(request);
+			assert.deepEqual(legacy.diagnostics.map(item => item.code), codes, text);
+			const fresh = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(fresh.diagnostics, legacy.diagnostics, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+		}
+	});
+});
+
 test('local Debug and enum coverage follow declaration edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
@@ -10376,6 +10779,202 @@ test('local Debug and enum coverage follow declaration edits', async () => {
 				assert.deepEqual(result.emittedModules, []);
 			}
 		}
+	});
+});
+
+test('rejected parameter bindings preserve the original scope and Legacy source ranges', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binding-recovery', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		const rejected = [
+			'fn go(Url: Int) -> Unknown => Url',
+			'fn go(Url: Int) -> Unknown => List',
+			'fn go(Url: Int) -> Int {\n discard None\n return 1\n}',
+			'fn go(x: Int, x: String) -> Unknown => None',
+			'fn go(x: Int, x: String) -> Unknown => Some(1)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(1)',
+			'fn go(x: Int, x: String) -> Unknown => Err("bad")',
+			'fn go(x: Int, x: String) -> Unit => expect(true)',
+			'fn go(x: Int, x: String) -> Unit => expect(1)',
+			'fn go(x: Int, x: String) -> Unknown => Some(missing)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(missing)',
+			'fn go(x: Int, x: String) -> String => Some(missing)',
+			'fn go(x: Int, x: String) -> Int => Err(missing)',
+			'fn go(x: Int, x: String) -> String => Ok(missing)',
+			'fn go(x: Int, x: String) -> String => Some(1)',
+			'fn go(x: Int, x: String) -> String => Ok(1)',
+			'fn go(x: Int, x: String) -> String => Err(1)',
+			'fn go(x: Int, x: String) -> Unknown => Some()',
+			'fn go(x: Int, x: String) -> Unknown => Ok()',
+			'fn go(x: Int, x: String) -> Unknown => Err()',
+			'fn go(x: Int, x: String) -> Unknown => Some(1,missing)',
+			'fn go(x: Int, x: String) -> Unknown => Ok(1,missing)',
+			'fn go(x: Int, x: String) -> Unknown => Err(1,missing)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some(missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some("bad")',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok("bad")',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Err(2)',
+			'fn go(x: Int, x: String) -> Option<Int> => Some(1,missing)',
+			'fn go(x: Int, x: String) -> Result<Int, String> => Ok(1,missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(1)',
+			'fn go(x: Int, x: String) -> Result<Unknown, String> => Ok(1)',
+			'fn go(x: Int, x: String) -> Result<Int, Unknown> => Err(1)',
+			'fn go(Url: Int) -> Int => Url',
+			'fn go(Url: Int) -> Int {\n discard Url\n return 1\n}',
+			'fn go(None: Int) -> Int {\n discard None\n return 1\n}',
+			'fn go(Url: String, List: Int) -> Bool {\n return true\n}',
+			'fn go(Url: String) -> Bool {\n return 12\n}\nfn other() -> Int {\n return false\n}',
+			'fn go(x: Int, x: String) -> Int {\n return x\n}',
+			'fn go(x: Bool, x: String) -> Int => match x { true => 1 }',
+			'fn go(x: Bool, x: String) -> Int {\n let value = match x { true => 1 }\n return missing\n}',
+			'fn go(x: Int, x: String) -> String => x',
+			'fn go(x: Int, x: String) -> Unknown => x',
+			'fn go(x: Int, x: String) -> Unknown => 1',
+			'fn go(x: Int, x: String) -> Unknown {\n if true {\n return x\n } else {\n return 2\n }\n}',
+			'fn go(x: Int, x: String) -> Unknown {\n if true {\n return x\n } else {\n return missing\n }\n}',
+			'fn go() -> Bool {\n let s = "🌱"\n let Url = "🌱"\n return true\n}',
+			'fn go() -> Int {\n let Int: List<Int> = [1]\n return 1\n}',
+			'fn go() -> Bool {\n for Debug in [1, 2] {\n  discard Debug\n }\n return true\n}',
+			'fn go(Url: Int) -> Int {\n discard nope\n return 1\n}',
+			'fn go(None: Int) -> Int => None',
+			'fn go(None: Int) -> Unknown => None',
+			'fn go(Some: Int) -> Unknown => Some',
+			'fn go(Ok: Int) -> Unknown => Ok',
+			'fn go(expect: Int) -> Unknown => expect',
+			'fn go(Unit: Int) -> Unit => Unit',
+			'fn go(expect: Int) -> Int {\n discard expect\n return 1\n}',
+			'fn go(expect: Int) -> Unit => expect(true)',
+			'fn go(expect: Int) -> Unit => expect(1)',
+			'fn go(panic: Int) -> Int {\n discard panic\n return 1\n}',
+			'fn go(Some: Int) -> Int {\n discard Some\n return 1\n}',
+			'fn go() -> Bool {\n let s = "🌱"\n let Url = 1 + 2\n return true\n}',
+			'fn go() -> Bool {\r\n let s = "🌱🌱"\r\n let Url = "🌱"\r\n return true\r\n}',
+			'fn go(x: Int, x: String) -> Unknown? => 1',
+			'fn go(x: Int, x: String) -> Unknown? => Some(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Ok(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Err(1)',
+			'fn go(x: Int, x: String) -> Unknown? => Some(missing)',
+			'fn go(x: Int, x: String) -> Unknown? => Ok(missing)',
+			'fn go(x: Int, x: String) -> Unknown? => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => 1',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Ok(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Err(1)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Some(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Option<Unknown> => Err(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => 1',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Some(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Ok(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Err(1)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Some(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Ok(missing)',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => Err(missing)',
+			'fn go(x: Int, x: String) -> Unknown => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Unknown => if true then 1 else 2',
+			'fn go(x: Int, x: String) -> Unknown? => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Unknown? => if true then 1 else 2',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => match true { true => 1, false => 2 }',
+			'fn go(x: Int, x: String) -> Option<Option<Unknown>> => if true then 1 else 2',
+		];
+		const valid = 'pub fn main() -> Int {\n let Bool = 1\n return Bool\n}';
+		for (const text of [valid, ...rejected, valid]) {
+			const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			const expectedAccepted = text === valid;
+			assert.equal(stable.accepted, expectedAccepted, text);
+			assert.equal(fresh.accepted, expectedAccepted, text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+			if (!expectedAccepted) assert.deepEqual(fresh.emittedModules, [], text);
+		}
+		// A comparison with an unresolved operand still has Bool type.
+		// Do not claim an invalid outer Option merely from the L1010.
+		const text = 'fn go(x: Int, x: String) -> Option<Bool> => Some(missing == 1)';
+		const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+		const stable = await compileWithLegacyKernel(project);
+		const fresh = compileWithProjectCompilerBoundary(module, project);
+		const warm = session.compile(project);
+		assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+		assert.equal(fresh.accepted, false);
+		assert.deepEqual(fresh.emittedModules, []);
+		const diagnostics = projectCompilerResultToKernelOutput(fresh).diagnostics;
+		assert.deepEqual(diagnostics.filter(d => d.code === 'L1010'), stable.diagnostics.filter(d => d.code === 'L1010'));
+		assert.ok(diagnostics.every(d => !d.message.includes('Option<<invalid>>')));
+	});
+});
+
+test('rejected bindings retain nominal origins in constructor return diagnostics', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('binding-recovery-nominal', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV3,
+			{ reuseUnchangedResult: true, reuseModuleBodies: true },
+		);
+		for (const [resultType, expression] of [
+			['String', 'Some(r)'],
+			['String', 'Ok(r)'],
+			['String', 'Err(r)'],
+			['Result<Left, Int>', 'Ok(r)'],
+			['Option<Left>', 'Some(r)'],
+			['Result<Int, Left>', 'Err(r)'],
+		]) {
+			const text = 'import { Box as Left } from "./left.virune"\nimport { Box as Right } from "./right.virune"\n'
+				+ 'fn f(x: Int, x: String, l: Left, r: Right) -> ' + resultType + ' => ' + expression;
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/left.virune', text: 'pub record Box { value: Int }' },
+				{ path: 'src/right.virune', text: 'pub record Box { value: Int }' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+		}
+		// Same spelling across providers does not make the nominal types equal.
+		for (const [resultType, expression] of [
+			['Token?', 'Some(make())'],
+			['Result<Token, Int>', 'Ok(make())'],
+			['Result<Int, Token>', 'Err(make())'],
+		]) {
+			const text = 'import { Token } from "./left.virune"\nimport { make } from "./right.virune"\n'
+				+ 'fn f(x: Int, x: String) -> ' + resultType + ' => ' + expression;
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/left.virune', text: 'pub record Token { value: Int }' },
+				{ path: 'src/right.virune', text: 'pub record Token { value: Int }\npub fn make() -> Token => Token { value: 1 }' },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const warm = session.compile(project);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(fresh.accepted, false, text);
+			assert.deepEqual(fresh.emittedModules, [], text);
+			assert.deepEqual({ ...warm, stats: fresh.stats }, fresh, text);
+			assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics, text);
+		}
+
 	});
 });
 

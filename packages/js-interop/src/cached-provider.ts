@@ -1,4 +1,5 @@
 import { resolve } from 'node:path';
+import { cacheScope } from './cache-scope.js';
 import type {
 	ForeignCallResolution,
 	ForeignIndexResolution,
@@ -37,6 +38,7 @@ export class CachedTypeScriptInteropProvider implements JsInteropProvider {
 	readonly id: string;
 	readonly version: string;
 	readonly generation: number;
+	#cacheScope = Symbol();
 	readonly #cache = new Map<string, JsImportResolution>();
 	#provider: TypeScriptInteropProvider | undefined;
 
@@ -47,6 +49,7 @@ export class CachedTypeScriptInteropProvider implements JsInteropProvider {
 		this.id = provider.id;
 		this.version = provider.version;
 		this.generation = provider.generation;
+		Object.defineProperty(this, cacheScope, { get: () => this.#cacheScope });
 		Object.defineProperty(this, 'resolveCallUsage', {
 			value: (type: ForeignTypeRef, usage: InteropCallUsage): ForeignCallResolution | undefined => {
 				const active: JsInteropProvider = this.#requireProvider();
@@ -142,6 +145,7 @@ export class CachedTypeScriptInteropProvider implements JsInteropProvider {
 	}
 
 	public dispose(): void {
+		this.#cacheScope = Symbol();
 		const provider = this.#provider;
 		this.#provider = undefined;
 		this.#cache.clear();

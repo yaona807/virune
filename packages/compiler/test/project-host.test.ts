@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { rootTaskContext, TaskCancelledError } from '@virune/runtime';
-import { buildProject, planProjectOutputs, ProjectBuildCache, type ProjectHost } from '../src/project/project.js';
+import { buildProject, ProjectBuildCache, type ProjectHost } from '../src/project/project.js';
 
 async function withProject(run: (root: string) => Promise<void>, parent = tmpdir()): Promise<void> {
 	const root = await mkdtemp(join(parent, 'virune-project-host-'));
@@ -1031,7 +1031,10 @@ test('in-place output planning preserves files edited between compilation and wr
 				assert.deepEqual((await buildProject(root)).diagnostics, []);
 			}
 			await writeFile(entry, 'pub fn main() -> Int => 2\n');
-			const plan = await planProjectOutputs(await buildProject(root, false));
+			const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+			const options = { write: false, [key]: true };
+			const result = await buildProject(root, options);
+			const plan = await (result as typeof result & { readonly [key]: () => Promise<{ readonly diagnostics: readonly unknown[]; readonly write: () => Promise<void> }> })[key]();
 			assert.deepEqual(plan.diagnostics, []);
 			await writeFile(output, 'local edit\n');
 			await assert.rejects(plan.write(), rebuild ? /Output changed during the build/u : { code: 'EEXIST' });
@@ -1083,5 +1086,23 @@ test('a parent outDir protects files that fall back inside the source tree throu
 			assert.equal(await readFile(file, 'utf8'), original);
 			await assert.rejects(readFile(join(root, 'main.js')), { code: 'ENOENT' });
 		}
+	});
+});
+
+test('experimental project wrapper forwards its private output-plan capability', async () => {
+	const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+	await withProject(async root => {
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 1\n');
+		const { buildProject: experimentalBuild } = await import('../src/interop/checked-api.js');
+		const key = Symbol.for('@virune/compiler/project-output-plan/v1');
+		assert.equal((experimentalBuild as typeof experimentalBuild & { readonly [key]?: boolean })[key], true);
+		const result = await experimentalBuild(root, { write: false, [key]: true } as { write: false; [key]: boolean });
+		const descriptor = Object.getOwnPropertyDescriptor(result, key);
+		assert.ok(descriptor);
+		assert.equal(descriptor.enumerable, false);
+		const plan = await descriptor.value();
+		assert.deepEqual(plan.diagnostics, []);
+		await plan.write();
+		assert.match(await readFile(join(root, 'dist/main.js'), 'utf8'), /export function main/u);
 	});
 });

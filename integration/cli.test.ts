@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -380,5 +383,54 @@ test('in-place CLI check and build preserve edited JavaScript without source map
 			return true;
 		});
 		assert.equal(await readFile(file, 'utf8'), original);
+	}
+});
+
+test('a failed CLI build preserves the previous module together with its runtime assets', async () => {
+	const root = await plannedImportProject();
+	await runCli(['build', root]);
+	const mainOutput = join(root, 'dist/main.js');
+	const before = await readFile(mainOutput, 'utf8');
+	await writeFile(join(root, 'src/lib/new.js'), 'export function load() { console.log("new") }\n');
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { load } from "../dist/lib/new.js"',
+		'pub fn main() -> Unit uses JavaScript {',
+		' discard load()',
+		' return Unit',
+		'}',
+		'',
+	].join('\n'));
+	await writeFile(join(root, 'src/bad.virune'), 'pub fn invalid() -> Int => "not an Int"\n');
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L2043\]/u);
+		return true;
+	});
+	assert.equal(await readFile(mainOutput, 'utf8'), before);
+	await assert.rejects(stat(join(root, 'dist/lib/new.js')), { code: 'ENOENT' });
+});
+
+test('a mixed CLI pair refuses shared output writes before running an adapter', async () => {
+	const main = join(repositoryRoot, 'packages/cli/dist/src/main.js');
+	for (const [specifier, implementation, exportName] of [
+		['@virune/compiler/experimental', 'packages/compiler/dist/src/experimental-api.js', 'buildProject'],
+		['@virune/js-interop', 'packages/js-interop/dist/src/index.js', 'buildInteropAdapters'],
+	]) {
+		const root = await makeCliProject();
+		await mkdir(join(root, 'src'));
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'src', sourceMap: false }));
+		await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 42\n');
+		await writeFile(join(root, 'src/main.js'), 'handwritten\n');
+		await writeFile(join(root, 'src/extra.interop.ts'), 'export function invoke(): number { return 1 }\n');
+		const url = pathToFileURL(join(repositoryRoot, implementation!)).href;
+		const wrapper = `export * from ${JSON.stringify(url)}; import { ${exportName} as original } from ${JSON.stringify(url)}; export const ${exportName} = (...args) => original(...args);`;
+		const wrapperUrl = 'data:text/javascript;base64,' + Buffer.from(wrapper).toString('base64');
+		const hook = `import { registerHooks } from 'node:module'; registerHooks({ resolve(s, c, next) { return s === ${JSON.stringify(specifier)} ? { url: ${JSON.stringify(wrapperUrl)}, shortCircuit: true } : next(s,c); } });`;
+		const hookUrl = 'data:text/javascript;base64,' + Buffer.from(hook).toString('base64');
+		await assert.rejects(promisify(execFile)(process.execPath, ['--import', hookUrl, main, 'build', root]), error => {
+			assert.match((error as { stderr: string }).stderr, /requires matching compiler and JS-interop build protection/u);
+			return true;
+		});
+		assert.equal(await readFile(join(root, 'src/main.js'), 'utf8'), 'handwritten\n');
+		await assert.rejects(stat(join(root, 'src/extra.interop.mjs')), { code: 'ENOENT' });
 	}
 });

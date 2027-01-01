@@ -2544,10 +2544,11 @@ fn returnMismatchDiagnostics(modules: List<ProjectLinkModulePayload>, path: Stri
 	return [item]
 }
 
-// Legacy anchors incompatible match results to the complete scrutinee CST.
+// Legacy anchors incompatible match results and missing cases to the scrutinee.
 // The MVP expression arena drops grouping parentheses. Recover the range
 // from the matching frontend node using the owning source and match start.
-fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+fn matchTargetDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, text: String, item: ProjectCompilerDiagnosticV1) -> ProjectCompilerDiagnosticV1 {
+	let code = if item.code == "MatchResultMismatch" then "L2042" else if item.code == "MatchValueMismatch" then "L2043" else item.code
 	for source in modules {
 		if source.path != path {
 			continue
@@ -2562,14 +2563,14 @@ fn matchResultDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 				None => node
 			}
 			let location = recordDiagnosticSpan(text, nodes, target)
-			return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, location))
+			return sourceDiagnostic(path, parserDiagnostic(code, item.message, location))
 		}
 	}
 	// Always project the internal diagnostic code, even if no frontend
 	// match node is available. Do not invent an unrelated source range.
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
-	return sourceDiagnostic(path, parserDiagnostic("L2042", item.message, parserSpan(start, end)))
+	return sourceDiagnostic(path, parserDiagnostic(code, item.message, parserSpan(start, end)))
 }
 
 fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
@@ -4298,6 +4299,10 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 			None => compileMvpSource(checkedJson, jsExports.names, nativeExports)?
 		}
 		for value in compilation.diagnostics {
+			if value.code == "L1006" || value.code == "L1007" || value.code == "L1008" {
+				diagnostics = List.append(diagnostics, checkedBindingDiagnostic(frontendModules, mvpDiagnostic(source.path, value), source.path, source.text))
+				continue
+			}
 			if value.code == "L1005" {
 				// Checker rejects the reserved declaration and continues body
 				// checking. Project source coordinates retain the Legacy anchor.
@@ -4330,9 +4335,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.append(diagnostics, sourceDiagnostic(source.path, parserDiagnostic(value.code, value.message, parserSpan(start, end))))
 				continue
 			}
-			if value.code == "MatchResultMismatch" {
+			if value.code == "MatchResultMismatch" || value.code == "MatchValueMismatch" || value.code == "L3003" || value.code == "L3004" || value.code == "L3005" {
 				let item = mvpDiagnostic(source.path, value)
-				diagnostics = List.append(diagnostics, matchResultDiagnostic(frontendModules, source.path, source.text, item))
+				diagnostics = List.append(diagnostics, matchTargetDiagnostic(frontendModules, source.path, source.text, item))
 				continue
 			}
 			if value.code == "ReturnMismatch" || value.code == "L2043" {
@@ -4340,7 +4345,8 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				diagnostics = List.concat(diagnostics, returnMismatchDiagnostics(frontendModules, source.path, item, value.code == "ReturnMismatch"))
 				continue
 			} else {
-				if value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
+				let patternRange = value.code == "L1011" || value.code == "L2111" || value.code == "L2112"
+				if patternRange || value.code == "L2097" || value.code == "L2021" || value.code == "L2023" || value.code == "L2063" || value.code == "L2012" && String.startsWith(value.message, "Value of type ") {
 					let location = mvpDiagnostic(source.path, value).span
 					let start = legacyDiagnosticPosition(source.text, location.start, false)
 					let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -4348,7 +4354,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 					continue
 				}
 			}
-			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
+			if value.code == "L2014" || value.code == "L2015" || value.code == "L2016" || value.code == "L2049" || value.code == "L2031" || value.code == "L2032" || value.code == "L3002" || value.code == "L2020" && interpolationPathSpan(source.moduleValue, value.span) {
 				let location = mvpDiagnostic(source.path, value).span
 				let start = legacyDiagnosticPosition(source.text, location.start, false)
 				let end = legacyDiagnosticPosition(source.text, location.end, true)
@@ -6445,6 +6451,46 @@ fn recordImportValueNames(path: String, records: List<ProjectRecordImport>) -> L
 	return names
 }
 
+// The lowering checker owns the error. Recover its source range from
+// the same AST child used for module-level name collisions.
+fn bindingDiagnostic(projectModule: ProjectLinkModulePayload, node: FrontendAstNode, code: String, message: String) -> ProjectCompilerDiagnosticV1 {
+	let parameter = node.kind == "Parameter" || node.kind == "LambdaParameter"
+	let mut target = match List.get(node.children, if parameter then 0 else 1) {
+		Some(child) => projectAstNodeAt(projectModule.parse.nodes, child)
+		None => node
+	}
+	// An explicit annotation precedes the initializer in a let binding.
+	if node.kind == "LetStatement" {
+		let nodes = projectModule.parse.nodes
+		let annotations: List<Int> = match List.get(node.children, 0) {
+			Some(binding) => projectAstNodeAt(nodes, binding).children
+			None => []
+		}
+		target = match List.get(annotations, 0) {
+			Some(annotation) => projectAstNodeAt(nodes, annotation)
+			None => target
+		}
+	}
+	let span = recordDiagnosticSpan(projectModule.source, projectModule.parse.nodes, target)
+	return sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span))
+}
+
+fn checkedBindingDiagnostic(modules: List<ProjectLinkModulePayload>, item: ProjectCompilerDiagnosticV1, path: String, text: String) -> ProjectCompilerDiagnosticV1 {
+	let kind = if item.code == "L1006" then "Parameter" else if item.code == "L1007" then "LetStatement" else "ForStatement"
+	for source in modules {
+		if source.path == path {
+			for node in source.parse.nodes {
+				if node.kind == kind && node.span.start.offset == item.span.start.offset {
+					return bindingDiagnostic(source, node, item.code, item.message)
+				}
+			}
+		}
+	}
+	let start = legacyDiagnosticPosition(text, item.span.start, false)
+	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
+	return sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
+}
+
 fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: List<String>) -> List<ProjectCompilerDiagnosticV1> {
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	if List.isEmpty(reserved) {
@@ -6455,15 +6501,6 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 		let mut name = node.text
 		let mut code = ""
 		let mut label = ""
-		let mut sourceSpan = node.span
-		// Stable reports annotated parameters at their type, locals at
-		// the initializer, and loop bindings at the iterable expression.
-		if node.kind == "Parameter" || node.kind == "LambdaParameter" {
-			sourceSpan = match List.get(node.children, 0) {
-				Some(child) => projectAstNodeAt(nodes, child).span
-				None => node.span
-			}
-		}
 		if node.kind == "Parameter" {
 			code = "L1006"
 			label = "Parameter "
@@ -6472,10 +6509,6 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 			}
 		}
 		if node.kind == "LetStatement" || node.kind == "ForStatement" {
-			sourceSpan = match List.get(node.children, 1) {
-				Some(child) => projectAstNodeAt(nodes, child).span
-				None => node.span
-			}
 			let first = match List.get(node.children, 0) {
 				Some(child) => projectAstNodeAt(nodes, child).text
 				None => ""
@@ -6499,10 +6532,7 @@ fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: Li
 		}
 		if code != "" && hasFieldName(reserved, name) {
 			let message = label + name + " shadows an existing name"
-			let start = legacyDiagnosticPosition(projectModule.source, sourceSpan.start, false)
-			let end = legacyDiagnosticPosition(projectModule.source, sourceSpan.end, true)
-			let value = parserDiagnostic(code, message, parserSpan(start, end))
-			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+			diagnostics = List.append(diagnostics, bindingDiagnostic(projectModule, node, code, message))
 		}
 	}
 	return diagnostics

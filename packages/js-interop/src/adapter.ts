@@ -3,7 +3,8 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { nodeTypeRoots } from './node-type-roots.js';
-import { planGeneratedFiles, planInteropFiles, type GeneratedFile } from '@virune/compiler/experimental';
+import { planGeneratedFiles, type GeneratedFile } from './generated-files.js';
+import { planInteropFiles } from './interop-files.js';
 
 export interface InteropAdapterBuildOptions {
 	readonly projectRoot: string;
@@ -53,10 +54,21 @@ export async function copyInteropRuntimeAssets(options: { readonly projectRoot: 
  * Runtime output is always plain ESM JavaScript; Node's TypeScript stripping is
  * intentionally not used as it does not perform type checking.
  */
+const buildPlanKey = Symbol.for('@virune/js-interop/build-plan/v1');
+type BuildPlan = Awaited<ReturnType<typeof planInteropFiles>>;
+
+function adapterResult(options: InteropAdapterBuildOptions, result: InteropAdapterBuildResult, plan: BuildPlan): InteropAdapterBuildResult {
+	if ((options as InteropAdapterBuildOptions & { readonly [buildPlanKey]?: boolean })[buildPlanKey]) {
+		Object.defineProperty(result, buildPlanKey, { value: plan });
+	}
+	return result;
+}
+
 export async function buildInteropAdapters(options: InteropAdapterBuildOptions): Promise<InteropAdapterBuildResult> {
-	const { root, sourceRoot, outputRoot, adapters: files, outputConflict, copyErrors } = await planInteropFiles(options);
+	const plan = await planInteropFiles(options);
+	const { root, sourceRoot, outputRoot, adapters: files, outputConflict, copyErrors } = plan;
 	const write = options.write === true;
-	if (files.length === 0) return { files: [], artifacts: [], diagnostics: copyErrors };
+	if (files.length === 0) return adapterResult(options, { files: [], artifacts: [], diagnostics: copyErrors }, plan);
 
 	const compilerOptions: ts.CompilerOptions = {
 		target: ts.ScriptTarget.ES2022,
@@ -109,7 +121,7 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 	}
 
 	const inPlace = relative(sourceRoot, outputRoot) === '';
-	if (diagnostics.length > 0 || (!write && !inPlace)) return { files, artifacts, diagnostics };
+	if (diagnostics.length > 0 || (!write && !inPlace)) return adapterResult(options, { files, artifacts, diagnostics }, plan);
 	const outputs: GeneratedFile[] = [];
 
 	for (const artifact of artifacts) {
@@ -145,13 +157,15 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 		}, null, 2)}\n`;
 		outputs.push({ sourcePath, path: artifact.abiPath, text: abi });
 	}
-	const plan = await planGeneratedFiles(root, outputs, () => inPlace);
-	for (const file of plan.conflicts) {
+	const generated = await planGeneratedFiles(root, outputs, () => inPlace);
+	for (const file of generated.conflicts) {
 		diagnostics.push(`Cannot overwrite ${relative(root, file.path)} inside the source directory. Choose a separate outDir or move the existing file.`);
 	}
-	if (write && diagnostics.length === 0) await plan.write();
-	return { files, artifacts, diagnostics };
+	if (write && diagnostics.length === 0) await generated.write();
+	return adapterResult(options, { files, artifacts, diagnostics }, plan);
 }
+
+Object.defineProperty(buildInteropAdapters, buildPlanKey, { value: true });
 
 export async function createInteropAdapterTemplate(options: { readonly projectRoot: string; readonly moduleSpecifier: string; readonly output?: string }): Promise<string> {
 	const root = resolve(options.projectRoot);

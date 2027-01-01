@@ -237,7 +237,7 @@ interface EncodingState {
 	readonly path: EncodingPathPart[];
 	readonly errors: JsonError[];
 	needsNumberReplacer: boolean;
-	knownJsonObjects?: WeakSet<object>;
+	typedObjects?: object[];
 }
 
 function encodingPath(state: EncodingState): string {
@@ -283,10 +283,11 @@ function trackUnknownNumber(state: EncodingState, value: unknown): unknown {
 	return value;
 }
 
-// Outputs created by the typed walk cannot be boxed numbers. If any
-// Unknown forces the replacer, skip brand probes on these known objects.
+// A later Unknown can require the replacer even after a large typed
+// subtree was built. Keep the output identities in either field order,
+// but only build the lookup table if serialization needs it.
 function rememberJsonObject<T extends object>(state: EncodingState, value: T): T {
-	if (state.needsNumberReplacer) (state.knownJsonObjects ??= new WeakSet()).add(value);
+	(state.typedObjects ??= []).push(value);
 	return value;
 }
 
@@ -432,7 +433,13 @@ function isNumberObject(value: object): boolean {
 
 // Unknown may supply getters or toJSON. Check what JSON.stringify visits
 // and keep only the active ancestors, even for repeated references.
-function checkUnknownNumbers(errors: JsonError[], knownJsonObjects?: WeakSet<object>) {
+function checkUnknownNumbers(errors: JsonError[], typedObjects?: readonly object[]) {
+	// Objects allocated by the typed walk cannot be boxed numbers.
+	const knownJsonObjects = typedObjects && new WeakSet<object>();
+	// Do not invoke an iterator installed by a user getter during encoding.
+	if (typedObjects !== undefined && knownJsonObjects !== undefined) {
+		for (let index = 0; index < typedObjects.length; index++) knownJsonObjects.add(typedObjects[index]!);
+	}
 	const holders: object[] = [];
 	const keys: string[] = [];
 	return function (this: object, key: string, item: unknown): unknown {
@@ -463,7 +470,7 @@ export function encodeJsonValue(value: unknown, descriptor: FfiTypeDescriptor): 
 	const encoded = encodeDescriptor(state, value, descriptor);
 	if (state.errors.length > 0) return Err(state.errors);
 	try {
-		const text = JSON.stringify(encoded, state.needsNumberReplacer ? checkUnknownNumbers(state.errors, state.knownJsonObjects) : undefined);
+		const text = JSON.stringify(encoded, state.needsNumberReplacer ? checkUnknownNumbers(state.errors, state.typedObjects) : undefined);
 		if (state.errors.length > 0) return Err(state.errors);
 		return text === undefined ? failure('$', 'JSON-serializable value', value) : Ok(text);
 	} catch (error) { return Err([{ path: '$', expected: 'JSON-serializable value', actual: actualType(value), message: error instanceof Error ? error.message : String(error) }]); }

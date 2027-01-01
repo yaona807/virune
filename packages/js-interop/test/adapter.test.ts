@@ -123,3 +123,47 @@ test('in-place adapter builds preserve an edited runtime and the last successful
 	assert.equal(await readFile(outputPath, 'utf8'), original);
 	assert.equal(await readFile(abiPath, 'utf8'), abi);
 });
+
+test('constructing a standalone TypeScript provider does not load the compiler', async () => {
+	const root = await fixtureRoot();
+	const entry = new URL('../src/index.js', import.meta.url).href;
+	const script = `
+import { registerHooks } from 'node:module';
+const compilerImports = [];
+registerHooks({ resolve(specifier, context, next) {
+	if (specifier === '@virune/compiler' || specifier.startsWith('@virune/compiler/')) compilerImports.push(specifier);
+	return next(specifier, context);
+} });
+const { TypeScriptInteropProvider } = await import(${JSON.stringify(entry)});
+const provider = new TypeScriptInteropProvider({ projectRoot: process.argv[1] });
+provider.dispose();
+console.log(JSON.stringify(compilerImports));
+`;
+	const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, root]);
+	assert.deepEqual(JSON.parse(stdout), []);
+});
+
+test('the standalone adapter and compiler use the same generated-file planner', async () => {
+	const source = await readFile(new URL('../../../compiler/src/project/generated-files.ts', import.meta.url), 'utf8');
+	const mirror = await readFile(new URL('../../src/generated-files.ts', import.meta.url), 'utf8');
+	assert.equal(mirror.slice(mirror.indexOf('\n') + 1), source);
+});
+
+test('a standalone adapter build does not require any compiler implementation import', async () => {
+	const root = await fixtureRoot();
+	await writeFile(join(root, 'src/library.interop.ts'), 'export function invoke(value: string): string { return value }\n');
+	const entry = new URL('../src/index.js', import.meta.url).href;
+	const script = `
+import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, next) {
+	if (specifier === '@virune/compiler' || specifier.startsWith('@virune/compiler/')) throw Error('unexpected compiler import: ' + specifier);
+	return next(specifier, context);
+} });
+const { buildInteropAdapters } = await import(${JSON.stringify(entry)});
+const result = await buildInteropAdapters({ projectRoot: process.argv[1], write: true });
+console.log(JSON.stringify({ diagnostics: result.diagnostics, count: result.artifacts.length }));
+`;
+	const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, root]);
+	assert.deepEqual(JSON.parse(stdout), { diagnostics: [], count: 1 });
+	assert.match(await readFile(join(root, 'dist/library.interop.mjs'), 'utf8'), /export function invoke/u);
+});
