@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { builtinModules } from 'node:module';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Script } from 'node:vm';
 import ts from 'typescript';
@@ -132,19 +132,21 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 		try { physical = realpathSync(path); this.#resolvedRealPaths.add(path); }
 		catch (error) {
 			const parent = dirname(path);
-			if ((error as NodeJS.ErrnoException).code === 'ENOENT' && parent !== path) {
+			const name = basename(path);
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT' && parent !== path && name !== '..' && name !== '.') {
 				try {
-					const entry = lstatSync(path, { throwIfNoEntry: false });
-					if (entry?.isSymbolicLink()) {
-						const target = readlinkSync(path);
-						if (isAbsolute(target)) physical = this.physicalPath(target);
-						else {
-							const ancestor = this.physicalPath(parent);
-							if (ancestor !== undefined) physical = this.physicalPath(resolve(ancestor, target));
-						}
-					} else if (basename(path) !== '..' && basename(path) !== '.') {
-						const ancestor = this.physicalPath(parent);
-						if (ancestor !== undefined) physical = resolve(ancestor, basename(path));
+					// Follow the same parent traversal as the loader before inspecting
+					// the leaf. A native lstat on the raw path can find a different
+					// symlink after a ".." than Node's realpath implementation does.
+					const ancestor = this.physicalPath(parent);
+					if (ancestor !== undefined) {
+						const leaf = resolve(ancestor, name);
+						const entry = lstatSync(leaf, { throwIfNoEntry: false });
+						if (entry?.isSymbolicLink()) {
+							const target = readlinkSync(leaf);
+							// Preserve the target components until realpath resolves them.
+							physical = this.physicalPath(isAbsolute(target) ? target : ancestor + sep + target);
+						} else physical = leaf;
 					}
 				} catch { /* unresolved path */ }
 			}

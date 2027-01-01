@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { realpathSync } from 'node:fs';
 import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -546,26 +547,55 @@ test('CLI stages adapters through dangling links to planned outputs', { skip: pr
 	assert.ok(!(await readdir(root)).includes('dist'));
 });
 
-test('CLI does not stage an alias that the Node loader cannot resolve', { skip: process.platform === 'win32' }, async () => {
-	const root = await makeCliProject();
-	for (const directory of ['src/nested', 'dist/nested/deep', 'paths']) await mkdir(join(root, directory), { recursive: true });
-	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'dist', platform: 'node' }));
-	await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
-	await writeFile(join(root, 'src/nested/worker.interop.ts'), 'export function invoke(): number { return 17 }\n');
-	await symlink('../dist/nested/deep', join(root, 'paths/jump'), 'dir');
-	await symlink('paths/jump/../worker.interop.mjs', join(root, 'view.mjs'), 'file');
-	const main = join(root, 'src/main.virune');
-	const source = 'import js { invoke } from "../view.mjs"\npub fn main() -> Unit uses JavaScript {\n discard invoke()\n return Unit\n}\n';
-	await writeFile(main, source);
-	await assert.rejects(runCli(['check', root]), /L4201/u);
-	await assert.rejects(runCli(['build', root]), /L4201/u);
-	await writeFile(main, source.replace('../view.mjs', '../dist/nested/worker.interop.mjs'));
-	await runCli(['build', root]);
-	await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
-	await writeFile(main, source);
-	await assert.rejects(runCli(['check', root]), /L4201/u);
-	await assert.rejects(promisify(execFile)(process.execPath, ['--input-type=module', '-e', 'await import("./view.mjs")'], { cwd: root }), /ENOENT|ERR_MODULE_NOT_FOUND/u);
-});
+for (const secondLink of [false, true]) {
+	test('CLI stages complex aliases only when the Node loader resolves them' + (secondLink ? ' through a second link' : ''), { skip: process.platform === 'win32' }, async () => {
+		const root = await makeCliProject();
+		for (const directory of ['src/nested', 'dist/nested/deep', 'paths']) await mkdir(join(root, directory), { recursive: true });
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'dist', platform: 'node' }));
+		await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+		await writeFile(join(root, 'src/nested/worker.interop.ts'), 'export function invoke(): number { return 17 }\n');
+		await symlink('../dist/nested/deep', join(root, 'paths/jump'), 'dir');
+		if (secondLink) await symlink(join(root, 'dist/nested/worker.interop.mjs'), join(root, 'dist/nested/workerAlias.mjs'), 'file');
+		await symlink('paths/jump/../' + (secondLink ? 'workerAlias.mjs' : 'worker.interop.mjs'), join(root, 'view.mjs'), 'file');
+		const main = join(root, 'src/main.virune');
+		const source = 'import js { invoke } from "../view.mjs"\npub fn main() -> Unit uses JavaScript {\n discard invoke()\n return Unit\n}\n';
+		await writeFile(main, source);
+		// Probe the actual loader using the same link, before removing the
+		// temporary output. Node's realpath changed across supported versions.
+		const output = join(root, 'dist/nested/worker.interop.mjs');
+		await writeFile(output, 'export function invoke() { return 17; }\n');
+		const probe = () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', 'import { invoke } from "./view.mjs"; console.log(invoke())'], { cwd: root });
+		let loadable = true;
+		try {
+			assert.equal((await probe()).stdout.trim(), '17');
+		} catch (error) {
+			assert.match((error as { stderr: string }).stderr, /ENOENT|ERR_MODULE_NOT_FOUND/u);
+			loadable = false;
+		}
+		await unlink(output);
+		if (loadable) {
+			await runCli(['check', root]);
+			await assert.rejects(stat(output), { code: 'ENOENT' });
+			await runCli(['build', root]);
+			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+			assert.equal((await probe()).stdout.trim(), '17');
+			const before = await readFile(output);
+			await writeFile(join(root, 'src/nested/worker.interop.ts'), 'export function replacement(): number { return 42 }\n');
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			assert.deepEqual(await readFile(output), before);
+			assert.equal((await probe()).stdout.trim(), '17');
+		} else {
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			await assert.rejects(stat(output), { code: 'ENOENT' });
+			await writeFile(main, source.replace('../view.mjs', '../dist/nested/worker.interop.mjs'));
+			await runCli(['build', root]);
+			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+			await writeFile(main, source);
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			await assert.rejects(probe(), /ENOENT|ERR_MODULE_NOT_FOUND/u);
+		}
+	});
+}
 
 test('CLI checks staged symlinked adapters from their Node module location', { skip: process.platform === 'win32' }, async () => {
 	const root = await makeCliProject();
@@ -611,7 +641,7 @@ test('CLI refuses a named CommonJS import hidden by a staged ESM-suffix alias', 
 	assert.ok(!(await readdir(root)).includes('dist'));
 });
 
-test('CLI rejects an output whose native and Node paths disagree before writing', { skip: process.platform === 'win32' }, async () => {
+test('CLI writes an aliased output only when native and Node paths agree', { skip: process.platform === 'win32' }, async () => {
 	const { root } = await adapterProject('dist');
 	for (const directory of ['dist', 'aliases', 'real/deep']) await mkdir(join(root, directory), { recursive: true });
 	const logical = join(root, 'aliases/materialized.mjs');
@@ -621,8 +651,26 @@ test('CLI rejects an output whose native and Node paths disagree before writing'
 	await symlink('../real/deep', join(root, 'aliases/jump'), 'dir');
 	await symlink('../aliases/jump/../materialized.mjs', join(root, 'dist/worker.interop.mjs'), 'file');
 	const before = [await readFile(logical), await readFile(native)];
-	for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /Ambiguous planned runtime output path/u);
-	assert.deepEqual([await readFile(logical), await readFile(native)], before);
+	const output = join(root, 'dist/worker.interop.mjs');
+	let pathsAgree = false;
+	try {
+		pathsAgree = realpathSync(output) === realpathSync.native(output);
+	} catch (error) {
+		assert.equal((error as NodeJS.ErrnoException).code, 'ENOENT');
+	}
+	if (pathsAgree) {
+		await runCli(['check', root]);
+		assert.deepEqual([await readFile(logical), await readFile(native)], before);
+		await runCli(['build', root]);
+		assert.deepEqual(await readFile(logical), before[0]);
+		assert.match(await readFile(native, 'utf8'), /return 17/u);
+		await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+		const actual = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', 'import { invoke } from "./dist/worker.interop.mjs"; console.log(invoke())'], { cwd: root });
+		assert.equal(actual.stdout.trim(), '17');
+	} else {
+		for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /Ambiguous planned runtime output path/u);
+		assert.deepEqual([await readFile(logical), await readFile(native)], before);
+	}
 });
 
 test('CLI stages updates through hard links to an existing adapter output', async () => {
