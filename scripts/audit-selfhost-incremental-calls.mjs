@@ -24,14 +24,16 @@ const hook = registerHooks({
 	},
 });
 const compiler = await import(prefix + 'main.js');
+const { compileProjectCheckedSyntaxV6 } = await import(prefix + 'project-compiler-contract.js');
+assert.equal(typeof compileProjectCheckedSyntaxV6, 'function');
 hook.deregister();
 assert.deepEqual(found, new Set(names), 'Generated function layout changed');
 
-function open() {
+function open(loweringHeaders = false, compileSyntax) {
 	return createCheckedProjectSession(
 		createFrontendParseSession('audit', compiler.parseFrontendContract, () => {}),
-		compiler.compileProjectCheckedV4,
-		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true },
+		loweringHeaders ? compiler.compileProjectCheckedV5 : compiler.compileProjectCheckedV4,
+		{ reuseModuleBodies: true, reuseUnchangedResult: false, deltaReply: true, loweringHeaders, compileSyntax },
 	);
 }
 
@@ -99,12 +101,39 @@ function assertFieldRename(warm, fresh) {
 
 function audit(workload, revisions) {
 	let session;
+	let compact;
+	let syntax;
 	let entry;
 	for (const { name, input, accepted } of revisions) {
-		if (!session || entry !== input.entryPath) session = open();
+		if (!session || entry !== input.entryPath) {
+			session = open();
+			compact = open(true);
+			syntax = open(true, compileProjectCheckedSyntaxV6);
+		}
 		entry = input.entryPath;
 		const warm = measure(session, input);
 		const fresh = measure(open(), input);
+		const projected = measure(compact, input);
+		const typed = measure(syntax, input);
+		// V6 must perform the very same calls as V5 and preserve the result
+		// including rejected revisions, reuse counts and invalidations.
+		assert.deepEqual(typed, projected);
+		// A compact header can miss after a dependency edit. Reconstruct
+		// that module's syntax, but never claim more reuse or return a
+		// different product than the full V4 transport.
+		assert.deepEqual(projected.product, fresh.product);
+		assert.deepEqual(projected.stats, warm.stats);
+		for (const key of names) {
+			if (key !== 'parseMvpSourceWithAliasesJson') assert.equal(projected.calls[key], warm.calls[key], key);
+		}
+		const parses = projected.calls.parseMvpSourceWithAliasesJson;
+		assert.ok(parses >= warm.calls.parseMvpSourceWithAliasesJson && parses <= fresh.calls.parseMvpSourceWithAliasesJson);
+		if (name === 'field-type-break' || name === 'signature-break') {
+			assert.equal(parses, warm.calls.parseMvpSourceWithAliasesJson + 1);
+		}
+		if (name.startsWith('unchanged') || name === 'implementation-edit' || name === 'repair-constructor') {
+			assert.equal(parses, warm.calls.parseMvpSourceWithAliasesJson);
+		}
 		assert.equal(warm.product.accepted, accepted);
 		assert.deepEqual(warm.product, fresh.product);
 		if (name === 'rename-field') assertFieldRename(warm, fresh);
@@ -117,6 +146,14 @@ function audit(workload, revisions) {
 			assert.equal(fresh.calls.checkMvpEncoded, warm.calls.checkMvpEncoded + warm.stats.reusedCheckedModules);
 		}
 		if (name === 'repair-constructor') assert.equal(warm.stats.reusedCheckedModules, 2);
+		// A rejected edit reuses a single unaffected sibling in each of
+		// these three-module projects. Its prior validated parse and body
+		// must actually avoid work during repair, with assembly still fresh.
+		if (name === 'repair-constructor' || name === 'middle-repairs-leaf' || name === 'entry-repairs-middle') {
+			assert.equal(warm.calls.parseMvpSourceWithAliasesJson, fresh.calls.parseMvpSourceWithAliasesJson - 1);
+			assert.equal(warm.calls.emitMvp, fresh.calls.emitMvp - 1);
+			assert.equal(warm.stats.reusedEmittedModules, 0);
+		}
 		if (accepted) {
 			const size = input.sources.length;
 			for (const key of names) assert.equal(fresh.calls[key], size, key);
@@ -131,7 +168,7 @@ function audit(workload, revisions) {
 				}
 			}
 		}
-		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, fresh: fresh.calls }));
+		console.log(JSON.stringify({ workload, name, accepted, incremental: warm.calls, projected: projected.calls, syntax: typed.calls, fresh: fresh.calls }));
 	}
 }
 

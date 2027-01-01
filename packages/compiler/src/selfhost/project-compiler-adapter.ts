@@ -8,7 +8,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import { FRONTEND_PARSE_SESSION_VERSION, type FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, validatedSyntax, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -304,6 +304,7 @@ export function createProjectFrontendSession(
 
 // Local metadata only. Symbol keys never enter the JSON request or artifact.
 const declarations = Symbol('validated function declarations');
+const loweringHeader = Symbol('validated lowering header');
 
 interface CheckedPacket {
 	readonly [declarations]: string | undefined;
@@ -314,6 +315,7 @@ interface CheckedPacket {
 }
 
 interface LoweringParsePacket {
+	readonly [loweringHeader]: string | undefined;
 	readonly [declarations]: string;
 	readonly path: string;
 	readonly text: string;
@@ -329,35 +331,71 @@ interface BodyPacket {
 	readonly reused: boolean;
 }
 
-// Only immutable, session-local packets are retained. All user-controlled
-// values go through JSON.stringify, including strings containing JSON.
-function createDeltaEncoder() {
+type SyntaxPacket = { readonly path: string; readonly source: string; readonly parse: ReturnType<typeof validatedSyntax> };
+type CompileSyntax = (request: string, packets: readonly SyntaxPacket[]) => ViruneResultValue<string>;
+
+// No parser object can be mutated between calls, even if the receiving
+// compiler retains a packet. These are validated flat JSON trees.
+function freezeSyntax<T>(value: T): T {
+	if (value !== null && typeof value === 'object') {
+		for (const child of Object.values(value)) freezeSyntax(child);
+		Object.freeze(value);
+	}
+	return value;
+}
+
+function createDeltaEncoder(compileText: (request: string) => ViruneResultValue<string>, compileSyntax?: CompileSyntax) {
 	type Frontend = ReturnType<typeof prepareFrontend>;
 	type Packet = Frontend['packets'][number];
-	let previous = new Map<string, { packet: Packet; encoded: string }>();
+	type Entry = { packet: Packet; value: SyntaxPacket | string };
+	let previous = new Map<string, Entry>();
 	const lowering = new WeakMap<LoweringParsePacket, string>();
-	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[]) => {
-		const current = new Map<string, { packet: Packet; encoded: string }>();
-		const packets = frontend.packets.map(packet => {
-			const prior = previous.get(packet.path);
-			const entry = prior && prior.packet.text === packet.text && prior.packet.parseJson === packet.parseJson
-				? prior : { packet, encoded: JSON.stringify(packet) };
+	return (frontend: Frontend, checks: readonly CheckedPacket[], parses: readonly LoweringParsePacket[], bodies: readonly BodyPacket[],
+		headerPaths: Set<string> | undefined, compact: ReadonlySet<string>) => {
+		const current = new Map<string, Entry>();
+		const schema = compileSyntax ? 'virune.selfhost.project-frontend.v3'
+			: headerPaths ? 'virune.selfhost.project-frontend.v2' : frontend.schema;
+		const syntax: SyntaxPacket[] = [];
+		const packets: string[] = [];
+		for (const packet of frontend.packets) {
+			let entry = previous.get(packet.path);
+			if (!entry || entry.packet.text !== packet.text || entry.packet.parseJson !== packet.parseJson) {
+				const value = compileSyntax
+					? freezeSyntax({ path: packet.path, source: packet.text, parse: validatedSyntax(packet.parseJson, packet.text) })
+					: JSON.stringify(headerPaths
+						? { path: packet.path, source: packet.text, parse: JSON.parse(packet.parseJson) as unknown }
+						: packet);
+				entry = { packet, value };
+			}
 			current.set(packet.path, entry);
-			return entry.encoded;
-		});
+			if (typeof entry.value === 'string') packets.push(entry.value);
+			else syntax.push(entry.value);
+		}
 		// readLoweringParsePacket preserves object identity on exact hits.
-		const lowered = parses.map(packet => {
-			const cached = lowering.get(packet);
-			if (cached !== undefined) return cached;
-			const encoded = JSON.stringify(packet);
-			lowering.set(packet, encoded);
-			return encoded;
-		});
+		const lowered: string[] = [];
+		const headers: string[] = [];
+		for (const packet of parses) {
+			if (headerPaths && packet[loweringHeader] !== undefined && compact.has(packet.path)) {
+				headerPaths.add(packet.path);
+				headers.push(packet[loweringHeader]);
+				continue;
+			}
+			let encoded = lowering.get(packet);
+			if (encoded === undefined) {
+				encoded = JSON.stringify(packet);
+				lowering.set(packet, encoded);
+			}
+			lowered.push(encoded);
+		}
 		previous = current;
-		return '{"schema":"virune.selfhost.project-checked.v4","frontend":{"schema":' + JSON.stringify(frontend.schema)
+		const version = compileSyntax ? 'v6' : headerPaths ? 'v5' : 'v4';
+		const wire = '{"schema":"virune.selfhost.project-checked.' + version + '","frontend":{"schema":' + JSON.stringify(schema)
 			+ ',"request":' + JSON.stringify(frontend.request) + ',"packets":[' + packets.join(',')
 			+ '],"parsedModules":' + JSON.stringify(frontend.parsedModules) + '},"checks":' + JSON.stringify(checks)
-			+ ',"loweringParses":[' + lowered.join(',') + '],"bodies":' + JSON.stringify(bodies) + '}';
+			+ ',"loweringParses":[' + lowered.join(',') + ']'
+			+ (headerPaths ? ',"headers":[' + headers.join(',') + ']' : '')
+			+ ',"bodies":' + JSON.stringify(bodies) + '}';
+		return compileSyntax ? compileSyntax(wire, syntax) : compileText(wire);
 	};
 }
 
@@ -369,11 +407,17 @@ export function createCheckedProjectSession(
 		readonly reuseUnchangedResult?: boolean;
 		readonly reuseLoweringParses?: boolean;
 		readonly reuseModuleBodies?: boolean;
-		/** V4 alone may refer to previously validated JSON by path, source and key. */
+		/** V4+ may refer to previously validated JSON by path, source and key. */
 		readonly deltaReply?: boolean;
+		/** V5 can offer a scope projection in place of a full, session-owned syntax packet. */
+		readonly loweringHeaders?: boolean;
+		/** V6 consumes validated syntax separately from the encoded envelope. */
+		readonly compileSyntax?: CompileSyntax;
 	} = {},
 ) {
-	const encodeDelta = options.deltaReply ? createDeltaEncoder() : undefined;
+	if (options.loweringHeaders && !options.deltaReply) throw new SelfhostMvpError('Lowering headers require a delta session');
+	if (options.compileSyntax && !options.loweringHeaders) throw new SelfhostMvpError('Syntax packets require lowering headers');
+	const encodeDelta = options.deltaReply ? createDeltaEncoder(compileChecked, options.compileSyntax) : undefined;
 	const bodiesEnabled = options.reuseModuleBodies === true;
 	if (options.deltaReply && !bodiesEnabled) throw new SelfhostMvpError('Delta replies require a checked body session');
 	const loweringParses = options.reuseLoweringParses === true || bodiesEnabled;
@@ -381,7 +425,6 @@ export function createCheckedProjectSession(
 	let previousLoweringParses: readonly LoweringParsePacket[] = [];
 	let previousBodies: readonly BodyPacket[] = [];
 	let previousPublicAliases = false;
-	let previousAccepted = false;
 	let acceptedSnapshot: {
 		readonly key: ReturnType<typeof projectRequestCacheKey>;
 		readonly resultJson: string;
@@ -392,7 +435,8 @@ export function createCheckedProjectSession(
 			const snapshot = acceptedSnapshot;
 			const priorBodies = previousBodies;
 			acceptedSnapshot = undefined;
-			// A rejected or contradictory revision cannot leave body receipts live.
+			// Drop all body offers before validation. Exceptions and malformed
+			// replies cannot leave an old offer live.
 			previousBodies = [];
 			const input = validateProjectCompilerInput(value);
 			const frontend = prepare(input);
@@ -433,10 +477,11 @@ export function createCheckedProjectSession(
 				...(loweringParses ? { loweringParses: previousLoweringParses.filter(packet => sources.get(packet.path) === packet.text) } : {}),
 				...(bodiesEnabled ? { bodies: offeredBodies } : {}),
 			};
-			const wire = encodeDelta && request.loweringParses && request.bodies
-				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies)
-				: JSON.stringify(request);
-			const encoded = unwrapResult(compileChecked(wire), 'Virune checked project build failed');
+			const headerPaths = options.loweringHeaders ? new Set<string>() : undefined;
+			const raw = encodeDelta && request.loweringParses && request.bodies
+				? encodeDelta(frontend, request.checks, request.loweringParses, request.bodies, headerPaths, compact)
+				: compileChecked(JSON.stringify(request));
+			const encoded = unwrapResult(raw, 'Virune checked project build failed');
 			const reply = object(JSON.parse(encoded) as unknown, '$');
 			exactKeys(reply, [
 				'resultJson', 'checks', ...(loweringParses ? ['loweringParses'] : []), ...(bodiesEnabled ? ['bodies'] : []),
@@ -445,14 +490,13 @@ export function createCheckedProjectSession(
 			const resultJson = text(reply.resultJson, '$.resultJson');
 			const result = validateProjectCompilerResult(JSON.parse(resultJson) as unknown, input);
 			validateFrontendCounts(frontend, result);
-			// Revalidate previously rejected packets when the project becomes accepted.
-			const validated = result.accepted && !previousAccepted ? undefined : prior;
 			const checks = array(reply.checks, '$.checks').map((item, index) =>
-				readCheckedPacket(item, sources, validated, index, result.accepted));
+				readCheckedPacket(item, sources, prior, index, result.accepted));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
-				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true))
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) =>
+					readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true, headerPaths, references))
 				: [];
 			if (loweringParses) {
 				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
@@ -530,6 +574,7 @@ export function createCheckedProjectSession(
 				|| (checks.length === 0 ? result.accepted : checks.length !== checkedModules + reusedCheckedModules)) {
 				throw new SelfhostMvpError('Checked project coverage contradicts the returned checker packets');
 			}
+			const nextBodies: BodyPacket[] = [];
 			if (bodiesEnabled) {
 				const bodies = array(reply.bodies, '$.bodies').map(readBodyPacket);
 				assertCanonical(bodies, packet => packet.path, '$.bodies');
@@ -538,7 +583,6 @@ export function createCheckedProjectSession(
 				}
 				const currentChecks = new Map(checks.map(packet => [packet.path, packet]));
 				const emittedSources = new Map(result.emittedModules.map(module => [module.sourcePath, module.code]));
-				const nextBodies: BodyPacket[] = [];
 				const offered = new Map(offeredBodies.map(packet => [packet.path, packet]));
 				for (const body of bodies) {
 					const current = currentChecks.get(body.path);
@@ -569,11 +613,21 @@ export function createCheckedProjectSession(
 					// Unknown shapes and valid empty bodies confer no reuse.
 					if (emittedBody) nextBodies.push(body);
 				}
-				previousBodies = nextBodies;
 			}
-			previousLoweringParses = nextLoweringParses;
+			// Rejections return neither bodies nor lowering parses. Only V4
+			// references attest to an exact prior check across the edit. Keep
+			// the old validated packets for those paths, never rejected output.
+			// Alias-dependent rejections lack the required lowering proof.
+			if (!result.accepted && references && !rejectedAliasChecks) {
+				const retained = (packet: { readonly path: string }) =>
+					references.has(packet.path) && reusedChecks.has(packet.path);
+				previousBodies = offeredBodies.filter(retained);
+				previousLoweringParses = previousLoweringParses.filter(retained);
+			} else {
+				previousBodies = nextBodies;
+				previousLoweringParses = nextLoweringParses;
+			}
 			previous = freshV1AliasChecks || rejectedAliasChecks ? [] : checks;
-			previousAccepted = result.accepted;
 			previousPublicAliases = result.accepted && publicAliases;
 			if (key !== undefined && result.accepted && !freshV1AliasChecks) acceptedSnapshot = { key, resultJson };
 			return { ...result, stats: { ...result.stats, invalidatedModules } };
@@ -655,6 +709,8 @@ function readLoweringParsePacket(
 	prior: ReadonlyMap<string, LoweringParsePacket>,
 	index: number,
 	deltaReply: boolean,
+	headerPaths: ReadonlySet<string> | undefined,
+	references: ReadonlySet<string> | undefined,
 ): LoweringParsePacket {
 	const at = `$.loweringParses[${index}]`;
 	const raw = object(value, at);
@@ -666,6 +722,9 @@ function readLoweringParsePacket(
 	const parsedJson = string(raw.parsedJson, `${at}.parsedJson`);
 	const cached = prior.get(path);
 	if (deltaReply && parsedJson === '') {
+		if (headerPaths?.has(path) && !references?.has(path)) {
+			throw new SelfhostMvpError(at + ' requires a complete lowering parse after a header miss');
+		}
 		if (cached?.text !== source || cached.aliasesJson !== aliasesJson) throw new SelfhostMvpError(`${at} has no matching prior packet`);
 		return cached;
 	}
@@ -683,8 +742,13 @@ function readLoweringParsePacket(
 	const modulePath = `${at}.parsedJson.parsedModule`;
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
-	array(module.imports, `${modulePath}.imports`);
-	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
+	const imports = array(module.imports, `${modulePath}.imports`);
+	const header: unknown[] | undefined = headerPaths ? [] : undefined;
+	const signature = functionDeclarations(module, modulePath, parsedStatements, undefined, header);
+	const encodedHeader = header
+		? JSON.stringify({ path, text: source, aliasesJson, imports, functions: header })
+		: undefined;
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: signature, [loweringHeader]: encodedHeader };
 }
 
 function validateArenaReferences(value: unknown, limit: number, path: string): void {
@@ -732,24 +796,55 @@ function validateStatement(value: unknown, layouts: StatementLayouts, index: num
 	}
 }
 
+type ArenaNode = { readonly kind?: unknown; readonly children: readonly number[] };
+
+function validateExpressionArena(values: readonly unknown[], path: string): asserts values is readonly ArenaNode[] {
+	// Both builders append parents after their children. Backward edges
+	// alone are sufficient to exclude cycles without a recursive walk.
+	for (let i = 0; i < values.length; i++) {
+		const location = path + '[' + i + ']';
+		const expression = object(values[i], location);
+		validateArenaReferences(expression.children, i, location + '.children');
+	}
+}
+
+// The Kernel uses type applications to select dependencies on visible
+// declarations. Keep their entire syntax subgraphs, without resolving names
+// in the Host. A reverse scan includes every child before ids are remapped.
+function applicationSyntax(arena: readonly ArenaNode[]): ArenaNode[] {
+	let selected: Set<number> | undefined;
+	for (let i = arena.length - 1; i >= 0; i--) {
+		const node = arena[i]!;
+		if (node.kind !== 'typeApply' && !selected?.has(i)) continue;
+		selected ??= new Set();
+		selected.add(i);
+		for (const child of node.children) selected.add(child);
+	}
+	if (!selected) return [];
+	const ids = new Map<number, number>();
+	const nodes: ArenaNode[] = [];
+	for (let i = 0; i < arena.length; i++) {
+		if (!selected.has(i)) continue;
+		const node = arena[i]!;
+		ids.set(i, nodes.length);
+		nodes.push({ ...node, children: node.children.map(child => ids.get(child)!) });
+	}
+	return nodes;
+}
+
 // checkFunction preserves these fields in order. The expression and statement
 // arenas can differ after checking and are not declaration identity.
 function functionDeclarations(
 	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
 	publicNames?: string[],
+	header?: unknown[],
 ): string {
 	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
 		const path = `${at}.functions[${index}]`;
 		const fn = object(value, path);
 		exactKeys(fn, ['isPublic', 'isAsync', 'name', 'parameters', 'returnType', 'expressions', 'statementIds', 'statements', 'span'], path);
-		// Both builders append parents after their children. Backward edges
-		// alone are sufficient to exclude cycles without a recursive walk.
-		const expressions = array(fn.expressions, `${path}.expressions`);
-		for (let i = 0; i < expressions.length; i++) {
-			const location = `${path}.expressions[${i}]`;
-			const expression = object(expressions[i], location);
-			validateArenaReferences(expression.children, i, `${location}.children`);
-		}
+		const expressions = array(fn.expressions, path + '.expressions');
+		validateExpressionArena(expressions, path + '.expressions');
 		const statements = array(fn.statements, `${path}.statements`);
 		for (let i = 0; i < statements.length; i++) {
 			validateStatement(statements[i], layouts, i, expressions.length, `${path}.statements[${i}]`);
@@ -764,6 +859,10 @@ function functionDeclarations(
 		const name = text(fn.name, path);
 		const isPublic = boolean(fn.isPublic, path);
 		if (isPublic) publicNames?.push(name);
+		header?.push({
+			isPublic, isAsync: fn.isAsync, name, parameters: fn.parameters, returnType: fn.returnType,
+			applications: applicationSyntax(expressions), span: fn.span,
+		});
 		return [name, isPublic, boolean(fn.isAsync, path),
 			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
 	}));
@@ -786,7 +885,7 @@ function successfulModule(value: unknown, modulePath: string): Record<string, un
 function readCheckedPacket(
 	value: unknown,
 	sources: ReadonlyMap<string, string>,
-	prior: ReadonlyMap<string, CheckedPacket> | undefined,
+	prior: ReadonlyMap<string, CheckedPacket>,
 	index: number,
 	accepted: boolean,
 ): CheckedPacket {
@@ -798,8 +897,12 @@ function readCheckedPacket(
 	if (sources.get(path) !== source) throw new SelfhostMvpError(`${at} does not match an exact current source`);
 	const externalJson = string(raw.externalJson, `${at}.externalJson`);
 	const checkedJson = string(raw.checkedJson, `${at}.checkedJson`);
-	const cached = prior?.get(path);
-	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson) return cached;
+	const cached = prior.get(path);
+	// A diagnostic in one module does not invalidate successful HIR in
+	// its siblings. Only successful packets have a validated declaration
+	// signature. An accepted reply must never inherit a failed check.
+	if (cached?.text === source && cached.externalJson === externalJson && cached.checkedJson === checkedJson
+		&& (!accepted || cached[declarations] !== undefined)) return cached;
 	array(JSON.parse(externalJson) as unknown, `${at}.externalJson`);
 	const checked = object(JSON.parse(checkedJson) as unknown, `${at}.checkedJson`);
 	exactKeys(checked, ['hirModule', 'diagnostics', 'exports'], `${at}.checkedJson`);

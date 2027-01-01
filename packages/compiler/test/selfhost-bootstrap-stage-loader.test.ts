@@ -221,3 +221,55 @@ test('rejects candidates without the complete project compiler boundary', async 
 	);
 	await rm(root, { recursive: true, force: true });
 });
+
+// A V6 endpoint belongs to the module that owns the syntax record.
+// Older artifacts have no such declaration and retain their V5 binding.
+test('binds checked syntax only to a unique value dependency and never retries a failed call', async () => {
+	const root = await mkdtemp(join(tmpdir(), 'virune-stage-syntax-test-'));
+	try {
+		const code = compilerModuleSource(result('')) + [
+			"export function compileProjectCheckedV5() { throw new Error('V5 invoked'); }",
+			"const point = { offset: 0, line: 1, column: 1 };",
+			"const node = { id: 0, kind: 'Module', text: '', children: [], documentation: [], span: { start: point, end: point } };",
+			"const parse = { accepted: true, root: 0, nodes: [node], diagnostics: [] };",
+			"export const parseFrontendContract = () => ({ $tag: 'Ok', $values: [JSON.stringify(parse)] });",
+		].join('\n');
+		const base = artifact(code);
+		const provider = {
+			sourcePath: 'src/owner.virune', outputPath: 'dist/owner.js', sourceMap: '',
+			code: "export function compileProjectCheckedSyntaxV6(encoded, packets) { if (packets.length === 1) throw new Error('V6 invoked'); }",
+		};
+		const modules = [...base.modules, provider];
+		const claim = { modulePath: provider.sourcePath, name: 'compileProjectCheckedSyntaxV6', declarationKind: 'FunctionDeclaration' };
+		const dep = {
+			modulePath: input.entryPath, sourceKind: 'virune' as const, specifier: './owner.virune',
+			resolvedPath: provider.sourcePath, typeOnly: false, public: false,
+		};
+		const binding = { modules, dependencies: [dep], exportedSymbols: [...base.exportedSymbols, claim] };
+		for (const invalid of [
+			{ dependencies: [] },
+			{ dependencies: [{ ...dep, typeOnly: true }] },
+			{ dependencies: [{ ...dep, modulePath: 'src/unrelated.virune' }] },
+			{ exportedSymbols: [claim, claim] },
+			{ exportedSymbols: [{ ...claim, declarationKind: 'RecordDeclaration' }] },
+			{ modules: base.modules },
+			{ modules: [...modules, { ...provider, outputPath: 'dist/other.js' }] },
+			{ modules: [...base.modules, { ...provider, code: 'export const compileProjectCheckedSyntaxV6 = false;' }] },
+		]) {
+			await assert.rejects(materializeBootstrapStageCompiler(artifact(code, { ...binding, ...invalid }), root), /checked syntax provider/);
+		}
+		for (const [value, expected] of [[base, /V5 invoked/], [artifact(code, binding), /V6 invoked/]] as const) {
+			const stage = await materializeBootstrapStageCompiler(value, root);
+			const session = stage.openCheckedProjectSession();
+			try {
+				assert.throws(() => session.compile(input), expected);
+			} finally {
+				await stage.dispose();
+			}
+			assert.throws(() => session.compile(input), /disposed/);
+		}
+		assert.deepEqual(await readdir(root), []);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
