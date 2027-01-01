@@ -14,7 +14,7 @@ export interface TypeOperationsOptions {
 // function. Other slots in the same result (e.g. Err(x)) can still be
 // inferred from a call, even when both variables have the same name.
 class CallSubstitutions extends Map<string, TypeId> {
-	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[]) { super(); }
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: DeferredReads) { super(); }
 
 	public isFixed(id: TypeId, name: string): boolean {
 		return !this.generic && this.enclosing.get(name) === id;
@@ -24,6 +24,10 @@ class CallSubstitutions extends Map<string, TypeId> {
 // Captures are substituted by binder identity, including when an
 // unrelated generic parameter in the same type has the same spelling.
 class CaptureBindings extends Map<TypeId, TypeId> {}
+
+// A cleanup reads its bindings at callable exit. Each branch carries
+// the storage its registered cleanups can observe along that path.
+export type DeferredReads = Set<MutableSlot>;
 
 // An earlier closure can read a binding that is later assigned another
 // closure. Assignment adds a directed dependency, even between existing
@@ -81,6 +85,20 @@ class MutableSlot {
 			for (const reader of slot.#readers) pending.push(reader);
 		}
 		return valid;
+	}
+
+	public deferRead(reads: DeferredReads): void {
+		// An earlier registration can predate sources added on another
+		// path. Only skip slots visited by this particular traversal.
+		const visited = new Set<MutableSlot>();
+		const pending: MutableSlot[] = [this];
+		while (pending.length) {
+			const slot = pending.pop()!;
+			if (visited.has(slot)) continue;
+			visited.add(slot);
+			reads.add(slot);
+			for (const source of slot.#sources) pending.push(source);
+		}
 	}
 
 	public specializeAcross(region: NodeId): boolean {
@@ -307,6 +325,20 @@ export class TypeOperations {
 		return this.substitute(typeId, slots);
 	}
 
+	// Check the assigned value, not the join of all earlier writes. A
+	// cleanup and a write in opposite arms cannot observe one another.
+	public checkDeferredWrite(before: TypeId, value: TypeId, reads: DeferredReads): boolean {
+		let valid = true;
+		this.matchVariables(before, value, (_, id, assigned) => {
+			const slot = this.#mutableSlots.get(id);
+			if (!slot || !reads.has(slot)) return;
+			const source = this.#mutableSlots.get(assigned);
+			if (assigned === slot.parameter || source?.fixed) valid = false;
+			source?.deferRead(reads);
+		});
+		return valid;
+	}
+
 	public refineMutable(before: TypeId, after: TypeId, undo?: (() => void)[]): boolean {
 		let valid = true;
 		this.matchVariables(before, after, (_, id, value) => {
@@ -359,8 +391,8 @@ export class TypeOperations {
 		return current;
 	}
 
-	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[]): Map<string, TypeId> {
-		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions) : new Map();
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: DeferredReads): Map<string, TypeId> {
+		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred) : new Map();
 	}
 
 	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>): void {
@@ -378,6 +410,7 @@ export class TypeOperations {
 					// A repeated call constrains only bindings that survive that
 					// loop iteration or lambda activation.
 					for (const region of call.repetitionRegions) capture.specializeAcross(region);
+					if (call.deferred) capture.deferRead(call.deferred);
 				}
 			}
 			const existing = substitutions.get(name);

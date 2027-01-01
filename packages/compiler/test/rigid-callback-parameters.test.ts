@@ -191,6 +191,107 @@ pub fn second() -> Int? => choose("text", false)`;
 	}
 });
 
+function deferredReader(setup: string, body: string, result = 'Int?') {
+	const output = result === 'T?' ? 'String?' : result;
+	return `fn remember<T>(x: T, flag: Bool, save: fn(${result}) -> Unit) -> Unit {
+ ${setup}
+ ${body}
+}
+pub fn run(flag: Bool) -> ${output} {
+ let mut got: ${output} = None
+ let save = fn(v: ${output}) -> Unit {
+  got = v
+ }
+ remember("text", flag, save)
+ return got
+}`;
+}
+
+test('defer checks the value a callback can read on exit, including earlier dependencies', async () => {
+	const empty = 'let mut f = fn() => None';
+	const later = 'f = fn() => Some(x)';
+	const read = 'defer save(f())';
+	const indirect = 'let mut g = fn() => None\n let mut f = fn() => g()';
+	for (const [setup, body, flag] of [
+		[empty, `${read}\n ${later}`, true],
+		[empty, `if flag {\n  ${later}\n } else {\n  ${read}\n  ${later}\n }`, false],
+		[indirect, `if flag {\n  let observe = fn() => f()\n } else {\n  ${read}\n  g = fn() => Some(x)\n }`, false],
+		['let mut g = fn() => None\n ' + empty, `${read}\n f = fn() => g()\n g = fn() => Some(x)`, false],
+		[empty, `if flag {\n  ${read}\n } else {\n  ${later}\n }\n ${later}`, true],
+	] as const) {
+		const source = deferredReader(setup, body);
+		const result = compile(source);
+		assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043'], source);
+		assert.equal(result.output, undefined);
+		const valid = await execute(deferredReader(setup, body, 'T?'));
+		assert.deepEqual(valid.run(flag), { $tag: 'Some', $values: ['text'] });
+	}
+});
+
+test('a deferred read is separate from a saved copy or a write confined to the other branch', async () => {
+	const write = 'f = fn() => Some(x)';
+	const read = 'defer save(f())';
+	for (const body of [
+		`let previous = f\n defer save(previous())\n ${write}`,
+		`if flag {\n  ${read}\n } else {\n  ${write}\n }`,
+		`if flag {\n  ${write}\n } else {\n  ${read}\n }`,
+		`if flag {\n  ${read}\n  return Unit\n }\n ${write}`,
+	]) {
+		const api = await execute(deferredReader('let mut f = fn() => None', body));
+		assert.deepEqual(api.run(true), { $tag: 'None', $values: [] });
+		assert.deepEqual(api.run(false), api.run(true));
+	}
+});
+
+test('the first reader in an arm does not initialize an earlier forwarding dependency', async () => {
+	const setup = 'let mut g = fn() => None\n let mut f = fn() => g()';
+	const api = await execute(deferredReader(setup, `if flag {
+  g = fn() => Some(x)
+  let reader = fn() => f()
+  discard reader
+ } else {
+  defer save(f())
+ }`));
+	assert.deepEqual(api.run(false), { $tag: 'None', $values: [] });
+	assert.deepEqual(api.run(true), api.run(false));
+});
+
+test('a second defer after a branch also follows sources gained in the other arm', async () => {
+	const setup = 'let mut g = fn() => None\n let mut f = fn() => None';
+	const branch = `if flag {
+  defer save(f())
+ } else {
+  f = fn() => g()
+ }`;
+	const write = 'g = fn() => Some(x)';
+	const safe = await execute(deferredReader(setup, `${branch}\n ${write}`));
+	assert.deepEqual(safe.run(true), { $tag: 'None', $values: [] });
+	assert.deepEqual(safe.run(false), safe.run(true));
+	const both = `${branch}\n defer save(f())\n ${write}`;
+	const result = compile(deferredReader(setup, both));
+	assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043']);
+	assert.equal(result.output, undefined);
+	const valid = await execute(deferredReader(setup, both, 'T?'));
+	assert.deepEqual(valid.run(false), { $tag: 'Some', $values: ['text'] });
+});
+
+test('deferred reads can cross iterations only for bindings shared by those iterations', async () => {
+	const local = 'let mut f = fn() => None';
+	const body = (fresh: boolean) => `for n in [0, 1] {
+  ${fresh ? local : ''}
+  if n == 0 {
+   defer save(f())
+  } else {
+   f = fn() => Some(x)
+  }
+ }`;
+	const invalid = compile(deferredReader(local, body(false)));
+	assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043']);
+	assert.equal(invalid.output, undefined);
+	const valid = await execute(deferredReader('', body(true)));
+	assert.deepEqual(valid.run(false), { $tag: 'None', $values: [] });
+});
+
 test('a jump out of a branch can carry a write beyond the loop', () => {
 	for (const jump of ['break', 'continue']) rejected(`fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut make = fn() => None

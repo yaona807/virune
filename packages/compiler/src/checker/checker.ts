@@ -27,7 +27,7 @@ import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBi
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
-import { TypeOperations } from './type-operations.js';
+import { type DeferredReads, TypeOperations } from './type-operations.js';
 
 // The Safe FFI v1 runtime rejects descriptor nesting beyond this depth
 // (runtime/src/ffi-boundary.ts). Reject an unusable boundary before emission.
@@ -49,6 +49,7 @@ interface RefinementBranch {
 	readonly loopDepth: number;
 	readonly writes: BindingWrite[];
 	readonly undo: (() => void)[];
+	deferred?: DeferredReads | undefined;
 	readonly lambdas: NodeId[];
 	returns: boolean;
 	jumps: boolean;
@@ -57,6 +58,7 @@ interface RefinementBranch {
 interface FunctionContext {
 	readonly enclosing?: FunctionContext;
 	exportsCapture?: boolean;
+	deferred?: DeferredReads | undefined;
 	readonly declaration: A.FunctionDeclaration | A.ComponentDeclaration | A.TestDeclaration | A.LambdaExpression;
 	readonly scope: Scope;
 	readonly async: boolean;
@@ -176,6 +178,7 @@ export class TypeChecker {
 	#branch: RefinementBranch | undefined;
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
+	#deferScope: Scope | undefined;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
@@ -713,11 +716,15 @@ export class TypeChecker {
 		const branch: RefinementBranch | undefined = owner?.typeParameters.size
 			? { scope, owner, loopDepth: this.#loopDepth, writes: [], undo: [], lambdas: [], returns: false, jumps: false }
 			: undefined;
+		const incoming = owner?.deferred;
+		if (branch && incoming) branch.owner.deferred = new Set(incoming);
 		this.#branch = branch;
 		if (node.kind === 'BlockStatement') this.checkBlock(node, scope);
 		else this.checkStatement(node, scope);
 		this.#branch = parent;
 		if (!branch) return;
+		if (!branch.returns || branch.jumps) branch.deferred = branch.owner.deferred;
+		branch.owner.deferred = incoming;
 		for (let i = branch.undo.length - 1; i >= 0; i--) branch.undo[i]!();
 		if (branch.jumps && parent?.owner === branch.owner && parent.loopDepth === branch.loopDepth) parent.jumps = true;
 		// A loop jump can reach the next iteration or leave the loop.
@@ -793,7 +800,13 @@ export class TypeChecker {
 				if (!scope.define(symbol)) this.diagnostics.error('L1007', `Local name ${statement.name} shadows an existing name`, statement.span);
 				else {
 					statement.symbolId = symbol.id; statement.inferredTypeId = expected; this.#symbols.set(symbol.id, symbol);
-					if (symbol.mutable) this.#mutableActivationRegions.set(symbol.id, this.#repetitionRegions);
+					if (symbol.mutable) {
+						this.#mutableActivationRegions.set(symbol.id, this.#repetitionRegions);
+						// The initializer can already read other storage. Creating its
+						// slot only inside a later arm would copy that arm's refinements.
+						const owner = this.#currentFunction;
+						if (owner?.typeParameters.size && this.#types.hasMutableCapture(expected)) this.captureBinding(symbol, owner);
+					}
 				}
 				break;
 			}
@@ -818,6 +831,13 @@ export class TypeChecker {
 				const elseBranch = statement.elseBranch && this.checkBranch(statement.elseBranch, scope);
 				if (thenBranch) for (const write of thenBranch.writes) this.refineBinding(write);
 				if (elseBranch) for (const write of elseBranch.writes) this.refineBinding(write);
+				// Merge cleanups after both arms. Replaying a sibling's writes
+				// is not another execution of those writes.
+				for (const branch of [thenBranch, elseBranch]) {
+					if (!branch?.deferred) continue;
+					const reads = branch.owner.deferred ??= new Set();
+					for (const slot of branch.deferred) reads.add(slot);
+				}
 				if (thenBranch?.returns && elseBranch?.returns) this.recordReturn();
 				break;
 			}
@@ -873,7 +893,19 @@ export class TypeChecker {
 					const valueType = this.checkExpression(statement.value, scope, target.typeId);
 					if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span);
 					if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span);
-					else this.refineBinding({ target, value: valueType, span: statement.value.span });
+					else {
+						const write: BindingWrite = { target, value: valueType, span: statement.value.span };
+						const captured = this.#capturedMutable.get(target.id);
+						if (captured !== undefined) {
+							for (let fn = this.#currentFunction; fn; fn = fn.enclosing) {
+								if (!fn.deferred || this.#types.checkDeferredWrite(captured, valueType, fn.deferred)) continue;
+								write.diagnosed = true;
+								this.diagnostics.error('L2043', `A deferred call reads ${target.name} at an incompatible type. Annotate the mutable binding with its intended type`, write.span);
+								break;
+							}
+						}
+						this.refineBinding(write);
+					}
 				}
 				break;
 			}
@@ -931,7 +963,13 @@ export class TypeChecker {
 			}
 			case 'DeferStatement': {
 				if (this.#currentFunction === undefined) this.diagnostics.error('L2070', 'defer can be used only inside a function or test', statement.span);
+				const previous = this.#deferScope;
+				if (this.#currentFunction?.typeParameters.size) {
+					this.#deferScope = scope;
+					this.#currentFunction.deferred ??= new Set();
+				}
 				const deferredType = this.checkExpression(statement.expression, scope);
+				this.#deferScope = previous;
 				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
 				break;
 			}
@@ -957,6 +995,7 @@ export class TypeChecker {
 					typeId = symbol.typeId;
 					const context = this.#currentFunction;
 					if (symbol.mutable && context?.typeParameters.size && (this.#loopScope?.lookup(symbol.name) === symbol
+						|| this.#deferScope?.lookup(symbol.name) === symbol
 						|| (context.declaration.kind === 'LambdaExpression' && context.scope.parent?.lookup(symbol.name) === symbol))) {
 						// A closure or a later iteration can see a subsequent assignment.
 						// A direct copy outside that scope keeps the original value.
@@ -2030,7 +2069,7 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions);
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#deferScope && this.#currentFunction?.deferred);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
