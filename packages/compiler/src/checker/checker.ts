@@ -1,4 +1,5 @@
 import type * as A from '../ast/nodes.js';
+import { pipelineCall } from '../ast/pipeline.js';
 import { analyzeControlFlow } from '../analysis/control-flow.js';
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
 import { Scope, SymbolFactory, type SymbolInfo } from '../binder/symbols.js';
@@ -798,12 +799,11 @@ export class TypeChecker {
 				break;
 			}
 			case 'WildcardExpression': this.diagnostics.error('L2011', 'Wildcard can only be used in patterns or pipeline placeholders', expression.span); typeId = this.arena.error; break;
-			case 'CallExpression': typeId = this.checkCall(expression, scope, expected); break;
+			case 'CallExpression': case 'PipelineExpression': typeId = this.checkCall(expression, scope, expected); break;
 			case 'FieldExpression': typeId = this.checkField(expression, scope); break;
 			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
-			case 'PipelineExpression': typeId = this.checkPipeline(expression, scope); break;
 			case 'TryExpression': typeId = this.checkTry(expression, scope); break;
 			case 'AwaitExpression': typeId = this.checkAwait(expression, scope); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected); break;
@@ -1122,7 +1122,7 @@ export class TypeChecker {
 		return this.arena.foreign(resolution.result);
 	}
 
-	private checkForeignCall(expression: A.CallExpression, scope: Scope, callee: ForeignTypeSnapshot): TypeId {
+	private checkForeignCall(expression: A.CallExpression, scope: Scope, callee: ForeignTypeSnapshot, site: A.CallExpression): TypeId {
 		this.requireEffects(['JavaScript'], expression.span);
 		if (expression.typeArguments.length > 0) this.diagnostics.error('L4203', 'Explicit Virune type arguments are not supported for JavaScript calls; use a TypeScript interop adapter', expression.span);
 		let preparedArguments = expression.arguments.map((argument, index) => this.prepareForeignCallValue(argument, scope, index === expression.arguments.length - 1));
@@ -1267,8 +1267,9 @@ export class TypeChecker {
 				descriptor: boundary,
 			});
 		}
-		if (invocationKind === 'call') expression.foreignCall = true;
-		else expression.foreignConstruct = true;
+		// Preserve the proof on the original syntax, including an explicit pipeline target.
+		if (invocationKind === 'call') site.foreignCall = true;
+		else site.foreignConstruct = true;
 		this.#interopUsages.push({ kind: invocationKind, nodeId: expression.id, span: expression.span, foreignType: resolution.result, receiverMode: invocationKind === 'call' ? resolution.receiverMode : 'none', ...(invocationKind === 'call' ? { mayReject: resolution.mayReject } : {}) });
 		return this.arena.foreign(resolution.result);
 	}
@@ -1858,7 +1859,10 @@ export class TypeChecker {
 		}
 	}
 
-	private checkCall(expression: A.CallExpression, scope: Scope, expected?: TypeId): TypeId {
+	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
+		const pipelineTarget = source.kind === 'PipelineExpression' ? source.right : undefined;
+		const expression = source.kind === 'PipelineExpression' ? pipelineCall(source) : source;
+		const callSpan = pipelineTarget?.span ?? expression.span;
 		if (expression.callee.kind === 'IdentifierExpression') {
 			const component = scope.lookup(expression.callee.name);
 			if (component?.kind === 'component') {
@@ -1870,14 +1874,25 @@ export class TypeChecker {
 		}
 		const calleeTypeId = this.checkExpression(expression.callee, scope);
 		const calleeType = this.arena.get(calleeTypeId);
-		if (calleeType.kind === 'foreign') return this.checkForeignCall(expression, scope, calleeType.snapshot);
+		if (pipelineTarget !== undefined && pipelineTarget.kind !== 'CallExpression' && (calleeType.kind !== 'function' || calleeType.parameters.length !== 1)) {
+			this.diagnostics.error('L2019', 'Pipeline target must be a function accepting the piped value', pipelineTarget.span);
+			for (const argument of expression.arguments) this.checkExpression(argument, scope);
+			return this.arena.error;
+		}
+		if (calleeType.kind === 'foreign') {
+			const site = pipelineTarget?.kind === 'CallExpression' ? pipelineTarget : expression;
+			return this.checkForeignCall(expression, scope, calleeType.snapshot, site);
+		}
 		if (calleeType.kind !== 'function') { this.diagnostics.error('L2012', `Value of type ${this.arena.display(calleeTypeId)} is not callable`, expression.callee.span); expression.arguments.forEach(arg => this.checkExpression(arg, scope)); return this.arena.error; }
-		this.requireEffects(calleeType.effects.filter(effect => effect !== '*'), expression.span);
-		if (expression.arguments.length !== calleeType.parameters.length) this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, expression.span);
+		this.requireEffects(calleeType.effects.filter(effect => effect !== '*'), callSpan);
+		if (expression.arguments.length !== calleeType.parameters.length) {
+			if (pipelineTarget !== undefined) this.diagnostics.error('L2018', `Pipeline target expects ${calleeType.parameters.length} arguments`, callSpan);
+			else this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, callSpan);
+		}
 		const substitutions = new Map<string, TypeId>();
 		const argumentTypes: TypeId[] = [];
 		if (expression.typeArguments.length > 0) {
-			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, expression.span);
+			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, callSpan);
 			expression.typeArguments.forEach((argument, index) => {
 				const name = calleeType.typeParameters[index];
 				if (name !== undefined) substitutions.set(name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map()));
@@ -1885,7 +1900,12 @@ export class TypeChecker {
 		}
 		expression.arguments.forEach((argument, index) => {
 			const parameter = calleeType.parameters[index] ?? this.arena.error;
-			const argumentType = this.checkExpression(argument, scope, parameter);
+			// Explicit pipelines have historically contextualized later arguments
+			// using the input and earlier type evidence. Preserve that accepted
+			// syntax while checking every argument through the shared call path.
+			const argumentExpected = pipelineTarget?.kind === 'CallExpression' && index > 0
+				? this.substitute(parameter, substitutions) : parameter;
+			const argumentType = this.checkExpression(argument, scope, argumentExpected);
 			argumentTypes.push(argumentType);
 			this.unify(parameter, argumentType, substitutions);
 			const substituted = this.substitute(parameter, substitutions);
@@ -2008,38 +2028,6 @@ export class TypeChecker {
 		if (expression.operator === '!') { this.requireBool(operand, expression.operand.span); return this.arena.bool; }
 		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(operand)) this.diagnostics.error('L2017', 'Unary minus requires a numeric value', expression.span);
 		return operand;
-	}
-
-	private checkPipeline(expression: A.PipelineExpression, scope: Scope): TypeId {
-		const leftType = this.checkExpression(expression.left, scope);
-		if (expression.right.kind === 'CallExpression') {
-			const calleeTypeId = this.checkExpression(expression.right.callee, scope); const callee = this.arena.get(calleeTypeId);
-			if (callee.kind !== 'function') return this.arena.error;
-			this.requireEffects(callee.effects.filter(effect => effect !== '*'), expression.right.span);
-			const args = [expression.left, ...expression.right.arguments];
-			if (callee.parameters.length !== args.length) this.diagnostics.error('L2018', `Pipeline target expects ${callee.parameters.length} arguments`, expression.right.span);
-			const substitutions = new Map<string, TypeId>();
-			if (expression.right.typeArguments.length > 0) {
-				if (expression.right.typeArguments.length !== callee.typeParameters.length) this.diagnostics.error('L2046', `Expected ${callee.typeParameters.length} type arguments, received ${expression.right.typeArguments.length}`, expression.right.span);
-				expression.right.typeArguments.forEach((argument, index) => { const name = callee.typeParameters[index]; if (name !== undefined) substitutions.set(name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map())); });
-			}
-			for (let index = 0; index < args.length; index++) {
-				const argument = args[index]!;
-				const parameter = callee.parameters[index] ?? this.arena.error;
-				const actual = index === 0 ? leftType : this.checkExpression(argument, scope, this.substitute(parameter, substitutions));
-				this.unify(parameter, actual, substitutions);
-				const expectedParameter = this.substitute(parameter, substitutions);
-				if (!this.isAssignable(actual, expectedParameter)) this.typeMismatch(actual, expectedParameter, argument.span);
-				const callback = this.arena.get(actual);
-				if (callback.kind === 'function') this.requireEffects(callback.effects.filter(effect => effect !== '*'), argument.span);
-			}
-			const result = this.substitute(callee.result, substitutions); return callee.async ? this.arena.future(result) : result;
-		}
-		const calleeTypeId = this.checkExpression(expression.right, scope); const callee = this.arena.get(calleeTypeId);
-		if (callee.kind !== 'function' || callee.parameters.length !== 1) { this.diagnostics.error('L2019', 'Pipeline target must be a function accepting the piped value', expression.right.span); return this.arena.error; }
-		this.requireEffects(callee.effects.filter(effect => effect !== '*'), expression.right.span);
-		if (!this.isAssignable(leftType, callee.parameters[0]!)) this.typeMismatch(leftType, callee.parameters[0]!, expression.left.span);
-		return callee.async ? this.arena.future(callee.result) : callee.result;
 	}
 
 	private checkTry(expression: A.TryExpression, scope: Scope): TypeId {
