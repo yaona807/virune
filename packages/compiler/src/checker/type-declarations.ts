@@ -50,52 +50,58 @@ export function typesInDependencyOrder(
 	declarations: ReadonlyMap<string, TypeDeclaration>,
 	bindings?: ReadonlyMap<number, string | null>,
 ): readonly TypeDeclaration[] {
-	const dependents = new Map<string, string[]>();
+	const dependencies = new Map<string, string[]>();
+	const dependents = new Map<string, string[]>([...declarations.keys()].map(name => [name, []]));
+	for (const [name, declaration] of declarations) {
+		const edges: string[] = [];
+		for (const reference of referencedTypeNames(declaration, bindings)) {
+			const target = declarations.get(reference);
+			if (target?.kind === 'TypeAliasDeclaration'
+				|| ((target?.kind === 'RecordDeclaration' || target?.kind === 'EnumDeclaration') && target.typeParameters.length > 0)) {
+				edges.push(reference);
+				dependents.get(reference)!.push(name);
+			}
+		}
+		dependencies.set(name, edges);
+	}
+
+	// Iterative Kosaraju: a recursive component may still depend on a
+	// different component. Finalize that dependency first, while keeping
+	// members of the recursive component in their original declaration order.
 	const visited = new Set<string>();
 	const finished: string[] = [];
-	// Iterative postorder keeps long chains off the JavaScript call stack.
-	const pending: (string | { finish: string })[] = [...declarations.keys()].reverse();
+	const pending: (string | { name: string })[] = [...declarations.keys()].reverse();
 	while (pending.length > 0) {
 		const item = pending.pop()!;
 		if (typeof item !== 'string') {
-			finished.push(item.finish);
+			finished.push(item.name);
 			continue;
 		}
 		if (visited.has(item)) continue;
 		visited.add(item);
-		const dependencies: string[] = [];
-		for (const name of referencedTypeNames(declarations.get(item)!, bindings)) {
-			const target = declarations.get(name);
-			if (target?.kind === 'TypeAliasDeclaration'
-				|| ((target?.kind === 'RecordDeclaration' || target?.kind === 'EnumDeclaration') && target.typeParameters.length > 0)) {
-				dependencies.push(name);
-				const users = dependents.get(name);
-				if (users === undefined) dependents.set(name, [item]);
-				else users.push(item);
+		pending.push({ name: item });
+		const edges = dependencies.get(item)!;
+		for (let i = edges.length - 1; i >= 0; i--) pending.push(edges[i]!);
+	}
+	const componentOf = new Map<string, number>();
+	const components: TypeDeclaration[][] = [];
+	for (let i = finished.length - 1; i >= 0; i--) {
+		const root = finished[i]!;
+		if (componentOf.has(root)) continue;
+		const component = components.length;
+		components.push([]);
+		const pending = [root];
+		componentOf.set(root, component);
+		while (pending.length > 0) {
+			for (const name of dependents.get(pending.pop()!)!) {
+				if (componentOf.has(name)) continue;
+				componentOf.set(name, component);
+				pending.push(name);
 			}
 		}
-		pending.push({ finish: item });
-		for (let i = dependencies.length - 1; i >= 0; i--) pending.push(dependencies[i]!);
 	}
-
-	// Walk the reverse graph in decreasing finish order (Kosaraju). A
-	// recursive component still needs all its external dependencies first.
-	const components: TypeDeclaration[][] = [];
-	const componentOf = new Map<string, TypeDeclaration[]>();
-	while (finished.length > 0) {
-		const root = finished.pop()!;
-		if (componentOf.has(root)) continue;
-		const component: TypeDeclaration[] = [];
-		components.push(component);
-		const work = [root];
-		while (work.length > 0) {
-			const name = work.pop()!;
-			if (componentOf.has(name)) continue;
-			componentOf.set(name, component);
-			for (const user of dependents.get(name) ?? []) work.push(user);
-		}
-	}
-	// Preserve the original order inside each cycle.
-	for (const [name, declaration] of declarations) componentOf.get(name)!.push(declaration);
+	for (const [name, declaration] of declarations) components[componentOf.get(name)!]!.push(declaration);
+	// The reverse-graph pass finds dependent components before their dependencies.
+	// Reversing the component order does not resolve any edge within a cycle.
 	return components.reverse().flat();
 }

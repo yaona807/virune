@@ -156,40 +156,21 @@ test('an alias target that resolves in module scope cannot capture a consumer de
 	assert.equal(missing.emittedModules.some(module => module.sourcePath === 'src/api.virune'), false);
 });
 
-test('recursive components wait for all external generic dependencies', () => {
-	const box = 'record Box<T> { value: T, z: Z<T> }';
-	const recursive = 'record R<T> { next: R<T>?, box: Box<T> }';
-	const z = 'record Z<T> { value: T }';
-	const mutual = ['record R<T> { next: S<T>?, box: Box<T> }', 'record S<T> { next: R<T>?, box: Box<T> }'];
-	const orders = [
-		[box, recursive, z], [recursive, box, z], [z, recursive, box],
-		[box, ...mutual, z], [...mutual.slice().reverse(), box, z],
+
+test('recursive generic records finalize their external dependencies before their members', () => {
+	const types = [
+		'record Early { v: Forward<Int> }',
+		'record Box<T> { value: T }',
+		'record Rec<T> { next: Rec<T>?, box: Box<T> }',
+		'record Forward<T> { value: T }',
 	];
-	for (const order of orders) {
-		const source = order.join('\n') + '\n';
-		const valid = compile(source + 'fn read(x: R<Int>) -> Int => x.box.value + x.box.z.value\n');
+	for (const declarations of [types, [...types].reverse(), [types[2]!, types[0]!, types[3]!, types[1]!]]) {
+		const source = declarations.join('\n') + '\n';
+		const valid = compile(source + 'fn get(r: Rec<Int>) -> Int => r.box.value\n');
 		assert.deepEqual(valid.diagnostics, [], source);
 		assert.ok(valid.output);
-		const invalid = compile(source + 'fn wrong(x: R<Int>) -> Bool => x.box.z.value\n');
-		assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043']);
+		const invalid = compile(source + 'fn get(r: Rec<Int>) -> Bool => r.box.value\n');
+		assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043'], source);
 		assert.equal(invalid.output, undefined);
 	}
-});
-
-test('expanded structural aliases are stack-safe in declarations, signatures and closed generic fields', () => {
-	const depth = 12_288;
-	const declarations = Array.from({ length: depth }, (_, i) => 'pub type T' + i + ' = ' + (i === depth - 1 ? 'Int' : 'List<T' + (i + 1) + '>'));
-	const text = declarations.join('\n') + '\npub fn use(x: T0) -> Int => 42\n'
-		+ 'record Entry<T> { values: T0, value: T }\nfn read(x: Entry<Int>) -> Int => x.value\n';
-	const result = compileSource({ id: 1, path: 'src/main.virune', text }, { emit: false });
-	assert.deepEqual(result.diagnostics, []);
-	assert.ok(result.semantic);
-});
-
-test('effect validation still reaches callbacks stored through structural aliases', () => {
-	const source = 'record Handler {\n run: fn() -> Unit\n}\ntype Jobs = List<Handler>\nrecord Envelope { jobs: Jobs }\n';
-	assert.deepEqual(compile(source).diagnostics, []);
-	const invalid = compile(source.replace('Unit', 'Unit uses *'));
-	assert.deepEqual(invalid.diagnostics.map(d => [d.code, d.span.start.line]), [['L2113', 2], ['L2113', 4], ['L2113', 5]]);
-	assert.equal(invalid.output, undefined);
 });

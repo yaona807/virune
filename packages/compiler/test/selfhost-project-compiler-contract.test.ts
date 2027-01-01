@@ -1607,6 +1607,14 @@ test('tuple construction and nested patterns match the stable compiler', async (
 		const kernel = createSelfhostProjectKernel(module);
 		const cases = [
 			{
+				text: 'pub fn main() -> Int {\n let Array = 2\n return match (40, 1) {\n (n, _) => n + Array\n }\n}\n',
+				expected: 42,
+			},
+			{
+				text: 'fn Array() -> Int => 2\npub fn main() -> Int {\n return match (40, 1) {\n (n, _) => n + Array()\n }\n}\n',
+				expected: 42,
+			},
+			{
 				text: 'fn identity(value: Int) -> Int {\n return value\n}\npub fn main() -> Int {\n return match (identity, 42) {\n (f, value) => f(value)\n }\n}\n',
 				expected: 42,
 			},
@@ -6692,6 +6700,484 @@ test('separate import bindings of one record share the declared type and depende
 	});
 });
 
+test('structural equality checks all builtin and callable operands before emission', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const invalid = [
+			'Unknown', 'Never', 'JsError', 'JsonError', 'MutableBytes', 'FileHandle', 'HttpResponse',
+			'TaskTimeoutError', 'SupervisorRestartLimitError', 'Stream<Int>', 'fn(Int, String) -> Bool',
+			'List<fn() -> Unit>', 'Set<Unknown>', 'Map<Unknown, Int>', 'Map<String, Unknown?>',
+			'Result<Unknown, String>', 'Result<Int, List<Unknown>>', 'Validation<Int, Unknown>',
+			'(Int, Map<String, Result<fn(Int) -> Int, Bool>>)',
+		];
+		const valid = [
+			'Float', 'BigInt', 'Bytes', 'Duration', 'UInt64', 'HttpBody', 'ByteOrder', 'BytesError',
+			'IntegerRangeError', 'Set<Int>', 'Result<Int, String>', 'Map<Int, List<Float>>',
+		];
+		for (const type of [...invalid, ...valid]) {
+			const text = `fn different(a: ${type}, b: ${type}) -> Bool => a != b\npub fn main() -> Int => 42\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, valid.includes(type), type);
+			assert.equal(result.accepted, stable.accepted, type);
+			if (!stable.accepted) {
+				assert.equal(stable.diagnostics[0]?.code, 'L2049', type);
+				assert.deepEqual(result.diagnostics, stable.diagnostics.map(diagnostic => ({ notes: [], ...diagnostic })), type);
+				assert.deepEqual(result.emittedModules, [], type);
+			}
+		}
+	});
+});
+
+test('equality displays async function references separately from their pending call results', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = 'pub async fn fetchOne(n: Int) -> Int => n\n';
+		for (const value of ['fetchOne', '(true, Some([fetchOne]))', 'fetchOne(1)', '[fetchOne(1)]']) {
+			for (const imported of [false, true]) {
+				const header = imported ? 'import { fetchOne } from "./api.virune"\n' : helper;
+				const text = `${header}fn same() -> Bool {
+	let a = ${value}
+	return a == a
+}
+pub fn main() -> Int => 42
+`;
+				const sources = [{ path: entryPath, text }];
+				if (imported) sources.push({ path: 'src/api.virune', text: helper });
+				const request = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(request);
+				const result = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.diagnostics[0]?.code, 'L2049', text);
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics.map(diagnostic => ({ notes: [], ...diagnostic })), text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
+test('equality preserves nominal witnesses for wrapped multi-parameter records', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [local, name] of [[true, 'Pair'], [false, 'Duo']] as const) {
+			for (const wrapper of [
+				'List<T<Int, String>>',
+				'Option<T<Int,String>>',
+				'Set<T<Bool, Int>>',
+				'Map<Int, T<List<Int>, String>>',
+				'Result<T<Int?, String?>, Int>',
+				'(T<(Int, String), Bool>, String)',
+				'List<T<Map<Int, String>, Int>>',
+			]) {
+				const type = wrapper.replace('T<', name + '<');
+				for (const valid of [false, true]) {
+					const declaration = 'pub record Pair<A, B> ' + (valid ? 'derives Eq { fixed: Int }' : '{ left: A, right: B }') + '\n';
+					const text = (local ? declaration : 'import { Pair as Duo } from "./pair.virune"\n')
+						+ 'fn same(a: ' + type + ', b: ' + type + ') -> Bool => a == b\npub fn main() -> Int => 42\n';
+					const sources = [{ path: entryPath, text }];
+					if (!local) sources.push({ path: 'src/pair.virune', text: declaration });
+					const request = { ...input, entryPath, sources };
+					const stable = await compileWithLegacyKernel(request);
+					const result = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, request));
+					assert.equal(stable.accepted, valid, type);
+					assert.equal(result.accepted, valid, type);
+					assert.deepEqual(result.diagnostics, stable.diagnostics, type);
+					if (!valid) {
+						assert.deepEqual(result.diagnostics.map(d => d.code), ['L2049']);
+						assert.deepEqual(result.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('record equality depends on the declaration even without lowered field types', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-traits', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const imported of [false, true]) {
+			const type = imported ? 'List<Result<Left, Int>>' : 'List<Result<Packet, Int>>';
+			const body = `fn same(a: ${type}, b: ${type}) -> Bool => a == b\npub fn main() -> Int => 42\n`;
+			for (const field of ['Map<Int, String>', 'List<List<Int>>', 'Int32']) {
+				for (const derives of [' derives Eq', '', ' derives Eq']) {
+					const record = 'pub record Packet' + derives + ' { field: ' + field + ' }\n';
+					const sources = imported ? [
+						{ path: 'src/packet.virune', text: record },
+						{ path: entryPath, text: 'import { Packet as Left } from "./packet.virune"\n' + body },
+					] : [{ path: entryPath, text: record + body }];
+					const request = { ...input, entryPath, sources };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					const warm = session.compile(request);
+					assert.equal(stable.accepted, derives !== '', record);
+					assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+					assert.equal(fresh.accepted, stable.accepted, record);
+					assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics, stable.diagnostics);
+					if (!stable.accepted) assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('provider equality resolves scalar alias leaves inside structural record fields', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('record-alias-eq', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const text = 'import { Packet } from "./model.virune"\nrecord Count { other: Int }\n'
+			+ 'fn same(a: Packet, b: Packet) -> Bool => a == b\npub fn main() -> Int => 42\n';
+		const direct = '\npub record Packet derives Eq { data: Map<Int, Count> }\n';
+		const nested = '\npub record Packet derives Eq { data: List<Part> }\n';
+		for (const [provider, accepted] of [
+			['pub type Count = Int' + direct, true],
+			['pub type Count = Float' + direct, false],
+			['pub type Count = Unit' + direct, true],
+			['pub type Count = Size\npub type Size = String' + direct, true],
+			['pub type Count = Size\npub type Size = Float' + direct, false],
+			['pub type Count = Int\npub record Part derives Eq { data: Map<Int, Count> }' + nested, true],
+			['pub record Part derives Eq { data: Map<Int, Float> }' + nested, false],
+			['pub type Count = Int' + direct, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, provider);
+			assert.equal(fresh.accepted, accepted, provider);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('an imported Eq record checks constructors after a scalar alias changes', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('alias-field-edit', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		// Both providers name the alias Count. Only the first changes.
+		const text = 'import { Packet as Item } from "./model.virune"\n'
+			+ 'import { Packet as Label } from "./label.virune"\n'
+			+ 'fn make(n: Int) -> Item => Item { data: Map.set(Map.empty<Int, Int>(), 1, n) }\n'
+			+ 'fn label(s: String) -> Label => Label { data: Map.set(Map.empty<Int, String>(), 1, s) }\n'
+			+ 'pub fn main() -> Bool => make(1) == make(1) && make(1) != make(2) && label("a") != label("b")\n';
+		const provider = (target: string) => 'pub type Count = ' + target
+			+ '\npub record Packet derives Eq { data: Map<Int, Count> }\n';
+		for (const target of ['Int', 'String', 'Unit', 'Int']) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/model.virune', text: provider(target) },
+				{ path: 'src/label.virune', text: provider('String') },
+			] };
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(fresh.accepted, target === 'Int', target);
+			if (target !== 'Int') {
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2043']);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else {
+				const result = await executeKernelOutputWithNode(request, projectCompilerResultToKernelOutput(fresh));
+				assert.equal(result.panic, null);
+				assert.equal(result.returnValue, true);
+			}
+		}
+	});
+});
+
+test('nested Eq field owners survive declaration edits and a same-named peer', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('nested-eq-fields', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const keys = 'pub record Part derives Eq { n: Int }\npub record Key derives Eq { part: Part }\n';
+		const packet = 'pub record Packet derives Eq { data: Key }\n';
+		const body = 'fn same(a: P, k: T) -> Bool {\n let b = P { data: k }\n return a == b\n}\npub fn main() -> Int => 42\n';
+		const own = 'import { Packet as P, Key as T } from "./model.virune"\n';
+		const peer = 'import { Packet as P } from "./model.virune"\nimport { Key as T } from "./peer.virune"\n';
+		for (const [imports, declaration, accepted] of [
+			[own, packet, true],
+			[peer, packet, false],
+			[own, packet, true],
+			[own, packet.replace('data: Key', 'data: Part'), false],
+			[own, packet, true],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: imports + body },
+				{ path: 'src/model.virune', text: keys + declaration },
+				{ path: 'src/peer.virune', text: keys },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify({ imports, declaration, errors: fresh.diagnostics }));
+			assert.deepEqual({ ...session.compile(project), stats: fresh.stats }, fresh);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('local Eq operands must not borrow the trait from the outer declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const body = 'fn same(a: Packet, b: Packet) -> Bool => a == b\npub fn main() -> Int => 42\n';
+		for (const shape of ['Key', 'List<Key>', '(Int, Key)', 'List<Key?>']) {
+			const outer = 'record Packet derives Eq { data: ' + shape + ' }\n';
+			for (const accepted of [true, false]) {
+				const key = 'record Key' + (accepted ? ' derives Eq' : '') + ' { id: Int }\n';
+				for (const declarations of [key + outer, outer + key]) {
+					const text = declarations + body;
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+					assert.equal(fresh.accepted, accepted, text + JSON.stringify(fresh.diagnostics));
+					if (!accepted) {
+						assert.equal(stable.diagnostics[0]?.code, 'L2061');
+						assert.ok(fresh.diagnostics.some(d => d.code === 'L2049' || d.code === 'L2061'));
+						assert.deepEqual(fresh.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('an imported Eq record checks nested tuple members in the declaring module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const modelPath = 'src/model.virune';
+		const key = 'pub record Key derives Eq { id: Int }\n';
+		const peer = 'record Peer derives Eq { id: Int }\n';
+		const packet = 'pub record Packet derives Eq { data: (Int, Key) }\n';
+		const create = 'pub fn create() -> Packet => Packet { data: (0, Key { id: 1 }) }\n';
+		const imported = 'import { Packet as P, Key as T, create } from "./model.virune"\n';
+		const other = 'import { Packet as P, create } from "./model.virune"\nimport { Key as T } from "./peer.virune"\n';
+		const body = 'pub fn main() -> Bool {\n let b = P { data: (0, T { id: 1 }) }\n return create() == b\n}\n';
+		for (const [consumer, provider, accepted] of [
+			[imported + body, key + packet + create, true],
+			[imported + peer + body.replace('T {', 'Peer {'), key + packet + create, false],
+			[other + body, key + packet + create, false],
+			[imported + body, key + peer + packet + create.replace('Key {', 'Peer {'), false],
+			[imported + body, packet + key + create, true],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: consumer },
+				{ path: modelPath, text: provider },
+				{ path: 'src/peer.virune', text: key },
+			] };
+			const baseline = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(baseline.accepted, accepted, JSON.stringify(baseline.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify({ consumer, provider, errors: fresh.diagnostics }));
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('record equality uses the explicitly imported field owner alongside a scalar alias', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('imported-field-eq', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		const text = 'import { Token as Key } from "./token.virune"\n'
+			+ 'import { Token as Peer } from "./peer.virune"\n'
+			+ 'pub type Count = Int\n'
+			+ 'pub record Packet derives Eq {\n data: Map<Int, Key>\n n: Count\n}\n'
+			+ 'fn make(value: Map<Int, Key>) -> Packet => Packet { data: value, n: 1 }\n'
+			+ 'fn same(p: Packet, value: Map<Int, Key>) -> Bool => p.data == value\n'
+			+ 'pub fn main() -> Int => 42\n';
+		const token = 'pub record Token derives Eq { id: Int }\n';
+		for (const [source, leaf, accepted] of [
+			[text, token, true],
+			[text, token.replace(' derives Eq', ''), false],
+			[text, token.replace('Int', 'Float'), false],
+			[text, token, true],
+			[text.replace('make(value: Map<Int, Key>', 'make(value: Map<Int, Peer>'), token, false],
+			[text.replace('p: Packet, value: Map<Int, Key>', 'p: Packet, value: Map<Int, Peer>'), token, false],
+			[text, token, true],
+		] as const) {
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text: source },
+				{ path: 'src/token.virune', text: leaf },
+				{ path: 'src/peer.virune', text: token },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh);
+			assert.equal(stable.accepted, accepted, source);
+			assert.equal(fresh.accepted, accepted, source);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+			if (source !== text) assert.deepEqual(fresh.diagnostics, stable.diagnostics.map(d => ({ notes: [], ...d })));
+		}
+	});
+});
+
+test('a local equality witness cannot expose a third module through a public record', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const alias of [false, true]) {
+			const provider = 'import { Token } from "./token.virune"\n'
+				+ (alias ? 'pub type Count = Int\n' : '')
+				+ 'pub record Packet derives Eq {\n data: Map<Int, Token>\n'
+				+ (alias ? ' n: Count\n' : '') + '}\n';
+			for (const body of ['fn same(a: Packet, b: Packet) -> Bool => a == b', 'fn pass(a: Packet) -> Packet => a']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text: '// 😀\r\nimport { Packet } from "./packet.virune"\r\n' + body + '\r\n' },
+					{ path: 'src/packet.virune', text: provider },
+					{ path: 'src/token.virune', text: 'pub record Token derives Eq { id: Int }\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.equal(stable.accepted, false);
+				assert.equal(fresh.accepted, false);
+				assert.equal(fresh.diagnostics[0]?.code, 'L4011');
+				assert.deepEqual(fresh.diagnostics, [{ notes: [], ...stable.diagnostics[0] }]);
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('equality follows imported function results without a complete record layout', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('returned-record-eq', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV3, { reuseLoweringParses: true, reuseModuleBodies: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const names of ['load', 'load, Packet', 'load, Packet as Left']) {
+			const body = 'import { ' + names + ' } from "./model.virune"\npub fn main() -> Bool => load() == load()\n';
+			for (const derive of [' derives Eq', '', ' derives Eq']) {
+				const provider = 'pub record Packet' + derive + ' { data: Map<Int, String> }\n'
+					+ 'pub fn load() -> Result<Packet, String> => Ok(Packet { data: Map.empty<Int, String>() })\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text: body },
+					{ path: 'src/model.virune', text: provider },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				assert.equal(stable.accepted, derive !== '');
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+				assert.equal(fresh.accepted, stable.accepted, names + derive);
+				const actual = projectCompilerResultToKernelOutput(fresh);
+				if (!stable.accepted) {
+					assert.deepEqual(actual.emittedModules, []);
+					assert.equal(actual.diagnostics[0]?.code, 'L2049');
+					assert.deepEqual(actual.diagnostics[0]?.span, stable.diagnostics[0]?.span);
+					if (names !== 'load') assert.deepEqual(actual.diagnostics, stable.diagnostics);
+				} else {
+					const result = await executeKernelOutputWithNode(request, actual);
+					assert.equal(result.panic, null);
+					assert.equal(result.returnValue, true);
+				}
+			}
+		}
+	});
+});
+
+test('a returned generic record needs a valid Eq witness even when no fields are constructed', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [field, parameter, accepted, dependency = ''] of [
+			['Map<Int, String>', 'A', true],
+			['List<List<Int>>', 'A', true],
+			['Map<Int, String>', 'Int', false],
+			['Map<Int, String>', 'Map', true],
+			['Map<Int, Token>', 'A', true, 'pub record Token derives Eq { id: Int }\n'],
+			['Map<Int, Token>', 'A', false, 'pub record Token { id: Int }\n'],
+			['Option<Token>', 'A', false, 'pub record Token derives Eq { data: Map<Int, Float> }\n'],
+			['List<Token>', 'A', true, 'pub enum Token derives Eq { End, Item(Int) }\n'],
+			['List<Token>', 'A', false, 'pub enum Token derives Eq { End, Item(Float) }\n'],
+			['Map<Int, Float>', 'A', false],
+			['Stream<Int>', 'A', false],
+			['fn() -> Int', 'A', false],
+		] as const) {
+			const provider = dependency + 'pub record Packet<' + parameter + ', B> derives Eq { data: ' + field + ' }\n'
+				+ 'pub fn load() -> Result<Packet<Int, String>, String> => Err("empty")\n';
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text: 'import { load } from "./model.virune"\npub fn main() -> Bool => load() != load()\n' },
+				{ path: 'src/model.virune', text: provider },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, accepted, provider);
+			assert.equal(fresh.accepted, accepted, provider);
+			if (!accepted) {
+				assert.equal(stable.diagnostics[0]?.code, 'L2061');
+				// The compact checker may first detect the missing trait at the comparison.
+				assert.ok(fresh.diagnostics.some(d => d.code === 'L2049' || d.code === 'L2061'));
+				assert.deepEqual(fresh.emittedModules, []);
+			}
+		}
+	});
+});
+
+
+test('an inferred empty record still supplies the must-use attribute to call statements', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [declaration, name] of [['Ticket', 'Ticket'], ['Ticket<A, B>', 'Ticket<Int, String>']] as const) {
+			for (const prefix of ['', '@mustUse\n']) {
+				const provider = prefix + 'pub record ' + declaration + ' {}\n'
+					+ 'pub fn load() -> ' + name + ' => ' + name + ' {}\n';
+				const text = 'import { load } from "./model.virune"\npub fn main() -> Int {\n load()\n return 42\n}\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text }, { path: 'src/model.virune', text: provider },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const output = projectCompilerResultToKernelOutput(compileWithProjectCompilerBoundary(module, request));
+				assert.equal(stable.accepted, prefix === '');
+				assert.equal(output.accepted, stable.accepted, name);
+				if (prefix !== '') {
+					assert.equal(output.diagnostics[0]?.code, 'L2097');
+					assert.deepEqual(output.diagnostics[0]?.span, stable.diagnostics[0]?.span);
+					assert.deepEqual(output.emittedModules, []);
+				}
+			}
+		}
+	});
+});
 test('equality follows the local declaration through wrappers and derives edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
@@ -6704,7 +7190,10 @@ test('equality follows the local declaration through wrappers and derives edits'
 		);
 		const entryPath = 'src/main.virune';
 		for (const [kind, body] of [['record', '{ name: String }'], ['record', '{}'], ['enum', '{ A, B }']]) {
-			for (const type of ['Item', 'Item?', 'List<Item>']) {
+			for (const type of [
+				'Item', 'Item?', 'List<Item>', 'Set<Item>', 'Map<Item, Int>', 'Map<Int, Item>',
+				'Result<Item, List<Int>>', 'Result<Int, List<Item>>',
+			]) {
 				for (const traits of ['derives Eq', '', 'derives Eq']) {
 					const text = [
 						kind + ' Item ' + traits + ' ' + body,
@@ -6783,6 +7272,16 @@ test('scoped record equality follows the provider declaration across checked rev
 			return warm;
 		};
 		const positive = project(' derives Debug, Eq');
+		const nested = 'Result<List<Left>, Left?>';
+		for (const derives of [' derives Eq', '', ' derives Eq']) {
+			const fixture = project(derives);
+			const source = aliases + `fn same(a: ${nested}, b: ${nested}) -> Bool => a == b\npub fn main() -> Bool => true\n`;
+			const request = { ...fixture, sources: [fixture.sources[0]!, { path: entryPath, text: source }] };
+			const result = await testCase(request, derives !== '');
+			if (derives === '') {
+				assert.deepEqual(result.diagnostics, (await compileWithLegacyKernel(request)).diagnostics.map(diagnostic => ({ notes: [], ...diagnostic })));
+			}
+		}
 		await testCase(positive, true);
 		assert.equal((await testCase(positive, true)).stats.reusedCheckedModules, 2);
 		await testCase(project(' derives Debug'), false);
@@ -9950,6 +10449,87 @@ test('qualified byte and URL results retain complete expression-body diagnostic 
 			['L2043', start, start + expression.length - 1], ['L2043', argument, argument + 1],
 		]);
 		assert.deepEqual(fresh.emittedModules, []);
+	});
+});
+
+test('String member calls and function values resolve the same runtime signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [type, expression, expected] of [
+			['Bool', 'String.endsWith("xy🌿", "🌿")', true],
+			['Bool', 'String.endsWith("🌿", "")', true],
+			['Bool', 'String.isEmpty("") && String.isNotEmpty(" ")', true],
+			['String', 'String.trim("  余白  ")', '余白'],
+			['String', 'String.trimStart("  a  ")', 'a  '],
+			['String', 'String.trimEnd("  a  ")', '  a'],
+			['String', 'String.toUpperCase("Straße")', 'STRASSE'],
+			['String', 'String.toLowerCase("İ")', 'i̇'],
+			['List<String>', 'String.split("🔵a🔵", "🔵")', ['', 'a', '']],
+			['String', 'String.join(String.split("a-b-c", "-"), ",")', 'a,b,c'],
+			['String', 'String.replace("aba", "a", "x")', 'xbx'],
+			['String', 'String.replace("ab", "", "-")', '-a-b-'],
+			['String', 'match String.at("a🌿b", 1) { Some(x) => x, None => "missing" }', '🌿'],
+			['String', 'match String.at("🌿", 1) { Some(x) => x, None => "missing" }', 'missing'],
+			['String', 'match String.at("🌿", -1) { Some(x) => x, None => "missing" }', 'missing'],
+		] as const) {
+			const text = `pub fn main() -> ${type} => ${expression}\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			assert.equal(actual.accepted, true, text);
+			const runtime = await executeKernelOutputWithNode(request, actual);
+			assert.deepEqual(runtime, await executeKernelOutputWithNode(request, stable), text);
+			assert.deepEqual(runtime.returnValue, expected, text);
+		}
+		for (const text of [
+			'pub fn main() -> Bool {\n let suffix = String.endsWith\n return suffix("abc", "bc")\n}\n',
+			'pub fn main() -> Bool {\n let trim = String.trim\n return trim(" 🌿 ") == "🌿"\n}\n',
+			'pub fn main() -> Bool {\n let size = String.length\n return size("🚀") == 1\n}\n',
+			'pub fn main() -> Bool {\n let stringEndsWith = String.endsWith\n return stringEndsWith("abc", "c")\n}\n',
+			'fn apply(f: fn(String) -> String) -> String => f(" café ")\npub fn main() -> Bool => apply(String.trim) == "café"\n',
+		]) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.equal(stable.accepted, true, text);
+			assert.deepEqual(actual.diagnostics, [], text);
+			assert.deepEqual(actual.emittedModules, stable.emittedModules, text);
+			assert.equal((await executeKernelOutputWithNode(request, actual)).returnValue, true, text);
+		}
+	});
+});
+
+test('String calls validate argument types and arities before publishing HIR', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = createSelfhostProjectKernel(module);
+		for (const [type, expression, code] of [
+			['Bool', 'String.endsWith("abc")', 'L2013'],
+			['Bool', 'String.endsWith("abc", false)', 'L2043'],
+			['String', 'String.replace("x", "y")', 'L2013'],
+			['String', 'String.replace("x", "y", 0)', 'L2043'],
+			['String', 'String.trim(42)', 'L2043'],
+			['String?', 'String.at("text", "0")', 'L2043'],
+			['List<String>', 'String.split("text", 1)', 'L2043'],
+			['Bool', 'String.isEmpty()', 'L2013'],
+			['Int', 'String.length("ab", "cd")', 'L2013'],
+			['Bool', 'String.contains("a")', 'L2013'],
+			['String', 'String.join([])', 'L2013'],
+			['String', 'String.slice("ab", 0)', 'L2013'],
+			['String', 'String.trim<Int>("ab")', 'L2046'],
+		] as const) {
+			const text = `// 🌿\r\npub fn main() -> ${type} => ${expression}\r\n`;
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compiler.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), [code], text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.emittedModules, []);
+		}
 	});
 });
 

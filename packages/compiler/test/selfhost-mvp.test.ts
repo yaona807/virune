@@ -68,7 +68,7 @@ test('Stage 0 builds the Virune MVP and Legacy/Self-host accepted semantics and 
 	}
 });
 
-test('MVP lexer retains token order, spans and EOF across chunk boundaries', async () => {
+test('MVP lexer retains token order, spans and EOF across chunk boundaries and skipped text', async () => {
 	const loaded = await loadMvpModule();
 	try {
 		const { lexMvpJson } = await import(pathToFileURL(join(loaded.root, 'lexer.js')).href) as {
@@ -97,6 +97,39 @@ test('MVP lexer retains token order, spans and EOF across chunk boundaries', asy
 			assert.equal(eof.span.start.offset, source.length);
 			assert.equal(eof.span.end.offset, source.length);
 		}
+
+		type Position = { offset: number; line: number; column: number };
+		type Span = { start: Position; end: Position };
+		const { lexMvp } = await import(pathToFileURL(join(loaded.root, 'model.js')).href) as {
+			readonly lexMvp: (source: string) => {
+				tokens: { text: string; span: Span }[];
+				diagnostics: { code: string; span: Span }[];
+			};
+		};
+		const { tokens, diagnostics } = lexMvp('ab(2.3)->"🎲"//匠\r\n \tx#z\t');
+		const point = (p: Position) => [p.offset, p.line, p.column];
+		assert.deepEqual(tokens.map(t => [t.text, ...point(t.span.start), ...point(t.span.end)]), [
+			['ab', 0, 1, 1, 2, 1, 3],
+			['(', 2, 1, 3, 3, 1, 4],
+			['2.3', 3, 1, 4, 6, 1, 7],
+			[')', 6, 1, 7, 7, 1, 8],
+			['->', 7, 1, 8, 9, 1, 10],
+			['"🎲"', 9, 1, 10, 12, 1, 13],
+			['\n', 16, 1, 17, 17, 2, 1],
+			['x', 19, 2, 3, 20, 2, 4],
+			['z', 21, 2, 5, 22, 2, 6],
+			['', 23, 2, 7, 23, 2, 7],
+		]);
+		assert.deepEqual(diagnostics.map(d => [d.code, ...point(d.span.start), ...point(d.span.end)]), [
+			['L0001', 20, 2, 4, 21, 2, 5],
+		]);
+		for (let i = 1; i <= 5; i++) assert.equal(tokens[i - 1]!.span.end, tokens[i]!.span.start);
+
+		const words = lexMvp('recorded enum2 pubx _record\npub record R {}\ninternal record Q {}\nenum E {}\n"record"');
+		assert.deepEqual(words.diagnostics, []);
+		assert.deepEqual(words.tokens.map(t => t.text), [
+			'recorded', 'enum2', 'pubx', '_record', '\n', '\n', '\n', '\n', '"record"', '',
+		]);
 	} finally {
 		await rm(loaded.root, { recursive: true, force: true });
 	}
@@ -368,6 +401,36 @@ async function loadMvpModule(): Promise<{ readonly root: string; readonly module
 	const moduleUrl = `${pathToFileURL(join(root, 'main.js')).href}?test=${Date.now()}`;
 	return { root, module: await import(moduleUrl) as SelfhostMvpModule };
 }
+
+test('standalone String calls and values use the standard text runtime', async () => {
+	const loaded = await loadMvpModule();
+	try {
+		const compiler = createSelfhostMvpKernel(loaded.module);
+		for (const expression of [
+			'String.endsWith("a🌿", "🌿")',
+			'String.join(String.split("a-b-c", "-"), ",") == "a,b,c"',
+			'String.toUpperCase(String.trim("  Straße  ")) == "STRASSE"',
+			'String.replace("aba", "a", "x") == "xbx"',
+			'match String.at("🌱ab", 1) { Some(x) => x == "a", None => false }',
+			'match String.at("🌱", 1) { Some(_) => false, None => true }',
+		]) {
+			const request = input(`pub fn main() -> Bool => ${expression}\n`);
+			const actual = await compiler.compile(request);
+			assert.equal(actual.accepted, true, JSON.stringify(actual.diagnostics));
+			assert.equal((await executeKernelOutputWithNode(request, actual)).returnValue, true, expression);
+		}
+		const ref = input('pub fn main() -> Bool {\n let suffix = String.endsWith\n return suffix("abc", "c")\n}\n');
+		const output = await compiler.compile(ref);
+		assert.deepEqual(output.diagnostics, []);
+		assert.equal((await executeKernelOutputWithNode(ref, output)).returnValue, true);
+		const invalid = await compiler.compile(input('pub fn main() -> Bool => String.endsWith(42, "a")\n'));
+		assert.equal(invalid.accepted, false);
+		assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2043']);
+		assert.deepEqual(invalid.emittedModules, []);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
 
 test('standalone Unicode calls preserve normalization forms and extended grapheme boundaries', async () => {
 	const loaded = await loadMvpModule();

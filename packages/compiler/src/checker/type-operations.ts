@@ -81,41 +81,15 @@ export class TypeOperations {
 	}
 
 	public containsTypeVariable(typeId: TypeId, seen = new Set<TypeId>()): boolean {
-		return this.contains(typeId, 'typeVariable', seen);
-	}
-
-	/** Expanded aliases may introduce arbitrarily deep paths in the type graph. */
-	public contains(root: TypeId, feature: 'typeVariable' | 'foreign' | 'openEffect', seen = new Set<TypeId>()): boolean {
-		const pending = [root];
-		while (pending.length > 0) {
-			const id = pending.pop()!;
-			if (seen.has(id)) continue;
-			seen.add(id);
-			const type = this.#arena.get(id);
-			if (type.kind === feature) return true;
-			switch (type.kind) {
-				case 'function':
-					if (feature === 'openEffect' && type.effects.includes('*')) return true;
-					for (const parameter of type.parameters) pending.push(parameter);
-					pending.push(type.result);
-					break;
-				case 'list': case 'set': pending.push(type.element); break;
-				case 'map': pending.push(type.key, type.value); break;
-				case 'tuple': for (const item of type.items) pending.push(item); break;
-				case 'option': case 'future': pending.push(type.value); break;
-				case 'result': pending.push(type.value, type.error); break;
-				case 'named':
-					for (const argument of type.arguments) pending.push(argument);
-					// Substitutions see type arguments. Public signatures also expose
-					// underlying types. Non-escaping effects include stored members.
-					if (feature === 'typeVariable') break;
-					if (type.underlying !== undefined) pending.push(type.underlying);
-					if (feature === 'foreign') break;
-					for (const field of type.fields?.values() ?? []) pending.push(field);
-					for (const payload of type.variants?.values() ?? []) for (const value of payload) pending.push(value);
-					break;
-			}
-		}
+		if (seen.has(typeId)) return false; seen.add(typeId);
+		const type = this.#arena.get(typeId);
+		if (type.kind === 'typeVariable') return true;
+		if (type.kind === 'list' || type.kind === 'set' || type.kind === 'option' || type.kind === 'future') return this.containsTypeVariable(type.kind === 'list' ? type.element : type.kind === 'set' ? type.element : type.value, seen);
+		if (type.kind === 'map') return this.containsTypeVariable(type.key, seen) || this.containsTypeVariable(type.value, seen);
+		if (type.kind === 'result') return this.containsTypeVariable(type.value, seen) || this.containsTypeVariable(type.error, seen);
+		if (type.kind === 'tuple') return type.items.some(item => this.containsTypeVariable(item, seen));
+		if (type.kind === 'function') return type.parameters.some(item => this.containsTypeVariable(item, seen)) || this.containsTypeVariable(type.result, seen);
+		if (type.kind === 'named') return type.arguments.some(item => this.containsTypeVariable(item, seen));
 		return false;
 	}
 
@@ -221,9 +195,6 @@ export class TypeOperations {
 		if (substitutions.size === 0) return typeId;
 		const type = this.#arena.get(typeId);
 		if (type.kind === 'typeVariable') return substitutions.get(type.name) ?? typeId;
-		// A closed argument or field already has its final identity. It may
-		// reference its owner or a deeply nested, fully resolved alias.
-		if (!this.containsTypeVariable(typeId)) return typeId;
 		if (type.kind === 'list') return this.#arena.list(this.substitute(type.element, substitutions));
 		if (type.kind === 'set') return this.#arena.set(this.substitute(type.element, substitutions));
 		if (type.kind === 'map') return this.#arena.map(this.substitute(type.key, substitutions), this.substitute(type.value, substitutions));
@@ -232,7 +203,9 @@ export class TypeOperations {
 		if (type.kind === 'result') return this.#arena.result(this.substitute(type.value, substitutions), this.substitute(type.error, substitutions));
 		if (type.kind === 'future') return this.#arena.future(this.substitute(type.value, substitutions));
 		if (type.kind === 'function') return this.#arena.function(type.parameters.map(item => this.substitute(item, substitutions)), this.substitute(type.result, substitutions), type.typeParameters, type.async, type.effects);
-		if (type.kind !== 'named') return typeId;
+		// Only open arguments can be specialized in the current scope. Closed
+		// members belong to their own declaration and may lead back to it.
+		if (type.kind !== 'named' || !type.arguments.some(item => this.containsTypeVariable(item))) return typeId;
 		const args = type.arguments.map(item => this.substitute(item, substitutions));
 		return this.#arena.namedInstance(type, args, {
 			...(type.fields === undefined ? {} : {

@@ -14,6 +14,7 @@ export interface EmitOptions {
 	readonly sourcesContent?: boolean;
 	readonly sourcePath?: string;
 	readonly repetitionHost?: RepetitionHostEmitBinding;
+	readonly nativeLinks?: { readonly imports: ReadonlySet<string>; readonly exports: ReadonlySet<string> };
 }
 
 // Unit must not read a JavaScript identifier that a Virune binding can shadow.
@@ -28,6 +29,9 @@ const runtimeBindings = BASE_RUNTIME_IMPORT_LINE.slice(
 const moduleBindings = new Set([...runtimeBindings, 'Intl']);
 function moduleBinding(name: string): string {
 	return moduleBindings.has(name) ? `$v_${name}` : safeName(name);
+}
+function nativeBinding(name: string): string {
+	return `$virune_native_${name}`;
 }
 function exportBinding(name: string): string {
 	const local = moduleBinding(name);
@@ -49,17 +53,18 @@ export class JavaScriptEmitter {
 	readonly #componentParameterReads = new Map<SymbolId, string>();
 	readonly #repetitionReads = new Map<SymbolId, string>();
 	readonly #repetitionHost: RepetitionHostEmitBinding | undefined;
+	readonly #nativeLinks: EmitOptions['nativeLinks'];
 	readonly #sourceMap: boolean;
 	#contextName = '$ctx';
 	#temporary = 0;
 	#currentAsync = false;
-	readonly #deferStacks: string[] = [];
 
 	public constructor(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}) {
 		this.#semantic = hir.semantic;
 		this.#source = source;
 		this.#outputFile = outputFile;
 		this.#repetitionHost = options.repetitionHost;
+		this.#nativeLinks = options.nativeLinks;
 		this.#sourceMap = options.sourceMap ?? true;
 		this.#writer = new SourceWriter(source, outputFile, options.sourcePath ?? source.path, options.sourcesContent ?? true);
 		for (const [id, symbol] of hir.semantic.symbols) {
@@ -155,15 +160,30 @@ export class JavaScriptEmitter {
 				return true;
 			});
 		}
+		const exports: string[] = [];
+		const wrappers: string[] = [];
 		const items = bindings.map(item => {
 			// Virune providers export their JavaScript binding, including at re-export edges.
 			// External modules retain their original property names.
-			const imported = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
+			const visible = declaration.sourceKind === 'virune' ? safeName(item.imported) : item.imported;
+			const native = declaration.sourceKind === 'virune' && this.#nativeLinks?.imports.has(item.local);
+			const imported = native ? nativeBinding(item.imported) : visible;
 			const local = this.importBinding(item.local);
+			if (declaration.public) {
+				if (!native) exports.push(exportBinding(item.local));
+				else {
+					// Keep the JS wrapper under the public name and pass the original
+					// implementation on only to Virune callers that need it.
+					const alias = safeName(item.local);
+					wrappers.push(visible === alias ? visible : `${visible} as ${alias}`);
+					if (this.#nativeLinks?.exports.has(item.local)) exports.push(`${local} as ${nativeBinding(item.local)}`);
+				}
+			}
 			return imported === local ? imported : `${imported} as ${local}`;
 		}).join(', ');
 		this.#writer.line(`import { ${items} } from ${JSON.stringify(source)};`);
-		if (declaration.public) this.#writer.line(`export { ${declaration.items.map(item => exportBinding(item.local)).join(', ')} };`);
+		if (exports.length > 0) this.#writer.line(`export { ${exports.join(', ')} };`);
+		if (wrappers.length > 0) this.#writer.line(`export { ${wrappers.join(', ')} } from ${JSON.stringify(source)};`);
 	}
 
 	private emitExternImports(declarations: readonly A.Declaration[]): void {
@@ -239,7 +259,7 @@ export class JavaScriptEmitter {
 			this.#writer.line('try {');
 			this.#writer.indent(() => {
 				if (declaration.expressionBody) this.#writer.line(`return ${this.expression(declaration.body as A.Expression)};`);
-				else this.emitBlock(declaration.body as A.BlockStatement);
+				else this.emitCallableBody(declaration.body as A.BlockStatement);
 			});
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
@@ -251,7 +271,10 @@ export class JavaScriptEmitter {
 		this.#writer.line('}');
 		this.#currentAsync = previousAsync;
 		this.#contextName = previousContextName;
-		if (jsExport) this.emitJsExportWrapper(declaration, name);
+		if (jsExport) {
+			this.emitJsExportWrapper(declaration, name);
+			if (this.#nativeLinks?.exports.has(declaration.name)) this.#writer.line(`export { ${name} as ${nativeBinding(declaration.name)} };`);
+		}
 		if (alias) this.#writer.line(`export { ${exportBinding(declaration.name)} };`);
 	}
 
@@ -261,7 +284,7 @@ export class JavaScriptEmitter {
 		this.#componentParameterReads.clear();
 		for (const parameter of declaration.parameters) {
 			if (parameter.symbolId === undefined) return panicEmitter(`Component parameter ${parameter.name} reached emission without a symbol`);
-			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${JSON.stringify(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)})`);
+			this.#componentParameterReads.set(parameter.symbolId, `$viruneValidateSafeFfiValue($props[${javascriptStringLiteral(parameter.name)}], ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)})`);
 		}
 		const previousAsync = this.#currentAsync;
 		const previousContextName = this.#contextName;
@@ -271,7 +294,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
 			this.#writer.line('try {');
-			this.#writer.indent(() => this.emitBlock(declaration.body));
+			this.#writer.indent(() => this.emitCallableBody(declaration.body));
 			this.#writer.line('} catch ($error) {');
 			this.#writer.indent(() => {
 				this.#writer.line('if (isPropagation($error)) return $error.value;');
@@ -291,7 +314,7 @@ export class JavaScriptEmitter {
 		this.#writer.indent(() => {
 			const validated = declaration.parameters.map((parameter, index) => {
 				const local = `$arg_${safeName(parameter.name)}`;
-				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${JSON.stringify(`$.${parameter.name}`)});`);
+				this.#writer.line(`const ${local} = $viruneValidateSafeFfiValue(${rawParameters[index]}, ${this.safeFfiBoundary(this.typeDescriptor(parameter.type))}, ${javascriptStringLiteral(`$.${parameter.name}`)});`);
 				return local;
 			});
 			const call = `${implementationName}(${[...validated, 'rootTaskContext()'].join(', ')})`;
@@ -316,7 +339,8 @@ export class JavaScriptEmitter {
 			const foreignMember = `$ffi${externIndex}[${javascriptStringLiteral(fn.jsName)}]`;
 			const directCall = `${foreignMember}(${encodedArguments})`;
 			const spreadCall = `${foreignMember}(...$args)`;
-			const argumentSetup = `const $args = [${encodedArguments}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === undefined) $args.pop();`;
+			// A parameter or a module binding can shadow the JavaScript name undefined.
+			const argumentSetup = `const $args = [${encodedArguments}]; while ($args.length > ${requiredCount} && $args[$args.length - 1] === void 0) $args.pop();`;
 			if (declaration.unsafe) {
 				const body = trailingOptional === 0 ? `{ return ${directCall}; }` : `{ ${argumentSetup} return ${spreadCall}; }`;
 				this.#writer.line(`${fn.async ? 'async ' : ''}function ${name}(${args.join(', ')}) ${body}`);
@@ -362,54 +386,64 @@ export class JavaScriptEmitter {
 		const previousAsync = this.#currentAsync; this.#currentAsync = declaration.async;
 		this.#writer.indent(() => {
 			this.#writer.line('const $ctx = rootTaskContext();');
-			this.emitBlock(declaration.body);
+			this.emitCallableBody(declaration.body);
 		});
 		this.#currentAsync = previousAsync;
 		this.#writer.line('});');
 	}
 
-	private emitBlock(block: A.BlockStatement): void {
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) { for (const statement of block.statements) this.emitStatement(statement); return; }
+	private emitCallableBody(block: A.BlockStatement): void {
+		if (!registersDefer(block)) return this.emitBlock(block);
 		const stack = `$defers${this.#temporary++}`;
 		const primary = `$primary${this.#temporary++}`;
 		this.#writer.line(`const ${stack} = [];`);
 		this.#writer.line(`let ${primary};`);
 		this.#writer.line('try {');
-		this.#deferStacks.push(stack);
-		this.#writer.indent(() => { for (const statement of block.statements) this.emitStatement(statement); });
-		this.#deferStacks.pop();
+		this.#writer.indent(() => this.emitBlock(block, stack));
 		this.#writer.line('} catch ($error) {');
 		this.#writer.indent(() => { this.#writer.line(`${primary} = $error;`); this.#writer.line('throw $error;'); });
 		this.#writer.line('} finally {');
-		this.#writer.indent(() => this.#writer.line(`${this.#currentAsync ? 'await runDefersAsync' : 'runDefers'}(${stack}, ${primary});`));
+		this.#writer.indent(() => this.#writer.line(this.cleanupStatement(stack, primary, this.#currentAsync)));
 		this.#writer.line('}');
 	}
 
-	private emitStatement(statement: A.Statement): void {
+	private cleanupStatement(stack: string, primary: string, async: boolean): string {
+		// Empty cleanup stacks must not create a suspension point.
+		return async ? `if (${stack}.length !== 0) await runDefersAsync(${stack}, ${primary});` : `runDefers(${stack}, ${primary});`;
+	}
+
+	private emitBlock(block: A.BlockStatement, deferStack?: string): void {
+		for (const statement of block.statements) this.emitStatement(statement, deferStack);
+	}
+
+	private emitStatement(statement: A.Statement, deferStack?: string): void {
 		this.#writer.mark(statement.span);
 		switch (statement.kind) {
 			case 'LetStatement': this.#writer.line(`${statement.mutable ? 'let' : 'const'} ${this.nameOf(statement.symbolId, statement.name)} = ${this.expression(statement.value)};`); break;
 			case 'ReturnStatement': this.#writer.line(this.returnStatement(statement)); break;
-			case 'IfStatement': this.emitIf(statement); break;
+			case 'IfStatement': this.emitIf(statement, deferStack); break;
 			case 'ForStatement': {
 				this.#writer.line(`for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable)}) {`);
-				this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+				this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			}
-			case 'WhileStatement': this.#writer.line(`while (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.body)); this.#writer.line('}'); break;
+			case 'WhileStatement': this.#writer.line(this.whileHeader(statement.condition, this.#contextName)); this.#writer.indent(() => this.emitBlock(statement.body, deferStack)); this.#writer.line('}'); break;
 			case 'AssignmentStatement':
 				if (statement.invalidTarget !== undefined) throw new Error('Invalid assignment target reached JavaScript emission');
 				this.#writer.line(`${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value)};`);
 				break;
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				this.#writer.line(`${this.expression(statement.target)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value)};`);
+				this.#writer.line(`${this.expression(statement.target)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value)};`);
 				break;
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				this.#writer.line(`${this.expression(statement.target)}[${this.expression(statement.index)}] = ${this.expression(statement.value)};`);
 				break;
-			case 'DeferStatement': { const stack = this.#deferStacks.at(-1); if (stack === undefined) throw new Error('defer emitted outside deferred block'); this.#writer.line(`${stack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`); break; }
+			case 'DeferStatement': {
+				if (deferStack === undefined) throw new Error('defer emitted outside a callable cleanup scope');
+				this.#writer.line(`${deferStack}.push(${this.#currentAsync ? 'async ' : ''}() => ${this.expression(statement.expression)});`);
+				break;
+			}
 			case 'BreakStatement': this.#writer.line('break;'); break;
 			case 'ContinueStatement': this.#writer.line('continue;'); break;
 			case 'DiscardStatement': this.#writer.line(`void ${this.expression(statement.expression)};`); break;
@@ -417,11 +451,11 @@ export class JavaScriptEmitter {
 		}
 	}
 
-	private emitIf(statement: A.IfStatement): void {
-		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock));
+	private emitIf(statement: A.IfStatement, deferStack?: string): void {
+		this.#writer.line(`if (${this.expression(statement.condition)}) {`); this.#writer.indent(() => this.emitBlock(statement.thenBlock, deferStack));
 		if (statement.elseBranch === undefined) this.#writer.line('}');
-		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement)); this.#writer.line('}'); }
-		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement)); this.#writer.line('}'); }
+		else if (statement.elseBranch.kind === 'BlockStatement') { this.#writer.line('} else {'); this.#writer.indent(() => this.emitBlock(statement.elseBranch as A.BlockStatement, deferStack)); this.#writer.line('}'); }
+		else { this.#writer.line('} else {'); this.#writer.indent(() => this.emitIf(statement.elseBranch as A.IfStatement, deferStack)); this.#writer.line('}'); }
 	}
 
 	private returnStatement(statement: A.ReturnStatement, contextName = this.#contextName): string {
@@ -598,7 +632,7 @@ export class JavaScriptEmitter {
 		if (evidence.sourceKind === 'external-array') lines.push(`\t\t\tif (!Object.prototype.hasOwnProperty.call(${sourceName}, ${sourceIndexName})) continue;`);
 		lines.push(`\t\t\tconst ${itemName} = ${sourceName}[${sourceIndexName}];`);
 		if (indexName !== undefined) lines.push(`\t\t\tconst ${indexName} = ${sourceIndexName};`);
-		lines.push(`\t\t\tconst ${identityName} = ${JSON.stringify(tag)} + (${this.expression(identity, snapshotContextName)});`);
+		lines.push(`\t\t\tconst ${identityName} = ${javascriptStringLiteral(tag)} + (${this.expression(identity, snapshotContextName)});`);
 		lines.push(`\t\t\tif (${identitySeenName}.has(${identityName})) throw new Error('Duplicate View repetition identity');`);
 		lines.push(`\t\t\t${identitySeenName}.add(${identityName});`);
 		lines.push(`\t\t\t${entriesName}.push({ id: ${identityName}, index: ${sourceIndexName}, value: ${itemName} });`);
@@ -639,7 +673,7 @@ export class JavaScriptEmitter {
 			const projectedSyncExternal = entry.value.kind === 'LambdaExpression' && projection?.descriptor.version === 'virune-callable-shim/v2' && projection.descriptor.async === false;
 			const raw = projectedSyncExternal ? this.lambdaExpression(entry.value, contextName, true) : this.expression(entry.value, contextName);
 			const value = projection === undefined ? raw : this.callableProjection(raw, projection.descriptor);
-			return `[${JSON.stringify(entry.name)}]: ${value}`;
+			return `[${javascriptStringLiteral(entry.name)}]: ${value}`;
 		});
 		return `({ ${entries.join(', ')} })`;
 	}
@@ -651,22 +685,25 @@ export class JavaScriptEmitter {
 		const contextName = ownsContext ? `$lambdaCtx${this.#temporary++}` : outerContextName;
 		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
-		if (expression.expressionBody) lines.push(`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`);
-		else lines.push(...this.inlineBlock(expression.body as A.BlockStatement, contextName, expression.async, 2));
+		if (expression.expressionBody) lines.push(...this.inlineScope(2, () => [`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`]));
+		else lines.push(...this.inlineCallableBody(expression.body as A.BlockStatement, contextName, expression.async, 2));
 		lines.push('\t} catch ($error) {', '\t\tif (isPropagation($error)) return $error.value;', '\t\tthrow $error;', '\t}', '}');
 		return `(${lines.join('\n')})`;
 	}
 
-	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineCallableBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
+		if (!registersDefer(block)) return this.inlineBlock(block, contextName, async, indent);
 		const prefix = '\t'.repeat(indent);
-		const hasDefer = block.statements.some(statement => statement.kind === 'DeferStatement');
-		if (!hasDefer) return block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent));
 		const stack = `$lambdaDefers${this.#temporary++}`;
 		const primary = `$lambdaPrimary${this.#temporary++}`;
 		const lines = [`${prefix}const ${stack} = [];`, `${prefix}let ${primary};`, `${prefix}try {`];
-		for (const statement of block.statements) lines.push(...this.inlineStatement(statement, contextName, async, indent + 1, stack));
-		lines.push(`${prefix}} catch ($error) {`, `${prefix}\t${primary} = $error;`, `${prefix}\tthrow $error;`, `${prefix}} finally {`, `${prefix}\t${async ? 'await runDefersAsync' : 'runDefers'}(${stack}, ${primary});`, `${prefix}}`);
+		lines.push(...this.inlineBlock(block, contextName, async, indent + 1, stack));
+		lines.push(`${prefix}} catch ($error) {`, `${prefix}\t${primary} = $error;`, `${prefix}\tthrow $error;`, `${prefix}} finally {`, `${prefix}\t${this.cleanupStatement(stack, primary, async)}`, `${prefix}}`);
 		return lines;
+	}
+
+	private inlineBlock(block: A.BlockStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
+		return this.inlineScope(indent, () => block.statements.flatMap(statement => this.inlineStatement(statement, contextName, async, indent, deferStack)));
 	}
 
 	private inlineStatement(statement: A.Statement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
@@ -679,7 +716,7 @@ export class JavaScriptEmitter {
 				return [`${prefix}${this.nameOf(statement.targetSymbolId, statement.name)} = ${this.expression(statement.value, contextName)};`];
 			case 'MemberAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
-				return [`${prefix}${this.expression(statement.target, contextName)}[${JSON.stringify(statement.field)}] = ${this.expression(statement.value, contextName)};`];
+				return [`${prefix}${this.expression(statement.target, contextName)}[${javascriptStringLiteral(statement.field)}] = ${this.expression(statement.value, contextName)};`];
 			case 'IndexAssignmentStatement':
 				if (statement.foreignWrite !== true) throw new Error('Unproven writable facet reached JavaScript emission');
 				return [`${prefix}${this.expression(statement.target, contextName)}[${this.expression(statement.index, contextName)}] = ${this.expression(statement.value, contextName)};`];
@@ -691,18 +728,18 @@ export class JavaScriptEmitter {
 				if (deferStack === undefined) throw new Error('defer emitted without an inline defer stack');
 				return [`${prefix}${deferStack}.push(${async ? 'async ' : ''}() => ${this.expression(statement.expression, contextName)});`];
 			}
-			case 'WhileStatement': return [`${prefix}while (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1), `${prefix}}`];
-			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent);
+			case 'WhileStatement': return [prefix + this.whileHeader(statement.condition, contextName), ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'ForStatement': return [`${prefix}for (const ${this.nameOf(statement.symbolId, statement.name)} of ${this.expression(statement.iterable, contextName)}) {`, ...this.inlineBlock(statement.body, contextName, async, indent + 1, deferStack), `${prefix}}`];
+			case 'IfStatement': return this.inlineIf(statement, contextName, async, indent, deferStack);
 		}
 	}
 
-	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number): string[] {
+	private inlineIf(statement: A.IfStatement, contextName: string, async: boolean, indent: number, deferStack?: string): string[] {
 		const prefix = '\t'.repeat(indent);
-		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1)];
+		const lines = [`${prefix}if (${this.expression(statement.condition, contextName)}) {`, ...this.inlineBlock(statement.thenBlock, contextName, async, indent + 1, deferStack)];
 		if (statement.elseBranch === undefined) return [...lines, `${prefix}}`];
-		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
-		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1), `${prefix}}`];
+		if (statement.elseBranch.kind === 'BlockStatement') return [...lines, `${prefix}} else {`, ...this.inlineBlock(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
+		return [...lines, `${prefix}} else {`, ...this.inlineIf(statement.elseBranch, contextName, async, indent + 1, deferStack), `${prefix}}`];
 	}
 
 	private literal(expression: A.LiteralExpression): string {
@@ -719,6 +756,8 @@ export class JavaScriptEmitter {
 		for (const match of value.matchAll(placeholder)) {
 			result += escapeTemplate(value.slice(cursor, match.index).replaceAll('{{', '{').replaceAll('}}', '}'));
 			const path = match[1]!.replace(/^[^.]+/u, root => {
+				const local = this.#interpolatedBindings.get(root);
+				if (local !== undefined) return local;
 				const symbol = this.#semantic.globalScope.lookup(root);
 				return symbol === undefined ? localBinding(root) : this.nameOf(symbol.id, root);
 			});
@@ -818,7 +857,7 @@ export class JavaScriptEmitter {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const key = `${expression.target.name}.${expression.field}`;
 			const mapped: Record<string, string> = {
-				'Console.print': 'console.log', 'Int.toFloat': 'Number', 'Float.toInt': 'floatToInt',
+				'Console.print': 'console.log', 'Int.toFloat': '(0).constructor', 'Float.toInt': 'floatToInt',
 				'Duration.milliseconds': 'durationMilliseconds', 'Duration.seconds': 'durationSeconds', 'Duration.minutes': 'durationMinutes', 'Duration.hours': 'durationHours', 'Duration.toMilliseconds': 'durationToMilliseconds',
 				'List.length': 'listLength', 'List.isEmpty': 'listIsEmpty', 'List.isNotEmpty': 'listIsNotEmpty', 'List.first': 'listFirst', 'List.last': 'listLast', 'List.get': 'listGet',
 				'List.append': 'listAppend', 'List.prepend': 'listPrepend', 'List.concat': 'listConcat', 'List.take': 'listTake', 'List.drop': 'listDrop', 'List.reverse': 'listReverse',
@@ -827,7 +866,7 @@ export class JavaScriptEmitter {
 				'Set.empty': 'setEmpty', 'Set.from': 'setFrom', 'Set.add': 'setAdd', 'Set.has': 'setHas', 'Set.remove': 'setRemove', 'Set.size': 'setSize', 'Set.toList': 'setToList', 'Set.union': 'setUnion', 'Set.intersection': 'setIntersection', 'Set.difference': 'setDifference',
 				'Queue.empty': 'queueEmpty', 'Queue.enqueue': 'queueEnqueue', 'Queue.dequeue': 'queueDequeue', 'Stack.empty': 'stackEmpty', 'Stack.push': 'stackPush', 'Stack.pop': 'stackPop',
 				'String.codePoints': 'stringCodePoints', 'String.graphemes': 'stringGraphemes', 'String.graphemeLength': 'stringGraphemeLength', 'String.normalizeNfc': 'stringNormalizeNfc', 'String.normalizeNfd': 'stringNormalizeNfd', 'String.normalizeNfkc': 'stringNormalizeNfkc', 'String.normalizeNfkd': 'stringNormalizeNfkd', 'String.length': 'stringLength', 'String.trim': 'stringTrim', 'String.trimStart': 'stringTrimStart', 'String.trimEnd': 'stringTrimEnd', 'String.contains': 'stringContains', 'String.startsWith': 'stringStartsWith', 'String.endsWith': 'stringEndsWith', 'String.toLowerCase': 'stringToLowerCase', 'String.toUpperCase': 'stringToUpperCase', 'String.split': 'stringSplit', 'String.slice': 'stringSlice', 'String.join': 'stringJoin', 'String.replace': 'stringReplace', 'String.at': 'stringAt', 'String.isEmpty': 'stringIsEmpty', 'String.isNotEmpty': 'stringIsNotEmpty',
-				'ByteOrder.BigEndian': JSON.stringify('BigEndian'), 'ByteOrder.LittleEndian': JSON.stringify('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
+				'ByteOrder.BigEndian': javascriptStringLiteral('BigEndian'), 'ByteOrder.LittleEndian': javascriptStringLiteral('LittleEndian'), 'HttpBody.Empty': "makeVariant('Empty', [], 'std:HttpBody')", 'HttpBody.Text': "(value => makeVariant('Text', [value], 'std:HttpBody'))", 'HttpBody.Bytes': "(value => makeVariant('Bytes', [value], 'std:HttpBody'))", 'Bytes.empty': 'bytesEmpty', 'Bytes.length': 'bytesLength', 'Bytes.fromUtf8': 'bytesFromUtf8', 'Bytes.toUtf8': 'bytesToUtf8', 'Bytes.fromHex': 'bytesFromHex', 'Bytes.toHex': 'bytesToHex', 'Bytes.fromBase64': 'bytesFromBase64', 'Bytes.toBase64': 'bytesToBase64', 'Bytes.concat': 'bytesConcat', 'Bytes.slice': 'bytesSlice', 'Bytes.get': 'bytesGet', 'Bytes.set': 'bytesSet', 'Bytes.readInt32': 'bytesReadInt32', 'Bytes.writeInt32': 'bytesWriteInt32', 'MutableBytes.create': 'mutableBytesCreate', 'MutableBytes.fromBytes': 'mutableBytesFromBytes', 'MutableBytes.toBytes': 'mutableBytesToBytes', 'MutableBytes.length': 'mutableBytesLength', 'MutableBytes.get': 'mutableBytesGet', 'MutableBytes.set': 'mutableBytesSet', 'MutableBytes.fill': 'mutableBytesFill', 'Byte.fromInt': 'byteCreate', 'Int8.fromInt': 'int8Create', 'Int8.toInt': 'int8ToInt', 'UInt8.fromInt': 'uint8Create', 'UInt8.toInt': 'uint8ToInt', 'Int16.fromInt': 'int16Create', 'Int16.toInt': 'int16ToInt', 'UInt16.fromInt': 'uint16Create', 'UInt16.toInt': 'uint16ToInt', 'Int32.fromInt': 'int32Create', 'Int32.toInt': 'int32ToInt', 'UInt32.fromInt': 'uint32Create', 'UInt32.toInt': 'uint32ToInt', 'Int64.fromBigInt': 'int64Create', 'Int64.toBigInt': 'int64ToBigInt', 'UInt64.fromBigInt': 'uint64Create', 'UInt64.toBigInt': 'uint64ToBigInt',
 				'Debug.format': 'debugValue',
 				'Option.map': 'optionMap', 'Option.andThen': 'optionAndThen', 'Option.filter': 'optionFilter', 'Option.unwrapOr': 'optionUnwrapOr', 'Option.toResult': 'optionToResult', 'Option.collect': 'optionCollect',
 				'Result.map': 'resultMap', 'Result.mapError': 'resultMapError', 'Result.andThen': 'resultAndThen', 'Result.orElse': 'resultOrElse', 'Result.unwrapOr': 'resultUnwrapOr', 'Result.toOption': 'resultToOption', 'Result.collect': 'resultCollect', 'Result.collectErrors': 'resultCollectErrors',
@@ -860,52 +899,152 @@ export class JavaScriptEmitter {
 		return `(${left} ${expression.operator} ${right})`;
 	}
 
+	// A synchronous wrapper must not enclose a nested await. Cache the decisions
+	// so a chain of nested matches is scanned only once.
+	readonly #matchAwaits = new WeakMap<A.MatchExpression, boolean>();
+
+	private containsAwait(expression: A.Expression): boolean {
+		switch (expression.kind) {
+			case 'AwaitExpression': return true;
+			case 'MatchExpression': {
+				const cached = this.#matchAwaits.get(expression);
+				if (cached !== undefined) return cached;
+				const suspends = this.containsAwait(expression.target) || expression.arms.some(arm =>
+					(arm.guard !== undefined && this.containsAwait(arm.guard)) || this.containsAwait(arm.expression));
+				this.#matchAwaits.set(expression, suspends);
+				return suspends;
+			}
+			case 'CallExpression': return this.containsAwait(expression.callee) || expression.arguments.some(arg => this.containsAwait(arg));
+			case 'FieldExpression': return this.containsAwait(expression.target);
+			case 'IndexExpression': return this.containsAwait(expression.target) || this.containsAwait(expression.index);
+			case 'BinaryExpression': case 'PipelineExpression': return this.containsAwait(expression.left) || this.containsAwait(expression.right);
+			case 'UnaryExpression': case 'TryExpression': return this.containsAwait(expression.operand);
+			case 'ConditionalExpression': return this.containsAwait(expression.condition) || this.containsAwait(expression.thenExpression) || this.containsAwait(expression.elseExpression);
+			case 'ListExpression': case 'TupleExpression': return expression.items.some(item => this.containsAwait(item));
+			case 'RecordExpression': case 'RecordUpdateExpression': case 'ContextualAggregateExpression':
+				return (expression.kind === 'RecordUpdateExpression' && this.containsAwait(expression.base))
+					|| expression.entries.some(entry => this.containsAwait(entry.value));
+			// Lambdas and child tasks own their awaits. Views are direct component returns.
+			case 'LambdaExpression': case 'ParallelExpression': case 'ViewExpression':
+			case 'LiteralExpression': case 'IdentifierExpression': case 'WildcardExpression': return false;
+		}
+	}
+
+	// An await belongs to the surrounding async function. Even an async wrapper
+	// that returns immediately would yield when the selected arm never awaited.
+	// Declare its temporaries beside the statement or inside the inline lambda.
+	#matchLocals: string[] | undefined;
+	// Interpolations carry names, whereas ordinary reads use the arm's symbol IDs.
+	readonly #interpolatedBindings = new Map<string, string>();
+
+	private withMatchLocals<T>(emit: () => T): { locals: string[]; result: T } {
+		const outer = this.#matchLocals;
+		const locals: string[] = [];
+		this.#matchLocals = locals;
+		try { return { locals, result: emit() }; }
+		finally { this.#matchLocals = outer; }
+	}
+
+	private inlineScope(indent: number, emit: () => string[]): string[] {
+		const { locals, result } = this.withMatchLocals(emit);
+		if (locals.length > 0) result.unshift(`${'\t'.repeat(indent)}let ${locals.join(', ')};`);
+		return result;
+	}
+
+	private whileHeader(condition: A.Expression, contextName: string): string {
+		const { locals, result } = this.withMatchLocals(() => this.expression(condition, contextName));
+		// A closure may capture a pattern binding from a previous iteration.
+		return locals.length === 0 ? `while (${result}) {` : `for (let ${locals.join(', ')}; ${result};) {`;
+	}
+
+	private inlineMatch(expression: A.MatchExpression, contextName: string, temp: string): string {
+		const locals = [temp];
+		const lines = [`(${temp} = ${this.expression(expression.target, contextName)},`];
+		for (const arm of expression.arms) {
+			const names: string[] = [];
+			const pattern = this.pattern(arm.pattern, temp, (binding, value) => {
+				const local = `${temp}_${locals.length}`;
+				locals.push(local);
+				names.push(binding.name);
+				if (binding.symbolId !== undefined) this.#symbolNames.set(binding.symbolId, local);
+				this.#interpolatedBindings.set(binding.name, local);
+				return `${local} = ${value}`;
+			});
+			let test = pattern.condition;
+			if (arm.guard !== undefined || pattern.bindings.length > 0) {
+				const guard = arm.guard === undefined ? 'true' : this.expression(arm.guard, contextName);
+				test = `(${test}) && (${[...pattern.bindings, guard].join(', ')})`;
+			}
+			const body = this.expression(arm.expression, contextName);
+			for (const name of names) this.#interpolatedBindings.delete(name);
+			lines.push(`\t${test} ? ${body} :`);
+		}
+		lines.push(`\tpanic('Non-exhaustive match reached at runtime'))`);
+		if (this.#matchLocals === undefined) this.#writer.write(`let ${locals.join(', ')}; `);
+		else this.#matchLocals.push(...locals);
+		return lines.join('\n');
+	}
+
 	private match(expression: A.MatchExpression, contextName: string): string {
 		const temp = `$match${this.#temporary++}`;
-		const lines: string[] = [`(() => {`, `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
+		if (this.containsAwait(expression)) return this.inlineMatch(expression, contextName, temp);
+		const lines = ['(() => {', `\tconst ${temp} = ${this.expression(expression.target, contextName)};`];
 		for (const arm of expression.arms) {
-			const pattern = this.pattern(arm.pattern, temp);
+			const pattern = this.pattern(arm.pattern, temp, (binding, value) => `const ${this.nameOf(binding.symbolId, binding.name)} = ${value};`);
 			lines.push(`\tif (${pattern.condition}) {`);
 			for (const binding of pattern.bindings) lines.push(`\t\t${binding}`);
-			if (arm.guard !== undefined) lines.push(`\t\tif (${this.expression(arm.guard, contextName)}) return ${this.expression(arm.expression, contextName)};`);
-			else lines.push(`\t\treturn ${this.expression(arm.expression, contextName)};`);
+			const guard = arm.guard === undefined ? '' : `if (${this.expression(arm.guard, contextName)}) `;
+			const body = this.expression(arm.expression, contextName);
+			lines.push(`\t\t${guard}return ${body};`);
 			lines.push('\t}');
 		}
 		lines.push(`\treturn panic('Non-exhaustive match reached at runtime');`, '})()');
 		return lines.join('\n');
 	}
 
-	private pattern(pattern: A.Pattern, target: string): { condition: string; bindings: string[] } {
+	private pattern(
+		pattern: A.Pattern, target: string,
+		bind: (binding: A.BindingPattern, value: string) => string,
+	): { condition: string; bindings: string[] } {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return { condition: 'true', bindings: [] };
-			case 'BindingPattern': return { condition: 'true', bindings: [`const ${this.nameOf(pattern.symbolId, pattern.name)} = ${target};`] };
-			case 'LiteralPattern': return { condition: `viruneEquals(${target}, ${JSON.stringify(pattern.value)})`, bindings: [] };
+			case 'BindingPattern': return { condition: 'true', bindings: [bind(pattern, target)] };
+			case 'LiteralPattern': {
+				// Emit only primitive syntax after discriminating the checked value.
+				const value = pattern.value;
+				const literal = typeof value === 'string' ? javascriptStringLiteral(value)
+					: typeof value === 'boolean' ? (value ? 'true' : 'false')
+					: Number.isFinite(value) ? Number(value).toString() : 'null';
+				return { condition: `viruneEquals(${target}, ${literal})`, bindings: [] };
+			}
 			case 'VariantPattern': {
-				const conditions = [`${target}.$tag === ${JSON.stringify(pattern.name)}`]; const bindings: string[] = [];
-				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
+				const conditions = [`${target}.$tag === ${javascriptStringLiteral(pattern.name)}`]; const bindings: string[] = [];
+				pattern.values.forEach((value, index) => { const child = this.pattern(value, `${target}.$values[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'RecordPattern': {
 				const conditions: string[] = []; const bindings: string[] = [];
-				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`); conditions.push(child.condition); bindings.push(...child.bindings); }
+				for (const field of pattern.fields) { const child = this.pattern(field.pattern, `${target}.${safeName(field.name)}`, bind); conditions.push(child.condition); bindings.push(...child.bindings); }
 				return { condition: conditions.length === 0 ? 'true' : conditions.join(' && '), bindings };
 			}
-			case 'RangePattern': return { condition: `Number.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
+			// Array, Number and globalThis can all be source bindings. Resolve
+			// the constructors from literals, never from a matched value.
+			case 'RangePattern': return { condition: `(0).constructor.isSafeInteger(${target}) && ${target} >= ${pattern.start} && ${target} <= ${pattern.end}`, bindings: [] };
 			case 'ListPattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length ${pattern.rest === undefined ? '===' : '>='} ${pattern.items.length}`];
 				const bindings: string[] = [];
-				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
-				if (pattern.rest?.kind === 'BindingPattern') bindings.push(`const ${this.nameOf(pattern.rest.symbolId, pattern.rest.name)} = ${target}.slice(${pattern.items.length});`);
+				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
+				if (pattern.rest?.kind === 'BindingPattern') bindings.push(bind(pattern.rest, `${target}.slice(${pattern.items.length})`));
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'TuplePattern': {
-				const conditions = [`Array.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
+				const conditions = [`[].constructor.isArray(${target})`, `${target}.length === ${pattern.items.length}`];
 				const bindings: string[] = [];
-				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`); conditions.push(child.condition); bindings.push(...child.bindings); });
+				pattern.items.forEach((item, index) => { const child = this.pattern(item, `${target}[${index}]`, bind); conditions.push(child.condition); bindings.push(...child.bindings); });
 				return { condition: conditions.join(' && '), bindings };
 			}
 			case 'OrPattern': {
-				const alternatives = pattern.alternatives.map(item => this.pattern(item, target));
+				const alternatives = pattern.alternatives.map(item => this.pattern(item, target, bind));
 				// An enclosing pattern joins its tag, length and child tests with &&.
 				const condition = `(${alternatives.map(item => item.condition).join(' || ')})`;
 				return { condition, bindings: alternatives.flatMap(item => item.bindings) };
@@ -1017,6 +1156,19 @@ export class JavaScriptEmitter {
 	private exportPrefix(attributes: readonly A.AttributeNode[]): string { return attributes.some(item => item.name === 'jsExport') ? 'export ' : ''; }
 }
 
+
+// Only statement blocks inherit the enclosing cleanup stack. Expressions
+// can contain lambdas, each with its own registrations and exit paths.
+function registersDefer(node: A.BlockStatement | A.Statement): boolean {
+	switch (node.kind) {
+		case 'DeferStatement': return true;
+		case 'BlockStatement': return node.statements.some(registersDefer);
+		case 'ForStatement':
+		case 'WhileStatement': return registersDefer(node.body);
+		case 'IfStatement': return registersDefer(node.thenBlock) || (node.elseBranch !== undefined && registersDefer(node.elseBranch));
+		default: return false;
+	}
+}
 
 export function emitJavaScript(hir: HirModule, source: SourceFile, outputFile: string, options: EmitOptions = {}): EmitResult {
 	return new JavaScriptEmitter(hir, source, outputFile, options).emit(hir.module);

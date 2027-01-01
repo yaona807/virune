@@ -383,6 +383,12 @@ component Hidden() uses JavaScript {
 		assert.equal(second.modules.find(module => module.source.path === resolve(root, 'src/helper.virune'))?.outputPath, resolve(root, 'dist/helper.jsx'));
 		assert.ok(secondMain?.output?.code.includes('from "./helper.jsx";'));
 
+		cache.invalidate(resolve(root, 'src/main.virune'));
+		const warm = await buildProject(root, { write: false, incrementalCache: cache, jsInteropProvider: jsxValidationProvider,
+			onProfile: profile => assert.equal(profile.reusedInterfaces, 1) });
+		assert.deepEqual(errors(warm), []);
+		assert.deepEqual(warm.modules.find(module => module.source.path === resolve(root, 'src/main.virune'))?.output, secondMain?.output);
+
 		await writeFile(helperPath, plainHelper, 'utf8');
 		const third = await buildProject(root, { write: false, incrementalCache: cache, jsInteropProvider: jsxValidationProvider });
 		assert.deepEqual(errors(third), []);
