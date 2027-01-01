@@ -7,7 +7,7 @@ import { Script } from 'node:vm';
 import ts from 'typescript';
 import { cacheScope } from './cache-scope.js';
 import { nodeTypeRoots } from './node-type-roots.js';
-import { runtimeAssetCopies } from './interop-files.js';
+import { runtimeAssetCopies, type PlannedAsset } from './interop-files.js';
 import type {
 	CanonicalForeignTypeIdentity,
 	ContextualCallablePrimitiveKind,
@@ -53,15 +53,17 @@ export interface TypeScriptInteropProviderOptions {
 // path, while reading the bytes that would be copied there on success.
 // Shared private metadata, without a runtime dependency on the compiler
 // entry point when a provider is constructed on its own.
-type AssetProviderOptions = TypeScriptInteropProviderOptions & { readonly [runtimeAssetCopies]?: ReadonlyMap<string, string> };
+type AssetProviderOptions = TypeScriptInteropProviderOptions & { readonly [runtimeAssetCopies]?: ReadonlyMap<string, PlannedAsset> };
 
 class RuntimeAssetHost implements ts.ModuleResolutionHost {
 	readonly #sources = new Map<string, string>();
+	readonly #adapters = new Map<string, string>();
 	readonly #directories = new Set<string>();
 
 	public constructor(options: TypeScriptInteropProviderOptions) {
 		for (const [output, source] of (options as AssetProviderOptions)[runtimeAssetCopies] ?? []) {
-			this.#sources.set(canonicalFilePath(output), source);
+			if (typeof source === 'string') this.#sources.set(canonicalFilePath(output), source);
+			else this.#adapters.set(canonicalFilePath(output), source.text);
 			let dir = canonicalFilePath(dirname(output));
 			while (!this.#directories.has(dir)) {
 				this.#directories.add(dir);
@@ -74,16 +76,20 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 		return this.#sources.size === 0 ? path : this.#sources.get(canonicalFilePath(path)) ?? path;
 	}
 
-	public readonly fileExists = (path: string) => ts.sys.fileExists(this.source(path));
-	public readonly readFile = (path: string) => ts.sys.readFile(this.source(path));
+	private adapterText(path: string): string | undefined {
+		return this.#adapters.size ? this.#adapters.get(canonicalFilePath(path)) : undefined;
+	}
+
+	public readonly fileExists = (path: string) => this.adapterText(path) !== undefined || ts.sys.fileExists(this.source(path));
+	public readonly readFile = (path: string) => this.adapterText(path) ?? ts.sys.readFile(this.source(path));
 	public readonly directoryExists = (path: string) =>
 		(this.#directories.size > 0 && this.#directories.has(canonicalFilePath(path))) || ts.sys.directoryExists(path);
 	public readonly realpath = (path: string) =>
-		this.source(path) === path ? ts.sys.realpath?.(path) ?? path : path;
+		this.adapterText(path) === undefined && this.source(path) === path ? ts.sys.realpath?.(path) ?? path : path;
 
 	public declarationHash(path: string): string | undefined {
 		try {
-			return hash(readFileSync(this.source(path)));
+			return hash(this.adapterText(path) ?? readFileSync(this.source(path)));
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
 			throw error;
@@ -92,6 +98,7 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 
 	public runtimeFile(path: string): string | undefined {
 		try {
+			if (this.adapterText(path) !== undefined) return path;
 			return statSync(this.source(path), { throwIfNoEntry: false })?.isFile() ? path : undefined;
 		} catch {
 			return undefined;

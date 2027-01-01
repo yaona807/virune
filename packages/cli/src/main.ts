@@ -62,9 +62,10 @@ interface InteropBuildPlan {
 	readonly providerOptions: TypeScriptInteropProviderOptions;
 	readonly outputConflict: (path: string) => string | undefined;
 	readonly copyRuntimeAssets: () => Promise<unknown>;
+	readonly writeAdapters?: () => Promise<void>;
 }
 
-async function prepareInteropAdapters(root: string, write: boolean) {
+async function prepareInteropAdapters(root: string, write: boolean, mode: 'standalone' | 'project' = 'standalone') {
 	const config = await loadConfig(root);
 	const paths = { projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir };
 	const compilerPlan = (buildProject as typeof buildProject & { readonly [outputPlanKey]?: boolean })[outputPlanKey];
@@ -75,7 +76,7 @@ async function prepareInteropAdapters(root: string, write: boolean) {
 		if (shared) throw new InteropAdapterBuildError(['An in-place or parent output directory requires matching compiler and JS-interop build protection. Choose a separate outDir or update both packages.']);
 		console.error('warning: mixed compiler and JS-interop versions do not provide all build-output protections.');
 	}
-	const options = { ...paths, write, [interopPlanKey]: true };
+	const options = { ...paths, write, [interopPlanKey]: mode === 'project' ? 'project' : true };
 	const result = await buildInteropAdapters(options);
 	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
 	const plan = (result as typeof result & { readonly [interopPlanKey]?: InteropBuildPlan })[interopPlanKey];
@@ -83,7 +84,7 @@ async function prepareInteropAdapters(root: string, write: boolean) {
 }
 
 async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
-	const { paths, plan } = await prepareInteropAdapters(root, write);
+	const { paths, plan } = await prepareInteropAdapters(root, write, 'project');
 	if (plan === undefined) {
 		// Older JS-interop packages do not supply a plan. Keep the original
 		// CLI behavior for those explicitly mixed installations.
@@ -113,6 +114,7 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 		// only half of a rejected project, or assume its protection exists.
 		if (!write || result.diagnostics.some(item => item.severity === 'error')) return result;
 		await plan.copyRuntimeAssets();
+		await plan.writeAdapters?.();
 		return buildProject(root, { write: true, additionalEntries, jsInteropProvider });
 	}
 	const outputs = await outputPlan();
@@ -123,6 +125,7 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 	if (write && !result.diagnostics.some(item => item.severity === 'error')) {
 		await plan.copyRuntimeAssets();
 		await outputs.write();
+		await plan.writeAdapters?.();
 	}
 	return result;
 }

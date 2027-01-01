@@ -313,6 +313,56 @@ test('CLI check JSON presents the same must-use fix as the API, without adding p
 	assert.ok(visibility.every(item => item.help === null && item.fixIds.length === 0));
 });
 
+async function adapterProject(outDir: string) {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir, platform: 'node', sourceMap: true }));
+	await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+	const adapter = join(root, 'src/worker.interop.ts');
+	await writeFile(adapter, 'export function invoke(): number { return 17 }\n');
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { invoke } from "../' + outDir + '/worker.interop.mjs"',
+		'pub fn main() -> Unit uses JavaScript {',
+		'	discard invoke()',
+		'	return Unit',
+		'}',
+		'',
+	].join('\n'));
+	return { root, adapter };
+}
+
+test('CLI check resolves an adapter on a clean tree without writing it', async () => {
+	const { root } = await adapterProject('dist');
+	await runCli(['check', root]);
+	assert.ok(!(await readdir(root)).includes('dist'));
+});
+
+test('a rejected CLI build preserves the previous adapter, map and ABI together', async () => {
+	const { root, adapter } = await adapterProject('src');
+	const readOutputs = () => Promise.all(['worker.interop.mjs', 'worker.interop.mjs.map', 'worker.interop.virune-abi.json', 'main.js', 'main.js.map']
+		.map(file => readFile(join(root, 'src', file), 'utf8')));
+	await runCli(['build', root]);
+	const before = await readOutputs();
+	assert.match(before[0]!, /return 17/u);
+	await writeFile(adapter, 'export function invoke(): number { return 42 }\n');
+	const other = join(root, 'src/other.virune');
+	await writeFile(other, 'pub fn bad() -> Int => "wrong"\n');
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L2043\]/u);
+		return true;
+	});
+	assert.deepEqual(await readOutputs(), before);
+	await writeFile(other, 'pub fn fixed() -> Int => 1\n');
+	// Both producers update the same in-place ownership record.
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 42\n');
+	await runCli(['build', root]);
+	const after = await readOutputs();
+	assert.match(after[0]!, /return 42/u);
+	assert.notEqual(after[1], before[1]);
+	assert.notEqual(after[2], before[2]);
+	assert.notEqual(after[3], before[3]);
+});
+
 async function plannedImportProject() {
 	const root = await makeCliProject();
 	await runCli(['init', root]);
