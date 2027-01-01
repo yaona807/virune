@@ -322,12 +322,19 @@ function withinPath(parent: string, path: string): boolean {
 	return local === '' || (!isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep));
 }
 
-async function existingRealPath(path: string): Promise<string | undefined> {
-	try { return await realpath(path); }
-	catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-		throw error;
+// Keep the resolved prefix of a configured path even when an entry or
+// source directory has not been created yet. Broken links are ambiguous.
+async function cleanInputPath(path: string): Promise<{ path: string; exists: boolean }> {
+	let existing = path;
+	for (;;) {
+		try { await lstat(existing); break; }
+		catch (error) {
+			const parent = dirname(existing);
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === existing) throw error;
+			existing = parent;
+		}
 	}
+	return { path: resolve(await realpath(existing), relative(existing, path)), exists: existing === path };
 }
 
 // Never follow directory symlinks while inspecting what rm would remove.
@@ -349,9 +356,19 @@ async function cleanProject(root: string): Promise<void> {
 	const config = await loadConfig(root);
 	const output = resolve(root, config.outDir);
 	const cache = resolve(root, '.virune-cache');
-	const inputs = [resolve(root, config.sourceDir), resolve(root, config.entry)];
-	const realRoot = await realpath(root);
-	const realInputs = (await Promise.all(inputs.map(existingRealPath))).filter((path): path is string => path !== undefined);
+	const source = resolve(root, config.sourceDir);
+	const entry = resolve(root, config.entry);
+	const settings = resolve(root, 'virune.json');
+	const [realRoot, realSource, realEntry, realSettings] = await Promise.all([
+		realpath(root), cleanInputPath(source), cleanInputPath(entry), cleanInputPath(settings),
+	]);
+	// loadConfig also supplies defaults in a directory unrelated to Virune.
+	// Only a configured project or a real default entry identifies a project.
+	if (!realSettings.exists && (!realEntry.exists || !(await stat(entry)).isFile())) {
+		throw new Error('Cannot clean without virune.json or the default entry ' + config.entry);
+	}
+	const inputs = [source, entry, settings];
+	const realInputs = [realSource.path, realEntry.path, realSettings.path];
 	// Validate *both* destinations before deleting either. A clean must
 	// never recursively remove a source directory, its parent, or a path
 	// outside the project. Reject aliased output directories as well.
