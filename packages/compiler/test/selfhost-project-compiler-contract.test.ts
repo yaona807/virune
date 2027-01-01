@@ -6900,6 +6900,102 @@ test('an imported Eq record checks constructors after a scalar alias changes', a
 	});
 });
 
+test('nested Eq field owners survive declaration edits and a same-named peer', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('nested-eq-fields', api.parseFrontendContract, () => {}),
+			api.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const keys = 'pub record Part derives Eq { n: Int }\npub record Key derives Eq { part: Part }\n';
+		const packet = 'pub record Packet derives Eq { data: Key }\n';
+		const body = 'fn same(a: P, k: T) -> Bool {\n let b = P { data: k }\n return a == b\n}\npub fn main() -> Int => 42\n';
+		const own = 'import { Packet as P, Key as T } from "./model.virune"\n';
+		const peer = 'import { Packet as P } from "./model.virune"\nimport { Key as T } from "./peer.virune"\n';
+		for (const [imports, declaration, accepted] of [
+			[own, packet, true],
+			[peer, packet, false],
+			[own, packet, true],
+			[own, packet.replace('data: Key', 'data: Part'), false],
+			[own, packet, true],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: imports + body },
+				{ path: 'src/model.virune', text: keys + declaration },
+				{ path: 'src/peer.virune', text: keys },
+			] };
+			const stable = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify({ imports, declaration, errors: fresh.diagnostics }));
+			assert.deepEqual({ ...session.compile(project), stats: fresh.stats }, fresh);
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
+test('local Eq operands must not borrow the trait from the outer declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const body = 'fn same(a: Packet, b: Packet) -> Bool => a == b\npub fn main() -> Int => 42\n';
+		for (const shape of ['Key', 'List<Key>', '(Int, Key)', 'List<Key?>']) {
+			const outer = 'record Packet derives Eq { data: ' + shape + ' }\n';
+			for (const accepted of [true, false]) {
+				const key = 'record Key' + (accepted ? ' derives Eq' : '') + ' { id: Int }\n';
+				for (const declarations of [key + outer, outer + key]) {
+					const text = declarations + body;
+					const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const stable = await compileWithLegacyKernel(request);
+					const fresh = compileWithProjectCompilerBoundary(module, request);
+					assert.equal(stable.accepted, accepted, JSON.stringify(stable.diagnostics));
+					assert.equal(fresh.accepted, accepted, text + JSON.stringify(fresh.diagnostics));
+					if (!accepted) {
+						assert.equal(stable.diagnostics[0]?.code, 'L2061');
+						assert.ok(fresh.diagnostics.some(d => d.code === 'L2049' || d.code === 'L2061'));
+						assert.deepEqual(fresh.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('an imported Eq record checks nested tuple members in the declaring module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const modelPath = 'src/model.virune';
+		const key = 'pub record Key derives Eq { id: Int }\n';
+		const peer = 'record Peer derives Eq { id: Int }\n';
+		const packet = 'pub record Packet derives Eq { data: (Int, Key) }\n';
+		const create = 'pub fn create() -> Packet => Packet { data: (0, Key { id: 1 }) }\n';
+		const imported = 'import { Packet as P, Key as T, create } from "./model.virune"\n';
+		const other = 'import { Packet as P, create } from "./model.virune"\nimport { Key as T } from "./peer.virune"\n';
+		const body = 'pub fn main() -> Bool {\n let b = P { data: (0, T { id: 1 }) }\n return create() == b\n}\n';
+		for (const [consumer, provider, accepted] of [
+			[imported + body, key + packet + create, true],
+			[imported + peer + body.replace('T {', 'Peer {'), key + packet + create, false],
+			[other + body, key + packet + create, false],
+			[imported + body, key + peer + packet + create.replace('Key {', 'Peer {'), false],
+			[imported + body, packet + key + create, true],
+		] as const) {
+			const project = { ...input, entryPath, sources: [
+				{ path: entryPath, text: consumer },
+				{ path: modelPath, text: provider },
+				{ path: 'src/peer.virune', text: key },
+			] };
+			const baseline = await compileWithLegacyKernel(project);
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			assert.equal(baseline.accepted, accepted, JSON.stringify(baseline.diagnostics));
+			assert.equal(fresh.accepted, accepted, JSON.stringify({ consumer, provider, errors: fresh.diagnostics }));
+			if (!accepted) assert.deepEqual(fresh.emittedModules, []);
+		}
+	});
+});
+
 test('record equality uses the explicitly imported field owner alongside a scalar alias', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const api = module as GeneratedCompiler & {
