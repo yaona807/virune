@@ -932,6 +932,48 @@ test('private result inference follows imported signature edits in a delta sessi
 	});
 });
 
+test('private result inference keeps ordinary values distinct from explicit Option branches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('mixed-branches', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const match of [false, true]) {
+			for (const reverse of [false, true]) {
+				for (const flag of [true, false]) {
+					for (const valid of [false, true]) {
+						const values = [valid ? 'Some(42)' : '42', 'Some(7)'];
+						const [yes, no] = reverse ? values.reverse() : values;
+						const body = match ? 'match b { true => ' + yes + ', false => ' + no + ' }'
+							: 'if b then ' + yes + ' else ' + no;
+						const text = 'fn f(b: Bool) => ' + body + '\npub fn main() -> Int => Option.unwrapOr(f(' + flag + '), 0)\n';
+						const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+						const result = await kernel.compile(project);
+						const reused = projectCompilerResultToKernelOutput(session.compile(project));
+						assert.equal(result.accepted, valid, text + JSON.stringify(result.diagnostics));
+						assert.equal(reused.accepted, valid);
+						assert.deepEqual(reused.diagnostics, result.diagnostics);
+						assert.deepEqual(reused.emittedModules, result.emittedModules);
+						if (valid) {
+							assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, flag !== reverse ? 42 : 7);
+						} else {
+							assert.deepEqual(result.diagnostics.map(d => d.code), [match ? 'L2042' : 'L2043']);
+							assert.deepEqual(result.emittedModules, []);
+						}
+					}
+				}
+			}
+		}
+	});
+});
+
 test('private result inference rechecks every call in a recursive group', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

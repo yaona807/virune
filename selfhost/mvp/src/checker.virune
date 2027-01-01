@@ -4849,6 +4849,11 @@ fn checkPayloadCall(node: MvpExpression, runtimeName: String, context: CheckCont
 	}
 	let first = childAt(node, 0)?
 	let receiver = checkExpression(first, context, expressions)?
+	// A failed private result is not evidence of a non-Option or non-Result.
+	// Keep this call invalid without reporting a second type mismatch.
+	if receiver.valueType == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3313", "Cannot infer the receiver of " + node.text, node.span))
+	}
 	let isResult = String.startsWith(node.text, "Result.")
 	let resultTypes: List<MvpType> = if isResult then checkerResultArguments(receiver.valueType) else []
 	let payload = if isResult then List.get(resultTypes, 0) else checkerOptionalElementType(receiver.valueType)
@@ -5126,7 +5131,9 @@ fn rejectedExpectedAcceptsAny(expected: MvpType) -> Bool {
 }
 
 fn assignableExpectedValue(actual: MvpType, expected: MvpType, allowOptional: Bool, context: CheckContext) -> Bool {
-	return assignableValue(actual, expected, allowOptional) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
+	// An omitted result has no declared destination. Checking an argument
+	// in that body must not hide a bare value behind an Option annotation.
+	return assignableValue(actual, expected, allowOptional && context.returnType != MvpType.ErrorType) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
 }
 
 // Generic constructor arguments are inferred before the result is unified.
@@ -5962,11 +5969,14 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 
 // Branches share a type when either value is assignable to the other.
 // A surrounding annotation cannot make unrelated branches compatible.
-fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
-	if assignableValue(right, left, true) {
+fn commonValueType(left: MvpType, right: MvpType, context: CheckContext) -> MvpType? {
+	// Inferred branches must already agree on their representation.
+	// Assignment to an optional destination does not construct Some.
+	let allowOptional = context.returnType != MvpType.ErrorType
+	if assignableValue(right, left, allowOptional) {
 		return Some(preferredType(left, right))
 	}
-	return if assignableValue(left, right, true) then Some(right) else None
+	return if assignableValue(left, right, allowOptional) then Some(right) else None
 }
 
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -5980,7 +5990,7 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	}
 	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
 	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
-	let common = commonValueType(consequent.valueType, alternate.valueType)
+	let common = commonValueType(consequent.valueType, alternate.valueType, context)
 	if match common {
 		Some(_) => false
 		None => true
@@ -6316,7 +6326,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		let previous = resultType
 		resultType = match resultType {
 			None => Some(checkedArm.valueType)
-			Some(existing) => commonValueType(existing, checkedArm.valueType)
+			Some(existing) => commonValueType(existing, checkedArm.valueType, context)
 		}
 		if match resultType {
 			Some(_) => false
@@ -7674,6 +7684,13 @@ fn unresolvedPrivateResult(function: MvpFunction) -> MvpDiagnostic {
 	return errorDiagnostic("SHP3313", "Cannot infer the return type of " + function.name + " in self-host lowering; add a return type", function.span)
 }
 
+fn missingResultOnly(errors: List<MvpDiagnostic>) -> Bool {
+	return List.length(errors) == 1 && (match List.first(errors) {
+		Some(issue) => issue.code == "SHP3313"
+		None => false
+	})
+}
+
 fn inferredBody(values: List<MvpHirFunction>, function: MvpFunction) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	for value in values {
 		if value.name == function.name {
@@ -7765,7 +7782,7 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 		}
 		diagnostics = match checked {
 			Ok(value) => List.concat(diagnostics, checkMatchCoverage(value.expressions, 0, declarations, projectDiagnostics))
-			Err(errors) => if List.isNotEmpty(pending) && errors == [unresolvedPrivateResult(function)] && !hasPrivateFunction(order.cycleRoots, function.name) then diagnostics else List.concat(diagnostics, errors)
+			Err(errors) => if List.isNotEmpty(pending) && missingResultOnly(errors) && !hasPrivateFunction(order.cycleRoots, function.name) then diagnostics else List.concat(diagnostics, errors)
 		}
 	}
 	// Keep the actual failure or the back edge of each unresolved cycle.
