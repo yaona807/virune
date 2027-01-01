@@ -394,6 +394,35 @@ test('cancelling a queued Task.race or Task.firstOk skips every operation', asyn
 	}
 });
 
+test('Task selectors read host array accessors once and preserve cancellation during enumeration', async () => {
+	const { taskRaceBuiltin, taskFirstOkBuiltin, TaskCancelledError } = await import('../src/index.js');
+	for (const choose of [taskRaceBuiltin, taskFirstOkBuiltin]) {
+		let reads = 0;
+		const changing: (() => Promise<number>)[] = [];
+		Object.defineProperty(changing, 0, { get() { const value = ++reads; return async () => value * 10; } });
+		assert.equal(await choose(changing, rootTaskContext()), 10);
+		assert.equal(reads, 1);
+		const parent = new AbortController();
+		let calls = 0;
+		const aborting: (() => Promise<number>)[] = [];
+		Object.defineProperty(aborting, 0, { get() { parent.abort('during enumeration'); return async () => ++calls; } });
+		await assert.rejects(choose(aborting, rootTaskContext(parent.signal)), error => error instanceof TaskCancelledError && error.reason === 'during enumeration');
+		assert.equal(calls, 0);
+		assert.equal(getEventListeners(parent.signal, 'abort').length, 0);
+		const failed = new AbortController();
+		const throwing = [async () => ++calls];
+		Object.defineProperty(throwing, 1, { get() { throw new Error('cannot read operation'); } });
+		await assert.rejects(choose(throwing, rootTaskContext(failed.signal)), /cannot read operation/u);
+		assert.equal(calls, 0);
+		assert.equal(getEventListeners(failed.signal, 'abort').length, 0);
+		for (const index of [0, 1]) {
+			const sparse = new Array<() => Promise<number>>(2);
+			sparse[index] = async () => 17;
+			assert.equal(await choose(sparse, rootTaskContext()), undefined);
+		}
+	}
+});
+
 test('a queued parallel try cannot replace cancellation with a child Err', async () => {
 	const { TaskCancelledError } = await import('../src/index.js');
 	const parent = new AbortController();

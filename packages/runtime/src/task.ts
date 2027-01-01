@@ -231,32 +231,44 @@ async function selectTask<T>(
 	throwIfCancelled(context);
 	// A shared child signal also closes the winner's resources. Keep one
 	// listener on the parent and identify the selected operation by index.
-	const children = operations.map(() => new AbortController());
+	const children = new Map<number, AbortController>();
 	const cancel = (reason: unknown, selected?: number): void => {
-		for (const [index, child] of children.entries()) {
+		for (const [index, child] of children) {
 			if (index !== selected) child.abort(reason);
 		}
 	};
 	const onAbort = (): void => cancel(context.signal.reason);
 	context.signal.addEventListener('abort', onAbort, { once: true });
 	let dispatched = false;
-	const pending = operations.map((operation, index) => Promise.resolve()
-		.then(() => {
-			const child = { signal: children[index]!.signal };
-			throwIfCancelled(child);
-			dispatched = true;
-			return operation(child);
-		})
-		.then(value => ({ index, value }), (error: unknown) => {
-			// race can select a rejection. firstOk needs the original reasons
-			// so Promise.any can aggregate failures in source order.
-			if (mode === 'firstOk') throw error;
-			return { index, error };
-		}));
+	type Outcome = { index: number; value: T } | { index: number; error: unknown };
+	const dispatchedPromises: Promise<Outcome>[] = [];
 	let selected: number | undefined;
 	let reason: unknown = `Task.${mode} completed`;
 	try {
+		// Read each array entry exactly once; a host getter may cancel the
+		// parent or throw while enumerating the operations.
+		const pending = operations.map((operation, index) => {
+			const controller = new AbortController();
+			children.set(index, controller);
+			if (context.signal.aborted) controller.abort(context.signal.reason);
+			const promise = Promise.resolve()
+				.then(() => {
+					const child = { signal: controller.signal };
+					throwIfCancelled(child);
+					dispatched = true;
+					return operation(child);
+				})
+				.then(value => ({ index, value }), (error: unknown) => {
+					if (mode === 'firstOk') throw error;
+					return { index, error };
+				});
+			dispatchedPromises.push(promise);
+			return promise;
+		});
 		const result = await (mode === 'race' ? Promise.race(pending) : Promise.any(pending));
+		// Native Promise combinators treat sparse host-array slots as
+		// fulfilled undefined values, as in the previous implementation.
+		if (result === undefined) return undefined as T;
 		selected = result.index;
 		if ('error' in result) throw result.error;
 		return result.value;
@@ -269,7 +281,7 @@ async function selectTask<T>(
 	} finally {
 		context.signal.removeEventListener('abort', onAbort);
 		cancel(reason, selected);
-		await Promise.allSettled(pending);
+		await Promise.allSettled(dispatchedPromises);
 	}
 }
 
