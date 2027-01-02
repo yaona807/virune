@@ -9,9 +9,13 @@ export const stringStartsWith = (value: string, search: string): boolean => valu
 export const stringEndsWith = (value: string, search: string): boolean => value.endsWith(search);
 export const stringToLowerCase = (value: string): string => value.toLocaleLowerCase('und');
 export const stringToUpperCase = (value: string): string => value.toLocaleUpperCase('und');
-export const stringSplit = (value: string, separator: string): readonly string[] => value.split(separator);
+// For Latin-1, native empty-separator splitting is fast and each unit is one code point.
+const nonLatin1 = /[\u0100-\uFFFF]/;
+export const stringSplit = (value: string, separator: string): readonly string[] =>
+	separator === '' && nonLatin1.test(value) ? [...value] : value.split(separator);
 export const stringJoin = (values: readonly string[], separator: string): string => values.join(separator);
-export const stringReplace = (value: string, search: string, replacement: string): string => value.replaceAll(search, replacement);
+// A zero-width Unicode match advances one code point, including across surrogate pairs.
+export const stringReplace = (value: string, search: string, replacement: string): string => value.replaceAll(search === '' ? /(?:)/gu : search, replacement);
 export function stringSlice(value: string, start: number, end: Option<number>): string {
 	const points = [...value];
 	return points.slice(start, end.$tag === 'Some' ? end.$values[0] : undefined).join('');

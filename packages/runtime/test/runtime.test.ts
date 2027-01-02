@@ -267,6 +267,19 @@ test('Unicode string operations use code points rather than UTF-16 code units', 
 	assert.equal(stringSlice('😀ab', 0, Some(2)), '😀a');
 });
 
+test('empty String separators split and replace at code point boundaries', async () => {
+	const { stringCodePoints, stringReplace, stringSplit } = await import('../src/index.js');
+	for (const value of ['', 'abc', 'éÿ', 'Ā桜', '😀', 'a😀e\u0301', '🧑‍💻', '\ud800x\udc00']) {
+		const points = stringCodePoints(value);
+		assert.deepEqual(stringSplit(value, ''), points);
+		assert.equal(stringReplace(value, '', '|'), [...points.map(point => '|' + point), '|'].join(''));
+	}
+	assert.deepEqual(stringSplit('😀x😀', '😀'), ['', 'x', '']);
+	assert.equal(stringReplace('😀x😀', '😀', '-'), '-x-');
+	assert.equal(stringReplace('😀', '', '$$'), '$😀$');
+	assert.equal(stringReplace('😀', '', '$&'), '😀');
+});
+
 test('Task timeout, retry, bounded parallelism and supervision are deterministic', async () => {
 	const { durationMilliseconds, durationSeconds, taskMapParallelBuiltin, taskRetryBuiltin, taskSuperviseBuiltin, taskTimeoutBuiltin } = await import('../src/index.js');
 	const context = rootTaskContext();
