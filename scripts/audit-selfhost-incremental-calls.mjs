@@ -7,7 +7,7 @@ import { createFrontendParseSession } from '../packages/compiler/dist/src/selfho
 import { createCheckedProjectSession } from '../packages/compiler/dist/src/selfhost/project-compiler-adapter.js';
 
 const prefix = new URL('../selfhost/mvp/dist/', import.meta.url).href;
-const reusable = ['parseFrontendContract', 'parseMvpSourceWithAliasesJson', 'checkMvpEncoded', 'emitMvp'];
+const reusable = ['parseFrontendContract', 'parseMvpProjectSourceJson', 'checkMvpEncoded', 'emitMvp'];
 const names = [...reusable, 'recordCheckKey', 'projectBodyStatements'];
 const found = new Set();
 const hook = registerHooks({

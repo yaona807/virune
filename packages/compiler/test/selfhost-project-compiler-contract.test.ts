@@ -10493,6 +10493,107 @@ test('renamed public aliases preserve provider identity through nested signature
 	});
 });
 
+test('type-only function imports reserve names without emitting a runtime import', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('type-only-function', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const text = '// 日本語 😀\r\nimport type { read as item } from "./helper.virune"\r\n' +
+			'record Row { item: Int }\npub fn main() -> Int => Row { item: 42 }.item\n';
+		for (const provider of ['pub fn read() -> Int => 1', 'internal fn read() -> Int => 2', 'fn read() -> Int => 3', 'pub fn read() -> Int => 1']) {
+			const sources = [{ path: entryPath, text }, { path: 'src/helper.virune', text: provider + '\n' }];
+			const request = { ...input, entryPath, sources };
+			const stable = await compileWithLegacyKernel(request);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			const preview = projectCompilerResultToKernelOutput(cold);
+			assert.equal(stable.accepted, !provider.startsWith('fn '));
+			assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+			if (preview.accepted) {
+				assert.deepEqual(preview.dependencies, stable.dependencies);
+				const output = preview.emittedModules.find(item => item.sourcePath === entryPath)!;
+				assert.doesNotMatch(output.code, /helper\.js/u);
+				assert.equal((await executeKernelOutputWithNode(request, preview)).returnValue, 42);
+			} else assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('type-only functions cannot be called, shadowed or rebound by a second import', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		const clause = 'import type { read as item } from "./helper.virune"';
+		const helper = { path: 'src/helper.virune', text: 'pub fn read() -> Int => 42\n' };
+		const rejected = async (text: string, providers = [helper]) => {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, ...providers] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.equal(stable.accepted, false, text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.emittedModules, []);
+			return { stable: stable.diagnostics, preview: preview.diagnostics };
+		};
+		for (const [declaration, code] of [
+			['fn useIt() -> Int => item()', 'L1012'],
+			['fn take() -> fn() -> Int => item', 'L1012'],
+			['fn item() -> Int => 1', 'L1005'],
+			['record item { value: Int }', 'L1005'],
+			['fn useIt(item: Int) -> Int => 7', 'L1006'],
+			['fn useIt(arg: item) -> Int => 7', 'L2040'],
+			['pub ' + clause.replace('as item', 'as other'), 'L4015'],
+			[clause, 'L1005'],
+			['import { read as item } from "./helper.virune"', 'L1005'],
+		] as const) {
+			const text = '// 日本語 😀\r\n' + clause + '\r\n' + declaration + '\r\npub fn main() -> Int => 7\r\n';
+			const { stable, preview } = await rejected(text);
+			assert.deepEqual(stable.map(d => d.code), [code], text);
+			assert.deepEqual(preview, stable, text);
+		}
+		for (const [declaration, code] of [
+			['fn take(item: Int) -> Int => 7', 'L1006'],
+			['fn take() -> Int => item()', 'L1012'],
+		] as const) {
+			const { stable, preview } = await rejected('pub ' + clause + '\n' + declaration + '\npub fn main() -> Int => 7\n');
+			assert.deepEqual(stable.map(d => d.code), ['L4015', code]);
+			assert.deepEqual(preview, stable, declaration);
+		}
+		for (const [path, specifier, prefix, error] of [
+			['src/helper.virune', './helper.virune', 'pub ', 'L4018'],
+			['node_modules/kit/helper.virune', '../node_modules/kit/helper.virune', '', 'L4004'],
+		] as const) {
+			const text = prefix + clause.replace('./helper.virune', specifier) + '\npub fn main() -> Int => item()\n';
+			const { stable, preview } = await rejected(text, [{ path, text: 'internal fn read() -> Int => 42\n' }]);
+			assert.equal(stable[0]?.code, error);
+			assert.deepEqual(preview[0], stable[0]);
+			assert.ok(!preview.some(d => d.code === 'L1012'));
+		}
+		// A failed import cannot change how a built-in name resolves.
+		const builtin = await rejected(clause.replace('as item', 'as List') + '\npub fn main() -> Int => List()\n');
+		assert.equal(builtin.stable[0]?.code, 'L1005');
+		assert.deepEqual(builtin.preview[0], builtin.stable[0]);
+		assert.ok(!builtin.preview.some(d => d.code === 'L1012'));
+		for (const mode of ['type ', '']) {
+			const text = clause + '\nimport ' + mode + '{ Row as item } from "./other.virune"\npub fn main() -> Int => item()\n';
+			const { stable, preview } = await rejected(text, [helper, { path: 'src/other.virune', text: 'pub record Row { id: Int }\n' }]);
+			for (const code of ['L1005', 'L1012']) {
+				const expected = stable.find(d => d.code === code);
+				assert.equal(!!expected, code === 'L1005' || mode === 'type ');
+				assert.deepEqual(preview.find(d => d.code === code), expected);
+			}
+		}
+	});
+});
+
 test('project binders reserve imported functions and constants under their local names', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
