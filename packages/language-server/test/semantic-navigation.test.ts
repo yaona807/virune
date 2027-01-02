@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { TextDocument } from 'vscode-languageserver-textdocument';
 import { ProjectManager } from '../src/analysis/project-manager.js';
+import { ProjectSemanticIndex, type SymbolOccurrence } from '../src/analysis/semantic-index.js';
 import { filePathToUri, offsetToPosition } from '../src/analysis/position.js';
 import { collectWorkspaceExports } from '../src/features/auto-import.js';
 import { completionItems } from '../src/features/completion.js';
@@ -579,4 +580,20 @@ fn value() -> Unknown => increment(1)
 	assert.ok(definition);
 	assert.equal(definition.targetUri, filePathToUri(interopPath));
 	assert.equal(definition.targetSelectionRange.start.line, 0);
+});
+
+test('repeated reference queries retain the first occurrence per file, role and range', () => {
+	const item: SymbolOccurrence = {
+		symbolKey: 'a', name: 'x', uri: 'file:///a.virune', role: 'declaration',
+		range: { start: { line: 0, character: 1 }, end: { line: 0, character: 2 } },
+	};
+	const read: SymbolOccurrence = { ...item, role: 'read' };
+	const other = { ...read, uri: 'file:///b.virune' };
+	const index = new ProjectSemanticIndex(new Map(), [
+		item, read, { ...read, shorthand: true }, other, { ...item }, { ...read, symbolKey: 'b' },
+	], new Map(), new Map());
+	assert.deepEqual(index.references('a', false), [read, other]);
+	assert.deepEqual(index.references('a'), [item, read, other]);
+	assert.deepEqual(index.references('a', false), [read, other]);
+	assert.equal(index.references('b').length, 1);
 });

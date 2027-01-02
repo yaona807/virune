@@ -30,30 +30,39 @@ export function sourceSpanToRange(span: SourceSpan): Range {
 	};
 }
 
-export function positionToOffset(source: SourceFile, position: Position): number {
-	const targetLine = Math.max(0, position.line);
-	let line = 0;
-	let offset = 0;
-	while (line < targetLine && offset < source.text.length) {
-		const next = source.text.indexOf('\n', offset);
-		if (next < 0) return source.text.length;
-		offset = next + 1;
-		line++;
+// An edit replaces the SourceFile even when the path and file ID are reused.
+// Keep UTF-16 offsets for this immutable snapshot, including the final empty line.
+const startsBySource = new WeakMap<SourceFile, readonly number[]>();
+
+function lineStarts(source: SourceFile): readonly number[] {
+	const cached = startsBySource.get(source);
+	if (cached !== undefined) return cached;
+	const starts = [0];
+	for (let i = source.text.indexOf('\n'); i >= 0; i = source.text.indexOf('\n', i + 1)) {
+		starts.push(i + 1);
 	}
-	return Math.min(source.text.length, offset + Math.max(0, position.character));
+	startsBySource.set(source, starts);
+	return starts;
+}
+
+export function positionToOffset(source: SourceFile, position: Position): number {
+	const start = position.line > 0 ? lineStarts(source)[Math.ceil(position.line)] : 0;
+	if (start === undefined) return source.text.length;
+	return Math.min(source.text.length, start + Math.max(0, position.character));
 }
 
 export function offsetToPosition(source: SourceFile, targetOffset: number): Position {
 	const offset = Math.max(0, Math.min(source.text.length, targetOffset));
+	const starts = lineStarts(source);
+	const boundary = Math.ceil(offset);
 	let line = 0;
-	let lineStart = 0;
-	for (let index = 0; index < offset; index++) {
-		if (source.text.charCodeAt(index) === 10) {
-			line++;
-			lineStart = index + 1;
-		}
+	let end = starts.length;
+	while (line + 1 < end) {
+		const mid = Math.floor((line + end) / 2);
+		if (starts[mid]! <= boundary) line = mid;
+		else end = mid;
 	}
-	return { line, character: offset - lineStart };
+	return { line, character: offset - starts[line]! };
 }
 
 export function fullDocumentRange(source: SourceFile): Range {

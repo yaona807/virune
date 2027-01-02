@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nameRange, positionToOffset, sourceSpanToRange, spanContainsOffset } from '../src/analysis/position.js';
+import { nameRange, offsetToPosition, positionToOffset, sourceSpanToRange, spanContainsOffset } from '../src/analysis/position.js';
 
 const source = { id: 1, path: '/tmp/sample.virune', text: 'fn main() {\n\tlet emoji = "😀"\n}\n' };
 
@@ -40,4 +40,18 @@ test('nameRange finds non-identifier names such as extern module specifiers', ()
 		start: { line: 0, character: 8 },
 		end: { line: 0, character: 15 },
 	});
+});
+
+test('line offsets follow each source revision across CRLF, empty lines and UTF-16 boundaries', () => {
+	const revisions = ['', '\n', '🚀\r\n\nend', 'x\ry\n🌏\n', 'one\ntwo\nthree'].map(text => ({ ...source, text }));
+	for (const revision of [...revisions, ...revisions.slice().reverse()]) {
+		for (let offset = 0; offset <= revision.text.length; offset++) {
+			const lines = revision.text.slice(0, offset).split('\n');
+			const position = { line: lines.length - 1, character: lines.at(-1)!.length };
+			assert.deepEqual(offsetToPosition(revision, offset), position);
+			assert.equal(positionToOffset(revision, position), offset);
+		}
+		assert.equal(positionToOffset(revision, { line: 100, character: 0 }), revision.text.length);
+		assert.deepEqual(offsetToPosition(revision, -1), { line: 0, character: 0 });
+	}
 });

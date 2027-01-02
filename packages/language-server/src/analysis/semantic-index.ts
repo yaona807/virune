@@ -77,6 +77,7 @@ export class ProjectSemanticIndex {
 	readonly symbols = new Map<string, IndexedSymbol>();
 	readonly occurrences: readonly SymbolOccurrence[];
 	readonly #occurrencesByUri = new Map<string, readonly SymbolOccurrence[]>();
+	readonly #deduplicated = new Set<string>();
 	readonly #occurrencesBySymbol = new Map<string, readonly SymbolOccurrence[]>();
 	readonly #moduleByUri = new Map<string, BuiltModule>();
 	readonly #definitionIds = new Map<string, string>();
@@ -109,9 +110,14 @@ export class ProjectSemanticIndex {
 	}
 
 	public references(symbolKey: string, includeDeclaration = true): readonly SymbolOccurrence[] {
-		return (this.#occurrencesBySymbol.get(symbolKey) ?? [])
-			.filter(occurrence => includeDeclaration || (occurrence.role !== 'declaration' && occurrence.role !== 'definition'))
-			.filter(uniqueOccurrenceFilter);
+		let items = this.#occurrencesBySymbol.get(symbolKey);
+		if (items === undefined) return [];
+		if (items.length > 1 && !this.#deduplicated.has(symbolKey)) {
+			items = distinctReferences(items);
+			this.#occurrencesBySymbol.set(symbolKey, items);
+			this.#deduplicated.add(symbolKey);
+		}
+		return includeDeclaration ? items.slice() : items.filter(item => item.role !== 'declaration' && item.role !== 'definition');
 	}
 
 	public locations(symbolKey: string, includeDeclaration = true): readonly Location[] {
@@ -747,13 +753,17 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
 	return new Map([...mutable].map(([key, values]) => [key, values]));
 }
 
-function uniqueOccurrenceFilter(value: SymbolOccurrence, index: number, values: readonly SymbolOccurrence[]): boolean {
-	return values.findIndex(candidate => candidate.uri === value.uri
-		&& candidate.role === value.role
-		&& candidate.range.start.line === value.range.start.line
-		&& candidate.range.start.character === value.range.start.character
-		&& candidate.range.end.line === value.range.end.line
-		&& candidate.range.end.character === value.range.end.character) === index;
+// Preserve the first occurrence of each role at a location. A read can share
+// a span with a declaration, so filtering declarations commutes with this step.
+function distinctReferences(items: readonly SymbolOccurrence[]): readonly SymbolOccurrence[] {
+	const seen = new Set<string>();
+	return items.filter(item => {
+		const { start, end } = item.range;
+		const key = `${item.uri}\0${item.role}:${start.line}:${start.character}:${end.line}:${end.character}`;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
