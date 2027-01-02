@@ -17,13 +17,13 @@ export class GuardInputs {
 	readonly #names = new Map<string, number>();
 	#remaining: Region[] | undefined;
 
-	public constructor(pattern: Pattern, excluded: readonly Pattern[]) {
-		this.#remaining = this.select([new Map()], pattern, '', []);
+	public constructor(pattern?: Pattern, excluded: readonly Pattern[] = []) {
+		this.#remaining = pattern ? this.select([new Map()], pattern, '', []) : [new Map()];
 		for (const earlier of excluded) this.reaches(earlier, true);
 	}
 
-	// A guard may fail. Only an unguarded arm removes its matching
-	// inputs from the paths available to subsequent arms.
+	// Only an unguarded arm or a guard known to succeed can remove
+	// matching inputs from the paths available to later arms.
 	public reaches(pattern: Pattern, consumes: boolean): boolean {
 		if (!this.#remaining) return true;
 		const rest: Region[] = [];

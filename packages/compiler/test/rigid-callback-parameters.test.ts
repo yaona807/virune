@@ -797,6 +797,111 @@ test('a completed read inside a stored invocation cannot observe subsequent writ
 	}
 });
 
+test('collection queries do not invoke stored elements or discard their later effects', async () => {
+	const setup = updateAndFetch + '\n let callbacks = [update]\n ';
+	const program = (query: string, use = '') => pendingProgram(setup + query + '\n ' + use);
+	for (const query of [
+		'let size = List.length(callbacks)', 'discard callbacks |> List.isEmpty', 'discard List.isNotEmpty([update])',
+		'let size = List.length\n discard size(callbacks)', 'discard (if flag then List.length else List.length)(callbacks)',
+	]) {
+		await returnsNone(program(query));
+		rejected(program(query, 'discard match callbacks { [cb] => cb(), _ => false }'), factoryMismatch);
+	}
+	rejected(program('discard List.length([update()])'), factoryMismatch);
+	rejected(program('discard List.map(callbacks, fn(cb: fn() -> Bool) -> Bool => cb())'), factoryMismatch);
+});
+
+test('selecting and copying list elements preserves pending calls and their positions', async () => {
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n let pair = [idle, update]\n ';
+	const program = (body: string) => pendingProgram(setup + body);
+	for (const select of ['List.first(pair)', 'List.last(pair)', 'pair |> List.get(1)', 'List.first(List.reverse(pair))']) {
+		await returnsNone(program('discard ' + select));
+	}
+	const call = (value: string) => program('discard match ' + value + ' { Some(cb) => cb(), _ => false }');
+	for (const [safe, unsafe] of [
+		['List.first(pair)', 'List.last(pair)'],
+		['List.get(pair, 0)', 'pair |> List.get(1)'],
+		['List.last(List.reverse(pair))', 'List.first(List.reverse(pair))'],
+		['List.first(List.append([idle], update))', 'List.last(List.append([idle], update))'],
+		['List.first(List.prepend([update], idle))', 'List.first(List.prepend([idle], update))'],
+		['List.first(List.concat([idle], [update]))', 'List.last(List.concat([idle], [update]))'],
+		['List.last(List.take(pair, 1))', 'List.first(List.drop(pair, 1))'],
+	] as const) {
+		await returnsNone(call(safe));
+		rejected(call(unsafe), factoryMismatch);
+	}
+	await returnsNone(program('discard List.length(List.append(pair, update))'));
+	await returnsNone(program('let first = List.first\n discard first(pair)'));
+	rejected(call('List.get(pair, if flag then 1 else 0)'), factoryMismatch);
+	rejected(program('let i = if flag then 0 else 1\n let tail = List.drop(pair, i)\n discard match tail { [_, cb, ..._] => cb(), _ => false }'), factoryMismatch);
+	rejected(program('let n = if flag then 0 else 1\n let copied = List.drop(pair, n)\n discard match copied { [_, ...tail] => match tail { [cb] => cb(), _ => false }, _ => false }'), factoryMismatch);
+});
+
+test('a guard known to succeed consumes only inputs that match its pattern', async () => {
+	const after = (arms: string) => pendingProgram(updateAndFetch + '\n discard match flag { ' + arms + ' }');
+	await returnsNone(after('_ if true => true, _ => update()'));
+	await returnsNone(after('true if true => true, true if update() => false, _ => true'));
+	rejected(after('true if true => true, _ => update()'), factoryMismatch);
+	rejected(after('_ if update() || true => false, _ => true'), factoryMismatch);
+	assert.ok(compile(after('_ if true => true, _ => missing()')).diagnostics.some(d => d.code === 'L1010'));
+});
+
+test('short-circuit writes follow the outcome of a condition through a returning arm', async () => {
+	const choose = (condition: string, leave: boolean, returnOnExit = 'None') => pendingProgram(
+		updateAndFetch + '\n if ' + condition + ' {\n  return ' + (leave ? returnOnExit : 'f()') + '\n }', leave ? 'f()' : returnOnExit);
+	for (const [condition, leave] of [
+		['flag && update()', true], ['flag || !update()', false],
+		['!(flag && update())', false], ['!(flag || !update())', true],
+	] as const) {
+		await returnsNone(choose(condition, leave));
+		rejected(choose(condition, !leave), factoryMismatch);
+	}
+	for (const result of ['false', '!flag', 'if flag then false else true']) {
+		rejected(choose('flag && update()', true).replace('return true', 'return ' + result), factoryMismatch);
+	}
+	rejected(choose('flag && update() && !flag', true), factoryMismatch);
+	rejected(choose('update() && flag', true), factoryMismatch);
+});
+
+test('a false match guard skips the result but still evaluates the guard', async () => {
+	const program = (guard: string, body = 'update()') => pendingProgram(
+		updateAndFetch + '\n discard match flag { _ if ' + guard + ' => ' + body + ', _ => true }');
+	await returnsNone(program('false'));
+	await returnsNone(program('!true'));
+	await returnsNone(program('false && update()'));
+	await returnsNone(pendingProgram(updateAndFetch + '\n let idle = fn() -> Bool => true\n let picked = match flag { _ if false => update, _ => idle }\n discard picked()'));
+	rejected(program('flag'), factoryMismatch);
+	rejected(program('update() && false', 'true'), factoryMismatch);
+	assert.ok(compile(program('false', 'missing()')).diagnostics.some(d => d.code === 'L1010'));
+});
+
+test('computed variant constructors store callbacks until the payload is called', async () => {
+	for (const setup of [
+		'let make = if flag then Some else Some',
+		'let box = (Some, flag)\n let make = match box { (mk, _) => mk }',
+		'let pair = (flag, (Some, flag))\n let make = match pair { (_, (mk, _)) => mk }',
+		'let alias = Some\n let make = match flag { true => alias, false => Some }',
+	]) {
+		const program = (call: string) => pendingProgram(updateAndFetch + '\n ' + setup + '\n ' + call);
+		await returnsNone(program('discard make(update)'));
+		await returnsNone(program('discard update |> make'));
+		rejected(program('let p = make(update)\n discard match p { Some(cb) => cb(), _ => false }'), factoryMismatch);
+	}
+});
+
+test('propagation of a known None ends the continuation, even through immutable aliases', async () => {
+	const program = (init: string, propagate = 'discard p?', tail = 'discard update()') =>
+		pendingProgram(updateAndFetch + '\n ' + init + '\n ' + propagate + '\n ' + tail);
+	for (const init of ['let p: Bool? = None', 'let q: Bool? = None\n let p = q', 'let p: Bool? = if flag then None else None']) {
+		await returnsNone(program(init));
+		await returnsNone(program(init, 'let ok = p?'));
+	}
+	for (const init of ['let p = Some(flag)', 'let p: Bool? = if flag then Some(flag) else None', 'let mut p: Bool? = None\n p = Some(flag)']) {
+		rejected(program(init), factoryMismatch);
+	}
+	assert.ok(compile(program('let p: Bool? = None', 'discard p?', 'discard missing()')).diagnostics.some(d => d.code === 'L1010'));
+});
+
 test('awaiting a factory stores the returned callback until it is invoked', async () => {
 	const program = (setup: string, read = 'f()') => `async fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut f = fn() => None
