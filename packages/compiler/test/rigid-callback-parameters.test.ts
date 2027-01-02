@@ -1171,21 +1171,57 @@ test('propagation of a known None ends the continuation, even through immutable 
 	assert.ok(compile(program('let p: Bool? = None', 'discard p?', 'discard missing()')).diagnostics.some(d => d.code === 'L1010'));
 });
 
-test('awaiting a factory stores the returned callback until it is invoked', async () => {
-	const program = (setup: string, read = 'f()') => `async fn choose<T>(x: T, flag: Bool) -> Int? {
+const asyncFactoryProgram = (setup: string) => `async fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut f = fn() => None
  let make = async fn() => fn() -> Unit {
   f = fn() => Some(x)
  }
  let alias = make
  ${setup}
- return ${read}
+ return f()
 }
 pub async fn run(flag: Bool) -> Int? => await choose("text", flag)`;
+
+test('awaiting a factory stores the returned callback until it is invoked', async () => {
 	for (const take of ['let cb = await make()', 'let cb = await alias()', 'let future = make()\n let cb = await future']) {
-		const api = await execute(program(take));
+		const api = await execute(asyncFactoryProgram(take));
 		for (const flag of [false, true]) assert.deepEqual(await api.run(flag), { $tag: 'None', $values: [] });
-		rejected(program(take + '\n discard cb()'), factoryMismatch);
+		rejected(asyncFactoryProgram(take + '\n discard cb()'), factoryMismatch);
+	}
+});
+
+test('parallel entries start their factories and store the returned callbacks by field', async () => {
+	const program = (body: string) => asyncFactoryProgram('let idle = async fn() => fn() -> Unit {}\n ' + body);
+	const pair = 'parallel { action: make(), other: idle() }';
+	for (const take of ['let tasks = await ' + pair, 'let jobs = ' + pair + '\n let tasks = await jobs']) {
+		for (const use of ['', '\n discard tasks.other()', '\n let saved = tasks.action']) {
+			const api = await execute(program(take + use));
+			for (const flag of [false, true]) assert.deepEqual(await api.run(flag), { $tag: 'None', $values: [] });
+		}
+		rejected(program(take + '\n discard tasks.action()'), factoryMismatch);
+		rejected(program(take + '\n let saved = tasks.action\n discard saved()'), factoryMismatch);
+	}
+	rejected(program('let start = async fn() -> Unit {\n  f = fn() => Some(x)\n }\n discard await parallel { action: start() }'), factoryMismatch);
+});
+
+test('parallel try keeps callbacks in the corresponding success field or error payload', async () => {
+	const program = (kind: string, call: string) => `async fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let make = async fn() -> Result<fn() -> Unit, fn() -> Unit> => ${kind}(fn() -> Unit {
+  f = fn() => Some(x)
+ })
+ let idle = fn() -> Unit {}
+ let jobs = await parallel try { task: make() }
+ ${call}
+ return f()
+}
+pub async fn run() -> Int? => await choose("text")`;
+	const ok = 'discard match jobs { Ok(v) => v.task(), Err(_) => idle() }';
+	const err = 'discard match jobs { Ok(_) => idle(), Err(cb) => cb() }';
+	for (const [kind, live, skipped] of [['Ok', ok, err], ['Err', err, ok]] as const) {
+		const api = await execute(program(kind, skipped));
+		assert.deepEqual(await api.run(), { $tag: 'None', $values: [] });
+		rejected(program(kind, live), factoryMismatch);
 	}
 });
 

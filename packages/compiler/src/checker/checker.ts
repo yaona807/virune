@@ -1634,7 +1634,7 @@ export class TypeChecker {
 				if (callback && (callback.writes.length || callback.reads.size || callback.result.size)) stored!.add(callback);
 				break;
 			}
-			case 'ParallelExpression': typeId = this.checkParallel(expression, scope); break;
+			case 'ParallelExpression': typeId = this.checkParallel(expression, scope, stored); break;
 			case 'ViewExpression': this.diagnostics.error('L4300', 'view is compiler-controlled and can be used only as a direct component return', expression.span); typeId = this.arena.error; break;
 		}
 		typeId = this.applyExpectedForeignBridge(expression, typeId, expected);
@@ -3424,16 +3424,34 @@ export class TypeChecker {
 		return this.arena.function(parameters, resultType, [], expression.async, effects);
 	}
 
-	private checkParallel(expression: A.ParallelExpression, scope: Scope): TypeId {
+	private checkParallel(expression: A.ParallelExpression, scope: Scope, stored?: PendingLambdas): TypeId {
 		const fields = new Map<string, TypeId>(); let commonError: TypeId | undefined;
+		const successes = stored && expression.tryMode ? new PendingLambdas() : undefined;
 		for (const entry of expression.entries) {
 			if (fields.has(entry.name)) this.diagnostics.error('L2036', `Duplicate parallel entry ${entry.name}`, entry.span);
-			const futureId = this.checkExpression(entry.value, scope); const future = this.arena.get(futureId);
+			// Each entry runs its factory. Callbacks it returns belong to the
+			// resulting field and can be invoked independently of its siblings.
+			const pending = stored && new PendingLambdas();
+			const futureId = this.checkExpression(entry.value, scope, undefined, pending);
+			const future = this.arena.get(futureId);
 			if (future.kind !== 'future') { this.diagnostics.error('L2037', 'parallel entries must be async expressions', entry.value.span); fields.set(entry.name, this.arena.error); continue; }
 			if (expression.tryMode) {
 				const result = this.arena.get(future.value); if (result.kind !== 'result') { this.diagnostics.error('L2038', 'parallel try entries must return Result', entry.value.span); fields.set(entry.name, this.arena.error); continue; }
 				if (commonError !== undefined && !this.arena.equals(commonError, result.error)) this.diagnostics.error('L2039', 'parallel try entries must share the same error type', entry.value.span); commonError ??= result.error; fields.set(entry.name, result.value);
-			} else fields.set(entry.name, future.value);
+				const value = pending?.member('Ok')?.member(0);
+				if (value) successes?.include(entry.name, value);
+				const error = pending?.member('Err');
+				if (error) stored?.include('Err', error);
+			} else {
+				fields.set(entry.name, future.value);
+				if (pending) stored?.include(entry.name, pending);
+			}
+		}
+		// A successful parallel try wraps the whole record in one Ok.
+		if (successes?.size) {
+			const payload = new PendingLambdas();
+			payload.include(0, successes);
+			stored?.include('Ok', payload);
 		}
 		const record = this.arena.add({ kind: 'named', name: `$Parallel${expression.id}`, definitionId: `${this.#moduleId}#$Parallel${expression.id}`, declarationKind: 'record', arguments: [], fields });
 		return this.arena.future(expression.tryMode ? this.arena.result(record, commonError ?? this.arena.error) : record);
