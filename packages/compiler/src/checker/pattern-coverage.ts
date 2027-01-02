@@ -44,7 +44,9 @@ function normalize(pattern: A.Pattern, members: Members): Pattern {
 			for (const field of pattern.fields) {
 				fields.set(field.name, intersect(fields.get(field.name) ?? wildcard, child(field.pattern)));
 			}
-			return constructed(pattern.name, members(pattern).map(name => fields.get(name) ?? wildcard), [pattern.name]);
+			// Every pattern in this column has the same checked record type,
+			// even when imports use different local names for its constructor.
+			return constructed('record', members(pattern).map(name => fields.get(name) ?? wildcard), ['record']);
 		}
 		case 'ListPattern': {
 			let tail: Pattern = pattern.rest ? wildcard : constructed('empty', [], listCases);
