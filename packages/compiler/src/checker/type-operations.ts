@@ -28,7 +28,11 @@ class CaptureBindings extends Map<TypeId, TypeId> {}
 // Mutable storage accessible through a deferred call or escaping value.
 export type MutableReads = Set<MutableSlot>;
 
-interface LatentReads { readonly region: NodeId; readonly reads: MutableReads }
+interface LatentReads { readonly region: NodeId; observe(slot: MutableSlot): void }
+
+// A direct call may have several alternative callees at the same AST
+// node. Their repeated reads have distinct lifetimes within that call.
+type ReaderRegion = NodeId | { readonly active: boolean };
 
 interface ReaderEnd {
 	readonly owner: NodeId | undefined;
@@ -38,10 +42,10 @@ interface ReaderEnd {
 // An earlier closure can read a binding that is later assigned another
 // closure. Assignment adds a directed dependency, even between existing
 // readers. Each fact propagates at most once per slot, including cycles.
-class MutableSlot {
+export class MutableSlot {
 	readonly #sources = new Set<MutableSlot>();
 	readonly #readers = new Set<MutableSlot>();
-	readonly #specializations = new Set<NodeId>();
+	readonly #specializations = new Set<ReaderRegion>();
 	fixedBy: string | undefined;
 
 	public get fixed(): boolean { return this.fixedBy !== undefined; }
@@ -54,7 +58,8 @@ class MutableSlot {
 		return false;
 	}
 
-	private survives(region: NodeId): boolean {
+	private survives(region: ReaderRegion): boolean {
+		if (typeof region !== 'number') return region.active;
 		const end = this.endedReaders.get(region);
 		if (end && !end.escaping?.has(this) && (end.owner === undefined || this.activationRegions?.includes(end.owner))) return false;
 		return this.activationRegions === undefined || !this.activationRegions.includes(region);
@@ -93,6 +98,11 @@ class MutableSlot {
 		return valid;
 	}
 
+	public hasNewSource(known: MutableReads): boolean {
+		for (const source of this.#sources) if (!known.has(source)) return true;
+		return false;
+	}
+
 	public collectSources(reads: MutableReads): void {
 		// An earlier registration can predate sources added on another
 		// path. Only skip slots visited by this particular traversal.
@@ -107,7 +117,7 @@ class MutableSlot {
 		}
 	}
 
-	public specializeAcross(region: NodeId): boolean {
+	public specializeAcross(region: ReaderRegion): boolean {
 		let valid = true;
 		const pending: MutableSlot[] = [this];
 		while (pending.length) {
@@ -122,6 +132,36 @@ class MutableSlot {
 }
 
 /** Type relations and per-checker inference for calls and closures. */
+// A temporary view of the writes that precede a group of reads. Keep
+// these dependencies separate from the caller's live mutable storage.
+export class InvocationWrites {
+	readonly #sources = new Map<MutableSlot, MutableReads>();
+	readonly #fixed = new Map<MutableSlot, string>();
+
+	public add(slot: MutableSlot, source: MutableSlot | undefined, name: string): void {
+		if (!source || source.fixed) {
+			this.#fixed.set(slot, name);
+			return;
+		}
+		let sources = this.#sources.get(slot);
+		if (!sources) this.#sources.set(slot, sources = new Set());
+		sources.add(source);
+	}
+
+	public conflict(reads: MutableReads): string | undefined {
+		if (!this.#fixed.size) return;
+		// Set iteration also visits newly discovered storage, once per slot.
+		for (const slot of reads) {
+			const name = this.#fixed.get(slot);
+			if (name) return name;
+			const sources = this.#sources.get(slot);
+			if (!sources) continue;
+			for (const source of sources) if (!reads.has(source)) source.collectSources(reads);
+		}
+		return undefined;
+	}
+}
+
 export class TypeOperations {
 	readonly #arena: TypeArena;
 	readonly #mutableSlots = new Map<TypeId, MutableSlot>();
@@ -360,13 +400,20 @@ export class TypeOperations {
 
 	// Check the assigned value, not the join of all earlier writes. A
 	// cleanup and a write in opposite arms cannot observe one another.
-	public checkDeferredWrite(before: TypeId, value: TypeId, reads: MutableReads, forward: (slot: MutableSlot, source: MutableSlot) => void): boolean {
-		let valid = true;
+	public visitMutableWrite(before: TypeId, value: TypeId, visit: (slot: MutableSlot, source: MutableSlot | undefined) => void): void {
 		this.matchVariables(before, value, (_, id, assigned) => {
 			const slot = this.#mutableSlots.get(id);
-			if (!slot || !reads.has(slot)) return;
+			if (!slot) return;
 			const source = this.#mutableSlots.get(assigned);
-			if (assigned === slot.parameter || source?.fixed) valid = false;
+			if (assigned === slot.parameter || source) visit(slot, source);
+		});
+	}
+
+	public checkDeferredWrite(before: TypeId, value: TypeId, reads: MutableReads, forward: (slot: MutableSlot, source: MutableSlot) => void): boolean {
+		let valid = true;
+		this.visitMutableWrite(before, value, (slot, source) => {
+			if (!reads.has(slot)) return;
+			if (!source || source.fixed) valid = false;
 			if (source) {
 				source.collectSources(reads);
 				forward(slot, source);
@@ -448,7 +495,7 @@ export class TypeOperations {
 					// T? can flow to Unknown?, but List<T> is invariant.
 					if (position !== 'result' || !this.isAssignable(pattern, actual)) {
 						for (const region of call.repetitionRegions) {
-							if (region === call.latent?.region) capture.collectSources(call.latent.reads);
+							if (region === call.latent?.region) call.latent.observe(capture);
 							else capture.specializeAcross(region);
 						}
 						if (call.deferred) capture.collectSources(call.deferred);

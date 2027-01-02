@@ -356,6 +356,200 @@ test('a single deferred call observes arguments in evaluation order', async () =
 	}
 });
 
+function pendingProgram(body: string, result = 'f()') {
+	return `fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ ${body}
+ return ${result}
+}
+pub fn run(flag: Bool) -> Int? => choose("text", flag)`;
+}
+
+async function returnsNone(text: string) {
+	const api = await execute(text);
+	for (const flag of [false, true]) assert.deepEqual(api.run(flag), { $tag: 'None', $values: [] });
+}
+
+const factoryMismatch = 'Option<T> cannot be used as Option<Int>';
+const incompatibleReader = (name: string) => `A closure or loop reads ${name} at an incompatible type. Annotate the mutable binding with its intended type`;
+
+test('a reassigned callback runs its replacement and preserves a saved copy', async () => {
+	const write = 'fn() -> Unit {\n  f = fn() => Some(x)\n }';
+	const empty = 'fn() -> Unit {}';
+	const setup = `let mut update = ${write}
+ let saved = update`;
+	await returnsNone(pendingProgram(`${setup}
+ update = ${empty}
+ discard update()`));
+	await returnsNone(pendingProgram(`${setup}
+ if flag {
+  update = ${empty}
+ } else {
+  update = ${empty}
+ }
+ discard update()`));
+	rejected(pendingProgram(`${setup}
+ update = ${empty}
+ discard saved()`), factoryMismatch);
+	rejected(pendingProgram(`${setup}
+ if flag {
+  update = ${empty}
+ }
+ discard update()`), factoryMismatch);
+	rejected(pendingProgram(`let mut update = ${empty}
+ update = ${write}
+ discard update()`), factoryMismatch);
+});
+
+test('an unconditional loop exit ends only that repetition', async () => {
+	for (const loop of ['for i in [1, 2]', 'while flag']) {
+		const body = (jump: string) => `${loop} {
+  let earlier: Int? = f()
+  f = fn() => Some(x)
+  ${jump}
+ }`;
+		await returnsNone(pendingProgram(body('break'), 'None'));
+		await returnsNone(pendingProgram(body('if flag {\n   break\n  } else {\n   break\n  }'), 'None'));
+		rejected(pendingProgram(body('break')), factoryMismatch);
+		rejected(pendingProgram(body('continue'), 'None'), incompatibleReader('f'));
+		rejected(pendingProgram(body('if flag {\n   break\n  } else {\n   continue\n  }'), 'None'), incompatibleReader('f'));
+	}
+});
+
+test('unused nested callbacks keep their reads pending across enclosing callbacks', async () => {
+	const setup = (value: string) => `let outer = fn() -> Int? {
+  let read = fn() -> Int? => f()
+  return ${value}
+ }
+ f = fn() => Some(x)`;
+	await returnsNone(pendingProgram(setup('read()'), 'None'));
+	await returnsNone(pendingProgram(setup('None'), 'outer()'));
+	rejected(pendingProgram(setup('read()'), 'outer()'), incompatibleReader('f'));
+});
+
+test('sibling expression arms never observe each other\'s writes', async () => {
+	const setup = `let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let read = fn() -> Unit {
+  let n: Int? = f()
+ }`;
+	for (const arm of [
+		'if flag then update() else read()', 'if !flag then read() else update()',
+		'match flag { true => update(), false => read() }',
+	]) {
+		await returnsNone(pendingProgram(setup + '\n discard ' + arm, 'None'));
+		const selected = setup + '\n let call = ' + arm.replaceAll('()', '') + '\n discard call()';
+		await returnsNone(pendingProgram(selected, 'None'));
+		rejected(pendingProgram(selected), factoryMismatch);
+		rejected(pendingProgram(setup + '\n discard ' + arm), factoryMismatch);
+		rejected(pendingProgram(setup + '\n discard update()\n discard ' + arm, 'None'), incompatibleReader('f'));
+	}
+});
+
+test('constructing or copying an aggregate keeps callback effects pending until use', async () => {
+	const prefix = 'record Action { call: fn() -> Unit }\n';
+	const write = 'fn() -> Unit {\n  f = fn() => Some(x)\n }';
+	for (const [value, use] of [
+		[`[${write}]`, 'for action in alias {\n  discard action()\n }'],
+		[`(${write}, 0)`, 'discard match alias { (action, _) => action() }'],
+		[`Action { call: ${write} }`, 'discard alias.call()'],
+		[`[Action { call: ${write} }]`, 'for action in alias {\n  discard action.call()\n }'],
+	] as const) {
+		const setup = 'let holder = ' + value + '\n let alias = holder';
+		await returnsNone(prefix + pendingProgram(setup));
+		rejected(prefix + pendingProgram(setup + '\n ' + use), factoryMismatch);
+	}
+});
+
+test('a completed read inside a stored invocation cannot observe subsequent writes', async () => {
+	const fetch = 'let fetch = fn() -> Int? => f()';
+	const write = 'f = fn() => Some(x)';
+	for (const read of ['let first = fetch()', 'let first: Int? = f()']) {
+		const step = (result: string) => `${fetch}
+ let step = fn() -> Int? {
+  ${read}
+  ${write}
+  return ${result}
+ }`;
+		await returnsNone(pendingProgram(step('first'), 'step()'));
+		rejected(pendingProgram(step('fetch()'), 'step()'), incompatibleReader('f'));
+		rejected(pendingProgram(step('first') + '\n discard step()', 'step()'), incompatibleReader('f'));
+		await returnsNone(pendingProgram(`${fetch}
+ for i in [1, 2] {
+  ${read}
+  ${write}
+  return first
+ }`, 'None'));
+	}
+	const arms = `${fetch}
+ let step = fn() -> Int? {
+  ${write}
+  return None
+ }`;
+	for (const result of ['if flag then step() else fetch()', 'if !flag then fetch() else step()']) {
+		await returnsNone(pendingProgram(arms, result));
+		rejected(pendingProgram(arms + '\n discard step()', result), incompatibleReader('f'));
+	}
+});
+
+test('a directly awaited callback has completed before the next write', async () => {
+	const program = (before: string, result: string) => `async fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let fetch = async fn() -> Int? => f()
+ let alias = fetch
+ ${before}
+ f = fn() => Some(x)
+ return ${result}
+}
+pub async fn run() -> Int? => await choose("text")`;
+	for (const call of ['fetch()', 'alias()']) {
+		const before = 'let first = await ' + call;
+		const api = await execute(program(before, 'first'));
+		assert.deepEqual(await api.run(), { $tag: 'None', $values: [] });
+		rejected(program(before, 'await ' + call), incompatibleReader('f'));
+		rejected(program('let pending = ' + call, 'await pending'), incompatibleReader('f'));
+	}
+});
+
+test('a late forwarding link reaches only writes preceding the read on this path', async () => {
+	const change = 'route = fn() => source()';
+	const read = 'let first = fetch()';
+	const program = (actions: string) => pendingProgram(`let mut route = fn() => None
+ let mut source = fn() => None
+ let fetch = fn() -> Int? => f()
+ let step = fn() -> Int? {
+  ${actions}
+  return first
+ }
+ source = fn() => Some(x)
+ f = fn() => route()`, 'step()');
+	await returnsNone(program(read + '\n  ' + change));
+	rejected(program(change + '\n  ' + read), incompatibleReader('route'));
+});
+
+test('each possible callee has its own lifetime for repeated reads', async () => {
+	const setup = (action: string) => `let read = fn() -> Unit {
+  let n: Int? = f()
+ }
+ let first = fn() -> Unit {
+  for i in [1, 2] {
+   discard read()
+  }
+ }
+ let second = fn() -> Unit {
+  for j in [1, 2] {
+   ${action}
+   f = fn() => Some(x)
+  }
+ }`;
+	for (const value of ['if flag then first else second', 'match flag { true => first, false => second }']) {
+		const call = '\n let choice = ' + value + '\n discard choice()';
+		await returnsNone(pendingProgram(setup('') + call, 'None'));
+		rejected(pendingProgram(setup('discard read()') + call, 'None'), incompatibleReader('f'));
+	}
+});
+
 test('a specialized reader only constrains a write when it can observe it', async () => {
 	const program = (use: string) => `fn choose<T>(x: T) -> Int? {
  let mut f = fn() => None

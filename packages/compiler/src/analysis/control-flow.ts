@@ -14,6 +14,8 @@ interface StatementAnalysis {
 	readonly fallsThrough: boolean;
 	/** A reachable break targets the immediately enclosing loop. */
 	readonly breaksLoop: boolean;
+	/** A reachable continue targets the immediately enclosing loop. */
+	readonly continuesLoop: boolean;
 	readonly unreachable: readonly SourceSpan[];
 }
 
@@ -22,9 +24,17 @@ export function analyzeControlFlow(block: A.BlockStatement, arena: TypeArena): C
 	return { alwaysTerminates: result.terminates, unreachable: result.unreachable };
 }
 
+// Before type checking a body, unknown expression types conservatively
+// fall through. A jump in a nested loop does not repeat its parent.
+export function canRepeatLoop(body: A.BlockStatement, arena: TypeArena): boolean {
+	const flow = analyzeBlock(body, arena);
+	return flow.fallsThrough || flow.continuesLoop;
+}
+
 function analyzeBlock(block: A.BlockStatement, arena: TypeArena): StatementAnalysis {
 	let terminated = false;
 	let breaksLoop = false;
+	let continuesLoop = false;
 	let fallsThrough = true;
 	const unreachable: SourceSpan[] = [];
 	for (const statement of block.statements) {
@@ -37,19 +47,21 @@ function analyzeBlock(block: A.BlockStatement, arena: TypeArena): StatementAnaly
 		terminated = result.terminates;
 		if (fallsThrough) {
 			breaksLoop ||= result.breaksLoop;
+			continuesLoop ||= result.continuesLoop;
 			fallsThrough = result.fallsThrough;
 		}
 	}
-	return { terminates: terminated, fallsThrough, breaksLoop, unreachable };
+	return { terminates: terminated, fallsThrough, breaksLoop, continuesLoop, unreachable };
 }
 
 function flow(terminates: boolean, unreachable: readonly SourceSpan[] = [], breaksLoop = false): StatementAnalysis {
-	return { terminates, fallsThrough: !terminates, breaksLoop, unreachable };
+	return { terminates, fallsThrough: !terminates, breaksLoop, continuesLoop: false, unreachable };
 }
 
 function analyzeStatement(statement: A.Statement, arena: TypeArena): StatementAnalysis {
 	switch (statement.kind) {
-		case 'ReturnStatement': case 'ContinueStatement': return flow(true);
+		case 'ReturnStatement': return flow(true);
+		case 'ContinueStatement': return { ...flow(true), continuesLoop: true };
 		case 'BreakStatement': return flow(true, [], true);
 		case 'ExpressionStatement': case 'DiscardStatement': return flow(isNever(statement.expression.inferredTypeId, arena));
 		case 'IfStatement': {
@@ -66,6 +78,7 @@ function analyzeStatement(statement: A.Statement, arena: TypeArena): StatementAn
 				terminates: thenResult.terminates && elseResult.terminates,
 				fallsThrough: selected?.fallsThrough ?? (thenResult.fallsThrough || elseResult.fallsThrough),
 				breaksLoop: selected?.breaksLoop ?? (thenResult.breaksLoop || elseResult.breaksLoop),
+				continuesLoop: selected?.continuesLoop ?? (thenResult.continuesLoop || elseResult.continuesLoop),
 				unreachable,
 			};
 		}
