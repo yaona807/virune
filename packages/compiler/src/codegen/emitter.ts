@@ -777,7 +777,7 @@ export class JavaScriptEmitter {
 			if (componentRead !== undefined) return componentRead;
 		}
 		if (expression.name === 'Unit') return unitExpression;
-		if (expression.name === 'expect') return '$viruneExpect';
+		if (expression.name === 'expect') return `((condition) => condition ? ${unitExpression} : panic('Expectation failed'))`;
 		if (['Some', 'None', 'Ok', 'Err', 'panic'].includes(expression.name)) return expression.name;
 		return this.nameOf(expression.symbolId, expression.name);
 	}
@@ -808,7 +808,6 @@ export class JavaScriptEmitter {
 		const callee = this.expression(expression.callee, contextName);
 		if (expression.foreignConstruct === true) return `new (${callee})(${args.join(', ')})`;
 		if (expression.foreignCall !== true && this.acceptsTaskContext(expression.callee)) args.push(contextName);
-		if (callee === '$viruneExpect') return `(${args[0] ?? 'false'} ? ${unitExpression} : panic('Expectation failed'))`;
 		return `${callee}(${args.join(', ')})`;
 	}
 

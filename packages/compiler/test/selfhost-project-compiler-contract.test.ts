@@ -5005,6 +5005,63 @@ test('an import alias named undefined and Unit keep separate values', async () =
 	});
 });
 
+test('expect works directly and as a callback with identical Unit and panic behavior', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [text, passes] of [
+			['pub fn main() -> Unit {\n let undefined = 21\n return expect(true)\n}\n', true],
+			['pub fn main() -> Unit {\n let Error = 22\n return expect(false)\n}\n', false],
+			['pub fn main() -> Unit {\n let verify = expect\n return verify(true)\n}\n', true],
+			['pub fn main() -> Unit {\n let verify: fn(Bool) -> Unit = expect\n return verify(false)\n}\n', false],
+			['fn check(callback: fn(Bool) -> Unit) -> Unit => callback(true)\npub fn main() -> Unit => check(expect)\n', true],
+			['fn check(callback: fn(Bool) -> Unit) -> Unit => callback(false)\npub fn main() -> Unit => check(expect)\n', false],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const checked = await project.compile(request);
+			const standalone = await compileWithSelfhostMvp(module, request);
+			for (const result of [stable, checked, standalone]) {
+				assert.equal(result.accepted, true, text);
+				const execution = await executeKernelOutputWithNode(request, result);
+				if (passes) {
+					assert.equal(execution.panic, null, text);
+					assert.deepEqual(execution.returnValue, { $type: 'undefined' }, text);
+				} else {
+					assert.equal(execution.panic?.name, 'VirunePanic', text);
+					assert.equal(execution.panic?.message, 'Expectation failed', text);
+				}
+			}
+			assert.deepEqual(checked.emittedModules, stable.emittedModules, text);
+		}
+	});
+});
+
+test('expect checks argument count, Bool inputs, result and function type', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const project = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [text, code] of [
+			['pub fn main() -> Unit => expect()\n', 'L2013'],
+			['pub fn main() -> Unit => expect(true, false)\n', 'L2013'],
+			['pub fn main() -> Unit => expect(1)\n', 'L2043'],
+			['pub fn main() -> Unit => expect(missing)\n', 'L1010'],
+			['pub fn main() -> Bool => expect(true)\n', 'L2043'],
+			['pub fn main() -> Unit {\n let verify = expect\n return verify("yes")\n}\n', 'L2043'],
+			['fn check(callback: fn(Int) -> Unit) -> Unit => callback(0)\npub fn main() -> Unit => check(expect)\n', 'L2043'],
+		] as const) {
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(item => item.code), [code], text);
+			for (const result of [await project.compile(request), await compileWithSelfhostMvp(module, request)]) {
+				assert.equal(result.accepted, false, text);
+				assert.deepEqual(result.diagnostics, stable.diagnostics, text);
+				assert.deepEqual(result.emittedModules, [], text);
+			}
+		}
+	});
+});
+
 test('module functions reserve their names for local binding checks irrespective of declaration order', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
