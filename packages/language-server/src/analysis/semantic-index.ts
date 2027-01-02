@@ -522,7 +522,11 @@ function walkSemanticAst(
 			});
 		}
 
-		if (kind === 'TypeReference' && typeof value.name === 'string' && !parameters?.has(value.name) && isSourceSpan(value.span)) {
+		// Tuple and function containers have synthetic names. Their children
+		// carry the individual source references.
+		if (kind === 'TypeReference' && typeof value.name === 'string' && isSourceSpan(value.span)
+			&& value.name !== '$Tuple' && value.name !== '$Function'
+			&& !(parameters?.has(value.name) && refersToTypeParameter(value, semantic))) {
 			const referenced = semantic.globalScope.lookup(value.name);
 			const targetKey = referenced === undefined ? typeReferenceKey(value, semantic, definitionIds) : keys.get(referenced.id);
 			if (targetKey !== undefined) occurrences.push({
@@ -698,6 +702,16 @@ function isDeclarationKind(kind: unknown): boolean {
 		|| kind === 'LetStatement'
 		|| kind === 'ForStatement'
 		|| kind === 'BindingPattern';
+}
+
+// A lambda annotation can resolve to a global type even when an outer
+// declaration has a parameter of that name. Trust the checked reference,
+// falling back to the lexical scope for an incomplete annotation.
+function refersToTypeParameter(reference: Record<string, unknown>, semantic: SemanticModel): boolean {
+	if (typeof reference.resolvedTypeId !== 'number') return true;
+	const resolved = semantic.arena.get(reference.resolvedTypeId);
+	const id = reference.optional && resolved.kind === 'option' ? resolved.value : reference.resolvedTypeId;
+	return id === semantic.arena.error || semantic.arena.get(id).kind === 'typeVariable';
 }
 
 function typeReferenceKey(

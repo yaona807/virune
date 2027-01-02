@@ -298,6 +298,51 @@ pub fn main() -> Int => read(identity(1), ${name} { count: 4 })
 	assert.equal(prepareRenameAt(snapshot, uri, at('Value => x')), undefined);
 });
 
+test('navigation follows the resolved lambda annotation when a type parameter shares its spelling', async () => {
+	const text = `record Value { x: Int }
+fn read<Value>(unused: Value) -> Int {
+ let copy = fn(p: Value) -> Value => p
+ return Value { x: 1 }.x
+}
+pub fn main() -> Int => read(0)
+`;
+	const uri = filePathToUri(join(tmpdir(), 'virune-lambda-annotation.virune'));
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	const snapshot = await new ProjectManager({ getOpenDocuments: () => [document] }).analyze(uri);
+	assert.ok(snapshot);
+	assert.deepEqual(snapshot.result.diagnostics.filter(d => d.severity === 'error'), []);
+	const semantic = snapshot.modulesByPath.get(snapshot.requestedPath)?.semantic;
+	assert.ok(semantic);
+	const param = [...semantic.symbols.values()].find(symbol => symbol.kind === 'parameter' && symbol.name === 'p');
+	assert.ok(param);
+	const resolved = semantic.arena.get(param.typeId);
+	assert.ok(resolved.kind === 'named' || resolved.kind === 'typeVariable');
+	const record = resolved.kind === 'named';
+	const at = (part: string) => document.positionAt(text.indexOf(part));
+	assert.equal(definitionAt(snapshot, uri, at('Value) -> Int')), undefined);
+	assert.equal(definitionAt(snapshot, uri, at('Value) -> Value'))?.targetSelectionRange.start.line, record ? 0 : undefined);
+	assert.equal(referencesAt(snapshot, uri, at('Value { x: Int'), true).length, record ? 4 : 2);
+	const revised = text.replaceAll('Value {', 'Box {');
+	assert.equal(await applyCheckedRename(text, 'Value { x: Int', 'Box'),
+		record ? revised.replace('p: Value) -> Value', 'p: Box) -> Box') : revised);
+});
+
+test('tuple and function annotation containers add no synthetic references', async () => {
+	const text = `record Value { x: Int }
+fn hold<T>(item: T) -> Int {
+ let copy = fn(pair: (Value, Int), next: fn(Value) -> Value) => pair
+ return 0
+}
+`;
+	const uri = filePathToUri(join(tmpdir(), 'virune-composite-annotations.virune'));
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	const snapshot = await new ProjectManager({ getOpenDocuments: () => [document] }).analyze(uri);
+	assert.ok(snapshot);
+	const uses = referencesAt(snapshot, uri, document.positionAt(text.indexOf('Value {')), true);
+	assert.deepEqual(uses.map(site => document.getText(site.range)), ['Value', 'Value', 'Value', 'Value']);
+	assert.equal(await applyCheckedRename(text, 'Value {', 'Item'), text.replaceAll('Value', 'Item'));
+});
+
 test('rename checks only the scopes where a local name is bound', async () => {
 	const text = `pub fn main() -> Int {
 	let total = (fn(n: Int) => n + 1)(3)
