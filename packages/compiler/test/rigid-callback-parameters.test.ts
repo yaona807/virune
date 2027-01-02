@@ -407,6 +407,126 @@ test('a broader guard keeps its own write even when a narrower guard wrote the s
 	}
 });
 
+test('an unguarded arm consumes earlier guard writes only for the inputs it covers', async () => {
+	for (const [target, first, wider, narrower] of [
+		['(flag, flag)', '(true, true)', '(true, _)', '(true, false)'],
+		['if flag then 2 else 3', '2', '1..=2', '0..=1'],
+		['Some(flag)', 'Some(true)', 'Some(_)', 'Some(false)'],
+		['[flag, flag]', '[true, true]', '[true, ..._]', '[true]'],
+	] as const) {
+		const select = (next: string) => pendingProgram(updateAndFetch,
+			'match ' + target + ' { ' + first + ' if !update() => None, ' + next + ' => None, _ => fetch() }');
+		await returnsNone(select(wider));
+		rejected(select(narrower), incompatibleReader('f'));
+		rejected(select(wider + ' if !flag'), incompatibleReader('f'));
+	}
+});
+
+test('constructing a variant stores a callback until the payload is selected or escapes', async () => {
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n ';
+	const program = (body: string) => pendingProgram(setup + body, 'fetch()');
+	await returnsNone(program('let saved = Some(update)'));
+	for (const [value, pattern] of [
+		['Some((idle, update))', 'Some((a, b))'],
+		['(idle, update) |> Some', 'Some((a, b))'],
+		['Ok((idle, update))', 'Ok((a, b))'],
+		['Err((idle, update))', 'Err((a, b))'],
+		['Both(idle, update)', 'Both(a, b)'],
+		['Choice.Both(idle, update)', 'Both(a, b)'],
+	] as const) {
+		const prelude = 'enum Choice { Both(fn() -> Bool, fn() -> Bool) }\n';
+		const call = (item: string) => prelude + program('let p = ' + value + '\n discard match p { ' + pattern + ' => ' + item + '(), _ => false }');
+		await returnsNone(call('a'));
+		rejected(call('b'), incompatibleReader('f'));
+	}
+	const consume = 'fn use(p: Option<fn() -> Bool>) -> Bool => match p { Some(cb) => cb(), None => false }\n';
+	rejected(consume + program('let saved = Some(update)\n discard use(saved)'), incompatibleReader('f'));
+});
+
+test('returning a callback from a local factory keeps the result pending', async () => {
+	for (const make of ['fn() => update', 'fn() => fn() -> Bool {\n  f = fn() => Some(x)\n  return true\n }',
+		'fn() -> fn() -> Bool {\n  return update\n }']) {
+		const program = (call: string) => pendingProgram(updateAndFetch + '\n let make = ' + make + '\n let saved = make()\n ' + call, 'fetch()');
+		await returnsNone(program(''));
+		rejected(program('discard saved()'), incompatibleReader('f'));
+	}
+});
+
+test('a returned reader retains writes to its local storage on the returning path', async () => {
+	const factory = (body: string, result: string, use: string) =>
+		'fn choose<T>(x: T, flag: Bool) -> Int? {\n let make = fn() -> ' + result + ' {\n  let mut f = fn() => None\n  ' +
+		updateAndFetch + '\n  ' + body + '\n }\n let saved = make()\n return ' + use +
+		'\n}\npub fn run(flag: Bool) -> Int? => choose("text", flag)';
+	for (const [result, value, use] of [
+		['fn() -> Int?', 'fetch', 'saved()'],
+		['fn() -> fn() -> Int?', 'fn() => fetch', 'saved()()'],
+		['Option<fn() -> Int?>', 'Some(fetch)', 'match saved { Some(cb) => cb(), None => None }'],
+	] as const) {
+		const take = 'return ' + value;
+		const branch = 'if flag {\n   discard update()\n   ' + take + '\n  }\n  ' + take;
+		rejected(factory(branch, result, use), incompatibleReader('f'));
+		rejected(factory('discard update()\n  ' + take, result, use), incompatibleReader('f'));
+		await returnsNone(factory(branch, result, 'None'));
+		await returnsNone(factory(take, result, use));
+	}
+});
+
+test('iteration binds the callbacks in the iterable without calling them', async () => {
+	const loop = (value: string, body: string) => pendingProgram(updateAndFetch + '\n let callbacks = ' + value +
+		'\n for cb in callbacks {\n  ' + body + '\n }', 'fetch()');
+	for (const value of ['[update]', '[update, fn() -> Bool => true]']) {
+		await returnsNone(loop(value, ''));
+		rejected(loop(value, 'discard cb()'), incompatibleReader('f'));
+	}
+});
+
+test('a jump skips the rest of this iteration but retains writes to surviving bindings', async () => {
+	for (const jump of ['break', 'continue']) {
+		const branch = 'if flag {\n   f = fn() => Some(x)\n   ' + jump + '\n  }';
+		await returnsNone('fn choose<T>(x: T, flag: Bool) -> Int? {\n for i in [1, 2] {\n  let mut f = fn() => None\n  ' +
+			branch + '\n  return f()\n }\n return None\n}\npub fn run(flag: Bool) -> Int? => choose("text", flag)');
+		for (const read of ['fetch()', 'f()']) {
+			const fresh = 'fn choose<T>(x: T, flag: Bool) -> Int? {\n for i in [1, 2] {\n  let mut f = fn() => None\n  ' +
+				updateAndFetch + '\n  ' + branch + '\n  let item: Int? = ' + read +
+				'\n }\n return None\n}\npub fn run(flag: Bool) -> Int? => choose("text", flag)';
+			await returnsNone(fresh);
+			const wrong = compile(fresh.replace('let item:', 'discard update()\n  let item:'));
+			assert.equal(wrong.output, undefined);
+			assert.ok(wrong.diagnostics.some(d => d.code === 'L2043'), read);
+		}
+		const result = compile(pendingProgram('for i in [1, 2] {\n  ' + branch + '\n }'));
+		assert.equal(result.output, undefined, jump);
+		assert.ok(result.diagnostics.some(d => d.code === 'L2043'), jump);
+	}
+});
+
+test('only a continuing jump can feed a read in a later iteration', async () => {
+	const loop = (jump: string) => pendingProgram(updateAndFetch + '\n for i in [0, 1] {\n' +
+		'  if i == 0 && flag {\n   discard update()\n   ' + jump + '\n  }\n  let v: Int? = fetch()\n }', 'None');
+	await returnsNone(loop('break'));
+	rejected(loop('continue'), incompatibleReader('f'));
+	rejected(loop('break').replace('return None', 'return fetch()'), incompatibleReader('f'));
+});
+
+test('an unreachable jump cannot change the next iteration and its body still type-checks', async () => {
+	const program = (body: string) => pendingProgram(updateAndFetch + '\n while flag {\n' +
+		'  if false {\n   ' + body + '\n   continue\n  }\n  break\n }', 'fetch()');
+	await returnsNone(program('discard update()'));
+	await returnsNone(program('f = fn() => Some(x)'));
+	const invalid = compile(program('let wrong: Int = false'));
+	assert.equal(invalid.output, undefined);
+	assert.ok(invalid.diagnostics.some(d => d.code === 'L2043' && d.message === 'Bool cannot be used as Int'));
+});
+
+test('a callback parameter cannot run before the later arguments are evaluated', async () => {
+	const invoke = 'fn invoke(cb: fn() -> Bool, value: Int?) -> Int? {\n discard cb()\n return value\n}\n';
+	for (const read of ['f()', 'fetch()']) {
+		await returnsNone(invoke + pendingProgram(updateAndFetch, 'invoke(update, ' + read + ')'));
+		rejected(invoke + pendingProgram(updateAndFetch + '\n discard invoke(update, None)', read),
+			read === 'f()' ? factoryMismatch : incompatibleReader('f'));
+	}
+});
+
 test('short-circuit operators check the right operand but only replay reachable writes', async () => {
 	const read = (condition: string) => pendingProgram(updateAndFetch + '\n discard ' + condition, 'fetch()');
 	for (const skipped of ['false && update()', 'true || update()', '!true && update()', 'false && update() && update()']) await returnsNone(read(skipped));
