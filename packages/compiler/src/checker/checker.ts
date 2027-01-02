@@ -26,6 +26,7 @@ import { PendingNamed } from '../types/pending-named.js';
 import { displaySignatureMismatch, displaySignatureType, type SignatureDisplayBinding } from '../types/type-display.js';
 import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
+import { GuardInputs } from './guard-inputs.js';
 import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
 import { InvocationWrites, type MutableReads, type MutableSlot, TypeOperations } from './type-operations.js';
 
@@ -85,72 +86,6 @@ class PendingLambdas extends Set<StoredLambda> {
 		for (const part of values) selected.merge(part);
 		return selected;
 	}
-}
-
-// A guard can only affect a subsequent arm for the same input. Treat
-// patterns as overlapping unless the tested data proves otherwise.
-function disjointPatterns(a: A.Pattern, b: A.Pattern): boolean {
-	if (a.kind === 'LiteralPattern' && b.kind === 'LiteralPattern') return a.value !== b.value;
-	if (a.kind === 'RangePattern') {
-		if (b.kind === 'RangePattern') return a.end < b.start || b.end < a.start;
-		if (b.kind === 'LiteralPattern' && typeof b.value === 'number') return b.value < a.start || b.value > a.end;
-	}
-	if (a.kind === 'LiteralPattern' && b.kind === 'RangePattern') return disjointPatterns(b, a);
-	if (a.kind === 'VariantPattern' && b.kind === 'VariantPattern') {
-		return a.name !== b.name || disjointItems(a.values, b.values);
-	}
-	if (a.kind === 'TuplePattern' && b.kind === 'TuplePattern') return disjointItems(a.items, b.items);
-	if (a.kind === 'ListPattern' && b.kind === 'ListPattern') {
-		return (!a.rest && a.items.length < b.items.length) || (!b.rest && b.items.length < a.items.length)
-			|| disjointItems(a.items, b.items);
-	}
-	if (a.kind === 'RecordPattern' && b.kind === 'RecordPattern') {
-		const fields = new Map(b.fields.map(field => [field.name, field.pattern]));
-		return a.fields.some(field => {
-			const other = fields.get(field.name);
-			return other && disjointPatterns(field.pattern, other);
-		});
-	}
-	if (a.kind === 'OrPattern') return a.alternatives.every(item => disjointPatterns(item, b));
-	if (b.kind === 'OrPattern') return b.alternatives.every(item => disjointPatterns(a, item));
-	return false;
-}
-
-function disjointItems(a: readonly A.Pattern[], b: readonly A.Pattern[]): boolean {
-	return a.some((item, i) => b[i] && disjointPatterns(item, b[i]));
-}
-
-// A later unguarded arm can cut off a guard's effects only when it
-// accepts every input on which the guard might have run.
-function coversPattern(outer: A.Pattern, inner: A.Pattern): boolean {
-	if (outer.kind === 'WildcardPattern' || outer.kind === 'BindingPattern') return true;
-	if (inner.kind === 'OrPattern') return inner.alternatives.every(item => coversPattern(outer, item));
-	if (outer.kind === 'OrPattern') return outer.alternatives.some(item => coversPattern(item, inner));
-	if (outer.kind === 'LiteralPattern') return inner.kind === 'LiteralPattern' && outer.value === inner.value;
-	if (outer.kind === 'RangePattern') {
-		if (inner.kind === 'RangePattern') return outer.start <= inner.start && outer.end >= inner.end;
-		return inner.kind === 'LiteralPattern' && typeof inner.value === 'number' && outer.start <= inner.value && outer.end >= inner.value;
-	}
-	if (outer.kind === 'VariantPattern' && inner.kind === 'VariantPattern') {
-		return outer.name === inner.name && outer.values.length === inner.values.length
-			&& outer.values.every((item, i) => coversPattern(item, inner.values[i]!));
-	}
-	if (outer.kind === 'TuplePattern' && inner.kind === 'TuplePattern') {
-		return outer.items.length === inner.items.length && outer.items.every((item, i) => coversPattern(item, inner.items[i]!));
-	}
-	if (outer.kind === 'ListPattern' && inner.kind === 'ListPattern') {
-		const lengthMatches = outer.rest ? outer.items.length <= inner.items.length : !inner.rest && outer.items.length === inner.items.length;
-		return lengthMatches && outer.items.every((item, i) => coversPattern(item, inner.items[i]!));
-	}
-	if (outer.kind === 'RecordPattern' && inner.kind === 'RecordPattern' && outer.name === inner.name) {
-		const fields = new Map(inner.fields.map(field => [field.name, field.pattern]));
-		return outer.fields.every(field => {
-			if (field.pattern.kind === 'WildcardPattern' || field.pattern.kind === 'BindingPattern') return true;
-			const other = fields.get(field.name);
-			return other && coversPattern(field.pattern, other);
-		});
-	}
-	return false;
 }
 
 interface BindingWrite {
@@ -323,6 +258,7 @@ export class TypeChecker {
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #capturedMutable = new Map<SymbolId, TypeId>();
 	readonly #storedLambdas = new Map<SymbolId, PendingLambdas>();
+	readonly #constructorAliases = new Map<SymbolId, string>();
 	readonly #mutableActivationRegions = new Map<SymbolId, readonly NodeId[]>();
 	#repetitionRegions: readonly NodeId[] = [];
 	readonly #namedTypes = new Map<string, TypeId>();
@@ -882,8 +818,8 @@ export class TypeChecker {
 
 	// Keep ordinary type checking in an unreachable arm. Its assignments,
 	// including a jump out of a surrounding loop, cannot affect live code.
-	private checkIfArm(node: A.BlockStatement | A.IfStatement, scope: Scope, skipped: boolean): RefinementBranch | undefined {
-		if (!skipped) return this.checkBranch(node, scope);
+	private checkConditionalBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, skipped: boolean, loop?: NodeId): RefinementBranch | undefined {
+		if (!skipped) return this.checkBranch(node, scope, loop);
 		const previous = this.#skippedOperand;
 		const parent = this.#branch;
 		this.#skippedOperand = true;
@@ -1006,7 +942,8 @@ export class TypeChecker {
 		// A loop can be skipped. If its body returns on every path, neither
 		// the body's assignments nor its readers can reach the next statement.
 		this.#loopDepth++;
-		const body = this.checkBranch(statement.body, bodyScope, statement.id);
+		const skipped = statement.kind === 'WhileStatement' && this.knownBoolean(statement.condition) === false;
+		const body = this.checkConditionalBranch(statement.body, bodyScope, skipped, statement.id);
 		this.#loopDepth--;
 		this.joinRefinements([body]);
 		if (body?.jumpWrites?.length) {
@@ -1028,6 +965,12 @@ export class TypeChecker {
 
 	private recordEscape(owner: FunctionContext, value: TypeId): void {
 		if (this.#types.hasMutableCapture(value)) (owner.escaping ??= new Set()).add(value);
+	}
+
+	// A skipped return still has a type, but its callbacks cannot be
+	// selected by the caller on a reachable path.
+	private returnedCallbacks(): PendingLambdas | undefined {
+		return this.#skippedOperand ? undefined : this.#currentFunction?.latent?.result;
 	}
 
 	private pendingValue(): PendingLambdas | undefined {
@@ -1100,13 +1043,6 @@ export class TypeChecker {
 		if (!value || value === stored) return;
 		if (stored) stored.merge(value);
 		else for (const callback of value) this.useLambda(callback, expression);
-	}
-
-	private storedReference(expression: A.Expression, scope: Scope): PendingLambdas | undefined {
-		if (expression.kind === 'FieldExpression') return this.pendingValue();
-		if (expression.kind !== 'IdentifierExpression') return;
-		const symbol = scope.lookup(expression.name);
-		return symbol && this.#storedLambdas.get(symbol.id);
 	}
 
 	private useLambda(stored: StoredLambda, reference: A.Expression, direct = false, destination?: PendingLambdas): void {
@@ -1205,7 +1141,7 @@ export class TypeChecker {
 	}
 
 	private applyWrite(write: BindingWrite, replace = false): void {
-		if (this.#capturedMutable.has(write.target.id)) {
+		if (!this.#skippedOperand && this.#capturedMutable.has(write.target.id)) {
 			for (let fn = this.#currentFunction; fn; fn = fn.enclosing) {
 				this.checkCleanupWrite(write, fn);
 				if (fn.latent) break;
@@ -1259,7 +1195,10 @@ export class TypeChecker {
 		branch?.undo.push(() => { target.typeId = before; });
 		// A reader first seen after a conditional write must still
 		// refer to the original storage when the write is unwound.
-		const captured = branch ? this.captureBinding(target, context) : this.#capturedMutable.get(target.id);
+		// Writes in skipped code still affect local type checking in that
+		// block, but never reach live closures or registered cleanups.
+		const captured = this.#skippedOperand ? undefined
+			: branch ? this.captureBinding(target, context) : this.#capturedMutable.get(target.id);
 		// Replaying a live write can expose a new conflict with a loop
 		// reader in the other arm. Report each source assignment once.
 		// A stored lambda's outer write is checked against readers when
@@ -1325,6 +1264,10 @@ export class TypeChecker {
 				else {
 					statement.symbolId = symbol.id; statement.inferredTypeId = expected; this.#symbols.set(symbol.id, symbol);
 					if (stored?.size) this.#storedLambdas.set(symbol.id, stored);
+					if (stored && !symbol.mutable) {
+						const variant = this.variantConstructor(statement.value, scope);
+						if (variant) this.#constructorAliases.set(symbol.id, variant);
+					}
 					if (symbol.mutable) {
 						this.#mutableActivationRegions.set(symbol.id, this.#repetitionRegions);
 						// The initializer can already read other storage. Creating its
@@ -1344,7 +1287,7 @@ export class TypeChecker {
 					}
 					break;
 				}
-				const typeId = statement.value === undefined ? this.arena.unit : this.checkExpression(statement.value, scope, this.#currentFunction?.returnType, this.#currentFunction?.latent?.result);
+				const typeId = statement.value === undefined ? this.arena.unit : this.checkExpression(statement.value, scope, this.#currentFunction?.returnType, this.returnedCallbacks());
 				this.recordReturn(typeId);
 				this.#currentFunction?.returnTypes.push(typeId);
 				if (this.#currentFunction?.returnType !== undefined && !this.isAssignable(typeId, this.#currentFunction.returnType)) this.typeMismatch(typeId, this.#currentFunction.returnType, statement.span);
@@ -1353,8 +1296,8 @@ export class TypeChecker {
 			case 'IfStatement': {
 				this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
 				const known = this.#currentFunction?.typeParameters.size ? this.knownBoolean(statement.condition) : undefined;
-				const thenBranch = this.checkIfArm(statement.thenBlock, scope, known === false);
-				const elseBranch = statement.elseBranch && this.checkIfArm(statement.elseBranch, scope, known === true);
+				const thenBranch = this.checkConditionalBranch(statement.thenBlock, scope, known === false);
+				const elseBranch = statement.elseBranch && this.checkConditionalBranch(statement.elseBranch, scope, known === true);
 				this.joinRefinements([thenBranch, elseBranch]);
 				if (thenBranch?.terminates && elseBranch?.terminates) this.recordReturn();
 				break;
@@ -1525,7 +1468,7 @@ export class TypeChecker {
 			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
-			case 'TryExpression': typeId = this.checkTry(expression, scope); break;
+			case 'TryExpression': typeId = this.checkTry(expression, scope, stored); break;
 			case 'AwaitExpression': typeId = this.checkAwait(expression, scope); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected, stored); break;
 			case 'RecordUpdateExpression': typeId = this.checkRecordUpdate(expression, scope, stored); break;
@@ -2599,6 +2542,7 @@ export class TypeChecker {
 		if (callee.kind === 'IdentifierExpression') {
 			const symbol = scope.lookup(callee.name);
 			if (symbol?.kind === 'variant' || (symbol?.kind === 'builtin' && ['Some', 'Ok', 'Err'].includes(symbol.name))) return symbol.name;
+			if (symbol) return this.#constructorAliases.get(symbol.id);
 		} else if (callee.kind === 'FieldExpression' && callee.target.kind === 'IdentifierExpression') {
 			const symbol = scope.lookup(callee.target.name);
 			if (symbol?.kind === 'type') {
@@ -2622,7 +2566,9 @@ export class TypeChecker {
 				return this.arena.error;
 			}
 		}
-		const stored = this.storedReference(expression.callee, scope);
+		// An inline or computed callee runs after its arguments, just like
+		// a callback loaded from a local or a field.
+		const stored = this.pendingValue();
 		const calleeTypeId = this.checkExpression(expression.callee, scope, undefined, stored);
 		const calleeType = this.arena.get(calleeTypeId);
 		if (pipelineTarget !== undefined && pipelineTarget.kind !== 'CallExpression' && (calleeType.kind !== 'function' || calleeType.parameters.length !== 1)) {
@@ -2833,13 +2779,28 @@ export class TypeChecker {
 		return operand;
 	}
 
-	private checkTry(expression: A.TryExpression, scope: Scope): TypeId {
-		const operandId = this.checkExpression(expression.operand, scope); const operand = this.arena.get(operandId);
+	private checkTry(expression: A.TryExpression, scope: Scope, stored?: PendingLambdas): TypeId {
+		const pending = this.pendingValue();
+		const operandId = this.checkExpression(expression.operand, scope, undefined, pending);
+		const operand = this.arena.get(operandId);
 		const returnId = this.#currentFunction?.returnType;
 		if (returnId === undefined) { this.diagnostics.error('L2020', '? requires an enclosing function with a known return type', expression.span); return this.arena.error; }
 		const returnType = this.arena.get(returnId);
-		if (operand.kind === 'result' && returnType.kind === 'result') { if (!this.arena.equals(operand.error, returnType.error)) this.typeMismatch(operand.error, returnType.error, expression.span); return operand.value; }
-		if (operand.kind === 'option' && returnType.kind === 'option') return operand.value;
+		if (operand.kind === 'result' && returnType.kind === 'result') {
+			if (!this.arena.equals(operand.error, returnType.error)) this.typeMismatch(operand.error, returnType.error, expression.span);
+			// Err propagates out of this function. Only the Ok payload
+			// becomes the value of the expression on the continuing path.
+			const failure = pending?.member('Err');
+			const returned = this.returnedCallbacks();
+			if (failure && returned) returned.include('Err', failure);
+			else this.usePending(failure, expression, undefined);
+			this.usePending(pending?.member('Ok')?.member(0), expression, stored);
+			return operand.value;
+		}
+		if (operand.kind === 'option' && returnType.kind === 'option') {
+			this.usePending(pending?.member('Some')?.member(0), expression, stored);
+			return operand.value;
+		}
 		this.diagnostics.error('L2021', `Cannot propagate ${this.arena.display(operandId)} from function returning ${this.arena.display(returnId)}`, expression.span); return this.arena.error;
 	}
 
@@ -2953,7 +2914,8 @@ export class TypeChecker {
 		const resultTypes: TypeId[] = []; const covered = new Set<string>(); const seenPatterns = new Set<string>(); let wildcard = false;
 		const parent = this.#branch;
 		const branches: (RefinementBranch | undefined)[] = [];
-		const guards: { pattern: A.Pattern; writes: BindingWrite[] }[] = [];
+		const guards: { inputs: GuardInputs; writes: BindingWrite[] }[] = [];
+		const consumed: A.Pattern[] = [];
 		for (const arm of expression.arms) {
 			const child = new Scope(scope); const key = this.checkPattern(arm.pattern, target, child, pending);
 			if (arm.guard === undefined && key === '*') wildcard = true;
@@ -2965,7 +2927,7 @@ export class TypeChecker {
 			// Only earlier guards for this input may have run. Record just the
 			// guard's own writes, never the writes from its result expression.
 			for (const prior of guards) {
-				if (!disjointPatterns(prior.pattern, arm.pattern)) {
+				if (prior.inputs.reaches(arm.pattern, arm.guard === undefined)) {
 					for (const write of prior.writes) this.applyWrite(write);
 				}
 			}
@@ -2977,12 +2939,10 @@ export class TypeChecker {
 				this.requireBool(this.checkExpression(arm.guard, child, this.arena.bool), arm.guard.span);
 				this.#checkingGuard = outer;
 				if (this.#branch?.writes.length) {
-					guards.push({ pattern: arm.pattern, writes: this.#branch.writes.slice() });
+					guards.push({ inputs: new GuardInputs(arm.pattern, consumed), writes: this.#branch.writes.slice() });
 				}
 			} else {
-				for (let i = guards.length - 1; i >= 0; i--) {
-					if (coversPattern(arm.pattern, guards[i]!.pattern)) guards.splice(i, 1);
-				}
+				consumed.push(arm.pattern);
 			}
 			resultTypes.push(this.checkExpression(arm.expression, child, expected, stored));
 			branches.push(this.endBranch(parent));

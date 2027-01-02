@@ -443,6 +443,103 @@ test('constructing a variant stores a callback until the payload is selected or 
 	rejected(consume + program('let saved = Some(update)\n discard use(saved)'), incompatibleReader('f'));
 });
 
+test('guard writes reach only the part of an arm not covered by earlier patterns', async () => {
+	const match = (expression: string) => pendingProgram(updateAndFetch, expression)
+		.replaceAll('flag: Bool', 'flag: Bool, other: Bool').replace('choose("text", flag)', 'choose("text", flag, other)');
+	for (const [target, guard, mask, gap, reader] of [
+		['(flag, other)', '(true, _)', '(true, true)', '(true, false)', '(_, true)'],
+		['Some((flag, other))', 'Some((_, false))', 'Some((true, false))', 'Some((true, true))', 'Some((true, _))'],
+		['[flag, other]', '[true, ..._]', '[true, true]', '[true, false]', '[_, true]'],
+		['if flag then 2 else 4', '2..=3', '2 => None, 3', '1 => None, 3', '_'],
+		['if flag then 2 else 4', '1..=5', '1..=2 => None, 3..=5', '1 => None, 3..=5', '_'],
+	] as const) {
+		const program = (skip: string) => match('match ' + target + ' { ' + guard + ' if !update() => None, ' +
+			skip + ' => None, ' + reader + ' => fetch()' + (reader === '_' ? '' : ', _ => None') + ' }');
+		const api = await execute(program(mask));
+		for (const a of [true, false]) for (const b of [true, false]) assert.deepEqual(api.run(a, b), { $tag: 'None', $values: [] });
+		rejected(program(gap), incompatibleReader('f'));
+		if (!mask.includes('=>')) rejected(program(mask + ' if !flag'), incompatibleReader('f'));
+	}
+});
+
+test('immutable aliases of constructors retain the selected callback payload', async () => {
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n ';
+	const program = (body: string) => pendingProgram(setup + body, 'fetch()');
+	await returnsNone(program('let saved = Some\n let v = saved(update)'));
+	for (const [builder, pattern] of [
+		['Some', 'Some((a, b))'], ['Ok', 'Ok((a, b))'], ['Err', 'Err((a, b))'],
+		['Pair', 'Pair((a, b))'], ['Choice.Pair', 'Pair((a, b))'],
+	] as const) {
+		const prelude = 'enum Choice { Pair((fn() -> Bool, fn() -> Bool)) }\n';
+		const call = (item: string) => prelude + program('let ctor = ' + builder + '\n let make = ctor\n let p = make((idle, update))\n' +
+			' discard match p { ' + pattern + ' => ' + item + '(), _ => false }');
+		await returnsNone(call('a'));
+		rejected(call('b'), incompatibleReader('f'));
+	}
+	const user = 'fn make(action: fn() -> Bool) -> Bool => action()\n';
+	rejected(user + program('let copy = make\n discard copy(update)'), incompatibleReader('f'));
+});
+
+test('propagation projects a success value before a callback can run', async () => {
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n ';
+	const program = (body: string) => pendingProgram(setup + body, 'fetch()');
+	await returnsNone(program('let p = Some(update)\n let unused = p?'));
+	for (const bound of ['let p = Some((idle, update))\n let pair = p?', 'let pair = Some((idle, update))?']) {
+		const select = (name: string) => program(bound + '\n discard match pair { (a, b) => ' + name + '() }');
+		await returnsNone(select('a'));
+		rejected(select('b'), incompatibleReader('f'));
+	}
+});
+
+test('an inline callee runs after its argument has been read', async () => {
+	const call = (argument: string) => '(fn(value: Int?) -> Int? {\n  f = fn() => Some(x)\n  return value\n })(' + argument + ')';
+	for (const read of ['f()', 'fetch()']) {
+		await returnsNone(pendingProgram(updateAndFetch, call(read)));
+		rejected(pendingProgram(updateAndFetch + '\n discard ' + call('None'), read),
+			read === 'f()' ? factoryMismatch : incompatibleReader('f'));
+	}
+});
+
+test('a skipped while body keeps its diagnostics without contributing writes', async () => {
+	const loop = (condition: string, body: string) =>
+		pendingProgram(updateAndFetch + '\n while ' + condition + ' {\n  ' + body + '\n  break\n }', 'fetch()');
+	for (const change of ['f = fn() => Some(x)', 'discard update()']) {
+		for (const skipped of ['false', '!true', 'flag && false']) await returnsNone(loop(skipped, change));
+		rejected(loop('flag', change), incompatibleReader('f'));
+	}
+	rejected(loop('false', 'let wrong: Int = false'), 'Bool cannot be used as Int');
+	await returnsNone(pendingProgram('while false {\n  f = fn() => Some(x)\n }'));
+});
+
+test('a propagated error can return a callback without running the success path', async () => {
+	const callbacks = 'Result<fn() -> Bool, fn() -> Bool>';
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n let attempt = fn() -> ' + callbacks + ' {\n' +
+		'  let p: ' + callbacks + ' = if flag then Err(update) else Ok(idle)\n  let cb = p?\n  return Ok(cb)\n }\n let saved = attempt()';
+	const choose = (arms: string) => pendingProgram(setup + '\n discard match saved { ' + arms + ' }', 'fetch()');
+	await returnsNone(choose('Ok(ok) => ok(), Err(_) => false'));
+	rejected(choose('Ok(_) => false, Err(fail) => fail()'), incompatibleReader('f'));
+});
+
+test('a skipped return cannot supply a callback to a factory or a write to an earlier defer', async () => {
+	for (const keyword of ['if', 'while']) {
+		const factory = (condition: string, cb: string) => pendingProgram(updateAndFetch + '\n let make = fn() -> fn() -> Bool {\n  ' +
+			keyword + ' ' + condition + ' {\n   return ' + cb + '\n  }\n  return fn() => true\n }\n discard make()()', 'fetch()');
+		for (const cb of ['update', 'fn() => update()']) {
+			await returnsNone(factory('false', cb));
+			rejected(factory('flag', cb), incompatibleReader('f'));
+		}
+		const program = (condition: string) => deferredReader('let mut f = fn() => None',
+			'defer save(f())\n ' + keyword + ' ' + condition + ' {\n  f = fn() => Some(x)\n' + (keyword === 'while' ? '  break\n' : '') + ' }');
+		await returnsNone(program('false'));
+		rejected(program('flag'), 'A deferred call reads f at an incompatible type. Annotate the mutable binding with its intended type');
+		const invoke = 'fn invoke(act: fn() -> Unit) -> Unit => act()\n';
+		const indirect = (condition: string) => invoke + program(condition).replace('defer save(f())',
+			'let observe = fn() -> Unit {\n  save(f())\n }\n defer invoke(fn() -> Unit {\n  observe()\n })');
+		await returnsNone(indirect('false'));
+		rejected(indirect('flag'), 'A deferred call reads f at an incompatible type. Annotate the mutable binding with its intended type');
+	}
+});
+
 test('returning a callback from a local factory keeps the result pending', async () => {
 	for (const make of ['fn() => update', 'fn() => fn() -> Bool {\n  f = fn() => Some(x)\n  return true\n }',
 		'fn() -> fn() -> Bool {\n  return update\n }']) {
