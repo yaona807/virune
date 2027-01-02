@@ -173,6 +173,29 @@ test('canonical comparison preserves distinct Unicode names and breaks diagnosti
 	]);
 });
 
+test('the Node executor selects the first entry by the same normalized path as the comparison', async () => {
+	const request = input();
+	const data = output();
+	const main = data.emittedModules[1]!;
+	const alias = { ...main, sourcePath: './src/main.virune' };
+	const other = { ...main, outputPath: 'dist/second.js', code: 'export function main() { return 8; }\n' };
+	const kernel = (name: string, emittedModules: KernelOutputV1['emittedModules']): DifferentialKernelV1 => ({
+		name, async compile() { return { ...data, emittedModules }; }, execute: executeKernelOutputWithNode,
+	});
+	const report = await runDifferentialCase({
+		fixtureId: 'normalized-entry', input: request,
+		left: kernel('canonical', [main, { ...other, sourcePath: alias.sourcePath }]),
+		right: kernel('alias', [alias, other]),
+	});
+	assert.equal(report.left.runtime?.returnValue, 7);
+	assert.equal(report.right.runtime?.returnValue, 7);
+	assert.equal(report.status, 'match');
+	const single = await executeKernelOutputWithNode(request, { ...data, emittedModules: [alias] });
+	assert.equal(single.returnValue, 7);
+	const missing = await executeKernelOutputWithNode(request, { ...data, emittedModules: [data.emittedModules[0]!] });
+	assert.equal(missing.panic?.name, 'EntryOutputMissing');
+});
+
 test('normalization preserves write order at shared destinations and the first matching entry', async () => {
 	for (const [sourcePath, outputPath, before, after] of [
 		['src/main.virune', 'dist/main.js', 2, 1],
