@@ -203,6 +203,42 @@
       ]
     },
     {
+      "id": "invalid-import-after-function",
+      "tags": [
+        "invalid",
+        "module",
+        "import",
+        "diagnostic"
+      ],
+      "source": "fn before() -> Int => read()\nimport { read } from \"./helper.virune\"\npub fn main() -> Int => before()\n",
+      "comparePrimaryDiagnostic": true,
+      "mutations": []
+    },
+    {
+      "id": "invalid-import-reexport-after-type",
+      "tags": [
+        "invalid",
+        "module",
+        "import",
+        "diagnostic"
+      ],
+      "source": "unsafe module\nimport { read } from \"./helper.virune\"\ntype Count = Int\npub import type { Label } from \"./types.virune\"\n",
+      "comparePrimaryDiagnostic": true,
+      "mutations": []
+    },
+    {
+      "id": "invalid-import-javascript-after-record",
+      "tags": [
+        "invalid",
+        "module",
+        "import",
+        "diagnostic"
+      ],
+      "source": "record A { value: Int }\n// separator\nimport js \"pkg\"\n",
+      "comparePrimaryDiagnostic": true,
+      "mutations": []
+    },
+    {
       "id": "invalid-lex-character",
       "tags": [
         "invalid",
