@@ -144,9 +144,8 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 		const { sourcePath, outputPath } = artifact;
 		outputs.push({ sourcePath, path: outputPath, text: code });
 		if (transpiled.sourceMapText !== undefined) outputs.push({ sourcePath, path: outputPath + '.map', text: transpiled.sourceMapText });
-		const normalizedExports = [...artifact.exports].sort((left, right) => left.name.localeCompare(right.name));
 		const sourceHash = digest(sourceText);
-		const abiHash = digest(JSON.stringify(normalizedExports));
+		const abiHash = digest(JSON.stringify(artifact.exports));
 		const abi = `${JSON.stringify({
 			schemaVersion: 1,
 			abiVersion: INTEROP_ABI_VERSION,
@@ -155,7 +154,7 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 			source: relative(root, artifact.sourcePath).replaceAll('\\', '/'),
 			sourceHash,
 			abiHash,
-			exports: normalizedExports,
+			exports: artifact.exports,
 		}, null, 2)}\n`;
 		outputs.push({ sourcePath, path: artifact.abiPath, text: abi });
 	}
@@ -242,7 +241,10 @@ function validateAdapterSource(sourceFile: ts.SourceFile, checker: ts.TypeChecke
 			async: promised !== undefined,
 		});
 	}
-	return { exports: exports.sort((left, right) => left.name.localeCompare(right.name)), errors };
+	// Use the same ordinal order for the returned artifact and its on-disk
+	// ABI. Locale collation can even tie distinct exported names.
+	exports.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
+	return { exports, errors };
 }
 
 function digest(value: string): string {

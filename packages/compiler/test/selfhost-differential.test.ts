@@ -137,6 +137,42 @@ pub fn main() -> List<Bool> {
 	assert.deepEqual(runtime.returnValue, [false, false, false, false, false, false, false, true, true, true]);
 });
 
+test('canonical comparison preserves distinct Unicode names and breaks diagnostic ties', async () => {
+	const names = ['ä', 'a\u0308'];
+	const position = { offset: 0, line: 1, column: 1 };
+	const span = { start: position, end: position };
+	const kernel = (order: string[], text = 'same'): DifferentialKernelV1 => ({
+		name: order[0]!,
+		async compile() {
+			const data = output();
+			return {
+				...data,
+				emittedModules: order.map(name => ({
+					...data.emittedModules[0]!, sourcePath: name + '.virune', outputPath: name + '.js',
+				})),
+				exportedSymbols: order.map(name => ({ ...data.exportedSymbols[0]!, name })),
+				dependencies: order.map(specifier => ({ ...data.dependencies[0]!, specifier })),
+				diagnostics: order.map(help => ({
+					code: 'T0001', severity: 'warning', message: text, span, help,
+					related: order.map(message => ({ message, span })),
+					fixes: order.map(title => ({ kind: 'insert', title, text: 'ok' })),
+				})),
+			};
+		},
+	});
+	const reversed = [...names].reverse();
+	const sample = { fixtureId: 'ordinal', input: input(), left: kernel(names) };
+	const report = await runDifferentialCase({ ...sample, right: kernel(reversed) });
+	assert.deepEqual(report.differences, []);
+	assert.equal(report.status, 'match');
+	const changed = await runDifferentialCase({ ...sample, right: kernel(reversed, 'changed') });
+	assert.equal(changed.passed, false);
+	assert.deepEqual(changed.unexplainedDifferences.map(item => item.path), [
+		'$.compiler.output.diagnostics[0].message',
+		'$.compiler.output.diagnostics[1].message',
+	]);
+});
+
 test('canonical ordering and source-map key order do not create differences', async () => {
 	const left = { name: 'left', async compile() { return output(); } } satisfies DifferentialKernelV1;
 	const right = {

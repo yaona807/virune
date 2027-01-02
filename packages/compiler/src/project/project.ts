@@ -829,10 +829,16 @@ function hasLocalInterface(module: A.ModuleNode): boolean {
 		&& !module.declarations.some(item => item.kind === 'FunctionDeclaration' && item.internal === true);
 }
 
+// Interface fingerprints are part of the incremental build identity.
+// Order both the export names and the fields of each signature by code unit.
+function compareEntryNames([left]: [string, unknown], [right]: [string, unknown]): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver, reexportTypes: WeakMap<ExportEntry, string>): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
-		.sort(([left], [right]) => left.localeCompare(right))
+		.sort(compareEntryNames)
 		.map(([name, entry]) => {
 			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
 			if (entry.visibility === 'public' && entry.originPath !== path) {
@@ -910,7 +916,7 @@ function canonicalAst(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(canonicalAst);
 	if (value === null || typeof value !== 'object') return value;
 	const result: Record<string, unknown> = {};
-	for (const [key, child] of Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right))) {
+	for (const [key, child] of Object.entries(value as Record<string, unknown>).sort(compareEntryNames)) {
 		if (['id', 'span', 'documentation', 'symbolId', 'inferredTypeId', 'resolvedTypeId'].includes(key)) continue;
 		result[key] = canonicalAst(child);
 	}
