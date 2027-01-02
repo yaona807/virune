@@ -3,6 +3,33 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { buildProject, ProjectBuildCache } from '../src/project/project.js';
 
+test('interface and importer fingerprints are independent of host case ordering', async t => {
+	const root = resolve('virtual-case-order');
+	const entry = join(root, 'src/main.virune');
+	const library = join(root, 'src/lib.virune');
+	const files = new Map([
+		[join(root, 'virune.json'), '{}'],
+		[entry, 'import { key } from "./lib.virune"\npub fn main() -> Int => key()\n'],
+		[library, 'pub fn Key() -> Int => 1\npub fn key() -> Int => 2\n'],
+	]);
+	const host = { async readFile(path: string) { return files.get(path)!; } };
+	async function fingerprints(caseFirst: 'upper' | 'lower') {
+		const collator = new Intl.Collator('en', { caseFirst });
+		const order = t.mock.method(String.prototype, 'localeCompare', function (this: string, other: string) {
+			return collator.compare(this, other);
+		});
+		try {
+			const incrementalCache = new ProjectBuildCache();
+			const result = await buildProject(root, { write: false, host, incrementalCache });
+			assert.deepEqual(result.diagnostics, []);
+			return [incrementalCache.get(library)!.interfaceHash, incrementalCache.get(entry)!.buildFingerprint];
+		} finally {
+			order.mock.restore();
+		}
+	}
+	assert.deepEqual(await fingerprints('upper'), await fingerprints('lower'));
+});
+
 test('warm fingerprints follow output config and signatures through an unchanged re-export', async () => {
 	const root = resolve('virtual-forwarding');
 	const files = new Map([

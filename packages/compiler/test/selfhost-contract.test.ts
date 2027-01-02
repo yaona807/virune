@@ -41,6 +41,30 @@ test('kernel input is canonical, deterministic JSON data', () => {
 	assert.deepEqual(roundTripKernelInput(input), input);
 });
 
+test('kernel paths, modules and imports have an ordinal order even for distinct names that collate alike', () => {
+	const names = ['ä', 'z', 'A', 'a\u0308', 'a', 'Z'];
+	const request = (order: readonly string[]) => kernelInput({
+		entryPath: 'src/A.virune',
+		sources: order.map(name => ({ path: 'src/' + name + '.virune', text: '' })),
+		interopManifest: {
+			version: '1',
+			modules: order.map(specifier => ({
+				specifier,
+				metadata: { imports: order.map(importedName => ({ kind: 'named' as const, importedName })) },
+			})),
+		},
+	});
+	const before = request(names);
+	const initial = JSON.stringify(before);
+	const canonical = validateKernelInput(before);
+	const expected = ['A', 'Z', 'a', 'a\u0308', 'z', 'ä'];
+	assert.deepEqual(canonical.sources.map(item => item.path), expected.map(name => 'src/' + name + '.virune'));
+	assert.deepEqual(canonical.interopManifest.modules.map(item => item.specifier), expected);
+	assert.deepEqual(canonical.interopManifest.modules[0]!.metadata.imports!.map(item => item.importedName), expected);
+	assert.deepEqual(roundTripKernelInput(request([...names].reverse())), canonical);
+	assert.equal(JSON.stringify(before), initial);
+});
+
 test('Interop Manifest reserved metadata is typed, canonical, and platform-bound', () => {
 	const input = validateKernelInput(kernelInput({
 		interopManifest: {
