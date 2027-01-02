@@ -333,6 +333,10 @@ fn projectParseDiagnostics(source: ProjectCompilerSourceV1, values: List<ParserD
 	return diagnostics
 }
 
+fn misplacedImport(value: ParserDiagnostic) -> Bool {
+	return value.code == "L0002" && value.message == "Imports must precede declarations"
+}
+
 fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> ParserDiagnostic {
 	let start = value.span.start
 	let end = value.span.end
@@ -349,7 +353,8 @@ fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> Pars
 	}
 	let missingItem = String.startsWith(value.message, "Expected another item before ")
 	let missingCloser = value.message == "Expected ) to end parameters" || value.message == "Expected , or ) after a parameter"
-	if value.code != "L0002" || !missingItem && !missingCloser || end.offset <= start.offset || end.line != start.line {
+	let tokenMismatch = missingItem || missingCloser || misplacedImport(value)
+	if value.code != "L0002" || !tokenMismatch || end.offset <= start.offset || end.line != start.line {
 		return value
 	}
 	// Parser tokens use exclusive code-point ends. Stable mismatch diagnostics
@@ -357,10 +362,14 @@ fn positionProjectParseDiagnostic(text: String, value: ParserDiagnostic) -> Pars
 	let actual = String.slice(text, start.offset, Some(end.offset))
 	let first = legacyDiagnosticPosition(text, start, false)
 	let last = legacyDiagnosticPosition(text, end, true)
+	let mut message = if missingCloser then "Expected RParen, received " + actual else value.message
+	if misplacedImport(value) {
+		message = if actual == "pub" then "Unexpected token pub" else "Expected EOF, received import"
+	}
 	return ParserDiagnostic {
 		code: value.code,
 		severity: value.severity,
-		message: if missingCloser then "Expected RParen, received " + actual else value.message,
+		message: message,
 		span: parserSpan(first, parserPosition(last.offset, last.line, last.column - 1)),
 	}
 }
@@ -6286,9 +6295,26 @@ fn validationProjectTypeDiagnostics(source: ParsedMvpProjectSource, frontendModu
 	return diagnostics
 }
 
+// A standalone module can contain functions and erased record or enum
+// declarations. Avoid a second parse when imports precede all three.
+// Matching text in strings or comments only triggers a frontend check.
+fn mayHaveMisplacedImport(source: String) -> Bool {
+	if !String.contains(source, "import") {
+		return false
+	}
+	let mut seenDeclaration = false
+	for part in String.split(source, "import") {
+		if seenDeclaration {
+			return true
+		}
+		seenDeclaration = String.contains(part, "fn") || String.contains(part, "record") || String.contains(part, "enum")
+	}
+	return false
+}
+
 pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<String, List<JsonError>> {
 	// A spelling is only a cheap prefilter, never evidence of a type or a call.
-	if !String.contains(source, "Validation") {
+	if !String.contains(source, "Validation") && !mayHaveMisplacedImport(source) {
 		return checkMvpJson(encoded)
 	}
 	let parsed = Json.decode<MvpParseTransport>(Json.parse(encoded)?)?
@@ -6297,14 +6323,28 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 	}
 	let frontend = Json.decode<FrontendParseResult>(Json.parse(parseFrontendCore(source)?)?)?
 	let nodes = frontend.nodes
-	if !moduleUsesValidation(nodes) {
+	let checkValidation = moduleUsesValidation(nodes)
+	if !checkValidation && frontend.accepted {
 		return checkMvpJson(encoded)
 	}
 	let mut errors: List<MvpDiagnostic> = []
 	let mut scope: List<(String, Int)> = []
 	if !frontend.accepted {
 		for issue in frontend.diagnostics {
-			errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
+			if !misplacedImport(issue) {
+				if checkValidation {
+					errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
+				}
+				continue
+			}
+			let positioned = positionProjectParseDiagnostic(source, issue)
+			// The standalone adapter converts only the end offset to inclusive.
+			let end = positioned.span.end
+			let location = parserSpan(positioned.span.start, parserPosition(end.offset + 1, end.line, end.column))
+			errors = List.append(errors, standaloneMvpDiagnostic(positioned.code, positioned.message, location))
+		}
+		if List.isEmpty(errors) {
+			return checkMvpJson(encoded)
 		}
 	} else {
 		let declarations = projectAstNodeAt(nodes, frontend.root).children

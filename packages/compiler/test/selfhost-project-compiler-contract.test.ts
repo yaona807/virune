@@ -695,6 +695,67 @@ test('function types check effect names even in unused declarations', async () =
 	});
 });
 
+test('standalone MVP rejects imports after functions and erased record declarations', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const before of ['fn before() -> Int => 1', 'record Before { id: Int }', 'enum Mode { On, Off }']) {
+			const text = ['// 😀', before, 'import { get } from "./helper.virune"', 'pub fn main() -> Int => 7', ''].join('\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const actual = await compileWithSelfhostMvp(module, request);
+			assert.equal(stable.diagnostics[0]?.code, 'L0002');
+			assert.equal(actual.accepted, false, text);
+			assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(actual.emittedModules, []);
+		}
+		const comment = '// fn after import\nimport { get } from "./helper.virune"\npub fn main() -> String => "import"\n';
+		const control = await compileWithSelfhostMvp(module, { ...input, entryPath, sources: [{ path: entryPath, text: comment }] });
+		assert.equal(control.accepted, true);
+	});
+});
+
+test('project preview rejects imports after declarations and accepts a reordered module', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('import-order', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4, { reuseModuleBodies: true, deltaReply: true },
+		);
+		for (const [clause, declaration] of [
+			['import { get } from "./helper.virune"', 'fn before() -> Int => get()'],
+			['import type { A as Label } from "./helper.virune"', 'fn before() -> Int => 7'],
+			['pub import type { A } from "./helper.virune"', 'fn before() -> Int => 7'],
+		] as const) {
+			for (const late of [false, true, true, false]) {
+				const lines = late ? [declaration, clause] : [clause, declaration];
+				const text = ['// 😀', ...lines, 'pub fn main() -> Int => before()', ''].join('\r\n');
+				const sources = [
+					{ path: 'src/helper.virune', text: 'pub record A { id: Int }\npub fn get() -> Int => 8\n' },
+					{ path: entryPath, text },
+				];
+				const request = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const cached = session.compile(request);
+				assert.equal(stable.accepted, !late, text);
+				assert.equal(fresh.accepted, stable.accepted, text);
+				assert.deepEqual({ ...cached, stats: fresh.stats }, fresh, text);
+				if (late) {
+					assert.equal(fresh.diagnostics[0]?.code, 'L0002');
+					assert.deepEqual(projectCompilerResultToKernelOutput(fresh).diagnostics[0], stable.diagnostics[0], text);
+					assert.deepEqual(fresh.emittedModules, []);
+				} else {
+					assert.ok(fresh.emittedModules.some(item => item.sourcePath === entryPath));
+				}
+			}
+		}
+	});
+});
+
 test('project preview aligns the missing parameter closer before a return arrow', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
