@@ -32,9 +32,10 @@ async function collectInteropFiles(root: string, outputRoot: string): Promise<{ 
 // Keep the copy plan on the provider instance that checks this build.
 // A concurrent project (or a normal provider) must see only its own files.
 export const runtimeAssetCopies = Symbol.for('virune.project.runtime-assets.v1');
+export type PlannedAsset = string | { readonly text: string };
 interface PlannedProviderOptions {
 	readonly projectRoot: string;
-	readonly [runtimeAssetCopies]?: ReadonlyMap<string, string>;
+	readonly [runtimeAssetCopies]: ReadonlyMap<string, PlannedAsset>;
 }
 
 // The adapter emitter and CLI must agree on which files are inputs.

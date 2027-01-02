@@ -10,8 +10,8 @@ export const repositoryRoot = join(dirname(fileURLToPath(import.meta.url)), '..'
 const cli = join(repositoryRoot, 'packages/cli/dist/src/entry.js');
 const temporaryRoot = join(repositoryRoot, '.test-tmp');
 
-export async function runCli(args: readonly string[], cwd = repositoryRoot): Promise<{ stdout: string; stderr: string }> {
-	return execute(process.execPath, [cli, ...args], { cwd, encoding: 'utf8' });
+export async function runCli(args: readonly string[], cwd = repositoryRoot, env = process.env): Promise<{ stdout: string; stderr: string }> {
+	return execute(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
 }
 
 export async function makeCliProject(): Promise<string> {

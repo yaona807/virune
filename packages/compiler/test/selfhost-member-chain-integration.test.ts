@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildProject } from '../src/project/project.js';
+import { compileWithLegacyKernel } from '../src/selfhost/legacy-adapter.js';
 import { createSelfhostMvpKernel, type SelfhostMvpModule } from '../src/selfhost/mvp-adapter.js';
 import { executeKernelOutputWithNode } from '../src/selfhost/node-executor.js';
 import type { KernelInputV1 } from '../src/selfhost/contract.js';
@@ -78,16 +79,43 @@ const nonCallableSource = [
 	'',
 ].join('\n');
 
+async function checkCallbackReceiver(loaded: { root: string; module: SelfhostMvpModule }) {
+	// CallableHolder is built into the MVP fixture. Give the stable compiler
+	// its explicit declaration and observe both calls from JavaScript.
+	const source = 'pub fn main(make: fn() -> CallableHolder) -> Int => make().callback(4)\n';
+	const stable = await compileWithLegacyKernel(input('pub record CallableHolder { callback: fn(Int) -> Int }\n' + source));
+	const generated = await createSelfhostMvpKernel(loaded.module).compile(input(source));
+	for (const [name, output] of [['stable', stable], ['generated', generated]] as const) {
+		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics));
+		const path = join(loaded.root, name + '-callback.mjs');
+		await writeFile(path, output.emittedModules[0]!.code);
+		let evaluations = 0;
+		const received: unknown[][] = [];
+		const holder = {
+			callback(...args: unknown[]): number {
+				assert.equal(this, holder);
+				received.push(args);
+				return args.length;
+			},
+		};
+		const api = await import(pathToFileURL(path).href) as { main(make: () => typeof holder): number };
+		assert.equal(api.main(() => { evaluations++; return holder; }), 1);
+		assert.equal(evaluations, 1);
+		assert.deepEqual(received, [[4]]);
+	}
+}
+
 test('member chains resolve typed fields and callable fields through the generated compiler', async () => {
 	const loaded = await loadMvpModule();
 	try {
+		await checkCallbackReceiver(loaded);
 		const request = input(runtimeSource);
 		const output = await createSelfhostMvpKernel(loaded.module).compile(request);
 		assert.equal(output.accepted, true, JSON.stringify(output.diagnostics, null, 2));
 		assert.deepEqual(output.diagnostics, []);
 		const emittedCode = output.emittedModules.map(module => module.code).join('\n');
 		assert.match(emittedCode, /\)\.span\)\.start\)\.offset/);
-		assert.match(emittedCode, /\)\.callback\)\(4, \$ctx\)/);
+		assert.match(emittedCode, /\(makeCallable\(\$ctx\)\)\.callback\(4\)/);
 		const runtime = await executeKernelOutputWithNode(request, output);
 		assert.equal(runtime.returnValue, 20);
 		assert.equal(runtime.panic, null);

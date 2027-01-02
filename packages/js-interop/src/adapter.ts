@@ -4,7 +4,7 @@ import { dirname, extname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { nodeTypeRoots } from './node-type-roots.js';
 import { planGeneratedFiles, type GeneratedFile } from './generated-files.js';
-import { planInteropFiles } from './interop-files.js';
+import { planInteropFiles, runtimeAssetCopies } from './interop-files.js';
 
 export interface InteropAdapterBuildOptions {
 	readonly projectRoot: string;
@@ -49,25 +49,27 @@ export async function copyInteropRuntimeAssets(options: { readonly projectRoot: 
 	return (await planInteropFiles(options)).copyRuntimeAssets();
 }
 
-/**
- * Type-checks and optionally emits every `*.interop.ts` file below sourceDir.
- * Runtime output is always plain ESM JavaScript; Node's TypeScript stripping is
- * intentionally not used as it does not perform type checking.
- */
 const buildPlanKey = Symbol.for('@virune/js-interop/build-plan/v1');
-type BuildPlan = Awaited<ReturnType<typeof planInteropFiles>>;
+type BuildPlan = Awaited<ReturnType<typeof planInteropFiles>> & { readonly writeAdapters?: () => Promise<void> };
+type PlanOptions = InteropAdapterBuildOptions & { readonly [buildPlanKey]?: boolean | 'project' };
 
 function adapterResult(options: InteropAdapterBuildOptions, result: InteropAdapterBuildResult, plan: BuildPlan): InteropAdapterBuildResult {
-	if ((options as InteropAdapterBuildOptions & { readonly [buildPlanKey]?: boolean })[buildPlanKey]) {
+	if ((options as PlanOptions)[buildPlanKey]) {
 		Object.defineProperty(result, buildPlanKey, { value: plan });
 	}
 	return result;
 }
 
+/**
+ * Type-checks and optionally emits every `*.interop.ts` file below sourceDir.
+ * Runtime output is always plain ESM JavaScript; Node's TypeScript stripping is
+ * intentionally not used as it does not perform type checking.
+ */
 export async function buildInteropAdapters(options: InteropAdapterBuildOptions): Promise<InteropAdapterBuildResult> {
 	const plan = await planInteropFiles(options);
 	const { root, sourceRoot, outputRoot, adapters: files, outputConflict, copyErrors } = plan;
 	const write = options.write === true;
+	const deferred = (options as PlanOptions)[buildPlanKey] === 'project';
 	if (files.length === 0) return adapterResult(options, { files: [], artifacts: [], diagnostics: copyErrors }, plan);
 
 	const compilerOptions: ts.CompilerOptions = {
@@ -121,7 +123,7 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 	}
 
 	const inPlace = relative(sourceRoot, outputRoot) === '';
-	if (diagnostics.length > 0 || (!write && !inPlace)) return adapterResult(options, { files, artifacts, diagnostics }, plan);
+	if (diagnostics.length > 0 || (!write && !inPlace && !deferred)) return adapterResult(options, { files, artifacts, diagnostics }, plan);
 	const outputs: GeneratedFile[] = [];
 
 	for (const artifact of artifacts) {
@@ -160,6 +162,22 @@ export async function buildInteropAdapters(options: InteropAdapterBuildOptions):
 	const generated = await planGeneratedFiles(root, outputs, () => inPlace);
 	for (const file of generated.conflicts) {
 		diagnostics.push(`Cannot overwrite ${relative(root, file.path)} inside the source directory. Choose a separate outDir or move the existing file.`);
+	}
+	if (deferred && diagnostics.length === 0) {
+		// Check imports against this build's JavaScript, including a clean
+		// output directory. Never publish an adapter from a rejected build.
+		const assets = new Map(plan.providerOptions[runtimeAssetCopies]);
+		for (const file of outputs) {
+			if (file.path.endsWith('.mjs')) assets.set(file.path, { text: file.text });
+		}
+		const providerOptions = { ...plan.providerOptions, [runtimeAssetCopies]: assets };
+		const writeAdapters = async () => {
+			// In-place compiler output may just have updated the same receipt
+			// file. Read it again before adding the adapter receipts.
+			const current = inPlace ? await planGeneratedFiles(root, outputs, () => true) : generated;
+			await current.write();
+		};
+		return adapterResult(options, { files, artifacts, diagnostics }, { ...plan, providerOptions, writeAdapters });
 	}
 	if (write && diagnostics.length === 0) await generated.write();
 	return adapterResult(options, { files, artifacts, diagnostics }, plan);

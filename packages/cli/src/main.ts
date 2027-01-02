@@ -63,9 +63,10 @@ interface InteropBuildPlan {
 	readonly providerOptions: TypeScriptInteropProviderOptions;
 	readonly outputConflict: (path: string) => string | undefined;
 	readonly copyRuntimeAssets: () => Promise<unknown>;
+	readonly writeAdapters?: () => Promise<void>;
 }
 
-async function prepareInteropAdapters(root: string, write: boolean) {
+async function prepareInteropAdapters(root: string, write: boolean, mode: 'standalone' | 'project' = 'standalone') {
 	const config = await loadConfig(root);
 	const paths = { projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir };
 	const compilerPlan = (buildProject as typeof buildProject & { readonly [outputPlanKey]?: boolean })[outputPlanKey];
@@ -76,7 +77,7 @@ async function prepareInteropAdapters(root: string, write: boolean) {
 		if (shared) throw new InteropAdapterBuildError(['An in-place or parent output directory requires matching compiler and JS-interop build protection. Choose a separate outDir or update both packages.']);
 		console.error('warning: mixed compiler and JS-interop versions do not provide all build-output protections.');
 	}
-	const options = { ...paths, write, [interopPlanKey]: true };
+	const options = { ...paths, write, [interopPlanKey]: mode === 'project' ? 'project' : true };
 	const result = await buildInteropAdapters(options);
 	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
 	const plan = (result as typeof result & { readonly [interopPlanKey]?: InteropBuildPlan })[interopPlanKey];
@@ -84,7 +85,7 @@ async function prepareInteropAdapters(root: string, write: boolean) {
 }
 
 async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
-	const { paths, plan } = await prepareInteropAdapters(root, write);
+	const { paths, plan } = await prepareInteropAdapters(root, write, 'project');
 	if (plan === undefined) {
 		// Older JS-interop packages do not supply a plan. Keep the original
 		// CLI behavior for those explicitly mixed installations.
@@ -114,6 +115,7 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 		// only half of a rejected project, or assume its protection exists.
 		if (!write || result.diagnostics.some(item => item.severity === 'error')) return result;
 		await plan.copyRuntimeAssets();
+		await plan.writeAdapters?.();
 		return buildProject(root, { write: true, additionalEntries, jsInteropProvider });
 	}
 	const outputs = await outputPlan();
@@ -124,6 +126,7 @@ async function buildViruneProject(root: string, write: boolean, additionalEntrie
 	if (write && !result.diagnostics.some(item => item.severity === 'error')) {
 		await plan.copyRuntimeAssets();
 		await outputs.write();
+		await plan.writeAdapters?.();
 	}
 	return result;
 }
@@ -309,20 +312,21 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 }
 
 async function apiCommand(commandArgs: readonly string[]): Promise<number> {
-	const valueAfter = (name: string): string | undefined => {
-		const index = commandArgs.indexOf(name);
-		return index < 0 ? undefined : commandArgs[index + 1];
+	const usage = () => {
+		console.error('Usage: virune api [project] [--out path] [--check]');
+		return 2;
 	};
-	const positional: string[] = [];
-	for (let index = 0; index < commandArgs.length; index++) {
-		const argument = commandArgs[index]!;
-		if (argument === '--out') { index++; continue; }
-		if (argument.startsWith('--')) continue;
-		positional.push(argument);
-	}
-	const root = resolve(positional[0] ?? '.');
-	const output = valueAfter('--out');
-	const check = commandArgs.includes('--check');
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, check: { type: 'boolean' } },
+		});
+	} catch { return usage(); }
+	const { positionals, values: { out = [], check = false } } = parsed;
+	if (positionals.length > 1 || out.length > 1 || out[0] === '') return usage();
+	const root = resolve(positionals[0] ?? '.');
+	const [output] = out;
 	const result = await createApiSnapshot({ root, ...(output === undefined ? {} : { output }), check });
 	console.log(`${check ? 'Checked' : 'Wrote'} public API snapshot ${result.path}`);
 	return 0;
