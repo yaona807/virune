@@ -19,9 +19,11 @@ export async function collect<T>(stream: Stream<T>): Promise<readonly T[]> {
 }
 
 export async function* take<T>(stream: Stream<T>, count: number): Stream<T> {
-	let index = 0;
+	if (count <= 0) return;
+	let yielded = 0;
 	for await (const value of stream) {
-		if (index++ >= count) return;
 		yield value;
+		// Stop before requesting another possibly effectful element.
+		if (++yielded >= count) return;
 	}
 }
