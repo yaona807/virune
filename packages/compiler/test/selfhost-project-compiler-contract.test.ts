@@ -10528,17 +10528,28 @@ test('type-only function imports reserve names without emitting a runtime import
 	});
 });
 
+function signatureProjectCompiler(module: GeneratedCompiler, key: string) {
+	const compiler = module as GeneratedCompiler & {
+		parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+		compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+	};
+	const session = createCheckedProjectSession(
+		createFrontendParseSession(key, compiler.parseFrontendContract, () => undefined),
+		compiler.compileProjectCheckedV4,
+		{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+	);
+	return (request: ProjectInput) => {
+		const cold = compileWithProjectCompilerBoundary(module, request);
+		for (let repeat = 0; repeat < 2; repeat++) {
+			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold, request.sources[0]?.text);
+		}
+		return projectCompilerResultToKernelOutput(cold);
+	};
+}
+
 test('a type-only function still exposes imported types through its public signature', async () => {
 	await withGeneratedCompiler(async (module, input) => {
-		const compiler = module as GeneratedCompiler & {
-			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
-			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
-		};
-		const session = createCheckedProjectSession(
-			createFrontendParseSession('function-signature', compiler.parseFrontendContract, () => undefined),
-			compiler.compileProjectCheckedV4,
-			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
-		);
+		const compile = signatureProjectCompiler(module, 'function-signature');
 		const entryPath = 'src/main.virune';
 		const model = { path: 'src/model.virune', text: 'pub record Row { id: Int }\n' };
 		const provider = 'import { Row } from "./model.virune"\npub fn ok() -> Int => 1\n';
@@ -10557,10 +10568,7 @@ test('a type-only function still exposes imported types through its public signa
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
 			const stable = await compileWithLegacyKernel(request);
 			assert.deepEqual(stable.diagnostics.map(d => d.code), valid ? [] : ['L4011']);
-			const cold = compileWithProjectCompilerBoundary(module, request);
-			const warm = session.compile(request);
-			assert.deepEqual({ ...warm, stats: cold.stats }, cold);
-			const preview = projectCompilerResultToKernelOutput(cold);
+			const preview = compile(request);
 			assert.equal(preview.accepted, valid, text);
 			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
 			if (valid) {
@@ -10573,15 +10581,7 @@ test('a type-only function still exposes imported types through its public signa
 
 test('signature checks use the imported record name before generic layout specialization', async () => {
 	await withGeneratedCompiler(async (module, input) => {
-		const compiler = module as GeneratedCompiler & {
-			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
-			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
-		};
-		const session = createCheckedProjectSession(
-			createFrontendParseSession('generic-signature', compiler.parseFrontendContract, () => undefined),
-			compiler.compileProjectCheckedV4,
-			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
-		);
+		const compile = signatureProjectCompiler(module, 'generic-signature');
 		const entryPath = 'src/main.virune';
 		const model = { path: 'src/model.virune', text: 'pub record Box<T> { n: T }\n' };
 		for (const [providerMode, binding, parameter, consumerMode, exposed] of [
@@ -10599,11 +10599,7 @@ test('signature checks use the imported record name before generic layout specia
 			const stable = await compileWithLegacyKernel(request);
 			assert.deepEqual(stable.diagnostics.map(d => d.code), exposed ? ['L4011'] : []);
 			if (exposed) assert.ok(stable.diagnostics[0]!.message.includes('type ' + exposed + ';'));
-			const cold = compileWithProjectCompilerBoundary(module, request);
-			for (let repeat = 0; repeat < 2; repeat++) {
-				assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
-			}
-			const preview = projectCompilerResultToKernelOutput(cold);
+			const preview = compile(request);
 			assert.equal(preview.accepted, !exposed, helper.text);
 			assert.deepEqual(preview.diagnostics, stable.diagnostics, helper.text);
 			if (exposed) assert.deepEqual(preview.emittedModules, []);
@@ -10612,17 +10608,70 @@ test('signature checks use the imported record name before generic layout specia
 	});
 });
 
+test('check internal types in public signatures even when only another function is imported', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compile = signatureProjectCompiler(module, 'signature-visibility');
+		const entryPath = 'src/main.virune';
+		for (const [mode, binding, parameter, record, fn, consumer, exposed] of [
+			['type ', 'Hidden', 'Hidden<Int>', 'pub', 'pub', 'type ', ''],
+			['type ', 'Hidden', 'Hidden<Int>', 'internal', 'pub', 'type ', 'Hidden'],
+			['type ', 'Hidden as X', 'X<Int>', 'internal', 'pub', 'type ', 'X'],
+			['', 'Hidden as X', 'List<X<Int>>', 'internal', 'pub', 'type ', 'X'],
+			['type ', 'Hidden as X', 'X<Int>', 'internal', 'pub', '', 'X'],
+			['type ', 'Hidden as X', 'X<Int>', 'internal', 'internal', 'type ', ''],
+			['type ', 'Hidden', 'Hidden<Int>', 'pub', 'pub', 'type ', ''],
+		] as const) {
+			const model = { path: 'src/model.virune', text: record + ' record Hidden<T> { n: T }\n' };
+			const helper = { path: 'src/helper.virune', text: 'import ' + mode + '{ ' + binding + ' } from "./model.virune"\n'
+				+ fn + ' fn leak(p: ' + parameter + ') -> Int => 2\npub fn read() -> Int => 3\n' };
+			const text = 'import ' + consumer + '{ read } from "./helper.virune"\npub fn main() -> Int => 17\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), exposed ? ['L4010'] : []);
+			if (exposed) assert.equal(stable.diagnostics[0]!.message, 'Public declaration leak exposes internal type ' + exposed);
+			const preview = compile(request);
+			assert.equal(preview.accepted, !exposed, helper.text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, helper.text);
+			if (exposed) assert.deepEqual(preview.emittedModules, []);
+			else assert.equal((await executeKernelOutputWithNode(request, preview)).returnValue, 17);
+		}
+	});
+});
+
+test('erasing a function import preserves the signature checks of imported records and enums', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compile = signatureProjectCompiler(module, 'mixed-signature');
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Row { n: Int }\npub record Cell<T> { data: T }\n' };
+		const record = 'pub record Wrap { data: Box<Int>, row: Row }';
+		for (const [declaration, imports, count] of [
+			[record, ['type { read }'], 0],
+			[record, ['type { read, Wrap }'], 2],
+			[record, ['type { Wrap as Item, read }'], 2],
+			[record, ['type { Wrap, leak }'], 2],
+			[record, ['type { read }', 'type { Wrap }'], 2],
+			['pub enum Wrap { E(Row) }', ['{ Wrap }', 'type { read }'], 1],
+			['pub record Wrap { data: Int }', ['type { read, Wrap }'], 0],
+		] as const) {
+			const helper = { path: 'src/helper.virune', text: 'import type { Row, Cell as Box } from "./model.virune"\n'
+				+ declaration + '\npub fn read() -> Int => 3\npub fn leak(row: Row) -> Int => 2\n' };
+			const text = '// 記録 😀\r\n' + imports.map(c => 'import ' + c + ' from "./helper.virune"\r\n').join('')
+				+ 'pub fn main() -> Int => 17\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), Array<string>(count).fill('L4011'));
+			const preview = compile(request);
+			assert.equal(preview.accepted, count === 0, text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			if (count) assert.deepEqual(preview.emittedModules, []);
+			else assert.equal((await executeKernelOutputWithNode(request, preview)).returnValue, 17);
+		}
+	});
+});
+
 test('unavailable signature types are reported once per root and import declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
-		const compiler = module as GeneratedCompiler & {
-			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
-			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
-		};
-		const session = createCheckedProjectSession(
-			createFrontendParseSession('signature-roots', compiler.parseFrontendContract, () => undefined),
-			compiler.compileProjectCheckedV4,
-			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
-		);
+		const compile = signatureProjectCompiler(module, 'signature-roots');
 		const entryPath = 'src/main.virune';
 		const model = { path: 'src/model.virune', text: 'pub record Row { id: Int }\npub record Other { id: Int }\n' };
 		const helper = { path: 'src/helper.virune', text: `import { Row, Other } from "./model.virune"
@@ -10650,9 +10699,7 @@ pub fn ok() -> Int => 5
 			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
 			const stable = await compileWithLegacyKernel(request);
 			assert.deepEqual(stable.diagnostics.map(d => d.code), Array<string>(count).fill('L4011'), text);
-			const cold = compileWithProjectCompilerBoundary(module, request);
-			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold, text);
-			const preview = projectCompilerResultToKernelOutput(cold);
+			const preview = compile(request);
 			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
 			assert.equal(preview.accepted, count === 0, text);
 			if (count) assert.deepEqual(preview.emittedModules, []);

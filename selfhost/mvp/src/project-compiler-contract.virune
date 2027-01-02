@@ -589,8 +589,7 @@ record PackageFunctionLink {
 
 // Lowering erases type-only imports. Retain the original provider and
 // first import item for signature validation, without creating a JS link.
-record TypeOnlyFunctionImport {
-	importer: String
+record TypeOnlySignatureImport {
 	firstItem: ParserSpan
 	bindings: List<DirectImportedBinding>
 }
@@ -598,11 +597,12 @@ record TypeOnlyFunctionImport {
 record SignatureImportScope {
 	path: String
 	names: List<String>
+	typeOnlyFunctions: List<String>
+	typeOnlySignatures: List<TypeOnlySignatureImport>
 }
 
 record ProjectFunctionImports {
 	packageLinks: List<PackageFunctionLink>
-	typeOnly: List<TypeOnlyFunctionImport>
 	signatureScopes: List<SignatureImportScope>
 }
 
@@ -614,18 +614,6 @@ fn firstImportItemSpan(nodes: List<FrontendAstNode>, declaration: FrontendAstNod
 		}
 	}
 	return declaration.span
-}
-
-fn typeOnlyFunctionNames(bindings: ProjectFunctionImports, path: String) -> List<String> {
-	let mut names: List<String> = []
-	for clause in bindings.typeOnly {
-		if clause.importer == path {
-			for binding in clause.bindings {
-				names = List.append(names, binding.localName)
-			}
-		}
-	}
-	return names
 }
 
 // Canonical kernel paths carry the same root/concrete npm scope as Stable.
@@ -903,13 +891,13 @@ fn unavailableFunctionTypes(projectModule: ProjectLinkModulePayload, declaration
 
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, forwarded: List<ForwardedBinding>) -> Result<ProjectFunctionImports, List<ProjectCompilerDiagnosticV1>> {
 	let mut bindings: List<PackageFunctionLink> = []
-	let mut typeOnlyFunctions: List<TypeOnlyFunctionImport> = []
 	let mut signatureScopes: List<SignatureImportScope> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
 		let mut importedValues: List<DirectImportedBinding> = []
 		let mut typeOnlyNames: List<String> = []
+		let mut typeOnlySignatures: List<TypeOnlySignatureImport> = []
 		let mut boundTypeOnlyNames: List<String> = []
 		let mut ordinaryTypes: List<String> = []
 		let mut pendingBindings: List<String> = []
@@ -926,7 +914,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					continue
 				}
 				let owner = optionText(dependency.resolvedPath)
-				let mut functions: List<DirectImportedBinding> = []
+				let mut signatures: List<DirectImportedBinding> = []
 				for bindingId in declaration.children {
 					let binding = projectAstNodeAt(nodes, bindingId)
 					if binding.kind != "ImportItem" {
@@ -943,9 +931,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					let mut direct = DirectImportedBinding { targetPath: owner, importedName: imported, localName: localName }
 					// Keep the original declaration for duplicate diagnostics. A
 					// private, missing or type-only re-export cannot bind a value.
-					if kind == "" {
+					if kind == "" || typeOnly && kind == "RecordDeclaration" {
 						for link in forwarded {
-							if link.path == owner && link.name == imported && link.kind != "RecordDeclaration" {
+							if link.path == owner && link.name == imported {
 								kind = link.kind
 								direct = DirectImportedBinding { targetPath: link.owner, importedName: link.declaredName, localName: localName }
 								break
@@ -986,7 +974,11 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					if typeOnly && visibleKind == "FunctionDeclaration" {
 						typeOnlyNames = List.append(typeOnlyNames, localName)
-						functions = List.append(functions, direct)
+					}
+					// An internal function can refer to other package types. A
+					// record (including an internal one) follows the type closure.
+					if typeOnly && (kind == "FunctionDeclaration" || dataTypeDeclaration(visibleKind)) {
+						signatures = List.append(signatures, direct)
 					}
 					if kind != "" {
 						// A local alias takes the place of the provider's spelling.
@@ -1026,11 +1018,10 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						}
 					}
 				}
-				if List.isNotEmpty(functions) {
-					typeOnlyFunctions = List.append(typeOnlyFunctions, TypeOnlyFunctionImport {
-						importer: projectModule.path,
+				if List.isNotEmpty(signatures) {
+					typeOnlySignatures = List.append(typeOnlySignatures, TypeOnlySignatureImport {
 						firstItem: firstImportItemSpan(nodes, declaration),
-						bindings: functions,
+						bindings: signatures,
 					})
 				}
 				// Other import modes may have a second edge to the same provider.
@@ -1040,8 +1031,13 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		// Retain source spellings before adding local declarations. Lowering
 		// can erase a type-only import or keep just a layout such as Z<Int>,
 		// while a public signature refers to the imported name Z.
-		if List.isNotEmpty(localTypes) {
-			signatureScopes = List.append(signatureScopes, SignatureImportScope { path: projectModule.path, names: localTypes })
+		if List.isNotEmpty(localTypes) || List.isNotEmpty(typeOnlyNames) {
+			signatureScopes = List.append(signatureScopes, SignatureImportScope {
+				path: projectModule.path,
+				names: localTypes,
+				typeOnlyFunctions: typeOnlyNames,
+				typeOnlySignatures: typeOnlySignatures,
+			})
 		}
 		// Imported declarations occupy the same namespace regardless of
 		// source order, visibility within a package, or the import mode.
@@ -1132,7 +1128,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			}
 		}
 	}
-	return if List.isEmpty(diagnostics) then Ok(ProjectFunctionImports { packageLinks: bindings, typeOnly: typeOnlyFunctions, signatureScopes: signatureScopes }) else Err(diagnostics)
+	return if List.isEmpty(diagnostics) then Ok(ProjectFunctionImports { packageLinks: bindings, signatureScopes: signatureScopes }) else Err(diagnostics)
 }
 
 fn hasPackageFunctionLink(links: List<PackageFunctionLink>, importer: String, owner: String, name: String, localName: String) -> Bool {
@@ -1178,16 +1174,15 @@ fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: 
 	return directProjectExportKind(exports, path, name) != ""
 }
 
-// A public function may expose a type declared in its own module, but not
-// one imported from a third module. Resolve the provider's bindings, not
-// the consumer's spellings, before reusing or emitting its signature.
-fn importedDataNames(imports: ProjectFunctionImports, path: String) -> List<String> {
+// Keep the declaring module's bindings separate from the consumer's
+// spellings, even when lowering erases an entire import declaration.
+fn signatureImportScope(imports: ProjectFunctionImports, path: String) -> SignatureImportScope {
 	for scope in imports.signatureScopes {
 		if scope.path == path {
-			return scope.names
+			return scope
 		}
 	}
-	return []
+	return SignatureImportScope { path: path, names: [], typeOnlyFunctions: [], typeOnlySignatures: [] }
 }
 
 fn signatureTypeUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typeParameters: List<String>) -> List<String> {
@@ -1227,8 +1222,8 @@ fn collectFunctionSignatureUses(nodes: List<FrontendAstNode>, function: Frontend
 	return names
 }
 
-fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> List<String> {
-	let mut pending = if function.kind == "FunctionDeclaration" then functionSignatureTypeUses(nodes, function) else [function.text]
+fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, root: FrontendAstNode, imported: List<String>) -> List<String> {
+	let mut pending = if root.kind == "FunctionDeclaration" then functionSignatureTypeUses(nodes, root) else [root.text]
 	// Each nominal declaration is visited at most once. Its own type parameters
 	// hide module bindings, even when reached through a generic instantiation.
 	let mut visited: List<Int> = []
@@ -1286,7 +1281,7 @@ fn exposedImportedTypes(modules: List<ProjectLinkModulePayload>, path: String, n
 		let declarations = projectAstNodeAt(nodes, target.parse.root).children
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
-			if (declaration.kind == "FunctionDeclaration" || declaration.kind == "TypeAliasDeclaration" || declaration.kind == "RecordDeclaration") && declaration.text == name {
+			if (declaration.kind == "FunctionDeclaration" || dataTypeDeclaration(declaration.kind)) && declaration.text == name {
 				return signatureNominalClosure(nodes, declarations, declaration, imported)
 			}
 		}
@@ -1435,19 +1430,13 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 	let mut signatures: List<ProjectExternalSignature> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	let packageLinks = functionImports.packageLinks
-	// The parsed module contains only value imports. Check the public
-	// signatures of erased functions against the current provider too.
-	for clause in functionImports.typeOnly {
-		if clause.importer != projectModule.path {
-			continue
-		}
+	// Lowering drops the entire type-only clause. Walk all its signatures
+	// together so a shared root is reported once at the first import item.
+	for clause in signatureImportScope(functionImports, projectModule.path).typeOnlySignatures {
 		let mut reported: List<String> = []
 		for binding in clause.bindings {
 			let owner = binding.targetPath
-			if directProjectExportKind(exports, owner, binding.importedName) != "FunctionDeclaration" {
-				continue
-			}
-			let exposed = exposedImportedTypes(frontendModules, owner, binding.importedName, importedDataNames(functionImports, owner))
+			let exposed = exposedImportedTypes(frontendModules, owner, binding.importedName, signatureImportScope(functionImports, owner).names)
 			for name in exposed {
 				if !hasFieldName(reported, name) {
 					diagnostics = List.append(diagnostics, unavailableSignatureAt(projectModule, clause.firstItem, name))
@@ -1479,7 +1468,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 			}
 			let mut reported: List<String> = []
-			let imported = importedDataNames(functionImports, targetPath)
+			let imported = signatureImportScope(functionImports, targetPath).names
 			for binding in importValue.bindings {
 				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
 				let functionValue = findImportableFunction(target.moduleValue.functions, binding.importedName, packageAccess)
@@ -1566,9 +1555,9 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						hardUnavailable = true
 						continue
 					}
-					// A local field proof cannot make an imported type part of a
-					// public record signature. Enforce the same boundary as for aliases.
-					if kind == "TypeAliasDeclaration" || kind == "RecordDeclaration" {
+					// A locally known layout cannot make a type from another
+					// module available in a public record or enum signature.
+					if dataTypeDeclaration(kind) {
 						for exposed in exposedImportedTypes(frontendModules, targetPath, binding.importedName, imported) {
 							if !hasFieldName(reported, exposed) {
 								diagnostics = List.append(diagnostics, unavailableSignatureType(projectModule, importValue, exposed))
@@ -2135,7 +2124,7 @@ fn signatureIsPublic(exports: List<ProjectLinkExport>, path: String, declaration
 	return hasDirectProjectExport(exports, path, declaration.text)
 }
 
-fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, validationOnly: Bool) -> List<ProjectCompilerDiagnosticV1> {
+fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, declared: List<ProjectRecordImport>, resolved: List<ProjectRecordImport>, projectModule: ProjectLinkModulePayload, exports: List<ProjectLinkExport>, validationOnly: Bool) -> List<ProjectCompilerDiagnosticV1> {
 	let characters = if validationOnly then String.codePoints(projectModule.source) else modifierCharacters(projectModule.source)
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
@@ -2152,7 +2141,9 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 			privateTypes = List.append(privateTypes, declaration.text)
 		}
 	}
-	for binding in scope {
+	// Visibility follows the imported name, including aliases. A resolved
+	// layout can contain only X<Int> where the signature refers to X.
+	for binding in declared {
 		if binding.importer == projectModule.path && binding.localName != "" && hasRecordDeclaration(records, binding.owner, binding.name) {
 			internalTypes = List.append(internalTypes, binding.localName)
 		}
@@ -2203,7 +2194,7 @@ fn localSignatureVisibilityDiagnostics(records: List<ProjectLinkExport>, scope: 
 	// Preserve the preview's alias support diagnostic when both the
 	// language visibility rule and the lowering boundary reject the alias.
 	if exposesAlias && !validationOnly {
-		diagnostics = match moduleLocalTypeAliases(scope, projectModule, exports, []) {
+		diagnostics = match moduleLocalTypeAliases(resolved, projectModule, exports, []) {
 			Err(issue) => List.append(diagnostics, issue)
 			Ok(_) => diagnostics
 		}
@@ -4314,7 +4305,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 				target: binding.target,
 			})
 		}
-		let typeOnlyFunctions = typeOnlyFunctionNames(functionImports, source.path)
+		let typeOnlyFunctions = signatureImportScope(functionImports, source.path).typeOnlyFunctions
 		let aliasesJson = if cache.parseEnabled then loweringAliasKey(parserAliases, importedAliases, typeOnlyFunctions)? else ""
 		let priorParse = lowerParsePacket(cache.loweringParses, source, aliasesJson)
 		let parseHit = match priorParse {
@@ -6565,7 +6556,7 @@ pub fn checkStandaloneValidationJson(source: String, encoded: String) -> Result<
 		if List.isEmpty(errors) {
 			// Standalone signatures have no import graph. Use the declaration
 			// spans already present in the frontend instead of linking a project.
-			for issue in localSignatureVisibilityDiagnostics([], [], projectModule, [], true) {
+			for issue in localSignatureVisibilityDiagnostics([], [], [], projectModule, [], true) {
 				errors = List.append(errors, standaloneFrontendDiagnostic(source, issue.code, issue.message, issue.span))
 			}
 		}
@@ -7185,7 +7176,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	let functionImports = match packageLinks {
 		Ok(values) => values
-		Err(_) => ProjectFunctionImports { packageLinks: [], typeOnly: [], signatureScopes: [] }
+		Err(_) => ProjectFunctionImports { packageLinks: [], signatureScopes: [] }
 	}
 	let localLinks = functionImports.packageLinks
 	let publicAliasImports: List<ImportedScalarAlias> = []
@@ -7231,7 +7222,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 				importedNames = List.append(importedNames, binding.name)
 			}
 		}
-		importedNames = List.concat(importedNames, typeOnlyFunctionNames(functionImports, projectModule.path))
+		importedNames = List.concat(importedNames, signatureImportScope(functionImports, projectModule.path).typeOnlyFunctions)
 		for value in moduleValueBindingDiagnostics(projectModule, linked.exportedSymbols, importedNames) {
 			frontendDiagnostics = List.append(frontendDiagnostics, value)
 		}
@@ -7260,7 +7251,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 		let aliasError = moduleAliasDeclarationDiagnostic(projectModule)
 		aliasDiagnostics = match aliasError {
 			Some(value) => List.append(aliasDiagnostics, value)
-			None => List.concat(aliasDiagnostics, localSignatureVisibilityDiagnostics(records, recordScope, projectModule, linked.exportedSymbols, false))
+			None => List.concat(aliasDiagnostics, localSignatureVisibilityDiagnostics(records, allRecords.declared, recordScope, projectModule, linked.exportedSymbols, false))
 		}
 	}
 	if !List.isEmpty(aliasDiagnostics) {
