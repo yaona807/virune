@@ -3,6 +3,7 @@ import test from 'node:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { makeRecord, ViruneMap, viruneEquals } from '@virune/runtime/v2/index.js';
 import { BASE_RUNTIME_IMPORT_LINE } from '../src/codegen/runtime-imports.js';
 import { buildProject } from '../src/project/project.js';
 import { snapshotProjectBuild } from '../src/selfhost/bootstrap-artifact-snapshot.js';
@@ -2046,6 +2047,122 @@ test('failed arguments retain independent return diagnostics from resolved signa
 	});
 });
 
+test('empty record keys retain their declaring module and type across constructor imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('empty-record-keys', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const entry = { path: entryPath, text: [
+			'import { Shared as Left } from "./bridge.virune"',
+			'import { Key as Right } from "./right.virune"',
+			'pub fn left() -> Left => Left {}',
+			'pub fn right() -> Right => Right {}',
+			'pub record Local derives Eq, Hash {}',
+			'pub fn local() -> Local => Local {}',
+			'',
+		].join('\n') };
+		const empty = 'pub record Key derives Eq, Hash {}\n';
+		for (const declaration of [empty, empty.replace('{}', '{ id: Int }'), empty, empty]) {
+			const request = { ...input, entryPath, sources: [
+				entry,
+				{ path: 'src/bridge.virune', text: 'pub import type { Key as Shared } from "./left.virune"\n' },
+				{ path: 'src/left.virune', text: declaration },
+				{ path: 'src/right.virune', text: empty },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const fresh = compileWithProjectCompilerBoundary(module, request);
+			const cached = session.compile(request);
+			assert.equal(stable.accepted, declaration === empty, JSON.stringify(stable.diagnostics));
+			assert.equal(fresh.accepted, stable.accepted, JSON.stringify(fresh.diagnostics));
+			assert.deepEqual({ ...cached, stats: fresh.stats }, fresh);
+			if (!fresh.accepted) {
+				assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2027']);
+				assert.deepEqual(fresh.emittedModules, []);
+				continue;
+			}
+			const root = await mkdtemp(join(temporaryRoot, 'empty-record-'));
+			try {
+				for (const emitted of cached.emittedModules) {
+					const path = join(root, emitted.outputPath);
+					await mkdir(dirname(path), { recursive: true });
+					await writeFile(path, emitted.code);
+				}
+				const main = cached.emittedModules.find(item => item.sourcePath === entryPath);
+				assert.ok(main);
+				const api = await import(pathToFileURL(join(root, main.outputPath)).href) as {
+					left(): object;
+					right(): object;
+					local(): object;
+				};
+				const left = api.left();
+				const expected = makeRecord({}, 'project:src/left.virune#Key');
+				assert.equal(Object.getPrototypeOf(left), null);
+				assert.deepEqual(Object.getOwnPropertyDescriptor(left, '$type'), Object.getOwnPropertyDescriptor(expected, '$type'));
+				assert.equal(viruneEquals(left, api.right()), false);
+				assert.equal(viruneEquals(api.local(), makeRecord({}, 'project:src/main.virune#Local')), true);
+				const keys = new ViruneMap<object, number>([[left, 1], [api.right(), 2], [api.local(), 3]]);
+				assert.equal(keys.size, 3);
+				assert.equal(keys.get(expected), 1);
+			} finally {
+				await rm(root, { recursive: true, force: true });
+			}
+		}
+	});
+});
+
+test('the local alias of an imported empty record survives a constructor mismatch', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const text = [
+			'import { Packet as Item } from "./model.virune"',
+			'record Other {}',
+			'fn count(v: Other) -> Int => 1',
+			'pub fn main() -> Int => count(Item {})',
+			'',
+		].join('\n');
+		const request = { ...input, entryPath, sources: [
+			{ path: entryPath, text },
+			{ path: 'src/model.virune', text: 'pub record Packet {}\n' },
+		] };
+		const stable = await compileWithLegacyKernel(request);
+		const result = await createSelfhostProjectKernel(module).compile(request);
+		assert.equal(stable.accepted, false);
+		assert.deepEqual(stable.diagnostics.map(d => [d.code, d.message]), [['L2043', 'Item cannot be used as Other']]);
+		assert.deepEqual(result.diagnostics, stable.diagnostics);
+		assert.deepEqual(result.emittedModules, []);
+	});
+});
+
+test('empty record identity follows constructor spelling for type-only imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record marker {}\n' };
+		for (const name of ['Marker', 'marker', '_Marker']) {
+			const text = 'import type { marker as ' + name + ' } from "./model.virune"\n'
+				+ 'pub fn main() -> ' + name + ' => ' + name + ' {}\n';
+			const request = { ...input, entryPath, sources: [model, { path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = compileWithProjectCompilerBoundary(module, request);
+			assert.equal(stable.accepted, name === 'Marker', JSON.stringify(stable.diagnostics));
+			assert.equal(result.accepted, stable.accepted, name);
+			if (stable.accepted) {
+				assert.deepEqual(result.emittedModules.find(item => item.sourcePath === entryPath),
+					stable.emittedModules.find(item => item.sourcePath === entryPath));
+			} else {
+				assert.deepEqual(result.diagnostics.map(d => d.code), ['L0002']);
+				assert.deepEqual(result.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('block return mismatches retain both declaration and value diagnostics from Legacy', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		for (const text of [
@@ -2059,6 +2176,32 @@ test('block return mismatches retain both declaration and value diagnostics from
 			const preview = await createSelfhostProjectKernel(module).compile(project);
 			assert.deepEqual(stable.diagnostics.map(item => item.code), ['L2043', 'L2043']);
 			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
+test('ordinary imports check record fields at the owner of a public type re-export', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		for (const [fields, codes] of [
+			['{}', ['L2027']],
+			['{ lost: 42 }', ['L2027', 'L2026']],
+			['{ id: 1, id: 2 }', ['L2025']],
+			['{ id: 42 }', []],
+		] as const) {
+			const text = 'import { Token as Item } from "./bridge.virune"\n'
+				+ 'pub fn build() -> Item => Item ' + fields + '\n';
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/bridge.virune', text: 'pub import type { Key as Token } from "./model.virune"\n' },
+				{ path: 'src/model.virune', text: 'pub record Key { id: Int }\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const result = await createSelfhostProjectKernel(module).compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), codes);
+			assert.equal(result.accepted, stable.accepted, fields);
+			assert.deepEqual(result.diagnostics, stable.diagnostics);
+			assert.deepEqual(result.emittedModules, stable.accepted ? stable.emittedModules : []);
 		}
 	});
 });
