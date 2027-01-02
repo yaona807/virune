@@ -10571,6 +10571,47 @@ test('a type-only function still exposes imported types through its public signa
 	});
 });
 
+test('signature checks use the imported record name before generic layout specialization', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('generic-signature', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Box<T> { n: T }\n' };
+		for (const [providerMode, binding, parameter, consumerMode, exposed] of [
+			['type ', 'Box', 'Int', 'type ', ''],
+			['type ', 'Box', 'Box<Int>', 'type ', 'Box'],
+			['type ', 'Box as Z', 'Z<Int>', 'type ', 'Z'],
+			['', 'Box as Z', 'Z<Int>', 'type ', 'Z'],
+			['type ', 'Box as Z', 'Z<Int>', '', 'Z'],
+			['type ', 'Box', 'List<Box<Int>>', 'type ', 'Box'],
+			['type ', 'Box', 'Int', 'type ', ''],
+		] as const) {
+			const helper = { path: 'src/helper.virune', text: 'import ' + providerMode + '{ ' + binding + ' } from "./model.virune"\npub fn read(p: ' + parameter + ') -> Int => 6\n' };
+			const text = 'import ' + consumerMode + '{ read } from "./helper.virune"\npub fn main() -> Int => 17\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), exposed ? ['L4011'] : []);
+			if (exposed) assert.ok(stable.diagnostics[0]!.message.includes('type ' + exposed + ';'));
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			for (let repeat = 0; repeat < 2; repeat++) {
+				assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold);
+			}
+			const preview = projectCompilerResultToKernelOutput(cold);
+			assert.equal(preview.accepted, !exposed, helper.text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, helper.text);
+			if (exposed) assert.deepEqual(preview.emittedModules, []);
+			else assert.doesNotMatch(preview.emittedModules.find(m => m.sourcePath === entryPath)!.code, /helper\.js/u);
+		}
+	});
+});
+
 test('unavailable signature types are reported once per root and import declaration', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const compiler = module as GeneratedCompiler & {

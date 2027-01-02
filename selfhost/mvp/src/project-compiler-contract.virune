@@ -595,9 +595,15 @@ record TypeOnlyFunctionImport {
 	bindings: List<DirectImportedBinding>
 }
 
+record SignatureImportScope {
+	path: String
+	names: List<String>
+}
+
 record ProjectFunctionImports {
 	packageLinks: List<PackageFunctionLink>
 	typeOnly: List<TypeOnlyFunctionImport>
+	signatureScopes: List<SignatureImportScope>
 }
 
 fn firstImportItemSpan(nodes: List<FrontendAstNode>, declaration: FrontendAstNode) -> ParserSpan {
@@ -898,6 +904,7 @@ fn unavailableFunctionTypes(projectModule: ProjectLinkModulePayload, declaration
 fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<ProjectLinkExport>, modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, forwarded: List<ForwardedBinding>) -> Result<ProjectFunctionImports, List<ProjectCompilerDiagnosticV1>> {
 	let mut bindings: List<PackageFunctionLink> = []
 	let mut typeOnlyFunctions: List<TypeOnlyFunctionImport> = []
+	let mut signatureScopes: List<SignatureImportScope> = []
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
@@ -1030,6 +1037,12 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 				break
 			}
 		}
+		// Retain source spellings before adding local declarations. Lowering
+		// can erase a type-only import or keep just a layout such as Z<Int>,
+		// while a public signature refers to the imported name Z.
+		if List.isNotEmpty(localTypes) {
+			signatureScopes = List.append(signatureScopes, SignatureImportScope { path: projectModule.path, names: localTypes })
+		}
 		// Imported declarations occupy the same namespace regardless of
 		// source order, visibility within a package, or the import mode.
 		for binding in importedValues {
@@ -1119,7 +1132,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			}
 		}
 	}
-	return if List.isEmpty(diagnostics) then Ok(ProjectFunctionImports { packageLinks: bindings, typeOnly: typeOnlyFunctions }) else Err(diagnostics)
+	return if List.isEmpty(diagnostics) then Ok(ProjectFunctionImports { packageLinks: bindings, typeOnly: typeOnlyFunctions, signatureScopes: signatureScopes }) else Err(diagnostics)
 }
 
 fn hasPackageFunctionLink(links: List<PackageFunctionLink>, importer: String, owner: String, name: String, localName: String) -> Bool {
@@ -1168,23 +1181,13 @@ fn hasDirectProjectExport(exports: List<ProjectLinkExport>, path: String, name: 
 // A public function may expose a type declared in its own module, but not
 // one imported from a third module. Resolve the provider's bindings, not
 // the consumer's spellings, before reusing or emitting its signature.
-fn importedDataNames(provider: ParsedMvpProjectSource, records: List<ProjectRecordImport>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>) -> List<String> {
-	let mut names: List<String> = []
-	// Explicit type imports retain their local spelling even without runtime
-	// bindings. Implicit signature dependencies introduce no local names.
-	for recordBinding in records {
-		if recordBinding.importer == provider.path && recordBinding.importId >= 0 && recordBinding.localName != "" {
-			names = List.append(names, recordBinding.localName)
+fn importedDataNames(imports: ProjectFunctionImports, path: String) -> List<String> {
+	for scope in imports.signatureScopes {
+		if scope.path == path {
+			return scope.names
 		}
 	}
-	for binding in directImportedBindings(provider, dependencies) {
-		for exported in exports {
-			if exported.modulePath == binding.targetPath && exported.name == binding.importedName && dataTypeDeclaration(exported.declarationKind) {
-				names = List.append(names, binding.localName)
-			}
-		}
-	}
-	return names
+	return []
 }
 
 fn signatureTypeUses(nodes: List<FrontendAstNode>, node: FrontendAstNode, typeParameters: List<String>) -> List<String> {
@@ -1434,7 +1437,6 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 	let packageLinks = functionImports.packageLinks
 	// The parsed module contains only value imports. Check the public
 	// signatures of erased functions against the current provider too.
-	let noNames: List<String> = []
 	for clause in functionImports.typeOnly {
 		if clause.importer != projectModule.path {
 			continue
@@ -1445,10 +1447,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			if directProjectExportKind(exports, owner, binding.importedName) != "FunctionDeclaration" {
 				continue
 			}
-			let exposed = match findParsedMvpSource(modules, owner) {
-				Some(target) => exposedImportedTypes(frontendModules, owner, binding.importedName, importedDataNames(target, records, dependencies, exports))
-				None => noNames
-			}
+			let exposed = exposedImportedTypes(frontendModules, owner, binding.importedName, importedDataNames(functionImports, owner))
 			for name in exposed {
 				if !hasFieldName(reported, name) {
 					diagnostics = List.append(diagnostics, unavailableSignatureAt(projectModule, clause.firstItem, name))
@@ -1480,7 +1479,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 			}
 			let mut reported: List<String> = []
-			let imported = importedDataNames(target, records, dependencies, exports)
+			let imported = importedDataNames(functionImports, targetPath)
 			for binding in importValue.bindings {
 				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
 				let functionValue = findImportableFunction(target.moduleValue.functions, binding.importedName, packageAccess)
@@ -7186,7 +7185,7 @@ fn compileProjectWithFrontend(request: ProjectCompilerRequestV1, parsed: Project
 	}
 	let functionImports = match packageLinks {
 		Ok(values) => values
-		Err(_) => ProjectFunctionImports { packageLinks: [], typeOnly: [] }
+		Err(_) => ProjectFunctionImports { packageLinks: [], typeOnly: [], signatureScopes: [] }
 	}
 	let localLinks = functionImports.packageLinks
 	let publicAliasImports: List<ImportedScalarAlias> = []
