@@ -5398,6 +5398,174 @@ fn coveragePattern(pattern: MvpHirExpression, expressions: List<MvpHirExpression
 	}
 }
 
+// A row constrains one combination of payloads in the checked arena.
+// Negative cells represent the fields of an unrestricted constructor.
+record PatternRow {
+	cells: List<Int>
+	start: Int
+}
+
+record PatternContext {
+	arena: List<MvpHirExpression>
+	declarations: List<MvpNominalDeclaration>
+}
+
+fn coverageCell(row: PatternRow, column: Int, context: PatternContext) -> Int {
+	let id = match List.get(row.cells, row.start + column) {
+		Some(cell) => cell
+		None => panic("Missing match column")
+	}
+	if id < 0 {
+		return id
+	}
+	let kind = checkedMatchExpression(context.arena, id).kind
+	return if kind == "patternWildcard" || kind == "patternBinding" || kind == "patternShadow" then -1 else id
+}
+
+// Pick a constraint from the first row. Otherwise a long run of
+// wildcards can branch on every column before inspecting the one
+// field left to decide. A fully unrestricted row finishes the proof.
+fn coverageColumn(rows: List<PatternRow>, context: PatternContext) -> Int {
+	let mut selected = -1
+	for row in rows {
+		let mut index = 0
+		while row.start + index < List.length(row.cells) && coverageCell(row, index, context) < 0 {
+			index = index + 1
+		}
+		if row.start + index == List.length(row.cells) {
+			return -1
+		}
+		if selected < 0 {
+			selected = index
+		}
+	}
+	return selected
+}
+
+fn coverageRest(row: PatternRow, column: Int, prefix: List<Int>) -> PatternRow {
+	if column == 0 && List.isEmpty(prefix) {
+		return PatternRow { cells: row.cells, start: row.start + 1 }
+	}
+	let mut values = prefix
+	let mut index = row.start
+	while index < List.length(row.cells) {
+		if index != row.start + column {
+			values = List.append(values, match List.get(row.cells, index) {
+				Some(value) => value
+				None => panic("Missing match column")
+			})
+		}
+		index = index + 1
+	}
+	return PatternRow { cells: values, start: 0 }
+}
+
+fn unrestrictedFields(pattern: MvpHirExpression) -> List<Int> {
+	let mut fields: List<Int> = []
+	for child in pattern.children {
+		fields = List.append(fields, -1)
+	}
+	return fields
+}
+
+fn specializedRows(rows: List<PatternRow>, column: Int, shape: MvpHirExpression, context: PatternContext) -> List<PatternRow> {
+	let mut selected: List<PatternRow> = []
+	let anyFields = unrestrictedFields(shape)
+	for row in rows {
+		let id = coverageCell(row, column, context)
+		if id < 0 {
+			selected = List.append(selected, coverageRest(row, column, anyFields))
+		} else {
+			let head = checkedMatchExpression(context.arena, id)
+			if head.kind == shape.kind && head.text == shape.text && List.length(head.children) == List.length(shape.children) {
+				selected = List.append(selected, coverageRest(row, column, head.children))
+			}
+		}
+	}
+	return selected
+}
+
+fn coversColumn(shape: MvpHirExpression, names: List<String>, context: PatternContext) -> Bool {
+	if isTuplePattern(shape) {
+		return true
+	}
+	if shape.kind == "patternLiteral" {
+		// A finite set of integer or string literals always needs a fallback.
+		return shape.valueType == MvpType.BoolType && hasPatternKey(names, "true") && hasPatternKey(names, "false")
+	}
+	let cases = matchCases(shape.valueType, context.declarations)
+	if !cases.known {
+		// Some nested payloads have no nominal metadata in this arena.
+		// Recognize the closed built-in families even in that case.
+		if shape.text == "Some" || shape.text == "None" {
+			return hasPatternKey(names, "Some") && hasPatternKey(names, "None")
+		}
+		if shape.text == "Ok" || shape.text == "Err" {
+			return hasPatternKey(names, "Ok") && hasPatternKey(names, "Err")
+		}
+		return true
+	}
+	for variant in cases.variants {
+		if !hasPatternKey(names, variant.name) {
+			return false
+		}
+	}
+	return List.isNotEmpty(cases.variants)
+}
+
+// Specialize a complete column one constructor at a time. When a case
+// is absent, only rows with a wildcard there can cover the remaining
+// columns. Always carry the other constraints from the same row.
+fn coversPayloads(matrix: List<PatternRow>, context: PatternContext) -> Bool {
+	let mut rows = matrix
+	while List.isNotEmpty(rows) {
+		let column = coverageColumn(rows, context)
+		if column < 0 {
+			return true
+		}
+		let mut defaults: List<PatternRow> = []
+		let mut names: List<String> = []
+		let mut shapes: List<MvpHirExpression> = []
+		for row in rows {
+			let first = coverageCell(row, column, context)
+			if first < 0 {
+				defaults = List.append(defaults, coverageRest(row, column, []))
+			} else {
+				let shape = checkedMatchExpression(context.arena, first)
+				if !hasPatternKey(names, shape.text) {
+					names = List.append(names, shape.text)
+					shapes = List.append(shapes, shape)
+				}
+			}
+		}
+		let complete = match List.get(shapes, 0) {
+			Some(example) => coversColumn(example, names, context)
+			None => false
+		}
+		if !complete {
+			rows = defaults
+			continue
+		}
+		for shape in shapes {
+			if !coversPayloads(specializedRows(rows, column, shape, context), context) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+fn incompletePayload(patterns: List<MvpHirExpression>, name: String, context: PatternContext) -> Bool {
+	let mut rows: List<PatternRow> = []
+	for pattern in patterns {
+		if name == "" || pattern.text == name {
+			rows = List.append(rows, PatternRow { cells: pattern.children, start: 0 })
+		}
+	}
+	return !coversPayloads(rows, context)
+}
+
 fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, expressions: List<MvpHirExpression>, declarations: List<MvpNominalDeclaration>, location: MvpSpan) -> List<MvpDiagnostic> {
 	let isBool = target.valueType == MvpType.BoolType
 	let needsWildcard = target.valueType == MvpType.IntType || target.valueType == MvpType.StringType
@@ -5405,10 +5573,19 @@ fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, exp
 	let mut diagnostics: List<MvpDiagnostic> = []
 	let mut seen: List<String> = []
 	let mut covered: List<String> = []
+	let mut invalid: List<String> = []
 	let mut wildcard = false
 	for pattern in patterns {
 		let checked = coveragePattern(pattern, expressions, declarations, cases)
 		diagnostics = List.concat(diagnostics, checked.diagnostics)
+		// Do not infer a hole inside a malformed constructor. Its siblings
+		// remain independent, and a shadowed binding still accepts any value.
+		for problem in checked.diagnostics {
+			if problem.code != "L1011" {
+				invalid = List.append(invalid, pattern.text)
+				break
+			}
+		}
 		if checked.key == "*" {
 			wildcard = true
 			continue
@@ -5430,9 +5607,20 @@ fn matchCoverage(target: MvpHirExpression, patterns: List<MvpHirExpression>, exp
 	if isBool && (!hasPatternKey(covered, "true") || !hasPatternKey(covered, "false")) {
 		return List.append(diagnostics, errorDiagnostic("L3003", "Bool match must cover true and false", location))
 	}
+	let context = PatternContext { arena: expressions, declarations: declarations }
+	let tuple = match target.valueType {
+		TupleType(_) => true
+		_ => false
+	}
+	if tuple && List.isEmpty(invalid) && incompletePayload(patterns, "", context) {
+		return List.append(diagnostics, errorDiagnostic("L3004", "Non-exhaustive match: some values are not covered", location))
+	}
 	for variant in cases.variants {
 		if !hasPatternKey(covered, variant.name) {
 			diagnostics = List.append(diagnostics, errorDiagnostic("L3004", "Non-exhaustive match: missing " + variant.name, location))
+		} else if variant.arity > 0 && !hasPatternKey(invalid, variant.name) && incompletePayload(patterns, variant.name, context) {
+			let message = "Non-exhaustive match: some " + variant.name + " payloads are not covered"
+			diagnostics = List.append(diagnostics, errorDiagnostic("L3004", message, location))
 		}
 	}
 	return diagnostics

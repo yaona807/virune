@@ -11557,6 +11557,54 @@ test('match coverage rejects missing, repeated and invalid cases before emission
 	});
 });
 
+test('match coverage requires all payload combinations before publishing a checked body', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const api = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('match-payloads', api.parseFrontendContract, () => undefined),
+			api.compileProjectCheckedV4, { reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const cases: [string, string, string, string, string?][] = [
+			['Bool?', 'Some(true) => 1, None => 0', 'Some(false) => 2', 'Some'],
+			['String?', 'Some("yes") => 1, None => 0', 'Some(_) => 2', 'Some'],
+			['Result<Bool, Int>', 'Ok(false) => 1, Err(_) => 0', 'Ok(true) => 2', 'Ok'],
+			['Result<Int, Bool>', 'Ok(_) => 1, Err(true) => 0', 'Err(false) => 2', 'Err'],
+			['Option<Result<Bool, Int>>', 'Some(Ok(true)) => 1, Some(Err(_)) => 2, None => 0', 'Some(Ok(false)) => 3', 'Some'],
+			['(Bool, Bool)', '(true, _) => 1, (_, true) => 2', '(false, false) => 3', ''],
+			['(Bool, Bool)?', 'Some((true, _)) => 1, Some((_, true)) => 2, None => 0', 'Some((false, false)) => 3', 'Some'],
+			['Flag', 'Pair(true, _) => 1, Pair(_, true) => 2, Empty => 0', 'Pair(false, false) => 3', 'Pair', 'enum Flag { Pair(Bool, Bool), Empty }\n'],
+			['Frame', 'Saw(Some(_)) => 1, Gone => 2', 'Saw(None) => 3', 'Saw', 'enum Frame { Gone, Saw(Bool?) }\n'],
+			['(Bool, Bool, Bool)', '(_, _, true) => 1, (true, _, _) => 2, (_, true, _) => 3', '(false, false, false) => 4', ''],
+		];
+		for (const [type, partial, missing, name, prefix = ''] of cases) {
+			for (const complete of [false, true, false]) {
+				const arms = partial + (complete ? ', ' + missing : '');
+				const text = prefix + '// 日本語 😀\r\nfn pick(x: ' + type + ') -> Int => match x { ' + arms + ' }\r\npub fn main() -> Int => 42\r\n';
+				const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				assert.deepEqual({ ...session.compile(request), stats: fresh.stats }, fresh, text);
+				const result = projectCompilerResultToKernelOutput(fresh);
+				assert.equal(result.accepted, complete, text);
+				if (complete) {
+					assert.deepEqual(result.diagnostics, []);
+					continue;
+				}
+				assert.deepEqual(result.emittedModules, []);
+				assert.deepEqual(result.diagnostics.map(d => d.code), ['L3004']);
+				const subject = name ? name + ' payloads' : 'values';
+				assert.equal(result.diagnostics[0]!.message, 'Non-exhaustive match: some ' + subject + ' are not covered');
+				const offset = text.indexOf('match x') + 'match '.length;
+				const { start, end } = result.diagnostics[0]!.span;
+				assert.deepEqual([start.offset, end.offset], [offset, offset], text);
+			}
+		}
+	});
+});
+
 test('match coverage keeps valid nested constructor patterns executable', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
