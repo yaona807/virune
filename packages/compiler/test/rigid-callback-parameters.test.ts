@@ -196,6 +196,166 @@ pub fn run() -> Int? => choose("text")`;
 	rejected(earlierReader('discard update()'), 'A closure or loop reads read at an incompatible type. Annotate the mutable binding with its intended type');
 });
 
+test('a stored writer runs at cleanup after the return value is captured', async () => {
+	const program = (use: string) => `fn choose<T>(x: T, save: fn(T) -> Unit) -> Int? {
+ let mut f = fn() => None
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+  save(x)
+ }
+ ${use}
+ return f()
+}
+pub fn run() -> (Int?, String?) {
+ let mut saved: String? = None
+ let keep = fn(v: String) -> Unit {
+  saved = Some(v)
+ }
+ let result = choose("text", keep)
+ return (result, saved)
+}`;
+	for (const use of ['defer update()', 'let alias = update\n defer alias()', 'discard update', 'let alias = update\n discard alias']) {
+		const api = await execute(program(use));
+		const none = { $tag: 'None', $values: [] };
+		const saved = use.includes('defer') ? { $tag: 'Some', $values: ['text'] } : none;
+		assert.deepEqual(api.run(), [none, saved]);
+	}
+	for (const use of ['discard update()', 'let alias = update\n discard alias()', 'defer update()\n discard update()']) {
+		rejected(program(use), 'Option<T> cannot be used as Option<Int>');
+	}
+});
+
+test('a completed stored reader does not observe later writes unless it can run again', async () => {
+	const program = (call: string, result: string) => `fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let fetch = fn() -> Int? => f()
+ let alias = fetch
+ let first = ${call}
+ f = fn() => Some(x)
+ return ${result}
+}
+pub fn run() -> Int? => choose("text")`;
+	for (const call of ['fetch()', 'alias()']) {
+		const api = await execute(program(call, 'first'));
+		assert.deepEqual(api.run(), { $tag: 'None', $values: [] });
+		for (const result of ['fetch()', 'alias()']) {
+			rejected(program(call, result), 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+		}
+	}
+});
+
+test('deferred writes follow registrations in reverse order and track later forwarding', async () => {
+	const setup = `let mut f = fn() => None
+ let mut route = fn() => None
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let redirect = fn() -> Unit {
+  route = fn() => f()
+ }
+ let fetch = fn() -> Int? => route()`;
+	for (const read of ['defer save(route())', 'defer save(fetch())']) {
+		for (const link of ['discard redirect()', 'defer redirect()']) {
+			const bad = deferredReader(setup, `${read}\n defer update()\n ${link}`);
+			const result = compile(bad);
+			assert.equal(result.output, undefined, bad);
+			assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043'], bad);
+			const good = await execute(deferredReader(setup, `defer update()\n ${read}\n ${link}`));
+			assert.deepEqual(good.run(false), { $tag: 'None', $values: [] });
+		}
+	}
+});
+
+test('returning a reader from a completed call preserves its access to later writes', () => {
+	rejected(`fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let fetch = fn() -> Int? => f()
+ let pass = fn() => fetch
+ let next = pass()
+ f = fn() => Some(x)
+ return next()
+}`, 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+});
+
+test('a nested invocation captures its result before running its own cleanup', async () => {
+	const source = (body: string) => `fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let fetch = fn() -> Int? => f()
+ let take = fn() -> Int? {
+  defer update()
+  return fetch()
+ }
+ ${body}
+}
+pub fn run() -> Int? => choose("text")`;
+	const api = await execute(source('return take()'));
+	assert.deepEqual(api.run(), { $tag: 'None', $values: [] });
+	const after = compile(source('discard take()\n return fetch()'));
+	assert.equal(after.output, undefined);
+	assert.ok(after.diagnostics.some(d => d.code === 'L2043'));
+});
+
+test('linking an earlier cleanup in one arm does not consume the other arm’s dependency', async () => {
+	const setup = `let mut f = fn() => None
+ let mut route = fn() => None
+ let mut target = fn() => None
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let redirect = fn() -> Unit {
+  route = fn() => f()
+ }
+ let relay = fn() -> Unit {
+  target = fn() => route()
+ }
+ defer save(target())
+ defer redirect()`;
+	for (const link of ['discard relay()', 'defer relay()']) {
+		const branch = (other: string) => deferredReader(setup, `if flag {
+  ${link}
+ } else {
+  ${other}
+ }`);
+		const safe = await execute(branch('discard update()'));
+		for (const flag of [false, true]) assert.deepEqual(safe.run(flag), { $tag: 'None', $values: [] });
+		for (const update of ['discard update()', 'defer update()']) {
+			const bad = branch(`${link}\n  ${update}`);
+			const result = compile(bad);
+			assert.equal(result.output, undefined, bad);
+			assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043'], bad);
+		}
+	}
+});
+
+test('a single deferred call observes arguments in evaluation order', async () => {
+	const setup = `let mut f = fn() => None
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let fetch = fn() -> Int? => f()
+ let before = fn(v: Int?, ignored: Unit) -> Unit {
+  save(v)
+ }
+ let after = fn(ignored: Unit, v: Int?) -> Unit {
+  save(v)
+ }
+ let observe = fn(ignored: Unit) -> Unit {
+  save(fetch())
+ }`;
+	for (const read of ['f()', 'fetch()']) {
+		const safe = await execute(deferredReader(setup, `defer before(${read}, update())`));
+		assert.deepEqual(safe.run(false), { $tag: 'None', $values: [] });
+	}
+	for (const call of ['after(update(), f())', 'after(update(), fetch())', 'observe(update())']) {
+		const result = compile(deferredReader(setup, `defer ${call}`));
+		assert.equal(result.output, undefined, call);
+		assert.ok(result.diagnostics.some(d => d.code === 'L2043'), call);
+	}
+});
+
 test('a specialized reader only constrains a write when it can observe it', async () => {
 	const program = (use: string) => `fn choose<T>(x: T) -> Int? {
  let mut f = fn() => None

@@ -38,7 +38,13 @@ interface BindingWrite {
 	readonly target: SymbolInfo;
 	readonly value: TypeId;
 	readonly span: SourceSpan;
+	readonly cleanupOf?: NodeId;
 	diagnosed?: boolean;
+}
+
+interface CleanupWrite {
+	readonly write: BindingWrite;
+	readonly earlier: MutableReads;
 }
 
 // Check each arm from the same incoming bindings. Only changes to
@@ -48,6 +54,8 @@ interface RefinementBranch {
 	readonly owner: FunctionContext;
 	readonly loopDepth: number;
 	readonly incoming: MutableReads | undefined;
+	readonly incomingCleanups: CleanupWrite[] | undefined;
+	cleanups?: CleanupWrite[];
 	readonly writes: BindingWrite[];
 	readonly undo: (() => void)[];
 	deferred?: MutableReads | undefined;
@@ -59,11 +67,13 @@ interface RefinementBranch {
 interface StoredLambda {
 	readonly region: NodeId;
 	readonly reads: MutableReads;
+	escapingReads?: MutableReads;
 	readonly writes: BindingWrite[];
 }
 
 interface FunctionContext {
 	latent?: StoredLambda;
+	cleanups?: CleanupWrite[] | undefined;
 	readonly enclosing?: FunctionContext;
 	escaping?: Set<TypeId>;
 	deferred?: MutableReads | undefined;
@@ -187,7 +197,7 @@ export class TypeChecker {
 	#branch: RefinementBranch | undefined;
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
-	#deferScope: Scope | undefined;
+	#cleanup: { readonly scope: Scope; readonly reads: MutableReads } | undefined;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
@@ -531,6 +541,7 @@ export class TypeChecker {
 		const previous = this.#currentFunction; const previousLoopDepth = this.#loopDepth; this.#currentFunction = context; this.#loopDepth = 0;
 		if (declaration.expressionBody) context.returnTypes.push(this.checkExpression(declaration.body as A.Expression, scope, context.returnType));
 		else this.checkBlock(declaration.body as A.BlockStatement, scope);
+		this.finishCleanupWrites(context);
 		this.#currentFunction = previous; this.#loopDepth = previousLoopDepth;
 		const inferred = context.returnType ?? this.commonType(context.returnTypes, declaration.span);
 		if (declaration.returnType !== undefined) for (const typeId of context.returnTypes) if (!this.isAssignable(typeId, inferred)) this.typeMismatch(typeId, inferred, declaration.expressionBody ? expressionBodySpanOf(declaration) : declaration.span);
@@ -727,20 +738,31 @@ export class TypeChecker {
 		return this.endBranch(parent);
 	}
 
-	private beginBranch(scope: Scope, loop?: NodeId): RefinementBranch | undefined {
+	private beginBranch(scope: Scope, loop?: NodeId, mode: 'arm' | 'cleanup' = 'arm'): RefinementBranch | undefined {
 		const owner = this.#currentFunction;
 		if (!owner?.typeParameters.size) return;
 		const incoming = owner.deferred;
-		if (incoming) owner.deferred = new Set(incoming);
-		return { scope, owner, incoming, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], returns: false, jumps: false };
+		const incomingCleanups = owner.cleanups;
+		// A cleanup only rolls back ordinary bindings. Earlier registrations
+		// are on the same path and do not need copying for each defer.
+		if (mode === 'arm') {
+			if (incoming) owner.deferred = new Set(incoming);
+			if (incomingCleanups) owner.cleanups = incomingCleanups.map(({ write, earlier }) => ({ write, earlier: new Set(earlier) }));
+		}
+		return { scope, owner, incoming, incomingCleanups, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], returns: false, jumps: false };
 	}
 
 	private endBranch(parent: RefinementBranch | undefined): RefinementBranch | undefined {
 		const branch = this.#branch;
+		if (branch?.owner.cleanups?.length) {
+			if (branch.returns && !branch.jumps) this.finishCleanupWrites(branch.owner);
+			else branch.cleanups = branch.owner.cleanups;
+		}
 		this.#branch = parent;
 		if (!branch) return;
 		if (!branch.returns || branch.jumps) branch.deferred = branch.owner.deferred;
 		branch.owner.deferred = branch.incoming;
+		branch.owner.cleanups = branch.incomingCleanups;
 		if (branch.jumps && parent?.owner === branch.owner && parent.loopDepth === branch.loopDepth) parent.jumps = true;
 		if (branch.returns && !branch.jumps) {
 			// Trace the values a caller can still read before undoing this
@@ -775,6 +797,16 @@ export class TypeChecker {
 		// Merge cleanups after replaying writes. A sibling's writes
 		// cannot be observed by a cleanup registered in the other arm.
 		for (const branch of branches) {
+			if (branch?.cleanups) {
+				// The inherited registrations are shared after the join.
+				// Registrations introduced by one arm keep their own readers.
+				const inherited = branch.incomingCleanups?.length ?? 0;
+				for (let i = 0; i < inherited; i++) {
+					const earlier = branch.incomingCleanups![i]!.earlier;
+					for (const read of branch.cleanups[i]!.earlier) earlier.add(read);
+				}
+				branch.owner.cleanups = (branch.owner.cleanups ?? []).concat(branch.cleanups.slice(inherited));
+			}
 			if (!branch?.deferred) continue;
 			const reads = branch.owner.deferred ??= new Set();
 			for (const slot of branch.deferred) reads.add(slot);
@@ -801,35 +833,91 @@ export class TypeChecker {
 		if (this.#types.hasMutableCapture(value)) (owner.escaping ??= new Set()).add(value);
 	}
 
-	private useLambda(stored: StoredLambda, reference: A.IdentifierExpression): void {
+	private storedReference(expression: A.Expression, scope: Scope): StoredLambda | undefined {
+		if (expression.kind !== 'IdentifierExpression') return;
+		const symbol = scope.lookup(expression.name);
+		return symbol && this.#storedLambdas.get(symbol.id);
+	}
+
+	private useLambda(stored: StoredLambda, reference: A.IdentifierExpression, direct = false): void {
 		const enclosing = this.#currentFunction?.latent;
+		const once = direct && this.#repetitionRegions.length === 0;
 		// Outside a loop or another callback a use can end with its
 		// returning arm. Other references to the same reader stay live.
-		let region = stored.region;
-		if (stored.reads.size && this.#branch && !this.#repetitionRegions.length) {
+		let region = once ? reference.id : stored.region;
+		if (!once && stored.reads.size && this.#branch && !this.#repetitionRegions.length) {
 			region = reference.id;
 			this.#branch.readers.push(region);
 		}
 		let conflict: string | undefined;
 		for (const read of stored.reads) {
+			// A returned or forwarded reader can still run after this call.
+			const escapes = !direct || stored.escapingReads?.has(read);
+			if (once && !escapes && read.activationRegions?.includes(stored.region)) continue;
 			// A call within another stored body can itself be pending. A
 			// local from this activation is checked in that body instead.
-			if (enclosing && !read.activationRegions?.includes(enclosing.region)) read.collectSources(enclosing.reads);
-			else if (!read.specializeAcross(region)) conflict ??= read.fixedBy ?? 'a captured value';
+			if (enclosing && !read.activationRegions?.includes(enclosing.region)) {
+				read.collectSources(enclosing.reads);
+				if (escapes) read.collectSources(enclosing.escapingReads ??= new Set());
+			} else if (!read.specializeAcross(once && escapes ? stored.region : region)) conflict ??= read.fixedBy ?? 'a captured value';
+			if (this.#cleanup) {
+				if (read.fixed && read.activationRegions) conflict ??= read.fixedBy;
+				read.collectSources(this.#cleanup.reads);
+			}
 		}
 		if (conflict) this.diagnostics.error('L2043', `A closure or loop reads ${conflict} at an incompatible type. Annotate the mutable binding with its intended type`, reference.span);
-		for (const write of stored.writes) this.applyWrite(write);
+		for (const write of stored.writes) {
+			if (write.cleanupOf !== stored.region) this.applyWrite(write);
+		}
+		// A synchronous result is captured before the callee's cleanups.
+		// Escaped readers and calls in loops can still see those writes.
+		if (once && stored.reads.size) this.#types.endReaders([region], undefined);
+		for (const write of stored.writes) {
+			if (write.cleanupOf === stored.region) this.applyWrite(write);
+		}
+	}
+
+	private checkCleanupWrite(write: BindingWrite, owner: FunctionContext): void {
+		const active = owner.deferred;
+		if (!active?.size) return;
+		let pending: CleanupWrite[] | undefined;
+		const check = (effect: BindingWrite, reads: MutableReads) => {
+			const captured = this.#capturedMutable.get(effect.target.id);
+			if (captured === undefined) return;
+			const valid = this.#types.checkDeferredWrite(captured, effect.value, reads, (slot, source) => {
+				if (reads !== active) source.collectSources(active);
+				// A forwarded reader can newly reach a pending write. Follow
+				// the link on this path, before merging with a sibling arm.
+				if (owner.cleanups) for (const cleanup of owner.cleanups) {
+					if (!cleanup.earlier.has(slot)) continue;
+					const size = cleanup.earlier.size;
+					source.collectSources(cleanup.earlier);
+					if (cleanup.earlier.size !== size) (pending ??= []).push(cleanup);
+				}
+			});
+			if (valid || effect.diagnosed) return;
+			this.diagnostics.error('L2043', `A deferred call reads ${effect.target.name} at an incompatible type. Annotate the mutable binding with its intended type`, effect.span);
+			effect.diagnosed = true;
+		};
+		check(write, active);
+		while (pending?.length) {
+			const cleanup = pending.pop()!;
+			check(cleanup.write, cleanup.earlier);
+		}
+	}
+
+	private finishCleanupWrites(owner: FunctionContext): void {
+		if (!owner.cleanups) return;
+		for (let i = owner.cleanups.length - 1; i >= 0; i--) {
+			const { write } = owner.cleanups[i]!;
+			this.refineBinding(owner.latent ? { ...write, cleanupOf: owner.latent.region } : write);
+		}
 	}
 
 	private applyWrite(write: BindingWrite): void {
-		const captured = this.#capturedMutable.get(write.target.id);
-		if (captured !== undefined) {
+		if (this.#capturedMutable.has(write.target.id)) {
 			for (let fn = this.#currentFunction; fn; fn = fn.enclosing) {
-				if (fn.deferred && !this.#types.checkDeferredWrite(captured, write.value, fn.deferred)) {
-					if (!write.diagnosed) this.diagnostics.error('L2043', `A deferred call reads ${write.target.name} at an incompatible type. Annotate the mutable binding with its intended type`, write.span);
-					write.diagnosed = true;
-					break;
-				}
+				this.checkCleanupWrite(write, fn);
 				if (fn.latent) break;
 			}
 		}
@@ -880,6 +968,33 @@ export class TypeChecker {
 	private checkBlock(block: A.BlockStatement, parent: Scope): void {
 		const scope = new Scope(parent);
 		for (const statement of block.statements) this.checkStatement(statement, scope);
+	}
+
+	private checkCleanup(expression: A.Expression, scope: Scope): TypeId {
+		const owner = this.#currentFunction;
+		if (!owner?.typeParameters.size) return this.checkExpression(expression, scope);
+
+		// A cleanup sees its own argument effects in evaluation order, but
+		// none of those writes can change the enclosing return expression.
+		const previous = this.#cleanup;
+		const parent = this.#branch;
+		const reads: MutableReads = new Set();
+		this.#cleanup = { scope, reads };
+		this.#branch = this.beginBranch(scope, undefined, 'cleanup');
+		const result = this.checkExpression(expression, scope);
+		this.#cleanup = previous;
+		const body = this.endBranch(parent)!;
+
+		const earlier: MutableReads = body.deferred ?? new Set();
+		owner.deferred = earlier;
+		owner.cleanups = body.cleanups;
+		// The cleanup stack runs in reverse registration order. Keep the
+		// writes within one expression in their original order.
+		for (let i = body.writes.length - 1; i >= 0; i--) {
+			(owner.cleanups ??= []).push({ write: body.writes[i]!, earlier: new Set(earlier) });
+		}
+		for (const read of reads) earlier.add(read);
+		return result;
 	}
 
 	private checkStatement(statement: A.Statement, scope: Scope): void {
@@ -1049,18 +1164,13 @@ export class TypeChecker {
 			}
 			case 'DeferStatement': {
 				if (this.#currentFunction === undefined) this.diagnostics.error('L2070', 'defer can be used only inside a function or test', statement.span);
-				const previous = this.#deferScope;
-				if (this.#currentFunction?.typeParameters.size) {
-					this.#deferScope = scope;
-					this.#currentFunction.deferred ??= new Set();
-				}
-				const deferredType = this.checkExpression(statement.expression, scope);
-				this.#deferScope = previous;
+				const deferredType = this.checkCleanup(statement.expression, scope);
 				if (!this.arena.equals(deferredType, this.arena.unit) && !this.arena.equals(deferredType, this.arena.never)) this.diagnostics.error('L2071', `defer expression must produce Unit, received ${this.arena.display(deferredType)}`, statement.expression.span);
 				break;
 			}
 			case 'DiscardStatement': case 'ExpressionStatement': {
-				const result = this.checkExpression(statement.expression, scope);
+				// Dropping a function value neither calls it nor lets it escape.
+				const result = this.checkExpression(statement.expression, scope, undefined, this.storedReference(statement.expression, scope));
 				if (this.arena.equals(result, this.arena.never)) this.recordReturn();
 				if (statement.kind === 'ExpressionStatement' && this.isMustUse(result)) this.diagnostics.error('L2097', `Value of type ${this.arena.display(result)} must be used; bind it, return it, await it, handle it, or write discard`, statement.span);
 				break;
@@ -1090,7 +1200,7 @@ export class TypeChecker {
 					typeId = symbol.typeId;
 					const context = this.#currentFunction;
 					if (symbol.mutable && context?.typeParameters.size && (this.#loopScope?.lookup(symbol.name) === symbol
-						|| this.#deferScope?.lookup(symbol.name) === symbol
+						|| this.#cleanup?.scope.lookup(symbol.name) === symbol
 						|| (context.declaration.kind === 'LambdaExpression' && context.scope.parent?.lookup(symbol.name) === symbol))) {
 						// A closure or a later iteration can see a subsequent assignment.
 						// A direct copy outside that scope keeps the original value.
@@ -2164,7 +2274,7 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#deferScope && this.#currentFunction?.deferred, this.#currentFunction?.latent);
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#cleanup?.reads, this.#currentFunction?.latent);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
@@ -2180,7 +2290,8 @@ export class TypeChecker {
 				return this.arena.error;
 			}
 		}
-		const calleeTypeId = this.checkExpression(expression.callee, scope);
+		const stored = this.storedReference(expression.callee, scope);
+		const calleeTypeId = this.checkExpression(expression.callee, scope, undefined, stored);
 		const calleeType = this.arena.get(calleeTypeId);
 		if (pipelineTarget !== undefined && pipelineTarget.kind !== 'CallExpression' && (calleeType.kind !== 'function' || calleeType.parameters.length !== 1)) {
 			this.diagnostics.error('L2019', 'Pipeline target must be a function accepting the piped value', pipelineTarget.span);
@@ -2224,6 +2335,7 @@ export class TypeChecker {
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
+		if (stored && expression.callee.kind === 'IdentifierExpression') this.useLambda(stored, expression.callee, !calleeType.async);
 		if (expected !== undefined) this.#types.unify(calleeType.result, expected, substitutions, 'result');
 		const result = this.substitute(calleeType.result, substitutions);
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression' && expression.callee.target.name === 'Json') {
@@ -2608,6 +2720,8 @@ export class TypeChecker {
 			if (result !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', 'Lambda does not return on every path', expression.span);
 			for (const span of controlFlow.unreachable) this.diagnostics.error('L3006', 'Unreachable statement', span);
 		}
+		this.finishCleanupWrites(context);
+		if (context.cleanups) context.cleanups.length = 0;
 		if (stored) {
 			const body = this.endBranch(parent);
 			if (body) for (const write of body.writes) stored.writes.push(write);

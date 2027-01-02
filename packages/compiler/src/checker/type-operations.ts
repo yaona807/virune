@@ -360,14 +360,17 @@ export class TypeOperations {
 
 	// Check the assigned value, not the join of all earlier writes. A
 	// cleanup and a write in opposite arms cannot observe one another.
-	public checkDeferredWrite(before: TypeId, value: TypeId, reads: MutableReads): boolean {
+	public checkDeferredWrite(before: TypeId, value: TypeId, reads: MutableReads, forward: (slot: MutableSlot, source: MutableSlot) => void): boolean {
 		let valid = true;
 		this.matchVariables(before, value, (_, id, assigned) => {
 			const slot = this.#mutableSlots.get(id);
 			if (!slot || !reads.has(slot)) return;
 			const source = this.#mutableSlots.get(assigned);
 			if (assigned === slot.parameter || source?.fixed) valid = false;
-			source?.collectSources(reads);
+			if (source) {
+				source.collectSources(reads);
+				forward(slot, source);
+			}
 		});
 		return valid;
 	}
