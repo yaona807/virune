@@ -1244,6 +1244,7 @@ function buildImportModel(
 		}
 
 		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
+		let unavailable: Set<string> | undefined;
 		for (const [originPath, group] of groups) {
 			const explicitAliases = new Map<string, string>();
 			const valueTypes = new Set<string>();
@@ -1269,6 +1270,10 @@ function buildImportModel(
 			const requiredTypes = collectTypeClosure(group.module, roots, name => {
 				// A failed lookup in the owner must not fall back to the caller's scope.
 				rename.set(name, null);
+				// Multiple signatures and nested fields can reach the same name.
+				// Keep each owner's failed binding, but report it once at this import.
+				if (unavailable?.has(name)) return;
+				(unavailable ??= new Set()).add(name);
 				diagnostics.error('L4011', `Public signature refers to imported or unavailable type ${name}; re-exported signature types are not supported in Virune 1.0`, importDeclaration.span);
 			});
 			const hasUnavailable = rename.size > 0;
