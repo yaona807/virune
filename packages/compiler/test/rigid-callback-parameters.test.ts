@@ -373,6 +373,93 @@ async function returnsNone(text: string) {
 const factoryMismatch = 'Option<T> cannot be used as Option<Int>';
 const incompatibleReader = (name: string) => `A closure or loop reads ${name} at an incompatible type. Annotate the mutable binding with its intended type`;
 
+const updateAndFetch = `let fetch = fn() -> Int? => f()
+ let update = fn() -> Bool {
+  f = fn() => Some(x)
+  return true
+ }`;
+
+test('a failed guard may affect another matching arm but not a disjoint pattern', async () => {
+	const choose = (arms: string) => pendingProgram(updateAndFetch, 'match flag { ' + arms + ' }');
+	for (const arms of [
+		'true if update() => None, true => None, false => fetch()',
+		'false => fetch(), true if update() => None, true => None',
+		'false if update() => None, true => fetch(), false => None',
+	]) await returnsNone(choose(arms));
+	for (const arms of [
+		'_ if update() => fetch(), _ => None',
+		'true if !update() => None, true => fetch(), false => None',
+		'true if !update() => None, _ => fetch()',
+		'_ if !update() => None, true => fetch(), false => None',
+	]) rejected(choose(arms), incompatibleReader('f'));
+	rejected(pendingProgram(updateAndFetch + '\n discard match flag { true if update() => None, _ => None }', 'fetch()'), incompatibleReader('f'));
+});
+
+test('a broader guard keeps its own write even when a narrower guard wrote the same value', () => {
+	for (const guard of ['!update()', 'flag || !update()', 'if flag then true else !update()']) {
+		const result = `match flag {
+  true if !update() => None
+  _ if ${guard} => None
+  true => None
+  false => fetch()
+ }`;
+		rejected(pendingProgram(updateAndFetch, result), incompatibleReader('f'));
+	}
+});
+
+test('short-circuit operators check the right operand but only replay reachable writes', async () => {
+	const read = (condition: string) => pendingProgram(updateAndFetch + '\n discard ' + condition, 'fetch()');
+	for (const skipped of ['false && update()', 'true || update()', '!true && update()', 'false && update() && update()']) await returnsNone(read(skipped));
+	for (const possible of ['true && update()', 'false || update()', 'flag && update()', 'flag || update()']) {
+		rejected(read(possible), incompatibleReader('f'));
+	}
+	const invalid = compile(read('false && 1'));
+	assert.equal(invalid.output, undefined);
+	assert.ok(invalid.diagnostics.some(d => d.code === 'L2043'));
+});
+
+test('selecting a record field only invokes the callback in that field', async () => {
+	const call = (name: string) => 'record Ops { change: fn() -> Bool, safe: fn() -> Bool }\n' + pendingProgram(`${updateAndFetch}
+ let ops = Ops { change: update, safe: fn() -> Bool => true }
+ discard ops.${name}()`, 'fetch()');
+	await returnsNone(call('safe'));
+	rejected(call('change'), incompatibleReader('f'));
+});
+
+test('tuple pattern bindings retain their individual callbacks', async () => {
+	const call = (name: string) => pendingProgram(`${updateAndFetch}
+ let ops = (update, fn() -> Bool => true)
+ discard match ops { (a, b) => ${name}() }`, 'fetch()');
+	await returnsNone(call('b'));
+	rejected(call('a'), incompatibleReader('f'));
+});
+
+test('record updates and branch joins preserve each saved callback', async () => {
+	const header = 'record Ops { change: fn() -> Bool, safe: fn() -> Bool }\n';
+	const setup = `${updateAndFetch}
+ let original = Ops { change: update, safe: fn() -> Bool => true }
+ let reset = original with { change: original.safe }
+ let chosen = if flag then original else reset`;
+	const call = (field: string) => header + pendingProgram(setup + '\n discard ' + field + '()', 'fetch()');
+	await returnsNone(call('reset.change'));
+	await returnsNone(call('chosen.safe'));
+	rejected(call('original.change'), incompatibleReader('f'));
+	rejected(call('chosen.change'), incompatibleReader('f'));
+});
+
+test('a list rest pattern starts its callback positions after the prefix', async () => {
+	const call = (name: string) => pendingProgram(`${updateAndFetch}
+ let idle = fn() -> Bool => true
+ let actions = [idle, update, idle]
+ discard match actions {
+  [first, ...tail] => match tail { [a, b] => ${name}(), _ => true }
+  _ => true
+ }`, 'fetch()');
+	await returnsNone(call('first'));
+	await returnsNone(call('b'));
+	rejected(call('a'), incompatibleReader('f'));
+});
+
 test('a reassigned callback runs its replacement and preserves a saved copy', async () => {
 	const write = 'fn() -> Unit {\n  f = fn() => Some(x)\n }';
 	const empty = 'fn() -> Unit {}';

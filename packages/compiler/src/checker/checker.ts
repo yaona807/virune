@@ -1,6 +1,6 @@
 import type * as A from '../ast/nodes.js';
 import { pipelineCall } from '../ast/pipeline.js';
-import { analyzeControlFlow, canRepeatLoop } from '../analysis/control-flow.js';
+import { analyzeControlFlow, canRepeatLoop, literalBool } from '../analysis/control-flow.js';
 import { DiagnosticBag } from '../diagnostics/diagnostic.js';
 import { Scope, SymbolFactory, type SymbolInfo } from '../binder/symbols.js';
 import type {
@@ -34,9 +34,73 @@ import { InvocationWrites, type MutableReads, type MutableSlot, TypeOperations }
 const maximumSafeFfiDescriptorDepth = 64;
 type SafeFfiProblem = 'depth' | 'unsafe';
 
-// An aggregate, alias or control-flow join can carry several callbacks.
-// Copy the set on assignment so prior aliases keep their original value.
-type PendingLambdas = Set<StoredLambda>;
+// A caller receiving an entire value may invoke any of its callbacks.
+// Keep separate possible values for each member. Project one level at a
+// time, so joining aliases never expands a tree of shared subexpressions.
+class PendingLambdas extends Set<StoredLambda> {
+	#members?: Map<string | number, Set<PendingLambdas>>;
+
+	public merge(value: PendingLambdas, select?: (key: string | number) => string | number | undefined): this {
+		if (this === value) return this;
+		if (!select) for (const callback of value) this.add(callback);
+		if (value.#members) for (const [key, parts] of value.#members) {
+			const to = select ? select(key) : key;
+			if (to !== undefined) for (const part of parts) this.include(to, part);
+		}
+		return this;
+	}
+
+	public include(key: string | number, part: PendingLambdas): void {
+		if (!part.size) return;
+		const members = this.#members ??= new Map();
+		let values = members.get(key);
+		if (!values) members.set(key, values = new Set());
+		values.add(part);
+		for (const callback of part) this.add(callback);
+	}
+
+	public member(key: string | number): PendingLambdas | undefined {
+		const values = this.#members?.get(key);
+		if (!values) return;
+		if (values.size === 1) return values.values().next().value;
+		const selected = new PendingLambdas();
+		for (const part of values) selected.merge(part);
+		return selected;
+	}
+}
+
+// A guard can only affect a subsequent arm for the same input. Treat
+// patterns as overlapping unless the tested data proves otherwise.
+function disjointPatterns(a: A.Pattern, b: A.Pattern): boolean {
+	if (a.kind === 'LiteralPattern' && b.kind === 'LiteralPattern') return a.value !== b.value;
+	if (a.kind === 'RangePattern') {
+		if (b.kind === 'RangePattern') return a.end < b.start || b.end < a.start;
+		if (b.kind === 'LiteralPattern' && typeof b.value === 'number') return b.value < a.start || b.value > a.end;
+	}
+	if (a.kind === 'LiteralPattern' && b.kind === 'RangePattern') return disjointPatterns(b, a);
+	if (a.kind === 'VariantPattern' && b.kind === 'VariantPattern') {
+		return a.name !== b.name || disjointItems(a.values, b.values);
+	}
+	if (a.kind === 'TuplePattern' && b.kind === 'TuplePattern') return disjointItems(a.items, b.items);
+	if (a.kind === 'ListPattern' && b.kind === 'ListPattern') {
+		return (!a.rest && a.items.length < b.items.length) || (!b.rest && b.items.length < a.items.length)
+			|| disjointItems(a.items, b.items);
+	}
+	if (a.kind === 'RecordPattern' && b.kind === 'RecordPattern') {
+		const fields = new Map(b.fields.map(field => [field.name, field.pattern]));
+		return a.fields.some(field => {
+			const other = fields.get(field.name);
+			return other && disjointPatterns(field.pattern, other);
+		});
+	}
+	if (a.kind === 'OrPattern') return a.alternatives.every(item => disjointPatterns(item, b));
+	if (b.kind === 'OrPattern') return b.alternatives.every(item => disjointPatterns(a, item));
+	return false;
+}
+
+function disjointItems(a: readonly A.Pattern[], b: readonly A.Pattern[]): boolean {
+	return a.some((item, i) => b[i] && disjointPatterns(item, b[i]));
+}
 
 interface BindingWrite {
 	readonly pending?: PendingLambdas;
@@ -213,6 +277,9 @@ export class TypeChecker {
 	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
 	#currentFunction: FunctionContext | undefined;
 	#branch: RefinementBranch | undefined;
+	#skippedOperand = false;
+	#checkingGuard = false;
+	readonly #logicalResults = new WeakMap<A.Expression, boolean>();
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
 	#cleanup: { readonly scope: Scope; readonly reads: MutableReads } | undefined;
@@ -818,10 +885,10 @@ export class TypeChecker {
 		const first = branches[0]?.pending;
 		if (branches.length > 1 && first) for (const target of first.keys()) {
 			if (!branches.every(branch => branch?.pending?.has(target))) continue;
-			const next: PendingLambdas = new Set();
+			const next = new PendingLambdas();
 			for (const branch of branches) {
 				const value = branch?.pending?.get(target);
-				if (value) for (const callback of value) next.add(callback);
+				if (value) next.merge(value);
 			}
 			this.setPending(target, next.size ? next : undefined);
 		}
@@ -874,7 +941,7 @@ export class TypeChecker {
 	}
 
 	private pendingValue(): PendingLambdas | undefined {
-		return this.#currentFunction?.typeParameters.size ? new Set() : undefined;
+		return this.#currentFunction?.typeParameters.size ? new PendingLambdas() : undefined;
 	}
 
 	private pendingLambda(region: NodeId): StoredLambda {
@@ -931,13 +998,29 @@ export class TypeChecker {
 		return undefined;
 	}
 
+	private checkStoredMember(value: A.Expression, scope: Scope, expected: TypeId | undefined, stored: PendingLambdas | undefined, key: string | number): TypeId {
+		if (!stored) return this.checkExpression(value, scope, expected);
+		const member = new PendingLambdas();
+		const type = this.checkExpression(value, scope, expected, member);
+		stored.include(key, member);
+		return type;
+	}
+
+	private usePending(value: PendingLambdas | undefined, expression: A.Expression, stored: PendingLambdas | undefined): void {
+		if (!value || value === stored) return;
+		if (stored) stored.merge(value);
+		else for (const callback of value) this.useLambda(callback, expression);
+	}
+
 	private storedReference(expression: A.Expression, scope: Scope): PendingLambdas | undefined {
+		if (expression.kind === 'FieldExpression') return this.pendingValue();
 		if (expression.kind !== 'IdentifierExpression') return;
 		const symbol = scope.lookup(expression.name);
 		return symbol && this.#storedLambdas.get(symbol.id);
 	}
 
-	private useLambda(stored: StoredLambda, reference: A.IdentifierExpression, direct = false): void {
+	private useLambda(stored: StoredLambda, reference: A.Expression, direct = false): void {
+		if (this.#skippedOperand) return;
 		const enclosing = this.#currentFunction?.latent;
 		const once = direct && this.#repetitionRegions.length === 0;
 		// Outside a loop or another callback a use can end with its
@@ -1059,9 +1142,15 @@ export class TypeChecker {
 		const prior = this.#storedLambdas.get(target.id);
 		// Only an assignment on this path definitely replaces the old
 		// value. A skipped branch or an escaped callback can leave it in place.
-		const next = replace || !prior ? write.pending : write.pending ? new Set([...prior, ...write.pending]) : prior;
-		if (before === refined && prior === next) return;
+		const next = replace || !prior ? write.pending : write.pending ? new PendingLambdas().merge(prior).merge(write.pending) : prior;
 		const branch = this.#branch?.scope.lookup(target.name) === target ? this.#branch : undefined;
+		if (before === refined && prior === next) {
+			// An earlier guard may have made the same assignment on a
+			// subset of inputs. Retain this guard's independent effect once,
+			// without multiplying writes on repeated calls outside guards.
+			if (branch && this.#checkingGuard && !branch.writes.includes(write)) branch.writes.push(write);
+			return;
+		}
 		if (branch) branch.writes.push(write);
 		if (prior !== next) this.setPending(target, next);
 		if (before === refined) return;
@@ -1309,11 +1398,7 @@ export class TypeChecker {
 					}
 					// Reading a stored lambda can invoke it or let another caller
 					// retain it. Replay on every path, including uses in sibling arms.
-					const pending = this.#storedLambdas.get(symbol.id);
-					if (pending && pending !== stored) for (const callback of pending) {
-						if (stored) stored.add(callback);
-						else this.useLambda(callback, expression);
-					}
+					this.usePending(this.#storedLambdas.get(symbol.id), expression, stored);
 					typeId = symbol.typeId;
 					const context = this.#currentFunction;
 					if (symbol.mutable && context?.typeParameters.size && (this.#loopScope?.lookup(symbol.name) === symbol
@@ -1331,7 +1416,7 @@ export class TypeChecker {
 			}
 			case 'WildcardExpression': this.diagnostics.error('L2011', 'Wildcard can only be used in patterns or pipeline placeholders', expression.span); typeId = this.arena.error; break;
 			case 'CallExpression': case 'PipelineExpression': typeId = this.checkCall(expression, scope, expected, awaited); break;
-			case 'FieldExpression': typeId = this.checkField(expression, scope); break;
+			case 'FieldExpression': typeId = this.checkField(expression, scope, stored); break;
 			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
@@ -1341,7 +1426,7 @@ export class TypeChecker {
 			case 'RecordUpdateExpression': typeId = this.checkRecordUpdate(expression, scope, stored); break;
 			case 'ContextualAggregateExpression': typeId = this.checkContextualAggregate(expression, scope, expected); break;
 			case 'ListExpression': typeId = this.checkList(expression, scope, expected, stored); break;
-			case 'TupleExpression': typeId = this.arena.tuple(expression.items.map(item => this.checkExpression(item, scope, undefined, stored))); break;
+			case 'TupleExpression': typeId = this.arena.tuple(expression.items.map((item, i) => this.checkStoredMember(item, scope, undefined, stored, i))); break;
 			case 'ConditionalExpression': {
 				this.requireBool(this.checkExpression(expression.condition, scope, this.arena.bool), expression.condition.span);
 				const parent = this.#branch;
@@ -2463,7 +2548,7 @@ export class TypeChecker {
 			const argumentFunction = this.arena.get(argumentType);
 			if (argumentFunction.kind === 'function') this.requireEffects(argumentFunction.effects.filter(effect => effect !== '*'), argument.span);
 		});
-		if (stored && expression.callee.kind === 'IdentifierExpression') {
+		if (stored?.size) {
 			// Only one of the possible functions is the callee. Check it
 			// after the arguments, from the same state for each alternative.
 			const parent = this.#branch;
@@ -2503,7 +2588,7 @@ export class TypeChecker {
 		return calleeType.async ? this.arena.future(result) : result;
 	}
 
-	private checkField(expression: A.FieldExpression, scope: Scope): TypeId {
+	private checkField(expression: A.FieldExpression, scope: Scope, stored?: PendingLambdas): TypeId {
 		if (expression.target.kind === 'IdentifierExpression') {
 			const namespace = expression.target.name;
 			this.checkBuiltinPlatform(namespace, expression.span);
@@ -2526,7 +2611,9 @@ export class TypeChecker {
 				}
 			}
 		}
-		const targetTypeId = this.checkExpression(expression.target, scope);
+		const receiver = this.pendingValue();
+		const targetTypeId = this.checkExpression(expression.target, scope, undefined, receiver);
+		this.usePending(receiver?.member(expression.field), expression, stored);
 		const targetType = this.arena.get(targetTypeId);
 		if (targetType.kind === 'foreign') {
 			this.requireEffects(['JavaScript'], expression.span);
@@ -2565,11 +2652,40 @@ export class TypeChecker {
 		for (const effect of effects) if (effect !== '*' && !this.#effects.has(effect)) this.diagnostics.error('L2085', `Unknown effect ${effect}; Virune supports only built-in effects`, span);
 	}
 
+	private knownBoolean(expression: A.Expression): boolean | undefined {
+		if (expression.kind === 'UnaryExpression' && expression.operator === '!') {
+			const operand = this.knownBoolean(expression.operand);
+			return operand === undefined ? undefined : !operand;
+		}
+		return literalBool(expression) ?? this.#logicalResults.get(expression);
+	}
+
 	private checkBinary(expression: A.BinaryExpression, scope: Scope): TypeId {
 		const booleanOperands = expression.operator === '&&' || expression.operator === '||';
 		const left = this.checkExpression(expression.left, scope, booleanOperands ? this.arena.bool : undefined);
+		// A dead operand must still type-check. Its callbacks do not run and
+		// its assignments cannot reach the enclosing expression.
+		const stop = expression.operator === '||';
+		const condition = booleanOperands ? this.knownBoolean(expression.left) : undefined;
+		const skipped = condition === stop;
+		const previous = this.#skippedOperand;
+		const parent = this.#branch;
+		if (skipped) {
+			this.#skippedOperand = true;
+			this.#branch = this.beginBranch(scope);
+		}
 		const right = this.checkExpression(expression.right, scope, booleanOperands ? this.arena.bool : undefined);
-		if (['&&', '||'].includes(expression.operator)) { this.requireBool(left, expression.left.span); this.requireBool(right, expression.right.span); return this.arena.bool; }
+		if (skipped) {
+			this.endBranch(parent);
+			this.#skippedOperand = previous;
+		}
+		if (booleanOperands) {
+			const value = skipped ? stop : this.knownBoolean(expression.right);
+			if (value !== undefined && (condition !== undefined || value === stop)) this.#logicalResults.set(expression, value);
+			this.requireBool(left, expression.left.span);
+			this.requireBool(right, expression.right.span);
+			return this.arena.bool;
+		}
 		if (['==', '!='].includes(expression.operator)) {
 			if (!this.arena.equals(left, right)) this.typeMismatch(right, left, expression.right.span);
 			else if (!this.supportsEq(left)) this.diagnostics.error('L2049', `Type ${this.arena.display(left)} does not support equality`, expression.span);
@@ -2645,7 +2761,7 @@ export class TypeChecker {
 			if (supplied.has(entry.name)) this.diagnostics.error('L2025', `Duplicate record field ${entry.name}`, entry.span); supplied.add(entry.name);
 			const rawExpected = type.fields.get(entry.name);
 			const preliminaryExpected = rawExpected === undefined ? undefined : this.substitute(rawExpected, substitutions);
-			const actual = this.checkExpression(entry.value, scope, preliminaryExpected, stored);
+			const actual = this.checkStoredMember(entry.value, scope, preliminaryExpected, stored, entry.name);
 			if (rawExpected === undefined) this.diagnostics.error('L2026', `Record ${expression.name} has no field ${entry.name}`, entry.span);
 			else { this.unify(rawExpected, actual, substitutions); const fieldExpected = this.substitute(rawExpected, substitutions); if (!this.isAssignable(actual, fieldExpected)) this.typeMismatch(actual, fieldExpected, entry.value.span); }
 		}
@@ -2657,7 +2773,13 @@ export class TypeChecker {
 	}
 
 	private checkRecordUpdate(expression: A.RecordUpdateExpression, scope: Scope, stored?: PendingLambdas): TypeId {
-		const base = this.checkExpression(expression.base, scope, undefined, stored); const type = this.arena.get(base);
+		const original = stored && new PendingLambdas();
+		const base = this.checkExpression(expression.base, scope, undefined, original);
+		if (stored && original?.size) {
+			const replaced = new Set(expression.entries.map(entry => entry.name));
+			stored.merge(original, key => typeof key === 'string' && !replaced.has(key) ? key : undefined);
+		}
+		const type = this.arena.get(base);
 		if (type.kind !== 'named' || type.declarationKind !== 'record' || type.fields === undefined) { this.diagnostics.error('L2028', 'Record update requires a record value', expression.base.span); return this.arena.error; }
 		// Updating a field can also refine an open argument to a captured
 		// enclosing parameter. Keep the nominal declaration's arguments and
@@ -2671,7 +2793,7 @@ export class TypeChecker {
 		if (substitutions) parameters.forEach((parameter, index) => substitutions.set(parameter.name, type.arguments[index] ?? this.arena.error));
 		for (const entry of expression.entries) {
 			const expected = type.fields.get(entry.name);
-			const actual = this.checkExpression(entry.value, scope, expected, stored);
+			const actual = this.checkStoredMember(entry.value, scope, expected, stored, entry.name);
 			if (expected === undefined) this.diagnostics.error('L2029', `Record has no field ${entry.name}`, entry.span);
 			else if (!this.isAssignable(actual, expected)) this.typeMismatch(actual, expected, entry.value.span);
 			else if (substitutions && template?.kind === 'named') {
@@ -2694,23 +2816,45 @@ export class TypeChecker {
 			if (expected !== undefined && expectedType?.kind === 'list') return expected;
 			this.diagnostics.error('L2030', 'Empty List requires an explicit type annotation', expression.span); return this.arena.list(this.arena.error);
 		}
-		const itemTypes = expression.items.map(item => this.checkExpression(item, scope, undefined, stored)); const element = this.commonType(itemTypes, expression.span); return this.arena.list(element);
+		const itemTypes = expression.items.map((item, i) => this.checkStoredMember(item, scope, undefined, stored, i)); const element = this.commonType(itemTypes, expression.span); return this.arena.list(element);
 	}
 
 	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas): TypeId {
-		const target = this.checkExpression(expression.target, scope); const resultTypes: TypeId[] = []; const covered = new Set<string>(); const seenPatterns = new Set<string>(); let wildcard = false;
+		const pending = this.pendingValue();
+		const target = this.checkExpression(expression.target, scope, undefined, pending);
+		const resultTypes: TypeId[] = []; const covered = new Set<string>(); const seenPatterns = new Set<string>(); let wildcard = false;
 		const parent = this.#branch;
 		const branches: (RefinementBranch | undefined)[] = [];
+		const guards: { pattern: A.Pattern; key: string | undefined; writes: BindingWrite[] }[] = [];
 		for (const arm of expression.arms) {
-			const child = new Scope(scope); const key = this.checkPattern(arm.pattern, target, child);
+			const child = new Scope(scope); const key = this.checkPattern(arm.pattern, target, child, pending);
 			if (arm.guard === undefined && key === '*') wildcard = true;
 			else if (arm.guard === undefined && key !== undefined) {
 				if (seenPatterns.has(key)) this.diagnostics.error('L3002', `Unreachable duplicate pattern ${key}`, arm.pattern.span);
 				seenPatterns.add(key); covered.add(key.includes('(') ? key.slice(0, key.indexOf('(')) : key);
 			}
-			if (arm.guard !== undefined) this.requireBool(this.checkExpression(arm.guard, child, this.arena.bool), arm.guard.span);
-			// A failed guard can affect later arms. A selected result cannot.
 			this.#branch = this.beginBranch(scope);
+			// Only earlier guards for this input may have run. Record just the
+			// guard's own writes, never the writes from its result expression.
+			for (const prior of guards) {
+				if (!disjointPatterns(prior.pattern, arm.pattern)) {
+					for (const write of prior.writes) this.applyWrite(write);
+				}
+			}
+			// Replayed writes are already retained by their original arms.
+			if (this.#branch) this.#branch.writes.length = 0;
+			if (arm.guard !== undefined) {
+				const outer = this.#checkingGuard;
+				this.#checkingGuard = true;
+				this.requireBool(this.checkExpression(arm.guard, child, this.arena.bool), arm.guard.span);
+				this.#checkingGuard = outer;
+				if (this.#branch?.writes.length) {
+					guards.push({ pattern: arm.pattern, key, writes: this.#branch.writes.slice() });
+				}
+			} else if (key !== undefined) {
+				// The same pattern without a guard consumes every remaining match.
+				for (let i = guards.length - 1; i >= 0; i--) if (guards[i]!.key === key) guards.splice(i, 1);
+			}
 			resultTypes.push(this.checkExpression(arm.expression, child, expected, stored));
 			branches.push(this.endBranch(parent));
 		}
@@ -2738,10 +2882,19 @@ export class TypeChecker {
 		return type.kind === 'named' ? { declaration, type } : undefined;
 	}
 
-	private checkPattern(pattern: A.Pattern, target: TypeId, scope: Scope): string | undefined {
+	private checkPattern(pattern: A.Pattern, target: TypeId, scope: Scope, pending?: PendingLambdas): string | undefined {
 		switch (pattern.kind) {
 			case 'WildcardPattern': return '*';
-			case 'BindingPattern': { const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern }); if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span); else { pattern.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } return '*'; }
+			case 'BindingPattern': {
+				const symbol = this.#factory.create(pattern.name, 'variable', target, pattern.span, { declaration: pattern });
+				if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.name} shadows an existing name`, pattern.span);
+				else {
+					pattern.symbolId = symbol.id;
+					this.#symbols.set(symbol.id, symbol);
+					if (pending?.size) this.#storedLambdas.set(symbol.id, pending);
+				}
+				return '*';
+			}
 			case 'LiteralPattern': {
 				const literalType = pattern.literalKind === 'Bool' ? this.arena.bool : pattern.literalKind === 'Int' ? this.arena.int : this.arena.string;
 				if (!this.arena.equals(literalType, target)) this.typeMismatch(literalType, target, pattern.span);
@@ -2782,7 +2935,7 @@ export class TypeChecker {
 				for (const field of pattern.fields) {
 					const fieldType = type.fields.get(field.name);
 					if (fieldType === undefined) this.diagnostics.error('L2034', `Unknown field ${field.name}`, field.span);
-					else fields.push(`${field.name}:${this.checkPattern(field.pattern, fieldType, scope) ?? '?'}`);
+					else fields.push(`${field.name}:${this.checkPattern(field.pattern, fieldType, scope, pending?.member(field.name)) ?? '?'}`);
 				}
 				// A record tests named fields in any order. Keep the source order
 				// for binding and diagnostics, then canonicalize only the key.
@@ -2796,10 +2949,18 @@ export class TypeChecker {
 			case 'ListPattern': {
 				const targetType = this.arena.get(target);
 				if (targetType.kind !== 'list') { this.diagnostics.error('L2074', `List pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
-				const keys = pattern.items.map(item => this.checkPattern(item, targetType.element, scope) ?? '?');
+				const keys = pattern.items.map((item, i) => this.checkPattern(item, targetType.element, scope, pending?.member(i)) ?? '?');
 				if (pattern.rest?.kind === 'BindingPattern') {
 					const symbol = this.#factory.create(pattern.rest.name, 'variable', target, pattern.rest.span, { declaration: pattern.rest });
-					if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.rest.name} shadows an existing name`, pattern.rest.span); else { pattern.rest.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); }
+					if (!scope.define(symbol)) this.diagnostics.error('L1011', `Pattern name ${pattern.rest.name} shadows an existing name`, pattern.rest.span); else {
+						pattern.rest.symbolId = symbol.id;
+						this.#symbols.set(symbol.id, symbol);
+						if (pending?.size) {
+							const offset = pattern.items.length;
+							const rest = new PendingLambdas().merge(pending, i => typeof i === 'number' && i >= offset ? i - offset : undefined);
+							if (rest.size) this.#storedLambdas.set(symbol.id, rest);
+						}
+					}
 				}
 				if (pattern.rest !== undefined) keys.push('...*');
 				return `[${keys.join(',')}]`;
@@ -2808,7 +2969,7 @@ export class TypeChecker {
 				const targetType = this.arena.get(target);
 				if (targetType.kind !== 'tuple') { this.diagnostics.error('L2111', `Tuple pattern does not match ${this.arena.display(target)}`, pattern.span); return '*'; }
 				if (targetType.items.length !== pattern.items.length) this.diagnostics.error('L2112', `Tuple pattern expects ${targetType.items.length} items, received ${pattern.items.length}`, pattern.span);
-				const keys = pattern.items.map((item, index) => this.checkPattern(item, targetType.items[index] ?? this.arena.error, scope) ?? '?');
+				const keys = pattern.items.map((item, index) => this.checkPattern(item, targetType.items[index] ?? this.arena.error, scope, pending?.member(index)) ?? '?');
 				return `(${keys.join(',')})`;
 			}
 			case 'OrPattern': {

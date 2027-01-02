@@ -93,7 +93,7 @@ function analyzeStatement(statement: A.Statement, arena: TypeArena): StatementAn
 	}
 }
 
-function literalBool(expression: A.Expression): boolean | undefined {
+export function literalBool(expression: A.Expression): boolean | undefined {
 	return expression.kind === 'LiteralExpression' && expression.literalKind === 'Bool' && typeof expression.value === 'boolean'
 		? expression.value : undefined;
 }
