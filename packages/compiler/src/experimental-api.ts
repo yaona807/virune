@@ -1,6 +1,7 @@
 export * from './compiler.js';
 export * from './project/project.js';
 export * from './ast/nodes.js';
+export { syntaxNameSpanOf } from './syntax/syntax-metadata.js';
 export * from './diagnostics/codes.js';
 export * from './diagnostics/diagnostic.js';
 export * from './diagnostics/render.js';
