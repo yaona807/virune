@@ -13,15 +13,18 @@ test('temporary CLI projects expire with their test without removing other proje
 	const other = await makeCliProject();
 	const marker = join(other, 'marker');
 	await writeFile(marker, 'keep');
-	let root = '';
-	await context.test('create an initialized project', async () => {
-		root = await makeCliProject();
+	await context.test('create an initialized project', async child => {
+		const root = await makeCliProject();
+		assert.notEqual(root, '');
+		// Node 24.0.0 returns void from context.test(). Register these
+		// checks after the project's cleanup, while the parent is alive.
+		child.after(async () => {
+			await assert.rejects(stat(root), { code: 'ENOENT' });
+			assert.equal(await readFile(marker, 'utf8'), 'keep');
+		});
 		await runCli(['init', root]);
 		assert.ok((await readFile(join(root, 'package.json'), 'utf8')).length > 0);
 	});
-	assert.notEqual(root, '');
-	await assert.rejects(stat(root), { code: 'ENOENT' });
-	assert.equal(await readFile(marker, 'utf8'), 'keep');
 });
 
 
