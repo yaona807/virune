@@ -2140,6 +2140,95 @@ test('the local alias of an imported empty record survives a constructor mismatc
 	});
 });
 
+test('empty record imports resolve type annotations without a constructor and preserve the local name', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Key {}\n' };
+		const bridge = { path: 'src/bridge.virune', text: 'pub import type { Key as Token } from "./model.virune"\n' };
+		for (const [header, name] of [
+			['import type { Key } from "./model.virune"', 'Key'],
+			['import type { Token as item } from "./bridge.virune"', 'item'],
+			['import { Token as Item } from "./bridge.virune"', 'Item'],
+		] as const) {
+			for (const [result, expression, code] of [[name, 'x', ''], ['Int', 'x.id', 'L2014']] as const) {
+				const text = header + '\npub fn keep(x: ' + name + ') -> ' + result + ' => ' + expression + '\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text }, model, ...(header.includes('bridge') ? [bridge] : []),
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const actual = await createSelfhostProjectKernel(module).compile(request);
+				assert.equal(stable.accepted, !code, text);
+				assert.deepEqual(stable.diagnostics.map(d => [d.code, d.message]),
+					code ? [[code, 'Type ' + name + ' has no field id']] : [], text);
+				assert.equal(actual.accepted, stable.accepted, text);
+				assert.deepEqual(actual.diagnostics, stable.diagnostics, text);
+				if (!actual.accepted) assert.deepEqual(actual.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('empty record annotations do not inherit compiler model fields after a layout edit', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('empty-record-annotation', compiler.parseFrontendContract, () => {}),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		for (const keyword of ['import', 'import type']) {
+			const text = keyword + ' { Key as EmitContext } from "./model.virune"\n'
+				+ 'pub fn read(x: EmitContext) -> Bool => x.isAsync\n';
+			for (const field of ['', 'isAsync: Bool', '']) {
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/model.virune', text: 'pub record Key { ' + field + ' }\n' },
+				] };
+				const legacy = await compileWithLegacyKernel(request);
+				const fresh = compileWithProjectCompilerBoundary(module, request);
+				const warm = session.compile(request);
+				assert.deepEqual({ ...warm, stats: fresh.stats }, fresh);
+				assert.equal(legacy.accepted, !!field);
+				assert.deepEqual(legacy.diagnostics.map(d => [d.code, d.message]),
+					field ? [] : [['L2014', 'Type EmitContext has no field isAsync']]);
+				const actual = projectCompilerResultToKernelOutput(warm);
+				assert.equal(actual.accepted, legacy.accepted);
+				assert.deepEqual(actual.diagnostics, legacy.diagnostics);
+				if (!actual.accepted) assert.deepEqual(actual.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('private aliases of imported empty records agree with the original spelling without a literal', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const keyword of ['import', 'import type']) {
+			for (const result of ['Item', 'Other']) {
+				const text = keyword + ' { Key as Item } from "./model.virune"\n'
+					+ 'type Local = Item\nrecord Other {}\n'
+					+ 'fn keep(x: Local) -> ' + result + ' => x\npub fn main() -> Int => 42\n';
+				const request = { ...input, entryPath, sources: [
+					{ path: entryPath, text },
+					{ path: 'src/model.virune', text: 'pub record Key {}\n' },
+				] };
+				const stable = await compileWithLegacyKernel(request);
+				const actual = await kernel.compile(request);
+				assert.equal(stable.accepted, result === 'Item', text);
+				assert.equal(actual.accepted, stable.accepted, text);
+				assert.deepEqual(stable.diagnostics.map(d => d.code), result === 'Item' ? [] : ['L2043']);
+				assert.deepEqual(actual.diagnostics.map(d => d.code), stable.diagnostics.map(d => d.code));
+				if (!actual.accepted) assert.deepEqual(actual.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('empty record identity follows constructor spelling for type-only imports', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';

@@ -451,7 +451,7 @@ fn resolvedRecordImport(aliases: List<MvpLocalTypeAlias>, name: String) -> Bool 
 	return false
 }
 
-fn parseImport(cursor: Cursor, typeOnly: Bool, typeOnlyFunctions: List<String>) -> Result<ParsedImport, MvpDiagnostic> {
+fn parseImport(cursor: Cursor, typeOnly: Bool, typeOnlyNames: List<String>) -> Result<ParsedImport, MvpDiagnostic> {
 	let start = tokenAt(cursor)
 	let mut current = skipNewLines(expectText(cursor, "import")?)
 	if typeOnly {
@@ -477,7 +477,7 @@ fn parseImport(cursor: Cursor, typeOnly: Bool, typeOnlyFunctions: List<String>) 
 			current = advance(advance(current))
 		}
 		// Only lower names already resolved by the project declaration scope.
-		if typeOnly && !hasImportLocalName(typeOnlyFunctions, localName) && !resolvedRecordImport(cursor.aliases, localName) {
+		if typeOnly && !hasImportLocalName(typeOnlyNames, localName) && !resolvedRecordImport(cursor.aliases, localName) {
 			return Err(parseError("Unresolved type-only import " + localName, imported))
 		}
 		bindings = List.append(bindings, MvpImportBinding {
@@ -1733,7 +1733,7 @@ fn consumeLocalAlias(cursor: Cursor) -> Result<Cursor, MvpDiagnostic> {
 	return consumeLineEnd(resolved.cursor)
 }
 
-fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnlyFunctions: List<String>) -> Result<MvpModule, MvpDiagnostic> {
+fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnlyNames: List<String>) -> Result<MvpModule, MvpDiagnostic> {
 	let mut cursor = skipNewLines(Cursor {
 		tokens: tokens,
 		index: 0,
@@ -1749,7 +1749,7 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnl
 		}
 		if tokenAt(cursor).text == "import" {
 			let typeOnly = tokenAt(skipNewLines(advance(cursor))).text == "type"
-			let parsedImport = parseImport(cursor, typeOnly, typeOnlyFunctions)?
+			let parsedImport = parseImport(cursor, typeOnly, typeOnlyNames)?
 			if !typeOnly {
 				imports = List.append(imports, parsedImport.value)
 			}
@@ -1775,8 +1775,8 @@ fn parseModule(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnl
 	})
 }
 
-fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnlyFunctions: List<String>) -> MvpParseResult {
-	return match parseModule(tokens, aliases, typeOnlyFunctions) {
+fn parseMvp(tokens: List<MvpToken>, aliases: List<MvpLocalTypeAlias>, typeOnlyNames: List<String>) -> MvpParseResult {
+	return match parseModule(tokens, aliases, typeOnlyNames) {
 		Ok(value) => MvpParseResult {
 		parsedModule: Some(value),
 		diagnostics: [],
@@ -1795,8 +1795,8 @@ pub fn parseMvpSourceWithAliasesJson(source: String, aliases: List<MvpLocalTypeA
 
 // The project checker has already resolved and checked these imports.
 // Keep their names separate from both type aliases and runtime bindings.
-pub fn parseMvpProjectSourceJson(source: String, aliases: List<MvpLocalTypeAlias>, typeOnlyFunctions: List<String>) -> Result<String, List<JsonError>> {
-	return parseMvpLexedJson(lexMvp(source), aliases, typeOnlyFunctions)
+pub fn parseMvpProjectSourceJson(source: String, aliases: List<MvpLocalTypeAlias>, typeOnlyNames: List<String>) -> Result<String, List<JsonError>> {
+	return parseMvpLexedJson(lexMvp(source), aliases, typeOnlyNames)
 }
 
 pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>) -> Result<String, List<JsonError>> {
@@ -1805,14 +1805,14 @@ pub fn parseMvpWithAliasesJson(encoded: String, aliases: List<MvpLocalTypeAlias>
 	return parseMvpLexedJson(lexed, aliases, [])
 }
 
-fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>, typeOnlyFunctions: List<String>) -> Result<String, List<JsonError>> {
+fn parseMvpLexedJson(lexed: MvpLexTransport, aliases: List<MvpLocalTypeAlias>, typeOnlyNames: List<String>) -> Result<String, List<JsonError>> {
 	if List.isNotEmpty(lexed.diagnostics) {
 		return Json.encode<MvpParseResult>(MvpParseResult {
 			parsedModule: None,
 			diagnostics: lexed.diagnostics,
 		})
 	}
-	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases, typeOnlyFunctions))
+	return Json.encode<MvpParseResult>(parseMvp(lexed.tokens, aliases, typeOnlyNames))
 }
 
 pub fn parseMvpJson(encoded: String) -> Result<String, List<JsonError>> {
