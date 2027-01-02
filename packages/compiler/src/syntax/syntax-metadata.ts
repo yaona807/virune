@@ -1,6 +1,19 @@
 import type { ExternDeclaration, FunctionDeclaration, ModuleNode, RecordDeclaration, RecordExpression } from '../ast/nodes.js';
 import type { SourceSpan } from '../source.js';
 
+// Preserve the exact name token separately from the AST span used for
+// diagnostics. The latter may refer to a type, initializer or right-hand side.
+const syntaxNames = new WeakMap<object, SourceSpan>();
+
+export function setSyntaxNameSpan<T extends object>(node: T, span: SourceSpan): T {
+	syntaxNames.set(node, span);
+	return node;
+}
+
+export function syntaxNameSpanOf(node: object): SourceSpan | undefined {
+	return syntaxNames.get(node);
+}
+
 // Duplicate-type diagnostics need the declaration range, not the legacy AST anchor.
 const recordDeclarationSpans = new WeakMap<RecordDeclaration, SourceSpan>();
 

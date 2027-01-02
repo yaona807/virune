@@ -2,8 +2,11 @@ import { readFile } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import {
 	lex,
+	projectImportTarget,
+	syntaxNameSpanOf,
 	type AstNode,
 	type BuiltModule,
+	type ProjectBuildResult,
 	type SemanticModel,
 	type SourceFile,
 	type SourceSpan,
@@ -50,9 +53,16 @@ export interface SymbolOccurrence {
 	readonly name: string;
 	readonly containerKey?: string;
 	readonly shorthand?: boolean;
+	/** Lexical extent of a local declaration, in AST traversal order. */
+	readonly bindingScope?: { readonly start: number; readonly block: { readonly end: number } };
+	readonly typeParameters?: ReadonlySet<string>;
+	readonly syntax?: 'recordConstructor' | 'patternBinding' | 'bareVariant' | 'patternHead' | 'patternField';
+	readonly importedFrom?: string;
+	readonly aliased?: boolean;
 }
 
 export interface SemanticIndexInput {
+	readonly result: ProjectBuildResult;
 	readonly root: string;
 	readonly modulesByPath: ReadonlyMap<string, BuiltModule>;
 	readonly sourcesById: ReadonlyMap<number, SourceFile>;
@@ -67,6 +77,7 @@ export class ProjectSemanticIndex {
 	readonly symbols = new Map<string, IndexedSymbol>();
 	readonly occurrences: readonly SymbolOccurrence[];
 	readonly #occurrencesByUri = new Map<string, readonly SymbolOccurrence[]>();
+	readonly #deduplicated = new Set<string>();
 	readonly #occurrencesBySymbol = new Map<string, readonly SymbolOccurrence[]>();
 	readonly #moduleByUri = new Map<string, BuiltModule>();
 	readonly #definitionIds = new Map<string, string>();
@@ -99,9 +110,14 @@ export class ProjectSemanticIndex {
 	}
 
 	public references(symbolKey: string, includeDeclaration = true): readonly SymbolOccurrence[] {
-		return (this.#occurrencesBySymbol.get(symbolKey) ?? [])
-			.filter(occurrence => includeDeclaration || (occurrence.role !== 'declaration' && occurrence.role !== 'definition'))
-			.filter(uniqueOccurrenceFilter);
+		let items = this.#occurrencesBySymbol.get(symbolKey);
+		if (items === undefined) return [];
+		if (items.length > 1 && !this.#deduplicated.has(symbolKey)) {
+			items = distinctReferences(items);
+			this.#occurrencesBySymbol.set(symbolKey, items);
+			this.#deduplicated.add(symbolKey);
+		}
+		return includeDeclaration ? items.slice() : items.filter(item => item.role !== 'declaration' && item.role !== 'definition');
 	}
 
 	public locations(symbolKey: string, includeDeclaration = true): readonly Location[] {
@@ -161,7 +177,11 @@ export async function createProjectSemanticIndex(input: SemanticIndexInput): Pro
 			keys.set(symbol.id, key);
 			if (!symbolTypes.has(key) || symbol.span.fileId === module.source.id) symbolTypes.set(key, { semantic: module.semantic, typeId: symbol.typeId });
 			if (!symbols.has(key)) {
-				const range = safeNameRange(definitionSource, symbol.span, name);
+				const declaration = (original ?? symbol).declaration;
+				const node = kind === 'parameter' && declaration !== undefined && 'parameters' in declaration
+					? declaration.parameters.find(parameter => parameter.name === name)
+					: declaration !== undefined && 'name' in declaration && declaration.name === name ? declaration : undefined;
+				const range = safeNameRange(definitionSource, symbol.span, name, node);
 				symbols.set(key, {
 					key,
 					name,
@@ -185,7 +205,7 @@ export async function createProjectSemanticIndex(input: SemanticIndexInput): Pro
 	for (const module of input.modulesByPath.values()) {
 		if (module.ast === undefined || module.semantic === undefined) continue;
 		const keys = symbolKeysByModule.get(module) ?? new Map();
-		indexImports(module, keys, occurrences);
+		indexImports(input.result, module, keys, occurrences);
 		walkSemanticAst(module, keys, definitionIds, memberKeys, occurrences);
 	}
 
@@ -225,7 +245,7 @@ function indexDeclaredMembers(
 		if (declaration.kind === 'RecordDeclaration') {
 			for (const field of declaration.fields) {
 				const key = `virune:${resolve(module.source.path)}:field:${field.span.start.offset}:${field.span.end.offset}:${declaration.name}.${field.name}`;
-				const range = safeNameRange(module.source, field.span, field.name);
+				const range = safeNameRange(module.source, field.span, field.name, field);
 				const typeId = field.type.resolvedTypeId;
 				symbols.set(key, {
 					key,
@@ -384,11 +404,15 @@ function declarationNameRange(text: string, name: string): Range {
 	return { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } };
 }
 
-function indexImports(module: BuiltModule, keys: ReadonlyMap<SymbolId, string>, occurrences: SymbolOccurrence[]): void {
+function indexImports(result: ProjectBuildResult, module: BuiltModule, keys: ReadonlyMap<SymbolId, string>, occurrences: SymbolOccurrence[]): void {
 	if (module.ast === undefined || module.semantic === undefined) return;
 	const uri = filePathToUri(module.source.path);
 	for (const declaration of module.ast.imports) {
+		const target = projectImportTarget(result, declaration);
+		const from = target === undefined ? undefined : filePathToUri(target);
 		for (const item of declaration.items) {
+			const alias = syntaxNameSpanOf(item);
+			const aliased = alias !== undefined || item.local !== item.imported;
 			const symbol = module.semantic.globalScope.lookup(item.local);
 			const key = symbol === undefined ? undefined : keys.get(symbol.id);
 			if (key === undefined) continue;
@@ -398,12 +422,14 @@ function indexImports(module: BuiltModule, keys: ReadonlyMap<SymbolId, string>, 
 				range: safeNameRange(module.source, item.span, item.imported),
 				role: declaration.public ? 'export' : 'import',
 				name: item.imported,
+				...(from === undefined ? {} : { importedFrom: from }),
+				...(aliased ? { aliased: true } : {}),
 			});
-			if (item.local !== item.imported) {
+			if (aliased) {
 				occurrences.push({
 					symbolKey: key,
 					uri,
-					range: safeNameRange(module.source, item.span, item.local),
+					range: alias === undefined ? safeNameRange(module.source, item.span, item.local) : sourceSpanToRange(alias),
 					role: 'declaration',
 					name: item.local,
 				});
@@ -430,27 +456,54 @@ function walkSemanticAst(
 	const uri = filePathToUri(module.source.path);
 	const semantic = module.semantic;
 
-	const visit = (value: unknown, parent: Record<string, unknown> | undefined, containerKey: string | undefined): void => {
+	// Node spans can describe just the first child. Number declarations
+	// and scope exits instead of inferring containment from source ranges.
+	let position = 0;
+	const visit = (
+		value: unknown, parent: Record<string, unknown> | undefined, containerKey: string | undefined,
+		block?: { end: number }, parameters?: ReadonlySet<string>,
+	): void => {
 		if (Array.isArray(value)) {
-			for (const item of value) visit(item, parent, containerKey);
+			for (const item of value) visit(item, parent, containerKey, block, parameters);
 			return;
 		}
 		if (!isObject(value) || isSourceSpan(value)) return;
 		const kind = typeof value.kind === 'string' ? value.kind : undefined;
 		let nextContainer = containerKey;
+		const nested = kind === 'BlockStatement' || kind === 'FunctionDeclaration' || kind === 'ComponentDeclaration'
+			|| kind === 'LambdaExpression' || (parent?.kind === 'MatchExpression' && 'pattern' in value);
+		const inner = nested || kind === 'ForStatement' ? { end: 0 } : undefined;
+		let bindingScope: { start: number; block: { end: number } } | undefined;
+		if (Array.isArray(value.typeParameters) && value.typeParameters.length) {
+			const names = new Set(parameters);
+			for (const item of value.typeParameters) if (isObject(item) && typeof item.name === 'string') names.add(item.name);
+			parameters = names;
+		}
 
-		const symbolId = typeof value.symbolId === 'number' ? value.symbolId : undefined;
+		// Record constructors and patterns resolve through the type table
+		// and may have no symbol ID on the expression itself.
+		const record = (kind === 'RecordExpression' || kind === 'RecordPattern') && typeof value.name === 'string'
+			? semantic.globalScope.lookup(value.name) : undefined;
+		const symbolId = typeof value.symbolId === 'number' ? value.symbolId : record?.kind === 'type' ? record.id : undefined;
 		const symbol = symbolId === undefined ? undefined : semantic.symbols.get(symbolId);
 		const key = symbolId === undefined ? undefined : keys.get(symbolId);
 		if (symbol !== undefined && key !== undefined && isSourceSpan(value.span) && typeof value.name === 'string') {
 			if (parent?.kind !== 'EnumDeclaration') {
 				const role = occurrenceRole(value, parent);
+				if (block && role === 'declaration' && (symbol.kind === 'variable' || symbol.kind === 'parameter')) {
+					bindingScope = { start: ++position, block: inner ?? block };
+				}
+				const syntax = occurrenceSyntax(kind, value.span, value.name);
+				const label = parent === undefined ? undefined : syntaxNameSpanOf(parent);
 				occurrences.push({
 					symbolKey: key,
 					uri,
-					range: safeNameRange(module.source, value.span, value.name),
+					range: safeNameRange(module.source, value.span, value.name, value),
 					role,
 					name: value.name,
+					...(label !== undefined && sameSpan(label, value.span) ? { shorthand: true } : {}),
+					...(syntax === undefined ? {} : { syntax }),
+					...(bindingScope === undefined ? {} : { bindingScope }),
 					...(containerKey === undefined ? {} : { containerKey }),
 				});
 			}
@@ -462,22 +515,27 @@ function walkSemanticAst(
 			if (targetKey !== undefined) occurrences.push({
 				symbolKey: targetKey,
 				uri,
-				range: safeNameRange(module.source, value.span, value.name),
+				range: safeNameRange(module.source, value.span, value.name, value),
 				role: 'write',
 				name: value.name,
 				...(containerKey === undefined ? {} : { containerKey }),
 			});
 		}
 
-		if (kind === 'TypeReference' && typeof value.name === 'string' && isSourceSpan(value.span)) {
+		// Tuple and function containers have synthetic names. Their children
+		// carry the individual source references.
+		if (kind === 'TypeReference' && typeof value.name === 'string' && isSourceSpan(value.span)
+			&& value.name !== '$Tuple' && value.name !== '$Function'
+			&& !(parameters?.has(value.name) && refersToTypeParameter(value, semantic))) {
 			const referenced = semantic.globalScope.lookup(value.name);
 			const targetKey = referenced === undefined ? typeReferenceKey(value, semantic, definitionIds) : keys.get(referenced.id);
 			if (targetKey !== undefined) occurrences.push({
 				symbolKey: targetKey,
 				uri,
-				range: safeNameRange(module.source, value.span, value.name),
+				range: safeNameRange(module.source, value.span, value.name, value),
 				role: 'type',
 				name: value.name,
+				...(parameters === undefined ? {} : { typeParameters: parameters }),
 				...(containerKey === undefined ? {} : { containerKey }),
 			});
 		}
@@ -486,8 +544,12 @@ function walkSemanticAst(
 
 		for (const [property, child] of Object.entries(value)) {
 			if (['span', 'documentation', 'symbolId', 'targetSymbolId', 'inferredTypeId', 'resolvedTypeId'].includes(property)) continue;
-			visit(child, value, nextContainer);
+			// A loop variable is visible in its body, not its iterable.
+			if (bindingScope && kind === 'ForStatement' && property === 'body') bindingScope.start = ++position;
+			visit(child, value, nextContainer, inner ?? block, parameters);
 		}
+		if (bindingScope && kind === 'LetStatement') bindingScope.start = ++position;
+		if (inner) inner.end = ++position;
 	};
 	visit(module.ast, undefined, undefined);
 }
@@ -506,10 +568,14 @@ function indexMemberOccurrences(
 	if (kind === 'FieldExpression' && typeof value.field === 'string' && isSourceSpan(value.span)) {
 		const definitionId = fieldOwnerDefinitionId(value.target, semantic);
 		const key = definitionId === undefined ? undefined : memberKeys.get(memberLookupKey(definitionId, value.field));
-		if (key !== undefined) occurrences.push({
+		if (key === undefined) return;
+		// A field expression ends at its selector. The receiver may contain
+		// the same name, as in box.x.x or Box { x: 1 }.x.
+		const { end } = sourceSpanToRange(value.span);
+		occurrences.push({
 			symbolKey: key,
 			uri: filePathToUri(module.source.path),
-			range: safeNameRange(module.source, value.span, value.field),
+			range: { start: { line: end.line, character: end.character - value.field.length }, end },
 			role: parent?.kind === 'CallExpression' && parent.callee === value ? 'call' : 'read',
 			name: value.field,
 			...(containerKey === undefined ? {} : { containerKey }),
@@ -520,8 +586,10 @@ function indexMemberOccurrences(
 		indexRecordEntries(value, fieldOwnerDefinitionId(value, semantic), module, memberKeys, occurrences, containerKey);
 		return;
 	}
-	if (kind === 'RecordPattern' && typeof value.symbolId === 'number') {
-		indexRecordEntries(value, definitionIdForSymbol(semantic, value.symbolId), module, memberKeys, occurrences, containerKey);
+	if (kind === 'RecordPattern' && typeof value.name === 'string') {
+		// Pattern checking resolves the type by name, without always storing a symbol ID.
+		const id = typeof value.symbolId === 'number' ? value.symbolId : semantic.globalScope.lookup(value.name)?.id;
+		indexRecordEntries(value, declarationDefinitionId(semantic, id), module, memberKeys, occurrences, containerKey);
 		return;
 	}
 	if (kind === 'RecordUpdateExpression') {
@@ -542,11 +610,16 @@ function indexRecordEntries(
 	const entries = Array.isArray(value.entries) ? value.entries : Array.isArray(value.fields) ? value.fields : [];
 	for (const entry of entries) {
 		if (!isObject(entry) || typeof entry.name !== 'string') continue;
-		const span = recordEntrySpan(entry);
-		if (span === undefined) continue;
 		const key = memberKeys.get(memberLookupKey(definitionId, entry.name));
 		if (key === undefined) continue;
-		const range = safeNameRange(module.source, span, entry.name);
+		const label = syntaxNameSpanOf(entry);
+		const span = label ?? recordEntrySpan(entry);
+		if (span === undefined) continue;
+		const range = label === undefined ? safeNameRange(module.source, span, entry.name) : sourceSpanToRange(label);
+		const child = entry.value ?? entry.pattern;
+		const shorthand = label === undefined
+			? isShorthandMember(module.source, range)
+			: isObject(child) && isSourceSpan(child.span) && sameSpan(label, child.span);
 		occurrences.push({
 			symbolKey: key,
 			uri: filePathToUri(module.source.path),
@@ -554,7 +627,8 @@ function indexRecordEntries(
 			role: 'read',
 			name: entry.name,
 			...(containerKey === undefined ? {} : { containerKey }),
-			...(isShorthandMember(module.source, range) ? { shorthand: true } : {}),
+			...(shorthand ? { shorthand: true } : {}),
+			...(value.kind === 'RecordPattern' ? { syntax: 'patternField' } : {}),
 		});
 	}
 }
@@ -592,6 +666,16 @@ function definitionIdForSymbol(semantic: SemanticModel, symbolId: SymbolId): str
 	return type.kind === 'named' ? type.definitionId : undefined;
 }
 
+function occurrenceSyntax(kind: unknown, span: SourceSpan, name: string): SymbolOccurrence['syntax'] {
+	switch (kind) {
+		case 'RecordExpression': return 'recordConstructor';
+		case 'BindingPattern': return 'patternBinding';
+		case 'RecordPattern': return 'patternHead';
+		case 'VariantPattern': return span.end.offset - span.start.offset + 1 === name.length ? 'bareVariant' : 'patternHead';
+		default: return undefined;
+	}
+}
+
 function occurrenceRole(value: Record<string, unknown>, parent: Record<string, unknown> | undefined): OccurrenceRole {
 	const kind = value.kind;
 	if (kind === undefined && (parent?.kind === 'FunctionDeclaration'
@@ -599,6 +683,8 @@ function occurrenceRole(value: Record<string, unknown>, parent: Record<string, u
 		|| parent?.kind === 'LambdaExpression'
 		|| parent?.kind === 'ExternFunction'
 		|| parent?.kind === 'EnumDeclaration')) return 'declaration';
+	if (kind === 'RecordExpression' || kind === 'RecordPattern') return 'type';
+	if (kind === 'VariantPattern') return 'read';
 	if (isDeclarationKind(kind)) return kind === 'FunctionDeclaration' || kind === 'ComponentDeclaration' || kind === 'TopLevelLetDeclaration' ? 'definition' : 'declaration';
 	if (parent?.kind === 'CallExpression' && parent.callee === value) return 'call';
 	return 'read';
@@ -615,9 +701,17 @@ function isDeclarationKind(kind: unknown): boolean {
 		|| kind === 'ExternFunction'
 		|| kind === 'LetStatement'
 		|| kind === 'ForStatement'
-		|| kind === 'BindingPattern'
-		|| kind === 'VariantPattern'
-		|| kind === 'RecordPattern';
+		|| kind === 'BindingPattern';
+}
+
+// A lambda annotation can resolve to a global type even when an outer
+// declaration has a parameter of that name. Trust the checked reference,
+// falling back to the lexical scope for an incomplete annotation.
+function refersToTypeParameter(reference: Record<string, unknown>, semantic: SemanticModel): boolean {
+	if (typeof reference.resolvedTypeId !== 'number') return true;
+	const resolved = semantic.arena.get(reference.resolvedTypeId);
+	const id = reference.optional && resolved.kind === 'option' ? resolved.value : reference.resolvedTypeId;
+	return id === semantic.arena.error || semantic.arena.get(id).kind === 'typeVariable';
 }
 
 function typeReferenceKey(
@@ -650,7 +744,9 @@ function symbolKey(path: string, kind: IndexedSymbolKind, span: SourceSpan, name
 	return `virune:${resolve(path)}:${kind}:${span.start.offset}:${span.end.offset}:${name}`;
 }
 
-function safeNameRange(source: SourceFile, span: SourceSpan, name: string): Range {
+function safeNameRange(source: SourceFile, span: SourceSpan, name: string, node?: object): Range {
+	const exact = node === undefined ? undefined : syntaxNameSpanOf(node);
+	if (exact?.fileId === source.id) return sourceSpanToRange(exact);
 	if (span.fileId !== source.id) return sourceSpanToRange(span);
 	return nameRange(source, span, name);
 }
@@ -680,13 +776,17 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
 	return new Map([...mutable].map(([key, values]) => [key, values]));
 }
 
-function uniqueOccurrenceFilter(value: SymbolOccurrence, index: number, values: readonly SymbolOccurrence[]): boolean {
-	return values.findIndex(candidate => candidate.uri === value.uri
-		&& candidate.role === value.role
-		&& candidate.range.start.line === value.range.start.line
-		&& candidate.range.start.character === value.range.start.character
-		&& candidate.range.end.line === value.range.end.line
-		&& candidate.range.end.character === value.range.end.character) === index;
+// Preserve the first occurrence of each role at a location. A read can share
+// a span with a declaration, so filtering declarations commutes with this step.
+function distinctReferences(items: readonly SymbolOccurrence[]): readonly SymbolOccurrence[] {
+	const seen = new Set<string>();
+	return items.filter(item => {
+		const { start, end } = item.range;
+		const key = `${item.uri}\0${item.role}:${start.line}:${start.character}:${end.line}:${end.character}`;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

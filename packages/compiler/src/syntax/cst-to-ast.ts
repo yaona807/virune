@@ -3,7 +3,7 @@ import type * as A from '../ast/nodes.js';
 import { IdGenerator, type FileId, type SourceSpan, zeroSpan } from '../source.js';
 import type { FormattingSyntax } from './formatting-syntax.js';
 import { baseCstVisitorConstructor } from './parser.js';
-import { setRecordDeclarationSpan, setSyntaxStart, setUnsafeModifierSpan, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
+import { setRecordDeclarationSpan, setSyntaxNameSpan, setSyntaxStart, setUnsafeModifierSpan, type LocatedFunctionDeclaration, type LocatedRecordExpression } from './syntax-metadata.js';
 
 type Ctx = Record<string, Array<CstNode | IToken>>;
 const isToken = (value: CstNode | IToken): value is IToken => 'image' in value;
@@ -94,7 +94,10 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	public importItem(ctx: Ctx): A.ImportItem {
 		const identifiers = tokens(ctx, 'Identifier');
-		return { imported: identifiers[0]?.image ?? '', local: identifiers[1]?.image ?? identifiers[0]?.image ?? '', span: tokenSpan(this.#fileId, identifiers[0]) };
+		const imported = identifiers[0]?.image ?? '';
+		const alias = identifiers[1];
+		const item = { imported, local: alias?.image ?? imported, span: tokenSpan(this.#fileId, identifiers[0]) };
+		return alias === undefined ? item : setSyntaxNameSpan(item, tokenSpan(this.#fileId, alias));
 	}
 
 	public declaration(ctx: Ctx): A.Declaration {
@@ -103,6 +106,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		const child = name === undefined ? undefined : firstNode(ctx, name);
 		const declaration = this.visitNode<A.Declaration>(child);
 		const result = { ...declaration, attributes } as A.Declaration;
+		if (child !== undefined && 'name' in result) this.named(child.children, result);
 		if (result.kind === 'RecordDeclaration' && child !== undefined) {
 			setRecordDeclarationSpan(result, contextSpan(this.#fileId, child.children));
 		}
@@ -143,13 +147,22 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	public typeParameters(ctx: Ctx): A.TypeParameterNode[] { return tokens(ctx, 'Identifier').map(token => ({ name: token.image, span: tokenSpan(this.#fileId, token) })); }
 	public parameterList(ctx: Ctx): A.ParameterNode[] { return this.visitNodes<A.ParameterNode>(nodes(ctx, 'parameter')); }
-	public parameter(ctx: Ctx): A.ParameterNode { return setSyntaxStart({ name: tokenText(ctx, 'Identifier'), optional: firstToken(ctx, 'Question') !== undefined, type: this.visitNode(firstNode(ctx, 'typeReference')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }, contextSpan(this.#fileId, ctx).start.offset); }
+	public parameter(ctx: Ctx): A.ParameterNode { return setSyntaxStart(this.named<A.ParameterNode>(ctx, { name: tokenText(ctx, 'Identifier'), optional: firstToken(ctx, 'Question') !== undefined, type: this.visitNode(firstNode(ctx, 'typeReference')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }), contextSpan(this.#fileId, ctx).start.offset); }
 	public usesClause(ctx: Ctx): string[] { return [...tokens(ctx, 'Identifier'), ...tokens(ctx, 'Star')].sort((left, right) => left.startOffset - right.startOffset).map(token => token.image); }
 
 	public recordDeclaration(ctx: Ctx): A.RecordDeclaration {
 		return { id: this.id(), kind: 'RecordDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), fields: this.visitNodes(nodes(ctx, 'recordField')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) };
 	}
-	public recordField(ctx: Ctx): A.RecordFieldNode { return setSyntaxStart({ name: tokenText(ctx, 'Identifier'), type: this.visitNode(firstNode(ctx, 'typeReference')), attributes: this.visitNodes<A.AttributeNode>(nodes(ctx, 'attribute')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }, contextSpan(this.#fileId, ctx).start.offset); }
+	public recordField(ctx: Ctx): A.RecordFieldNode {
+		const field: A.RecordFieldNode = {
+			name: tokenText(ctx, 'Identifier'),
+			type: this.visitNode(firstNode(ctx, 'typeReference')),
+			attributes: this.visitNodes<A.AttributeNode>(nodes(ctx, 'attribute')),
+			span: nodeSpan(this.#fileId, this.currentNode(ctx)),
+		};
+		setSyntaxNameSpan(field, tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')));
+		return setSyntaxStart(field, contextSpan(this.#fileId, ctx).start.offset);
+	}
 	public derivesClause(ctx: Ctx): string[] { return tokens(ctx, 'Identifier').map(token => token.image); }
 	public enumDeclaration(ctx: Ctx): A.EnumDeclaration { return { id: this.id(), kind: 'EnumDeclaration', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), ...declarationVisibility(ctx), attributes: [], typeParameters: firstNode(ctx, 'typeParameters') === undefined ? [] : this.visitNode(firstNode(ctx, 'typeParameters')), variants: this.visitNodes(nodes(ctx, 'enumVariant')), derives: firstNode(ctx, 'derivesClause') === undefined ? [] : this.visitNode(firstNode(ctx, 'derivesClause')) }; }
 	public enumVariant(ctx: Ctx): A.EnumVariantNode { return setSyntaxStart({ name: tokenText(ctx, 'Identifier'), values: this.visitNodes(nodes(ctx, 'typeReference')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }, contextSpan(this.#fileId, ctx).start.offset); }
@@ -179,10 +192,10 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	public block(ctx: Ctx): A.BlockStatement { return { id: this.id(), kind: 'BlockStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), statements: this.visitNodes(nodes(ctx, 'statement')) }; }
 	public statement(ctx: Ctx): A.Statement { const key = Object.keys(ctx)[0]; const child = firstNode(ctx, key ?? ''); return setSyntaxStart(this.visitNode<A.Statement>(child), nodeSpan(this.#fileId, child).start.offset); }
-	public letStatement(ctx: Ctx): A.LetStatement { return { id: this.id(), kind: 'LetStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), mutable: firstToken(ctx, 'KwMut') !== undefined, ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), value: this.visitNode(firstNode(ctx, 'expression')) }; }
+	public letStatement(ctx: Ctx): A.LetStatement { return this.named<A.LetStatement>(ctx, { id: this.id(), kind: 'LetStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), mutable: firstToken(ctx, 'KwMut') !== undefined, ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), value: this.visitNode(firstNode(ctx, 'expression')) }); }
 	public returnStatement(ctx: Ctx): A.ReturnStatement { const expression = firstNode(ctx, 'expression'); return { id: this.id(), kind: 'ReturnStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), ...(expression === undefined ? {} : { value: this.visitNode<A.Expression>(expression) }) }; }
 	public ifStatement(ctx: Ctx): A.IfStatement { const blocks = nodes(ctx, 'block'); const nested = firstNode(ctx, 'ifStatement'); return { id: this.id(), kind: 'IfStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), condition: this.visitNode(firstNode(ctx, 'expression')), thenBlock: this.visitNode(blocks[0]), ...(blocks[1] === undefined && nested === undefined ? {} : { elseBranch: blocks[1] === undefined ? this.visitNode<A.IfStatement>(nested) : this.visitNode<A.BlockStatement>(blocks[1]) }) }; }
-	public forStatement(ctx: Ctx): A.ForStatement { return { id: this.id(), kind: 'ForStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), iterable: this.visitNode(firstNode(ctx, 'expression')), body: this.visitNode(firstNode(ctx, 'block')) }; }
+	public forStatement(ctx: Ctx): A.ForStatement { return this.named<A.ForStatement>(ctx, { id: this.id(), kind: 'ForStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), iterable: this.visitNode(firstNode(ctx, 'expression')), body: this.visitNode(firstNode(ctx, 'block')) }); }
 	public whileStatement(ctx: Ctx): A.WhileStatement { return { id: this.id(), kind: 'WhileStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)), condition: this.visitNode(firstNode(ctx, 'expression')), body: this.visitNode(firstNode(ctx, 'block')) }; }
 	public breakStatement(ctx: Ctx): A.BreakStatement { return { id: this.id(), kind: 'BreakStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 	public continueStatement(ctx: Ctx): A.ContinueStatement { return { id: this.id(), kind: 'ContinueStatement', span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
@@ -196,6 +209,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		else if (target.kind === 'FieldExpression') statement = { id: this.id(), kind: 'MemberAssignmentStatement', span, target: target.target, field: target.field, value };
 		else if (target.kind === 'IndexExpression') statement = { id: this.id(), kind: 'IndexAssignmentStatement', span, target: target.target, index: target.index, value };
 		else statement = { id: this.id(), kind: 'AssignmentStatement', span, name: '', value, invalidTarget: target };
+		if (target.kind === 'IdentifierExpression') setSyntaxNameSpan(statement, target.span);
 		if (this.formatting?.groups.has(target)) this.formatting.assignmentTargets.set(statement, target);
 		return statement;
 	}
@@ -318,9 +332,18 @@ export class AstBuilder extends baseCstVisitorConstructor {
 	public viewExpressionChild(ctx: Ctx): A.ViewExpressionChild { return { id: this.id(), kind: 'ViewExpressionChild', span: contextSpan(this.#fileId, ctx), expression: this.visitNode(firstNode(ctx, 'expression')) }; }
 	public viewChildrenSlot(ctx: Ctx): A.ViewChildrenSlot { return { id: this.id(), kind: 'ViewChildrenSlot', span: contextSpan(this.#fileId, ctx) }; }
 
-	public recordExpression(ctx: Ctx): LocatedRecordExpression { const typeArguments = firstNode(ctx, 'typeArguments'); return { id: this.id(), kind: 'RecordExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), constructorSpan: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), typeArguments: typeArguments === undefined ? [] : this.visitNode<A.TypeReferenceNode[]>(typeArguments), entries: this.visitNode<A.RecordEntryNode[]>(firstNode(ctx, 'recordFieldBlock')) }; }
+	public recordExpression(ctx: Ctx): LocatedRecordExpression { const typeArguments = firstNode(ctx, 'typeArguments'); return this.named<LocatedRecordExpression>(ctx, { id: this.id(), kind: 'RecordExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), constructorSpan: contextSpan(this.#fileId, ctx), name: tokenText(ctx, 'Identifier'), typeArguments: typeArguments === undefined ? [] : this.visitNode<A.TypeReferenceNode[]>(typeArguments), entries: this.visitNode<A.RecordEntryNode[]>(firstNode(ctx, 'recordFieldBlock')) }); }
 	public recordFieldBlock(ctx: Ctx): A.RecordEntryNode[] { return this.visitNodes(nodes(ctx, 'recordEntry')); }
-	public recordEntry(ctx: Ctx): A.RecordEntryNode { const name = tokenText(ctx, 'Identifier'); const expression = firstNode(ctx, 'expression'); return { name, value: expression === undefined ? { id: this.id(), kind: 'IdentifierExpression', span: tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')), name } : this.visitNode(expression), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
+	public recordEntry(ctx: Ctx): A.RecordEntryNode {
+		const name = tokenText(ctx, 'Identifier');
+		const nameSpan = tokenSpan(this.#fileId, firstToken(ctx, 'Identifier'));
+		const child = firstNode(ctx, 'expression');
+		return setSyntaxNameSpan<A.RecordEntryNode>({
+			name,
+			value: child === undefined ? { id: this.id(), kind: 'IdentifierExpression', span: nameSpan, name } : this.visitNode(child),
+			span: nodeSpan(this.#fileId, this.currentNode(ctx)),
+		}, nameSpan);
+	}
 	public contextualAggregateExpression(ctx: Ctx): A.ContextualAggregateExpression { return { id: this.id(), kind: 'ContextualAggregateExpression', span: contextSpan(this.#fileId, ctx), entries: this.visitNodes(nodes(ctx, 'contextualAggregateEntry')) }; }
 	public contextualAggregateEntry(ctx: Ctx): A.ContextualAggregateEntryNode { return { name: tokenText(ctx, 'IdentifierName'), value: this.visitNode(firstNode(ctx, 'expression')), span: contextSpan(this.#fileId, ctx) }; }
 	public listExpression(ctx: Ctx): A.ListExpression { return { id: this.id(), kind: 'ListExpression', span: contextSpan(this.#fileId, ctx), items: this.visitNodes(nodes(ctx, 'expression')) }; }
@@ -360,8 +383,17 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		if (pattern.values.length === 0) this.formatting?.group(pattern, firstToken(ctx, 'LParen'));
 		return pattern;
 	}
-	public recordPattern(ctx: Ctx): A.RecordPattern { return { id: this.id(), kind: 'RecordPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), fields: this.visitNodes(nodes(ctx, 'recordPatternField')), rest: firstToken(ctx, 'Spread') !== undefined }; }
-	public recordPatternField(ctx: Ctx): A.RecordPatternField { const name = tokenText(ctx, 'Identifier'); const patternNode = firstNode(ctx, 'pattern'); return { name, pattern: patternNode === undefined ? { id: this.id(), kind: 'BindingPattern', span: tokenSpan(this.#fileId, firstToken(ctx, 'Identifier')), name } : this.visitNode(patternNode), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
+	public recordPattern(ctx: Ctx): A.RecordPattern { return this.named<A.RecordPattern>(ctx, { id: this.id(), kind: 'RecordPattern', span: nodeSpan(this.#fileId, this.currentNode(ctx)), name: tokenText(ctx, 'Identifier'), fields: this.visitNodes(nodes(ctx, 'recordPatternField')), rest: firstToken(ctx, 'Spread') !== undefined }); }
+	public recordPatternField(ctx: Ctx): A.RecordPatternField {
+		const name = tokenText(ctx, 'Identifier');
+		const nameSpan = tokenSpan(this.#fileId, firstToken(ctx, 'Identifier'));
+		const child = firstNode(ctx, 'pattern');
+		return setSyntaxNameSpan<A.RecordPatternField>({
+			name,
+			pattern: child === undefined ? { id: this.id(), kind: 'BindingPattern', span: nameSpan, name } : this.visitNode(child),
+			span: nodeSpan(this.#fileId, this.currentNode(ctx)),
+		}, nameSpan);
+	}
 	public lambdaExpression(ctx: Ctx): A.LambdaExpression {
 		const block = firstNode(ctx, 'block');
 		return {
@@ -373,7 +405,7 @@ export class AstBuilder extends baseCstVisitorConstructor {
 		};
 	}
 	public lambdaParameterList(ctx: Ctx): A.LambdaParameterNode[] { return this.visitNodes(nodes(ctx, 'lambdaParameter')); }
-	public lambdaParameter(ctx: Ctx): A.LambdaParameterNode { return { name: tokenText(ctx, 'Identifier'), ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
+	public lambdaParameter(ctx: Ctx): A.LambdaParameterNode { return this.named<A.LambdaParameterNode>(ctx, { name: tokenText(ctx, 'Identifier'), ...(firstNode(ctx, 'typeReference') === undefined ? {} : { annotation: this.visitNode<A.TypeReferenceNode>(firstNode(ctx, 'typeReference')) }), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }); }
 	public parallelExpression(ctx: Ctx): A.ParallelExpression { return { id: this.id(), kind: 'ParallelExpression', span: nodeSpan(this.#fileId, this.currentNode(ctx)), tryMode: firstToken(ctx, 'KwTry') !== undefined, entries: this.visitNodes(nodes(ctx, 'parallelEntry')) }; }
 	public parallelEntry(ctx: Ctx): A.ParallelEntryNode { return { name: tokenText(ctx, 'Identifier'), value: this.visitNode(firstNode(ctx, 'expression')), span: nodeSpan(this.#fileId, this.currentNode(ctx)) }; }
 
@@ -410,6 +442,11 @@ export class AstBuilder extends baseCstVisitorConstructor {
 
 	private mergeSpan(left: SourceSpan, right: SourceSpan): SourceSpan { return { fileId: left.fileId, start: left.start, end: right.end }; }
 	private spanFromChildren(children: readonly { readonly span: SourceSpan }[]): SourceSpan { return children.length === 0 ? zeroSpan(this.#fileId) : this.mergeSpan(children[0]!.span, children.at(-1)!.span); }
+	private named<T extends { readonly name: string }>(ctx: Ctx, node: T): T {
+		const token = firstToken(ctx, 'Identifier');
+		return token?.image === node.name ? setSyntaxNameSpan(node, tokenSpan(this.#fileId, token)) : node;
+	}
+
 	private currentNode(ctx: Ctx): CstNode | undefined {
 		for (const values of Object.values(ctx)) {
 			const node = values.find(isNode);

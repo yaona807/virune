@@ -1,3 +1,4 @@
+import { lex } from '@virune/compiler/experimental';
 import type { AnalysisSnapshot } from '../analysis/project-manager.js';
 import type { IndexedSymbol, SymbolOccurrence } from '../analysis/semantic-index.js';
 import {
@@ -15,7 +16,7 @@ import {
 	type PrepareRenameResult,
 	type Range,
 } from 'vscode-languageserver/node';
-import { basename } from 'node:path';
+import { basename, relative, sep } from 'node:path';
 
 export function definitionAt(snapshot: AnalysisSnapshot, uri: string, position: Position): LocationLink | undefined {
 	const hit = snapshot.index.symbolAt(uri, position);
@@ -65,49 +66,113 @@ export function documentHighlightsAt(snapshot: AnalysisSnapshot, uri: string, po
 		.map(occurrence => ({ range: occurrence.range, kind: highlightKind(occurrence.role) }));
 }
 
-export function prepareRenameAt(snapshot: AnalysisSnapshot, uri: string, position: Position): PrepareRenameResult | undefined {
+function renameTarget(snapshot: AnalysisSnapshot, uri: string, position: Position) {
 	const hit = snapshot.index.symbolAt(uri, position);
 	if (hit === undefined || hit.symbol.external || hit.symbol.kind === 'builtin') return undefined;
+	const references = renameReferences(snapshot, hit.symbol, hit.occurrence);
+	// In a record pattern, { Large } binds Large. Expanding the field
+	// to { renamed: Large } would parse Large as a nullary variant.
+	if (hit.symbol.kind === 'field' && /^[A-Z]/u.test(hit.occurrence.name)
+		&& references.some(item => item.syntax === 'patternField' && item.shorthand)) return undefined;
+	// Keep dependency definitions navigable. Only a project-local alias may
+	// be renamed independently of its installed provider.
+	for (const target of new Set(references.map(item => item.uri))) {
+		const path = snapshot.index.moduleForUri(target)?.source.path;
+		if (path === undefined || relative(snapshot.root, path).split(sep).includes('node_modules')) return undefined;
+	}
+	return { ...hit, references };
+}
+
+export function prepareRenameAt(snapshot: AnalysisSnapshot, uri: string, position: Position): PrepareRenameResult | undefined {
+	const hit = renameTarget(snapshot, uri, position);
+	if (hit === undefined) return undefined;
 	return { range: hit.occurrence.range, placeholder: hit.occurrence.name };
 }
 
 export function renameAt(snapshot: AnalysisSnapshot, uri: string, position: Position, newName: string): WorkspaceEdit | undefined {
-	if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(newName)) return undefined;
-	const hit = snapshot.index.symbolAt(uri, position);
-	if (hit === undefined || hit.symbol.external || hit.symbol.kind === 'builtin') return undefined;
+	const token = lex(newName).tokens[0];
+	if (token?.image !== newName || (token.tokenType.name !== 'Identifier'
+		&& !token.tokenType.CATEGORIES?.some(type => type.name === 'Identifier'))) return undefined;
+	const hit = renameTarget(snapshot, uri, position);
+	if (hit === undefined) return undefined;
+	const { references } = hit;
+	// The lookahead for Name { ... } and Name(...) in patterns requires
+	// the Identifier token itself. Contextual words work in other positions.
+	if (token.tokenType.name !== 'Identifier' && references.some(item => item.syntax === 'patternHead')) return undefined;
+	// The parser distinguishes record construction and bare variants
+	// from bindings by the first letter of the identifier.
+	const uppercase = /^[A-Z]/u.test(newName);
+	if (newName !== hit.occurrence.name && references.some(item =>
+		uppercase ? item.syntax === 'patternBinding' : item.syntax === 'recordConstructor' || item.syntax === 'bareVariant')) return undefined;
 	if (hit.symbol.kind === 'field') {
 		const collision = [...snapshot.index.symbols.values()].some(symbol => symbol.kind === 'field'
 			&& symbol.containerKey === hit.symbol.containerKey
 			&& symbol.name === newName
 			&& symbol.key !== hit.symbol.key);
 		if (collision) return undefined;
-	} else if (hit.symbol.kind === 'variable' || hit.symbol.kind === 'parameter') {
-		if (hasLocalCollision(snapshot, hit.symbol.key, newName)) return undefined;
-	} else {
-		const existing = snapshot.index.moduleForUri(uri)?.semantic?.globalScope.lookup(newName);
-		if (existing !== undefined && newName !== hit.occurrence.name) return undefined;
+	} else if (newName !== hit.occurrence.name && hasBindingCollision(snapshot, references, newName)) {
+		return undefined;
 	}
-	const aliasRename = hit.occurrence.name !== hit.symbol.name;
 	const changes: Record<string, TextEdit[]> = {};
-	for (const occurrence of snapshot.index.references(hit.symbol.key, true)) {
-		if (aliasRename) {
-			if (occurrence.uri !== uri || occurrence.name !== hit.occurrence.name) continue;
-		} else if (occurrence.name !== hit.symbol.name) continue;
-		const replacement = hit.symbol.kind === 'field' && occurrence.shorthand ? `${newName}: ${occurrence.name}` : newName;
+	for (const occurrence of references) {
+		let replacement = newName;
+		if (occurrence.shorthand && newName !== occurrence.name) {
+			// The same token denotes both a field label and a value or binding.
+			replacement = hit.symbol.kind === 'field' ? `${newName}: ${occurrence.name}` : `${occurrence.name}: ${newName}`;
+		}
 		(changes[occurrence.uri] ??= []).push(TextEdit.replace(occurrence.range, replacement));
 	}
 	return Object.keys(changes).length === 0 ? undefined : { changes };
 }
 
-function hasLocalCollision(snapshot: AnalysisSnapshot, symbolKey: string, newName: string): boolean {
-	const owner = snapshot.index.references(symbolKey, true)
-		.find(occurrence => occurrence.role === 'declaration' || occurrence.role === 'definition')?.containerKey;
-	if (owner === undefined) return false;
-	for (const symbol of snapshot.index.symbols.values()) {
-		if (symbol.key === symbolKey || symbol.name !== newName) continue;
-		const candidateOwner = snapshot.index.references(symbol.key, true)
-			.find(occurrence => occurrence.role === 'declaration' || occurrence.role === 'definition')?.containerKey;
-		if (candidateOwner === owner) return true;
+// Unaliased imports share a spelling with their provider. In an aliased import
+// the source token belongs to the provider and the alias starts a new binding.
+function renameReferences(snapshot: AnalysisSnapshot, symbol: IndexedSymbol, selected: SymbolOccurrence): readonly SymbolOccurrence[] {
+	const references = snapshot.index.references(symbol.key).filter(item => item.name === selected.name);
+	if (!references.some(item => item.importedFrom !== undefined)) {
+		return selected.name === symbol.name ? references : references.filter(item => item.uri === selected.uri);
+	}
+	const providers = new Map<string, string>();
+	for (const item of references) {
+		if (item.importedFrom !== undefined && !item.aliased) providers.set(item.uri, item.importedFrom);
+	}
+	const owner = (item: SymbolOccurrence): string => {
+		let uri = item.importedFrom ?? item.uri;
+		const path = new Set<string>();
+		while (!path.has(uri)) {
+			const from = providers.get(uri);
+			if (from === undefined) break;
+			path.add(uri);
+			uri = from;
+		}
+		for (const step of path) providers.set(step, uri);
+		return uri;
+	};
+	const target = owner(selected);
+	return references.filter(item => owner(item) === target);
+}
+
+function hasBindingCollision(snapshot: AnalysisSnapshot, references: readonly SymbolOccurrence[], newName: string): boolean {
+	const modules = new Set<string>();
+	let local: SymbolOccurrence | undefined;
+	for (const site of references) {
+		if (site.typeParameters?.has(newName)) return true;
+		if (site.aliased || !['definition', 'declaration', 'import', 'export'].includes(site.role)) continue;
+		if (snapshot.index.moduleForUri(site.uri)?.semantic?.globalScope.lookup(newName) !== undefined) return true;
+		if (site.bindingScope) local = site;
+		else modules.add(site.uri);
+	}
+	// Virune forbids shadowing an enclosing binding. Introducing a global
+	// also conflicts with existing locals, even outside its direct references.
+	for (const candidate of snapshot.index.symbols.values()) {
+		if (candidate.name !== newName || (candidate.kind !== 'variable' && candidate.kind !== 'parameter')) continue;
+		if (modules.has(candidate.uri)) return true;
+		if (candidate.uri !== local?.uri || !local.bindingScope) continue;
+		const scope = local.bindingScope;
+		for (const item of snapshot.index.references(candidate.key)) {
+			const other = item.bindingScope;
+			if (other && scope.start < other.block.end && other.start < scope.block.end) return true;
+		}
 	}
 	return false;
 }
