@@ -60,6 +60,7 @@ pub record MvpVisibleTypeArity {
 record CheckContext {
 	projectDiagnostics: Bool
 	rejectedSignature: Bool
+	infersPrivateResults: Bool
 	declarations: List<MvpNominalDeclaration>
 	validationTypeArities: List<MvpVisibleTypeArity>
 	isAsync: Bool
@@ -4473,17 +4474,17 @@ fn listResultType(shape: String, receiver: MvpType, element: MvpType, other: Mvp
 	}
 }
 
-fn listCallbackAccepts(parameters: List<String>, index: Int, argument: MvpType) -> Bool {
+fn listCallbackAccepts(parameters: List<String>, index: Int, argument: MvpType, context: CheckContext) -> Bool {
 	let parameter = match List.get(parameters, index) {
 		Some(text) => typeFromName(text)
 		None => MvpType.ErrorType
 	}
-	return parameter != MvpType.ErrorType && (parameter == MvpType.NamedType("Unknown") || assignableValue(argument, parameter, true))
+	return parameter != MvpType.ErrorType && (parameter == MvpType.NamedType("Unknown") || assignableValue(argument, parameter, true, context))
 }
 
 // A callback consumes the element, so its input must accept T. The
 // accumulator is fixed by fold's initial value before its callback is seen.
-fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, actual: MvpType, location: MvpSpan) -> Result<MvpType, MvpDiagnostic> {
+fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, actual: MvpType, location: MvpSpan, context: CheckContext) -> Result<MvpType, MvpDiagnostic> {
 	let signature = match functionTypeText(actual) {
 		Some(value) => value
 		None => ""
@@ -4495,7 +4496,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 	let input = typeName(element)
 	let mut expectedParameters = input
 	let mut expectedResult = "U"
-	let mut compatible = List.length(parameters) == arity && listCallbackAccepts(parameters, arity - 1, element)
+	let mut compatible = List.length(parameters) == arity && listCallbackAccepts(parameters, arity - 1, element, context)
 	let mut inferred = result
 	if reduction {
 		let initial = match accumulator {
@@ -4504,7 +4505,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 		}
 		expectedParameters = typeName(initial) + "," + input
 		expectedResult = typeName(initial)
-		compatible = compatible && initial != MvpType.ErrorType && listCallbackAccepts(parameters, 0, initial) && assignableValue(result, initial, true)
+		compatible = compatible && initial != MvpType.ErrorType && listCallbackAccepts(parameters, 0, initial, context) && assignableValue(result, initial, true, context)
 		inferred = initial
 	}
 	if shape == "fn(T)->Bool" {
@@ -4537,7 +4538,7 @@ fn listCallbackResult(shape: String, element: MvpType, accumulator: MvpType?, ac
 
 // T is fixed by the receiver. U is bound at most once, either by a
 // second list, a callback result, or the initial value of a reduction.
-fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, element: MvpType, other: MvpType?, location: MvpSpan) -> Result<MvpType?, MvpDiagnostic> {
+fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, element: MvpType, other: MvpType?, location: MvpSpan, context: CheckContext) -> Result<MvpType?, MvpDiagnostic> {
 	if actual == MvpType.ErrorType {
 		return Err(errorDiagnostic("SHP3310", "Unresolved List argument type", location))
 	}
@@ -4551,7 +4552,7 @@ fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, el
 		}
 	}
 	if parameter == "fn(T)->U" || parameter == "fn(T)->List<U>" || parameter == "fn(T)->Bool" || parameter == "fn(U,T)->U" {
-		let result = listCallbackResult(parameter, element, other, actual, location)?
+		let result = listCallbackResult(parameter, element, other, actual, location, context)?
 		return if parameter == "fn(T)->Bool" then Ok(other) else Ok(Some(result))
 	}
 	let expected = match parameter {
@@ -4563,7 +4564,7 @@ fn listArgumentBinding(parameter: String, actual: MvpType, receiver: MvpType, el
 	if expected == MvpType.ErrorType {
 		return Err(errorDiagnostic("SHP3310", "Unsupported List parameter", location))
 	}
-	if !assignableValue(actual, expected, true) && expected != MvpType.NamedType("Unknown") {
+	if !assignableValue(actual, expected, true, context) && expected != MvpType.NamedType("Unknown") {
 		return Err(typeMismatch(actual, expected, location))
 	}
 	return Ok(other)
@@ -4615,6 +4616,9 @@ fn checkListCall(node: MvpExpression, signature: ListCallSignature, context: Che
 	let erased = arity == 1 && (signature.result == "Int" || signature.result == "Bool")
 	let empty = source.kind == "list" && List.isEmpty(source.children)
 	let receiver = if erased && empty then checkExpectedExpression(firstId, MvpType.NamedListType("Never"), context, expressions)? else checkExpression(firstId, context, expressions)?
+	if receiver.valueType == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3313", "Cannot infer the receiver of " + node.text, node.span))
+	}
 	let element = match listElementType(receiver.valueType) {
 		Some(value) => value
 		None => MvpType.ErrorType
@@ -4638,7 +4642,7 @@ fn checkListCall(node: MvpExpression, signature: ListCallSignature, context: Che
 		// expected-value checking; other arguments infer independently.
 		let recordContext = parameter == "T" && (argument.kind == "record" || argument.kind == "if") && listElementHasRecordSpecialization(element, context.localRecordFields)
 		let checked = if recordContext then checkExpectedExpression(id, element, context, arena)? else checkExpression(id, context, arena)?
-		other = listArgumentBinding(parameter, checked.valueType, receiver.valueType, element, other, argument.span)?
+		other = listArgumentBinding(parameter, checked.valueType, receiver.valueType, element, other, argument.span, context)?
 		ids = List.append(ids, checked.expressionId)
 		arena = checked.expressions
 		index = index + 1
@@ -4849,6 +4853,11 @@ fn checkPayloadCall(node: MvpExpression, runtimeName: String, context: CheckCont
 	}
 	let first = childAt(node, 0)?
 	let receiver = checkExpression(first, context, expressions)?
+	// A failed private result is not evidence of a non-Option or non-Result.
+	// Keep this call invalid without reporting a second type mismatch.
+	if receiver.valueType == MvpType.ErrorType {
+		return Err(errorDiagnostic("SHP3313", "Cannot infer the receiver of " + node.text, node.span))
+	}
 	let isResult = String.startsWith(node.text, "Result.")
 	let resultTypes: List<MvpType> = if isResult then checkerResultArguments(receiver.valueType) else []
 	let payload = if isResult then List.get(resultTypes, 0) else checkerOptionalElementType(receiver.valueType)
@@ -4880,7 +4889,7 @@ fn checkPayloadCall(node: MvpExpression, runtimeName: String, context: CheckCont
 	}
 	let filter = node.text == "Option.filter"
 	let mapped = if signature == "" then MvpType.ErrorType else typeFromName(functionReturnName(signature))
-	if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true) || mapped == MvpType.ErrorType || filter && mapped != MvpType.BoolType {
+	if List.length(parameters) != 1 || parameter == MvpType.ErrorType || !assignableValue(item, parameter, true, context) || mapped == MvpType.ErrorType || filter && mapped != MvpType.BoolType {
 		let resultName = if filter then "Bool" else if List.length(parameters) == 1 then typeName(mapped) else "U"
 		let expected = "fn(" + typeName(item) + ")->" + resultName
 		return Err(typeMismatch(argument.valueType, MvpType.NamedType(expected), source.span))
@@ -5126,7 +5135,7 @@ fn rejectedExpectedAcceptsAny(expected: MvpType) -> Bool {
 }
 
 fn assignableExpectedValue(actual: MvpType, expected: MvpType, allowOptional: Bool, context: CheckContext) -> Bool {
-	return assignableValue(actual, expected, allowOptional) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
+	return assignableValue(actual, expected, allowOptional, context) || (context.rejectedSignature && allowOptional && rejectedExpectedAcceptsAny(expected))
 }
 
 // Generic constructor arguments are inferred before the result is unified.
@@ -5457,6 +5466,7 @@ fn matchArmContext(context: CheckContext, bindings: List<Binding>) -> CheckConte
 	return CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -5533,8 +5543,9 @@ fn expectedValueMismatch(actual: MvpType, expected: MvpType, location: MvpSpan, 
 
 // Assignment may introduce an optional layer at the destination. Do not
 // use this directional relation for equality or invariant collection elements.
-// The runtime preserves the original value, just like an explicit annotation.
-fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> Bool {
+// Legacy annotated inputs preserve the original value. Inferred results and
+// their callers must supply an explicit Option instead.
+fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool, context: CheckContext) -> Bool {
 	if typesCompatible(actual, expected) {
 		return true
 	} else {
@@ -5544,11 +5555,11 @@ fn assignableValue(actual: MvpType, expected: MvpType, allowOptional: Bool) -> B
 			return true
 		}
 	}
-	if !allowOptional {
+	if !allowOptional || context.infersPrivateResults {
 		return false
 	}
 	return match checkerOptionalElementType(expected) {
-		Some(element) => element != expected && assignableValue(actual, element, true)
+		Some(element) => element != expected && assignableValue(actual, element, true, context)
 		None => false
 	}
 }
@@ -5857,7 +5868,7 @@ fn checkInvoke(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 		}
 		let expectedType = typeFromName(expectedName)
 		let checked = checkExpression(sourceId, context, arena)?
-		if !assignableValue(checked.valueType, expectedType, validation) {
+		if !assignableValue(checked.valueType, expectedType, validation, context) {
 			let source = sourceExpressionAt(context, sourceId)?
 			return Err(typeMismatch(checked.valueType, expectedType, source.span))
 		}
@@ -5962,11 +5973,11 @@ fn checkBinary(node: MvpExpression, context: CheckContext, expressions: List<Mvp
 
 // Branches share a type when either value is assignable to the other.
 // A surrounding annotation cannot make unrelated branches compatible.
-fn commonValueType(left: MvpType, right: MvpType) -> MvpType? {
-	if assignableValue(right, left, true) {
+fn commonValueType(left: MvpType, right: MvpType, context: CheckContext) -> MvpType? {
+	if assignableValue(right, left, true, context) {
 		return Some(preferredType(left, right))
 	}
-	return if assignableValue(left, right, true) then Some(right) else None
+	return if assignableValue(left, right, true, context) then Some(right) else None
 }
 
 fn checkConditional(node: MvpExpression, context: CheckContext, expressions: List<MvpHirExpression>) -> Result<CheckedExpression, MvpDiagnostic> {
@@ -5980,7 +5991,7 @@ fn checkConditional(node: MvpExpression, context: CheckContext, expressions: Lis
 	}
 	let consequent = checkExpression(consequentSourceId, context, condition.expressions)?
 	let alternate = checkExpression(alternateSourceId, context, consequent.expressions)?
-	let common = commonValueType(consequent.valueType, alternate.valueType)
+	let common = commonValueType(consequent.valueType, alternate.valueType, context)
 	if match common {
 		Some(_) => false
 		None => true
@@ -6225,6 +6236,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(child, element, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				rejectedSignature: context.rejectedSignature,
+				infersPrivateResults: context.infersPrivateResults,
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				validationTypeArities: context.validationTypeArities,
@@ -6264,6 +6276,7 @@ fn checkPattern(patternId: Int, targetType: MvpType, context: CheckContext, expr
 			let checked = checkPattern(sourceChildId, payloadType, CheckContext {
 				projectDiagnostics: context.projectDiagnostics,
 				rejectedSignature: context.rejectedSignature,
+				infersPrivateResults: context.infersPrivateResults,
 				isAsync: context.isAsync,
 				declarations: context.declarations,
 				validationTypeArities: context.validationTypeArities,
@@ -6316,7 +6329,7 @@ fn checkMatch(node: MvpExpression, context: CheckContext, expressions: List<MvpH
 		let previous = resultType
 		resultType = match resultType {
 			None => Some(checkedArm.valueType)
-			Some(existing) => commonValueType(existing, checkedArm.valueType)
+			Some(existing) => commonValueType(existing, checkedArm.valueType, context)
 		}
 		if match resultType {
 			Some(_) => false
@@ -6954,6 +6967,7 @@ fn checkBlock(sourceStatementIds: List<Int>, context: CheckContext, statements: 
 		let checked = checkStatement(sourceStatementId, CheckContext {
 			projectDiagnostics: context.projectDiagnostics,
 			rejectedSignature: context.rejectedSignature,
+			infersPrivateResults: context.infersPrivateResults,
 			isAsync: context.isAsync,
 			declarations: context.declarations,
 			validationTypeArities: context.validationTypeArities,
@@ -7039,6 +7053,7 @@ fn checkFor(name: String, sourceIterableId: Int, bodyStatementIds: List<Int>, st
 	let loopContext = CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -7067,6 +7082,7 @@ fn checkWhile(sourceConditionId: Int, bodyStatementIds: List<Int>, statementSpan
 	let loopContext = CheckContext {
 		projectDiagnostics: context.projectDiagnostics,
 		rejectedSignature: context.rejectedSignature,
+		infersPrivateResults: context.infersPrivateResults,
 		isAsync: context.isAsync,
 		declarations: context.declarations,
 		validationTypeArities: context.validationTypeArities,
@@ -7238,7 +7254,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 	return match result {
 		Ok(_) => result
 		Err(error) => if error.code != "L2043" then result else match checkConditional(node, context, expressions) {
-		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
+		Ok(inferred) => if assignableValue(inferred.valueType, context.returnType, true, context) then result else Err(expectedValueMismatch(inferred.valueType, context.returnType, node.span, true, context.localRecordFields))
 		Err(_) => result
 	}
 	}
@@ -7251,7 +7267,7 @@ fn checkReturnedExpression(sourceExpressionId: Int, statementSpan: MvpSpan, cont
 fn inferredVariantReturnDiagnostics(constructor: String, payload: MvpType, other: MvpType, context: CheckContext, location: MvpSpan, original: MvpDiagnostic) -> List<MvpDiagnostic> {
 	let inferred = if constructor == "Some" then optionalType(payload) else Some(typeFromName(if constructor == "Ok" then "Result<" + typeName(payload) + ", " + typeName(other) + ">" else "Result<" + typeName(other) + ", " + typeName(payload) + ">"))
 	return match inferred {
-		Some(actualType) => if assignableValue(actualType, context.returnType, true) then [original] else [expectedValueMismatch(actualType, context.returnType, location, true, context.localRecordFields)]
+		Some(actualType) => if assignableValue(actualType, context.returnType, true, context) then [original] else [expectedValueMismatch(actualType, context.returnType, location, true, context.localRecordFields)]
 		None => [original]
 	}
 }
@@ -7422,7 +7438,36 @@ fn diagnosticBuiltinType(name: String) -> MvpType {
 	}
 }
 
-fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+fn checkPrivateExpression(function: MvpFunction, context: CheckContext) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	if function.isPublic || function.isAsync || List.length(function.statements) != 1 || List.length(function.statementIds) != 1 {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let expressionId = match List.first(function.statements) {
+		Some(ReturnValue(id, _)) => id
+		_ => -1
+	}
+	if expressionId < 0 {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let checked = expressionErrors(checkExpression(expressionId, context, []))?
+	if checked.valueType == MvpType.ErrorType {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	let node = sourceExpressionErrors(context, expressionId)?
+	return Ok(MvpHirFunction {
+		isPublic: false,
+		isAsync: false,
+		name: function.name,
+		parameters: function.parameters,
+		returnType: checked.valueType,
+		expressions: checked.expressions,
+		statementIds: [0],
+		statements: [MvpHirStatement.HirReturn(checked.expressionId, node.span)],
+		span: function.span,
+	})
+}
+
+fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool, infersPrivateResults: Bool) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
 	let mut bindings: List<Binding> = []
 	let mut errors: List<MvpDiagnostic> = []
 	for parameter in function.parameters {
@@ -7469,9 +7514,10 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 			return Err(List.append(errors, errorDiagnostic("L2024", "Unknown record type " + node.text, node.span)))
 		}
 	}
-	let checkedBody = checkBlock(function.statementIds, CheckContext {
+	let context = CheckContext {
 		projectDiagnostics: projectDiagnostics,
 		rejectedSignature: List.isNotEmpty(errors),
+		infersPrivateResults: infersPrivateResults,
 		isAsync: function.isAsync,
 		declarations: declarations,
 		validationTypeArities: validationTypeArities,
@@ -7482,7 +7528,14 @@ fn checkFunction(function: MvpFunction, signatures: List<Signature>, localRecord
 		loopDepth: 0,
 		sourceExpressions: function.expressions,
 		sourceStatements: function.statements,
-	}, [], [])
+	}
+	if function.returnType == MvpType.ErrorType {
+		if List.isNotEmpty(errors) {
+			return Err(errors)
+		}
+		return checkPrivateExpression(function, context)
+	}
+	let checkedBody = checkBlock(function.statementIds, context, [], [])
 	if List.isNotEmpty(errors) {
 		return match checkedBody {
 			Ok(value) => Err(List.concat(errors, checkMatchCoverage(value.expressions, 0, declarations, projectDiagnostics)))
@@ -7551,18 +7604,203 @@ fn registerSignatures(functions: List<MvpFunction>, externalValues: List<MvpExte
 	return Ok(signatures)
 }
 
-fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>, projectDiagnostics: Bool) -> MvpCheckResult {
+record PrivateResultOrder {
+	functions: List<MvpFunction>
+	cycleRoots: List<MvpFunction>
+}
+
+// Resolve private expression bodies before their callers. Each frame waits
+// for one dependency. Keep deep call chains off the JavaScript stack.
+fn privateFunction(functions: List<MvpFunction>, name: String) -> MvpFunction? {
+	for item in functions {
+		if item.name == name {
+			return Some(item)
+		}
+	}
+	return None
+}
+
+fn hasPrivateFunction(functions: List<MvpFunction>, name: String) -> Bool {
+	return match privateFunction(functions, name) {
+		Some(_) => true
+		None => false
+	}
+}
+
+fn privateResultOrder(functions: List<MvpFunction>) -> PrivateResultOrder {
+	let mut cycleRoots: List<MvpFunction> = []
+	let mut pending: List<MvpFunction> = []
+	for item in functions {
+		if item.returnType == MvpType.ErrorType {
+			pending = List.append(pending, item)
+		}
+	}
+	let mut ready: List<MvpFunction> = []
+	for root in pending {
+		if hasPrivateFunction(ready, root.name) {
+			continue
+		}
+		let mut stack = [root]
+		while List.isNotEmpty(stack) {
+			let current = match List.last(stack) {
+				Some(value) => value
+				None => panic("Missing private function frame")
+			}
+			let mut waiting = false
+			for node in current.expressions {
+				if node.kind != "call" && node.kind != "identifier" && node.kind != "typeApply" {
+					continue
+				}
+				if hasPrivateFunction(ready, node.text) {
+					continue
+				}
+				let target = privateFunction(pending, node.text)
+				if match target {
+					None => true
+					Some(_) => false
+				} {
+					continue
+				}
+				if hasPrivateFunction(stack, node.text) {
+					cycleRoots = match target {
+						Some(ancestor) => List.append(cycleRoots, ancestor)
+						None => cycleRoots
+					}
+					continue
+				}
+				stack = match target {
+					Some(next) => List.append(stack, next)
+					None => stack
+				}
+				waiting = true
+				break
+			}
+			if !waiting {
+				ready = List.append(ready, current)
+				stack = List.take(stack, List.length(stack) - 1)
+			}
+		}
+	}
+	return PrivateResultOrder {
+		functions: ready,
+		cycleRoots: cycleRoots,
+	}
+}
+
+fn unresolvedPrivateResult(function: MvpFunction) -> MvpDiagnostic {
+	return errorDiagnostic("SHP3313", "Cannot infer the return type of " + function.name + " in self-host lowering; add a return type", function.span)
+}
+
+fn missingResultOnly(errors: List<MvpDiagnostic>) -> Bool {
+	return List.length(errors) == 1 && (match List.first(errors) {
+		Some(issue) => issue.code == "SHP3313"
+		None => false
+	})
+}
+
+fn inferredBody(values: List<MvpHirFunction>, function: MvpFunction) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	for value in values {
+		if value.name == function.name {
+			return Ok(value)
+		}
+	}
+	return Err([unresolvedPrivateResult(function)])
+}
+
+fn inferredSignature(body: MvpHirFunction) -> Signature {
+	return Signature {
+		name: body.name,
+		parameters: parameterTypes(body.parameters),
+		returnType: body.returnType,
+		isPublic: false,
+		span: body.span,
+	}
+}
+
+// Report a real body error before a missing or inconsistent candidate.
+// No function checked against a placeholder can produce output on its own.
+fn confirmPrivateResult(function: MvpFunction, inferred: List<MvpHirFunction>, checked: Result<MvpHirFunction, List<MvpDiagnostic>>) -> Result<MvpHirFunction, List<MvpDiagnostic>> {
+	let body = checked?
+	let prior = inferredBody(inferred, function)?
+	if body.returnType != prior.returnType {
+		return Err([unresolvedPrivateResult(function)])
+	}
+	return Ok(body)
+}
+
+fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, exports: List<MvpExport>, bindingDiagnostics: List<MvpDiagnostic>, projectDiagnostics: Bool, inferredDependency: Bool) -> MvpCheckResult {
 	let mut checkedFunctions: List<MvpHirFunction> = []
 	let mut diagnostics = bindingDiagnostics
+	let order = privateResultOrder(functions)
+	// A result can reach a written caller through copies, aggregates and
+	// forwarding functions. Standalone checks also handle local inference.
+	let infersPrivateResults = inferredDependency || List.isNotEmpty(order.functions)
+	let cyclic = List.isNotEmpty(order.cycleRoots)
+	let mut available = signatures
+	let mut inferred: List<MvpHirFunction> = []
+	let mut pending = order.functions
+	if List.isNotEmpty(pending) {
+		available = []
+		let mut placeholders: List<Signature> = []
+		for signature in signatures {
+			if signature.returnType == MvpType.ErrorType {
+				placeholders = List.append(placeholders, signature)
+			} else {
+				available = List.append(available, signature)
+			}
+		}
+		while List.isNotEmpty(pending) {
+			let mut deferred: List<MvpFunction> = []
+			for item in pending {
+				// First-match lookup prefers a completed signature. Only the
+				// inference pass can see a recursive call with an unknown result.
+				let visible = if cyclic then List.concat(available, placeholders) else available
+				let trial = checkFunction(item, visible, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, infersPrivateResults)
+				deferred = match trial {
+					Ok(_) => deferred
+					Err(_) => List.append(deferred, item)
+				}
+				inferred = match trial {
+					Ok(body) => List.append(inferred, body)
+					Err(_) => inferred
+				}
+				available = match trial {
+					Ok(body) => List.append(available, inferredSignature(body))
+					Err(_) => available
+				}
+			}
+			let stalled = List.length(deferred) == List.length(pending)
+			pending = deferred
+			if stalled || !cyclic {
+				break
+			}
+		}
+		if List.isNotEmpty(pending) {
+			// Preserve names during error recovery. The missing candidates
+			// force rejection, but independent declarations still get checked.
+			available = List.concat(available, placeholders)
+		}
+	}
+	let recheck = cyclic || List.isNotEmpty(pending)
 	for function in functions {
-		let checked = checkFunction(function, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+		let implicit = function.returnType == MvpType.ErrorType
+		let body = if implicit && !recheck then inferredBody(inferred, function) else checkFunction(function, available, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, infersPrivateResults)
+		let checked = if implicit && recheck then confirmPrivateResult(function, inferred, body) else body
 		checkedFunctions = match checked {
 			Ok(value) => List.append(checkedFunctions, value)
 			Err(_) => checkedFunctions
 		}
 		diagnostics = match checked {
 			Ok(value) => List.concat(diagnostics, checkMatchCoverage(value.expressions, 0, declarations, projectDiagnostics))
-			Err(errors) => List.concat(diagnostics, errors)
+			Err(errors) => if List.isNotEmpty(pending) && missingResultOnly(errors) && !hasPrivateFunction(order.cycleRoots, function.name) then diagnostics else List.concat(diagnostics, errors)
+		}
+	}
+	// Keep the actual failure or the back edge of each unresolved cycle.
+	// A caller that propagated the missing result adds no new information.
+	if List.isNotEmpty(pending) && List.isEmpty(diagnostics) {
+		diagnostics = match List.first(pending) {
+			Some(blocked) => [unresolvedPrivateResult(blocked)]
+			None => diagnostics
 		}
 	}
 	return MvpCheckResult {
@@ -7574,7 +7812,7 @@ fn checkFunctions(functions: List<MvpFunction>, signatures: List<Signature>, loc
 	}
 }
 
-fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> MvpCheckResult {
+fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool, inferredDependency: Bool) -> MvpCheckResult {
 	let exports = sourceExports(moduleValue)
 	let mut bindingDiagnostics: List<MvpDiagnostic> = []
 	for externalValue in externalSignatures {
@@ -7588,7 +7826,7 @@ fn checkMvp(moduleValue: MvpModule, externalSignatures: List<MvpExternalSignatur
 		}
 	}
 	return match registerSignatures(moduleValue.functions, externalSignatures) {
-		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities, exports, bindingDiagnostics, projectDiagnostics)
+		Ok(signatures) => checkFunctions(moduleValue.functions, signatures, localRecordFields, declarations, emptyApplications, validationTypeArities, exports, bindingDiagnostics, projectDiagnostics, inferredDependency)
 		Err(error) => MvpCheckResult {
 		hirModule: None,
 		diagnostics: List.append(bindingDiagnostics, error),
@@ -7606,7 +7844,7 @@ fn emptyMvpModule() -> MvpModule {
 	}
 }
 
-fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignature>, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool, inferredDependency: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(encoded)?
 	let parsed = Json.decode<MvpParseTransport>(raw)?
 	if List.isNotEmpty(parsed.diagnostics) || (match parsed.parsedModule {
@@ -7623,7 +7861,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 		Some(value) => value
 		None => emptyMvpModule()
 	}
-	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+	let checked = checkMvp(moduleValue, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, inferredDependency)
 	if projectDiagnostics || List.isEmpty(checked.diagnostics) {
 		return Json.encode<MvpCheckResult>(checked)
 	}
@@ -7640,7 +7878,7 @@ fn checkMvpEncoded(encoded: String, externalSignatures: List<MvpExternalSignatur
 
 pub fn checkMvpJson(encoded: String) -> Result<String, List<JsonError>> {
 	let externalSignatures: List<MvpExternalSignature> = []
-	return checkMvpEncoded(encoded, externalSignatures, [], [], [], [], false)
+	return checkMvpEncoded(encoded, externalSignatures, [], [], [], [], false, false)
 }
 
 pub fn checkMvpProjectJson(encoded: String, externalEncoded: String) -> Result<String, List<JsonError>> {
@@ -7664,7 +7902,11 @@ pub fn checkProjectRecords(encoded: String, externalEncoded: String, localRecord
 }
 
 pub fn checkProjectRecordsWithTypeArities(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool) -> Result<String, List<JsonError>> {
+	return checkProjectRecordsWithInferredImports(encoded, externalEncoded, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, false)
+}
+
+pub fn checkProjectRecordsWithInferredImports(encoded: String, externalEncoded: String, localRecordFields: List<MvpLocalRecordField>, declarations: List<MvpNominalDeclaration>, emptyApplications: List<String>, validationTypeArities: List<MvpVisibleTypeArity>, projectDiagnostics: Bool, inferredDependency: Bool) -> Result<String, List<JsonError>> {
 	let raw = Json.parse(externalEncoded)?
 	let externalSignatures = Json.decode<List<MvpExternalSignature>>(raw)?
-	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics)
+	return checkMvpEncoded(encoded, externalSignatures, localRecordFields, declarations, emptyApplications, validationTypeArities, projectDiagnostics, inferredDependency)
 }
