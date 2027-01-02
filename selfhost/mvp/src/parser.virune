@@ -552,8 +552,19 @@ fn parseFunction(cursor: Cursor) -> Result<ParsedFunction, MvpDiagnostic> {
 		}
 	}
 	current = expectText(current, ")")?
-	current = expectText(current, "->")?
-	let parsedReturn = parseType(current)?
+	let implicit = tokenAt(current).text == "=" && tokenAt(advance(current)).text == ">" && tokenAt(current).span.end.offset == tokenAt(advance(current)).span.start.offset
+	if implicit && isPublic {
+		return Err(errorDiagnostic("L2001", "Public functions require an explicit return type", startToken.span))
+	}
+	if implicit && isAsync {
+		return Err(errorDiagnostic("L2002", "Async and generic functions require an explicit return type", startToken.span))
+	}
+	// An omitted return type is only valid on a private expression body.
+	// The checker resolves it before making the signature available to callers.
+	let parsedReturn = if implicit && !isInternal then ParsedType {
+		cursor: current,
+		value: MvpType.ErrorType,
+	} else parseType(expectText(current, "->")?)?
 	// Do not apply the public signature approximation to internal nominal types.
 	if isInternal {
 		let message = "Self-host lowering only supports synchronous internal functions with scalar, scalar List, scalar Result, or resolved record parameters and returns"

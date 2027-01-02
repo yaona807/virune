@@ -8,7 +8,7 @@ import {
 	validateKernelInput,
 	type KernelInputV1,
 } from './contract.js';
-import { FRONTEND_PARSE_SESSION_VERSION, internalRecordNames, publicRecordNames, type FrontendParseSession } from './frontend-parse-session.js';
+import { FRONTEND_PARSE_SESSION_VERSION, internalRecordNames, publicRecordNames, inferredResultNames, type FrontendParseSession } from './frontend-parse-session.js';
 import {
 	SelfhostMvpError,
 	type SelfhostMvpModule,
@@ -269,7 +269,7 @@ function prepareFrontend(input: KernelInputV1, revision: ReturnType<FrontendPars
 	const packets = request.sources.map(source => {
 		const packet = packetsByPath.get(source.path);
 		if (packet?.parseJson === undefined) throw new SelfhostMvpError('Prepared frontend packet is missing');
-		return { ...source, parseJson: packet.parseJson, [internalRecordNames]: packet[internalRecordNames], [publicRecordNames]: packet[publicRecordNames] };
+		return { ...source, parseJson: packet.parseJson, [internalRecordNames]: packet[internalRecordNames], [publicRecordNames]: packet[publicRecordNames], [inferredResultNames]: packet[inferredResultNames] };
 	});
 	return {
 		schema: 'virune.selfhost.project-frontend.v1',
@@ -454,12 +454,17 @@ export function createCheckedProjectSession(
 			validateFrontendCounts(frontend, result);
 			// Revalidate previously rejected packets when the project becomes accepted.
 			const validated = result.accepted && !previousAccepted ? undefined : prior;
+			const inferred = new Map<string, readonly string[]>();
+			for (const packet of frontend.packets) {
+				const names = packet[inferredResultNames];
+				if (names) inferred.set(packet.path, names);
+			}
 			const checks = array(reply.checks, '$.checks').map((item, index) =>
-				readCheckedPacket(item, sources, validated, index, result.accepted));
+				readCheckedPacket(item, sources, validated, index, result.accepted, inferred));
 			assertCanonical(checks, packet => packet.path, '$.checks');
 			const priorParses = new Map(previousLoweringParses.map(packet => [packet.path, packet]));
 			const nextLoweringParses = loweringParses
-				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true))
+				? array(reply.loweringParses, '$.loweringParses').map((item, index) => readLoweringParsePacket(item, sources, priorParses, index, options.deltaReply === true, inferred))
 				: [];
 			if (loweringParses) {
 				assertCanonical(nextLoweringParses, packet => packet.path, '$.loweringParses');
@@ -702,6 +707,7 @@ function readLoweringParsePacket(
 	prior: ReadonlyMap<string, LoweringParsePacket>,
 	index: number,
 	deltaReply: boolean,
+	inferred: ReadonlyMap<string, readonly string[]>,
 ): LoweringParsePacket {
 	const at = `$.loweringParses[${index}]`;
 	const raw = object(value, at);
@@ -731,7 +737,7 @@ function readLoweringParsePacket(
 	const module = successfulModule(parsed.parsedModule, modulePath);
 	exactKeys(module, ['imports', 'functions'], modulePath);
 	array(module.imports, `${modulePath}.imports`);
-	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements) };
+	return { path, text: source, aliasesJson, parsedJson, [declarations]: functionDeclarations(module, modulePath, parsedStatements, inferred.get(path)) };
 }
 
 function validateArenaReferences(value: unknown, limit: number, path: string): void {
@@ -783,6 +789,7 @@ function validateStatement(value: unknown, layouts: StatementLayouts, index: num
 // arenas can differ after checking and are not declaration identity.
 function functionDeclarations(
 	module: Record<string, unknown>, at: string, layouts: StatementLayouts,
+	inferred: readonly string[] | undefined,
 	publicNames?: string[],
 ): string {
 	return JSON.stringify(array(module.functions, `${at}.functions`).map((value, index) => {
@@ -811,8 +818,31 @@ function functionDeclarations(
 		const name = text(fn.name, path);
 		const isPublic = boolean(fn.isPublic, path);
 		if (isPublic) publicNames?.push(name);
-		return [name, isPublic, boolean(fn.isAsync, path),
-			parameters, object(fn.returnType, path), validateSpan(fn.span, path)];
+		const isAsync = boolean(fn.isAsync, path);
+		const result = object(fn.returnType, path);
+		const omitted = inferred?.includes(name) === true;
+		if (omitted) {
+			const roots = array(fn.statementIds, path);
+			if (isPublic || isAsync || statements.length !== 1 || roots.length !== 1 || roots[0] !== 0) {
+				throw new SelfhostMvpError(`${path} cannot infer the return type of this declaration`);
+			}
+			const statement = object(statements[0], path);
+			if (layouts === parsedStatements) {
+				exactKeys(result, ['tag', 'values'], path);
+				if (statement.tag !== 'ReturnValue' || result.tag !== 'ErrorType' || array(result.values, path).length !== 0) {
+					throw new SelfhostMvpError(`${path} must leave its private return type for inference`);
+				}
+			} else {
+				const index = integer(array(statement.values, path)[0], path, 0);
+				const expression = object(expressions[index], path);
+				if (statement.tag !== 'HirReturn' || result.tag === 'ErrorType' || JSON.stringify(expression.valueType) !== JSON.stringify(result)) {
+					throw new SelfhostMvpError(`${path} inferred return type disagrees with the returned expression`);
+				}
+			}
+		} else if (result.tag === 'ErrorType') {
+			throw new SelfhostMvpError(`${path} has an unresolved return type`);
+		}
+		return [name, isPublic, isAsync, parameters, omitted ? null : result, validateSpan(fn.span, path)];
 	}));
 }
 
@@ -836,6 +866,7 @@ function readCheckedPacket(
 	prior: ReadonlyMap<string, CheckedPacket> | undefined,
 	index: number,
 	accepted: boolean,
+	inferred: ReadonlyMap<string, readonly string[]>,
 ): CheckedPacket {
 	const at = `$.checks[${index}]`;
 	const raw = object(value, at);
@@ -857,7 +888,7 @@ function readCheckedPacket(
 	if (diagnostics.length === 0) {
 		const module = successfulModule(checked.hirModule, modulePath);
 		exactKeys(module, ['functions'], modulePath);
-		signature = functionDeclarations(module, modulePath, checkedStatements, publicNames);
+		signature = functionDeclarations(module, modulePath, checkedStatements, inferred.get(path), publicNames);
 	} else if (accepted) {
 		throw new SelfhostMvpError(`${at} cannot cache checker diagnostics for an accepted project`);
 	} else if (checked.hirModule !== null) {

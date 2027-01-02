@@ -794,6 +794,391 @@ test('project preview preserves the JS-facing Option shape and Virune-facing val
 	});
 });
 
+test('private expression functions infer results before forward references are checked', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [body, value] of [
+			['fn answer() => 42', 42],
+			['fn answer() => add(41)\nfn add(n: Int) => n + 1', 42],
+			['fn answer() => choose(true)\nfn choose(b: Bool) => if b then 42 else 0', 42],
+			['fn answer() => match List.first(numbers()) { Some(n) => n, None => 0 }\nfn numbers() => [42]', 42],
+		] as const) {
+			for (const type of ['Int', 'Bool']) {
+				const main = 'pub fn main() -> ' + type + ' => answer()';
+				for (const lines of [[main, body], [body, main]]) {
+					const text = lines.join('\n') + '\n';
+					const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+					const result = await kernel.compile(project);
+					assert.equal(result.accepted, type === 'Int', text + JSON.stringify(result.diagnostics));
+					if (result.accepted) {
+						assert.deepEqual(result.diagnostics, []);
+						assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, value);
+					} else {
+						assert.deepEqual(result.diagnostics.map(d => d.code), ['L2043'], text);
+						assert.deepEqual(result.emittedModules, []);
+					}
+				}
+			}
+		}
+	});
+});
+
+test('private result inference rejects erroneous expressions and unresolved dependencies', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [text, code] of [
+			['fn f() => g()\nfn g() => f()\npub fn main() -> Int => f()', 'SHP3313'],
+			['fn f() => f()\npub fn main() -> Int => f()', 'SHP3313'],
+			['fn read() => f()\nfn f() => g()\nfn g() => f()\npub fn main() -> Int => read()', 'SHP3313'],
+			['fn read() => f()\nfn f() => missing\npub fn main() -> Int => read()', 'L1010'],
+			['fn f() => missing\npub fn main() -> Int => f()', 'L1010'],
+			['fn f() => true\npub fn main() -> Int => f()', 'L2043'],
+			['pub fn main() => 42', 'L2001'],
+			['async fn f() => 42\npub fn main() -> Int => 42', 'L2002'],
+		] as const) {
+			const result = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text: text + '\n' }] });
+			assert.equal(result.accepted, false, text);
+			assert.deepEqual(result.diagnostics.map(d => d.code), [code], text);
+			assert.deepEqual(result.emittedModules, []);
+		}
+		const text = 'fn f() => f()\nfn g() => g()\npub fn main() -> Int => g()\n';
+		const failed = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+		assert.equal(failed.accepted, false);
+		assert.deepEqual(failed.diagnostics.map(d => d.code), ['SHP3313', 'SHP3313']);
+		assert.deepEqual(failed.diagnostics.map(d => d.span?.start.offset), [0, text.indexOf('fn g')]);
+		assert.deepEqual(failed.emittedModules, []);
+	});
+});
+
+test('private result inference validates the checked return against the expression on cache updates', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV3: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const entryPath = 'src/main.virune';
+		const project = (signature: string, body: string) => ({
+			...input, entryPath, sources: [{ path: entryPath, text: 'fn read()' + signature + ' => ' + body + '\npub fn main() -> Int => read()\n' }],
+		});
+		let change: 'checked' | 'parsed' | 'expression' | undefined;
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			request => {
+				const reply = exports.compileProjectCheckedV3(request);
+				if (!change) return reply;
+				const encoded = reply.$values[0];
+				assert.equal(reply.$tag, 'Ok');
+				if (typeof encoded !== 'string') throw new Error('Missing checked V3 reply');
+				const decoded = JSON.parse(encoded);
+				const { checks, loweringParses } = decoded;
+				const checked = JSON.parse(checks[0].checkedJson);
+				const parsed = JSON.parse(loweringParses[0].parsedJson);
+				const fn = checked.hirModule.functions[0];
+				const wrong = { tag: 'BoolType', values: [] };
+				if (change === 'checked') fn.returnType = wrong;
+				if (change === 'expression') fn.expressions.at(-1).valueType = wrong;
+				if (change === 'parsed') parsed.parsedModule.functions[0].returnType = { tag: 'ErrorType', values: [] };
+				checks[0].checkedJson = JSON.stringify(checked);
+				loweringParses[0].parsedJson = JSON.stringify(parsed);
+				return { $tag: 'Ok', $values: [JSON.stringify(decoded)] };
+			},
+			{ reuseModuleBodies: true, reuseLoweringParses: true },
+		);
+		for (const body of ['41 + 1', 'false', '42', '42']) {
+			const source = project('', body);
+			const fresh = compileWithProjectCompilerBoundary(module, source);
+			const cached = session.compile(source);
+			assert.equal(cached.accepted, body !== 'false');
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+		}
+		for (const mode of ['checked', 'expression', 'parsed'] as const) {
+			change = mode;
+			assert.throws(() => session.compile(project(mode === 'parsed' ? ' -> Int' : '', '43')), /return type|function declarations/u);
+		}
+		change = undefined;
+		assert.equal(session.compile(project('', '43')).accepted, true);
+	});
+});
+
+test('private result inference follows imported signature edits in a delta session', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const text = 'import { seed } from "./helper.virune"\nfn read() => seed()\npub fn main() -> Int => read()\n';
+		for (const [type, value, reused] of [['Int', 42, 0], ['Int', 44, 1], ['Bool', true, 0], ['Int', 42, 0]] as const) {
+			const helper = { path: 'src/helper.virune', text: 'pub fn seed() -> ' + type + ' => ' + value + '\n' };
+			const project = { ...input, entryPath, sources: [helper, { path: entryPath, text }] };
+			const fresh = compileWithProjectCompilerBoundary(module, project);
+			const cached = session.compile(project);
+			assert.equal(cached.stats.reusedCheckedModules, reused);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			const output = projectCompilerResultToKernelOutput(cached);
+			assert.equal(output.accepted, type === 'Int');
+			if (output.accepted) assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, value);
+			else assert.deepEqual(output.diagnostics.map(item => item.code), ['L2043']);
+		}
+	});
+});
+
+test('private result inference keeps ordinary values distinct from explicit Option branches', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('mixed-branches', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const match of [false, true]) {
+			for (const reverse of [false, true]) {
+				for (const flag of [true, false]) {
+					for (const valid of [false, true]) {
+						const values = [valid ? 'Some(42)' : '42', 'Some(7)'];
+						const [yes, no] = reverse ? values.reverse() : values;
+						const body = match ? 'match b { true => ' + yes + ', false => ' + no + ' }'
+							: 'if b then ' + yes + ' else ' + no;
+						const text = 'fn f(b: Bool) => ' + body + '\npub fn main() -> Int => Option.unwrapOr(f(' + flag + '), 0)\n';
+						const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+						const result = await kernel.compile(project);
+						const reused = projectCompilerResultToKernelOutput(session.compile(project));
+						assert.equal(result.accepted, valid, text + JSON.stringify(result.diagnostics));
+						assert.equal(reused.accepted, valid);
+						assert.deepEqual(reused.diagnostics, result.diagnostics);
+						assert.deepEqual(reused.emittedModules, result.emittedModules);
+						if (valid) {
+							assert.equal((await executeKernelOutputWithNode(project, result)).returnValue, flag !== reverse ? 42 : 7);
+						} else {
+							assert.deepEqual(result.diagnostics.map(d => d.code), [match ? 'L2042' : 'L2043']);
+							assert.deepEqual(result.emittedModules, []);
+						}
+					}
+				}
+			}
+		}
+	});
+});
+
+test('private result inference requires explicit Option values through collection and payload calls', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-arguments', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const lifted of [true, false]) {
+			const value = lifted ? 'Some(42)' : '42';
+			const take = 'fn take(v: Int?) -> Int => Option.unwrapOr(v, 0)';
+			const item = lifted ? 'Int?' : 'Int';
+			const source = 'fn source() -> Result<' + item + ', String> => Ok(' + value + ')';
+			for (const [helper, body, result] of [
+				[take, 'List.map([' + value + '], take)', 'Option.unwrapOr(List.first(f()), 0)'],
+				[take, 'Option.map(Some(' + value + '), take)', 'Option.unwrapOr(f(), 0)'],
+				[source + '\n' + take, 'Result.map(source(), take)', 'Result.unwrapOr(f(), 0)'],
+				['fn keep(x: Int?) -> Bool => Option.unwrapOr(x, 0) == 42', 'List.filter([' + value + '], keep)', 'if List.length(f()) == 1 then 42 else 0'],
+				['', 'List.append([Some(7)], ' + value + ')', 'Option.unwrapOr(Option.unwrapOr(List.last(f()), Some(0)), 0)'],
+				['fn step(z: Int?, x: Int) -> ' + item + ' => ' + value, 'List.fold([1], Some(0), step)', 'Option.unwrapOr(f(), 0)'],
+			]) {
+				const text = [helper, 'fn f() => ' + body, 'pub fn main() -> Int => ' + result, ''].join('\n');
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const output = await kernel.compile(project);
+				const reused = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.deepEqual(reused.diagnostics, output.diagnostics);
+				assert.deepEqual(reused.emittedModules, output.emittedModules);
+				assert.equal(reused.accepted, output.accepted);
+				assert.equal(output.accepted, lifted, text + JSON.stringify(output.diagnostics));
+				if (lifted) {
+					assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, 42);
+				} else {
+					assert.deepEqual(output.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(output.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('private result inference checks optional destinations in callers with written signatures', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const result of ['Some(42)', '42', 'Some(42)']) {
+			const valid = result === 'Some(42)';
+			const head = 'fn read(x: Int?) -> Int => Option.unwrapOr(x, 0)\nfn plain() => ' + result + '\n';
+			for (const body of [
+				'=> read(plain())',
+				'{\n let x = plain()\n return read(x)\n}',
+				'=> Option.unwrapOr(if true then plain() else Some(7), 0)',
+				'=> Option.unwrapOr(List.first(List.map([plain()], read)), 0)',
+				'=> Option.unwrapOr(forward(), 0)\nfn forward() -> Int? => plain()',
+			]) {
+				const text = head + 'pub fn main() -> Int ' + body + '\n';
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const fresh = await kernel.compile(project);
+				const reused = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.equal(fresh.accepted, valid, text + JSON.stringify(fresh.diagnostics));
+				assert.equal(reused.accepted, valid);
+				assert.deepEqual(reused.diagnostics, fresh.diagnostics);
+				assert.deepEqual(reused.emittedModules, fresh.emittedModules);
+				if (valid) {
+					assert.equal((await executeKernelOutputWithNode(project, fresh)).returnValue, 42);
+				} else {
+					assert.deepEqual(fresh.diagnostics.map(d => d.code), ['L2043']);
+					assert.deepEqual(fresh.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('private result inference rechecks typed importers when a provider starts inferring a private result', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const text = 'import { get } from "./bridge.virune"\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)\npub fn main() -> Int => read(get())\n';
+		for (const [inferred, wrapped] of [[false, false], [true, false], [true, true], [true, false], [false, false]] as const) {
+			const type = wrapped ? 'Int?' : 'Int';
+			const provider = 'fn plain()' + (inferred ? '' : ' -> ' + type) + ' => ' + (wrapped ? 'Some(42)' : '42')
+				+ '\npub fn seed() -> ' + type + ' => plain()\n';
+			const bridge = 'import { seed } from "./helper.virune"\npub fn get() -> ' + type + ' => seed()\n';
+			const project = { ...input, entryPath, sources: [
+				{ path: 'src/helper.virune', text: provider },
+				{ path: 'src/bridge.virune', text: bridge },
+				{ path: entryPath, text },
+			] };
+			const fresh = await kernel.compile(project);
+			const cached = projectCompilerResultToKernelOutput(session.compile(project));
+			assert.equal(cached.accepted, fresh.accepted);
+			assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+			assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+			if (inferred && !wrapped) {
+				assert.equal(fresh.accepted, false);
+				assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', entryPath]]);
+				assert.deepEqual(fresh.emittedModules, []);
+			} else if (wrapped) {
+				assert.equal(fresh.accepted, true);
+				assert.equal((await executeKernelOutputWithNode(project, cached)).returnValue, 42);
+			}
+		}
+	});
+});
+
+test('private result inference rechecks callback implementations across value imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('optional-results', exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const [params, value, args, local] of [
+			['f: fn(Int?) -> Int', '42', 'read', 'fn read(x: Int?) @ => Option.unwrapOr(x, 0)'],
+			['get: fn() -> Int, f: fn(Int?) -> Int', 'get()', 'answer, read', 'fn answer() @ => 42\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)'],
+			['x: Int, f: fn(Int?) -> Int', 'x', 'answer(), read', 'fn answer() @ => 42\nfn read(x: Int?) -> Int => Option.unwrapOr(x, 0)'],
+		] as const) {
+			for (const [infer, wrap] of [[false, false], [true, false], [true, true], [true, false], [false, false]] as const) {
+				const argument = wrap ? 'Some(' + value + ')' : value;
+				const helper = 'pub fn apply(' + params + ') -> Int => f(' + argument + ')\n';
+				const text = 'import { apply } from "./helper.virune"\n' + local.replace(' @', infer ? '' : ' -> Int')
+					+ '\npub fn main() -> Int => apply(' + args + ')\n';
+				const project = { ...input, entryPath, sources: [
+					{ path: 'src/helper.virune', text: helper },
+					{ path: entryPath, text },
+				] };
+				const fresh = await kernel.compile(project);
+				const cached = projectCompilerResultToKernelOutput(session.compile(project));
+				assert.equal(cached.accepted, fresh.accepted);
+				assert.deepEqual(cached.diagnostics, fresh.diagnostics);
+				assert.deepEqual(cached.emittedModules, fresh.emittedModules);
+				if (infer && !wrap) {
+					assert.equal(fresh.accepted, false, text);
+					assert.deepEqual(fresh.diagnostics.map(d => [d.code, d.sourcePath]), [['L2043', 'src/helper.virune']]);
+					assert.deepEqual(fresh.emittedModules, []);
+				} else if (wrap) {
+					assert.equal(fresh.accepted, true, text);
+					assert.equal((await executeKernelOutputWithNode(project, cached)).returnValue, 42);
+				}
+			}
+		}
+	});
+});
+
+test('private result inference rechecks every call in a recursive group', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const walk = 'fn walk(n: Int) => if n == 0 then step(1) else 42';
+		const step = 'fn step(n: Int) => walk(n)';
+		for (const group of [[walk, step], [step, walk]]) {
+			for (const [result, value] of [['Int', 42], ['Bool', undefined]] as const) {
+				const text = group.join('\n') + '\npub fn main() -> ' + result + ' => step(0)\n';
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+				const output = await kernel.compile(project);
+				assert.equal(output.accepted, value !== undefined, text + JSON.stringify(output.diagnostics));
+				if (output.accepted) assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, value);
+				else assert.deepEqual(output.diagnostics.map(d => d.code), ['L2043']);
+			}
+		}
+		const invalid = 'fn step(n: Int) => if walk(n) then 42 else 0';
+		for (const group of [[walk, invalid], [invalid, walk]]) {
+			for (const result of ['Int', 'Bool']) {
+				const text = group.join('\n') + '\npub fn main() -> ' + result + ' => walk(0)\n';
+				const failed = await kernel.compile({ ...input, entryPath, sources: [{ path: entryPath, text }] });
+				assert.equal(failed.accepted, false);
+				const expected = result === 'Bool' ? ['L2043', 'L2043'] : ['L2043'];
+				assert.deepEqual(failed.diagnostics.map(d => d.code), expected, text);
+				assert.equal(failed.diagnostics[0]?.message, 'Int cannot be used as Bool');
+				assert.equal(failed.diagnostics[0]?.span?.start.offset, text.indexOf('walk(n)'));
+				assert.deepEqual(failed.emittedModules, []);
+			}
+		}
+	});
+});
+
 test('unwrap fallbacks infer before directional optional assignment', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
