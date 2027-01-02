@@ -230,6 +230,17 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 	public readonly realpath = (path: string) =>
 		this.adapterText(path) === undefined && this.source(path) === path ? ts.sys.realpath?.(path) ?? path : this.physicalPath(path) ?? path;
 
+	// For bare package imports TypeScript can canonicalize a JavaScript
+	// entry before it returns the resolution. Use the loader's realpath
+	// here too. It can differ from native realpath for a link through "..".
+	public readonly nodeRealpath = (path: string) => {
+		if (/\.[cm]?js$/u.test(path)) {
+			const loaded = this.physicalPath(path);
+			if (loaded !== undefined && this.#resolvedRealPaths.has(path)) return loaded;
+		}
+		return this.realpath(path);
+	};
+
 	// TypeScript may retain the lexical filename for relative imports,
 	// even with preserveSymlinks disabled. Node loads a symlinked module
 	// from its resolved location, so its own relative imports start there.
@@ -309,6 +320,7 @@ interface VirtualProbeFile {
 }
 
 interface ProbeWorkspace {
+	readonly resolutionHost: ts.ModuleResolutionHost;
 	readonly platform: JsImportRequest['platform'];
 	readonly compilerOptions: ts.CompilerOptions;
 	readonly virtualFiles: Map<string, VirtualProbeFile>;
@@ -1154,7 +1166,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		const checker = program.getTypeChecker();
 		const expression = sourceFile.statements.find(ts.isExpressionStatement)?.expression;
 		const alias = sourceFile.statements.find(ts.isTypeAliasDeclaration)?.type;
-		const resolution = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, this.#files, undefined, undefined, ts.ModuleKind.ESNext);
+		const resolution = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, workspace.resolutionHost, undefined, undefined, ts.ModuleKind.ESNext);
 		const resolved = (request.platform === 'node' ? this.#files.resolveNodeModule(resolution) : resolution).resolvedModule;
 		return { program, checker, sourceFile, workspace, ...(expression === undefined ? {} : { valueNode: expression }), ...(alias === undefined ? {} : { typeNode: alias }), ...(resolved === undefined ? {} : { resolvedModule: resolved }) };
 	}
@@ -1215,7 +1227,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			getNewLine: () => ts.sys.newLine,
 			directoryExists: this.#files.directoryExists,
 			...(ts.sys.getDirectories === undefined ? {} : { getDirectories: ts.sys.getDirectories }),
-			realpath: this.#files.realpath,
+			realpath: platform === 'node' ? this.#files.nodeRealpath : this.#files.realpath,
 		};
 		if (platform === 'node') {
 			const resolutionCache = ts.createModuleResolutionCache(this.#projectRoot, canonicalFilePath, compilerOptions);
@@ -1224,7 +1236,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 					resolutionCache, redirectedReference, ts.getModeForUsageLocation(containingSourceFile, literal, options))));
 		}
 		const languageService = this.#createLanguageService(host);
-		workspace = { platform, compilerOptions, virtualFiles, languageService, projectVersion: 0 };
+		workspace = { platform, compilerOptions, virtualFiles, languageService, resolutionHost: platform === 'node' ? host : this.#files, projectVersion: 0 };
 		this.#workspaces.set(platform, workspace);
 		return workspace;
 	}
@@ -2069,7 +2081,13 @@ function findRuntimePackageInfo(request: JsImportRequest, runtimePath: string): 
 		const parsed = parsePackageSpecifier(request.moduleSpecifier);
 		if (parsed !== undefined) {
 			const packageRoot = findNodePackageRoot(parsed.packageName, request.containingFile);
-			if (packageRoot !== undefined) return findPackageInfo(join(packageRoot, '__virune_runtime__'));
+			if (packageRoot !== undefined) {
+				// A workspace link exposes a package through node_modules, but
+				// the runtime entry is already in the loaded directory. Resolve
+				// the directory, keeping the package's own metadata and scope.
+				try { return findPackageInfo(join(realpathSync.native(packageRoot), '__virune_runtime__')); }
+				catch { return {}; }
+			}
 		}
 	}
 	return findPackageInfo(runtimePath);
