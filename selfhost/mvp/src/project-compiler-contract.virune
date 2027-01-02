@@ -6583,11 +6583,17 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames = importedNames
+	let mut binderNames = importedNames
 	let mut valueNames: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" || declaration.kind == "TypeAliasDeclaration" && hasPublicAlias(exports, projectModule.path, declaration.text) {
 			dataValueNames = List.append(dataValueNames, declaration.text)
+		}
+		// Even types whose module collisions are checked separately
+		// occupy a name in the enclosing scope of every function.
+		if dataTypeDeclaration(declaration.kind) {
+			binderNames = List.append(binderNames, declaration.text)
 		}
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
@@ -6640,9 +6646,9 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 			}
 		}
 	}
-	// All top-level values are visible before body checking, including
-	// functions declared after a binding that would shadow their name.
-	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, List.concat(importedNames, valueNames)))
+	// Register the whole module before checking nested bindings.
+	let reserved = List.concat(binderNames, List.concat(valueNames, moduleNames))
+	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, reserved))
 }
 
 fn predeclaredProjectTypeName(name: String) -> Bool {
