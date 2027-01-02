@@ -1,4 +1,4 @@
-import { CstParser, type CstNode, type IParserErrorMessageProvider, type IRecognitionException, type IToken } from 'chevrotain';
+import { CstParser, EOF, tokenMatcher, type CstNode, type IParserErrorMessageProvider, type IRecognitionException, type IToken } from 'chevrotain';
 import {
 	allTokens, AndAnd, At, Bang, BangEqual, Bar, BigIntLiteral, Colon, Comma, Dot, EqualEqual, Equals, FatArrow,
 	FloatLiteral, Greater, GreaterEqual, Identifier, IdentifierName, IntLiteral, KwAs, KwAsync, KwAwait, KwBreak, KwBy, KwChildren, KwComponent, KwConst, KwContinue, KwDerives,
@@ -7,6 +7,14 @@ import {
 	KwUnsafe, KwUses, KwView, KwWhile, KwWith, LBrace, LBracket, Less, LessEqual, LParen, Minus, NewLine, OrOr,
 	Percent, Pipe, Plus, Question, RangeInclusive, RBrace, RBracket, RParen, Slash, Spread, Star, StringLiteral, ThinArrow, Underscore,
 } from './tokens.js';
+
+type FollowingBlock = 'statement' | 'view' | 'match' | { readonly record: IToken };
+
+// These tokens continue an expression and cannot start the next statement.
+const expressionOnly = [
+	Dot, Question, KwWith, Pipe, OrOr, AndAnd, EqualEqual, BangEqual,
+	Less, LessEqual, Greater, GreaterEqual, Plus, Star, Slash, Percent,
+];
 
 const errorProvider: IParserErrorMessageProvider = {
 	buildMismatchTokenMessage({ expected, actual }): string {
@@ -24,11 +32,16 @@ const errorProvider: IParserErrorMessageProvider = {
 };
 
 export class ViruneParser extends CstParser {
+	private readonly recordBeforeBlock: () => boolean;
+	private readonly emptyBlockThenViewChild: () => boolean;
+	readonly #recordDecisions = new Map<IToken, boolean>();
+
 	public constructor() {
 		super(allTokens, { recoveryEnabled: true, nodeLocationTracking: 'full', errorMessageProvider: errorProvider });
 		const $ = this;
 
 		$.RULE('module', () => {
+			$.ACTION(() => this.#recordDecisions.clear());
 			$.MANY(() => $.CONSUME(NewLine));
 			$.OPTION(() => {
 				$.CONSUME(KwUnsafe);
@@ -353,14 +366,21 @@ export class ViruneParser extends CstParser {
 			$.OPTION3(() => $.SUBRULE($.usesClause));
 		});
 
+		// A block lambda can sit inside a condition. Its statements, including
+		// assignment targets parsed as postfix expressions, start afresh.
+		let beforeBlock: FollowingBlock | undefined;
 		$.RULE('block', () => {
-			$.CONSUME(LBrace);
-			$.MANY(() => $.CONSUME(NewLine));
-			$.MANY2(() => {
-				$.SUBRULE($.statement);
-				$.MANY3(() => $.CONSUME2(NewLine));
-			});
-			$.CONSUME(RBrace);
+			const outer = beforeBlock;
+			beforeBlock = undefined;
+			try {
+				$.CONSUME(LBrace);
+				$.MANY(() => $.CONSUME(NewLine));
+				$.MANY2(() => {
+					$.SUBRULE($.statement);
+					$.MANY3(() => $.CONSUME2(NewLine));
+				});
+				$.CONSUME(RBrace);
+			} finally { beforeBlock = outer; }
 		});
 
 		$.RULE('statement', () => {
@@ -397,7 +417,7 @@ export class ViruneParser extends CstParser {
 
 		$.RULE('ifStatement', () => {
 			$.CONSUME(KwIf);
-			$.SUBRULE($.expression);
+			$.SUBRULE($.expression, { ARGS: ['statement'] });
 			$.SUBRULE($.block);
 			$.OPTION(() => { $.CONSUME(KwElse); $.OR([{ ALT: () => $.SUBRULE2($.block) }, { ALT: () => $.SUBRULE2($.ifStatement) }]); });
 		});
@@ -406,13 +426,13 @@ export class ViruneParser extends CstParser {
 			$.CONSUME(KwFor);
 			$.CONSUME(Identifier);
 			$.CONSUME(KwIn);
-			$.SUBRULE($.expression);
+			$.SUBRULE($.expression, { ARGS: ['statement'] });
 			$.SUBRULE($.block);
 		});
 
 		$.RULE('whileStatement', () => {
 			$.CONSUME(KwWhile);
-			$.SUBRULE($.expression);
+			$.SUBRULE($.expression, { ARGS: ['statement'] });
 			$.SUBRULE($.block);
 		});
 
@@ -454,7 +474,13 @@ export class ViruneParser extends CstParser {
 			$.AT_LEAST_ONE(() => $.CONSUME(NewLine));
 		});
 
-		$.RULE('expression', () => $.SUBRULE($.pipelineExpression));
+		// A nested argument or parenthesized expression has its own delimiter.
+		$.RULE('expression', (expectsBlock?: FollowingBlock) => {
+			const outer = beforeBlock;
+			beforeBlock = expectsBlock;
+			try { $.SUBRULE($.pipelineExpression); }
+			finally { beforeBlock = outer; }
+		});
 
 		$.RULE('pipelineExpression', () => {
 			$.SUBRULE($.orExpression);
@@ -549,7 +575,7 @@ export class ViruneParser extends CstParser {
 				{ ALT: () => $.CONSUME(KwFalse) },
 				{ ALT: () => $.CONSUME(Underscore) },
 				{ GATE: () => this.LA(1).tokenType === KwView, ALT: () => $.SUBRULE($.viewExpression) },
-				{ GATE: () => this.isRecordExpressionStart(), ALT: () => $.SUBRULE($.recordExpression) },
+				{ GATE: () => this.isRecordExpressionStart(beforeBlock), ALT: () => $.SUBRULE($.recordExpression) },
 				{ ALT: () => $.CONSUME(Identifier) },
 				{ ALT: () => $.SUBRULE($.listExpression) },
 				{ ALT: () => $.SUBRULE($.parenthesizedOrTupleExpression) },
@@ -625,7 +651,7 @@ export class ViruneParser extends CstParser {
 
 		$.RULE('viewConditional', () => {
 			$.CONSUME(KwIf);
-			$.SUBRULE($.expression);
+			$.SUBRULE($.expression, { ARGS: ['view'] });
 			$.SUBRULE($.viewBlock);
 			$.OPTION(() => {
 				$.CONSUME(KwElse);
@@ -643,7 +669,7 @@ export class ViruneParser extends CstParser {
 			$.CONSUME(KwIn);
 			$.SUBRULE($.expression);
 			$.CONSUME(KwBy);
-			$.SUBRULE2($.expression);
+			$.SUBRULE2($.expression, { ARGS: ['view'] });
 			$.SUBRULE($.viewBlock);
 		});
 
@@ -728,12 +754,12 @@ export class ViruneParser extends CstParser {
 			$.CONSUME(KwThen);
 			$.SUBRULE2($.expression);
 			$.CONSUME(KwElse);
-			$.SUBRULE3($.expression);
+			$.SUBRULE3($.expression, { ARGS: [beforeBlock] });
 		});
 
 		$.RULE('matchExpression', () => {
 			$.CONSUME(KwMatch);
-			$.SUBRULE($.expression);
+			$.SUBRULE($.expression, { ARGS: ['match'] });
 			$.CONSUME(LBrace);
 			$.MANY(() => $.CONSUME(NewLine));
 			$.AT_LEAST_ONE(() => { $.SUBRULE($.matchArm); $.MANY2(() => $.CONSUME2(NewLine)); });
@@ -848,7 +874,7 @@ export class ViruneParser extends CstParser {
 			$.OPTION3(() => { $.CONSUME(ThinArrow); $.SUBRULE($.typeReference); });
 			$.OPTION4(() => $.SUBRULE($.usesClause));
 			$.OR([
-				{ ALT: () => { $.CONSUME(FatArrow); $.SUBRULE($.expression); } },
+				{ ALT: () => { $.CONSUME(FatArrow); $.SUBRULE($.expression, { ARGS: [beforeBlock] }); } },
 				{ ALT: () => $.SUBRULE($.block) },
 			]);
 		});
@@ -879,6 +905,19 @@ export class ViruneParser extends CstParser {
 			$.SUBRULE($.expression);
 		});
 
+		// A call, index or subtraction can also start another statement.
+		// In a view the next brace may start an expression child instead.
+		// Probe the grammar only at these ambiguous empty blocks.
+		this.recordBeforeBlock = $.BACKTRACK($.RULE('recordBeforeBlockStart', () => {
+			$.SUBRULE($.expression, { ARGS: [{ record: this.LA(1) }] });
+			$.CONSUME(LBrace);
+		}));
+		this.emptyBlockThenViewChild = $.BACKTRACK($.RULE('emptyBlockAndChild', () => {
+			$.CONSUME(Identifier);
+			$.SUBRULE($.block);
+			$.SUBRULE($.viewExpressionChild);
+		}));
+
 		this.performSelfAnalysis();
 	}
 
@@ -902,10 +941,49 @@ export class ViruneParser extends CstParser {
 		}
 		return false;
 	}
-	private isRecordExpressionStart(): boolean {
+	// A shorthand record entry can end at ',' or '}', while a bare
+	// expression in a statement always needs a line end.
+	private startsRecordEntry(offset: number): boolean {
+		return tokenMatcher(this.LA(offset), Identifier)
+			&& [Colon, Comma, RBrace].includes(this.LA(offset + 1).tokenType);
+	}
+
+	private isRecordExpressionStart(beforeBlock: FollowingBlock | undefined): boolean {
 		const identifier = this.tokenAt(1);
 		if (identifier?.tokenType !== Identifier || !/^[A-Z]/u.test(identifier.image)) return false;
-		if (this.tokenAt(2)?.tokenType === LBrace) return true;
+		if (this.tokenAt(2)?.tokenType === LBrace) {
+			if (!beforeBlock) return true;
+			let first = 3;
+			while (this.LA(first).tokenType === NewLine) first++;
+			if (this.startsRecordEntry(first)) return true;
+			if (this.LA(first).tokenType === RBrace) {
+				const next = this.LA(first + 1).tokenType;
+				const continuation = [LParen, LBracket, Minus].includes(next);
+				// Probe one operand at a time. The next ambiguous brace is
+				// already a possible block, so a chain needs no recursive probes.
+				if (typeof beforeBlock === 'object' && continuation) return beforeBlock.record === identifier;
+				if (beforeBlock === 'statement' && continuation || beforeBlock === 'view' && next === LBrace) {
+					// Reuse nested decisions when parsing a view inside a child.
+					const decision = this.#recordDecisions.get(identifier);
+					if (decision !== undefined) return decision;
+					const record = beforeBlock === 'view' ? !this.emptyBlockThenViewChild() : this.recordBeforeBlock();
+					this.#recordDecisions.set(identifier, record);
+					return record;
+				}
+				if (beforeBlock === 'statement' && next === LBrace) {
+					// In 'if Ready {} { n: 42 } |> send()', the second brace
+					// starts an object. Neither a property nor a trailing pipe
+					// after an empty object can be parsed as a statement.
+					let entry = first + 2;
+					while (this.LA(entry).tokenType === NewLine) entry++;
+					const token = this.LA(entry);
+					if (tokenMatcher(token, IdentifierName) && this.LA(entry + 1).tokenType === Colon) return false;
+					if (token.tokenType === RBrace && expressionOnly.includes(this.LA(entry + 1).tokenType)) return false;
+				}
+				return next === LBrace || continuation || expressionOnly.includes(next);
+			}
+			return false;
+		}
 		const less = this.tokenAt(2);
 		if (less?.tokenType !== Less || identifier.endOffset === undefined || less.startOffset === undefined || identifier.endOffset + 1 !== less.startOffset) return false;
 		let depth = 0;
@@ -988,7 +1066,7 @@ export class ViruneParser extends CstParser {
 	public assignmentStatement!: () => CstNode;
 	public expressionStatement!: () => CstNode;
 	public lineEnd!: () => CstNode;
-	public expression!: () => CstNode;
+	public expression!: (expectsBlock?: FollowingBlock) => CstNode;
 	public pipelineExpression!: () => CstNode;
 	public orExpression!: () => CstNode;
 	public andExpression!: () => CstNode;
