@@ -10458,6 +10458,34 @@ test('project binders reserve imported functions and constants under their local
 	});
 });
 
+test('shadowing a built-in import preserves the collision at the provider declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [provider, name] of [
+			['pub fn read() -> Int => 42', 'Int'],
+			['pub fn read() -> Int => 42', 'panic'],
+			['internal fn read() -> Int => 42', 'List'],
+			['pub const read: Int = 42', 'Some'],
+		] as const) {
+			const text = `import { read as ${name} } from "./helper.virune"
+fn f(${name}: Int) -> Int => 1
+pub fn main() -> Int => f(1)
+`;
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/helper.virune', text: '// 宣言 😀\r\n' + provider + '\r\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L1005', 'L1006']);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('editing an import alias rechecks binder diagnostics in a warm session', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
