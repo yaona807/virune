@@ -115,6 +115,14 @@ interface Discovery {
 	readonly resolvedImports: ReadonlyMap<A.ImportDeclaration, string>;
 }
 
+// The diagnostic presentation layer copies the result but retains its module array.
+const resolvedProjectImports = new WeakMap<ProjectBuildResult['modules'], ReadonlyMap<A.ImportDeclaration, string>>();
+
+/** Use this build's actual import resolution, including type-only imports and package exports. */
+export function projectImportTarget(result: ProjectBuildResult, declaration: A.ImportDeclaration): string | undefined {
+	return resolvedProjectImports.get(result.modules)?.get(declaration);
+}
+
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 const leafInterfaces = new WeakMap<ParsedModule, ModuleInterface>();
@@ -775,6 +783,7 @@ export async function buildProject(
 		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
 		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
 	if (transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery)) cache?.publish();
+	resolvedProjectImports.set(modules, resolvedImports);
 	const result: ProjectBuildResult = { root, config, modules, diagnostics, stats: mutableStats };
 	if ((options as BuildProjectOptions & { readonly [outputPlanKey]?: boolean })[outputPlanKey]) {
 		Object.defineProperty(result, outputPlanKey, { value: () => planProjectOutputs(result) });

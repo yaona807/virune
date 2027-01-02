@@ -499,7 +499,7 @@ fn decodePattern(packed: FrontendTokenData, index: Int, baseId: Int) -> Result<P
 
 fn loadPattern(state: CoreState, tokens: List<FrontendToken>) -> Result<PatternTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 24, "=>")
+	let window = headerTokenWindow(tokens, state.index, false)
 	let bounded = decodePattern(window, 0, baseId)
 	let hit: PatternTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window.texts), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -630,7 +630,7 @@ fn decodeLambdaHeader(packed: FrontendTokenData, index: Int, baseId: Int) -> Res
 
 fn loadLambdaHeader(state: CoreState, tokens: List<FrontendToken>) -> Result<LambdaHeaderTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, 32, "=>")
+	let window = headerTokenWindow(tokens, state.index, true)
 	let bounded = decodeLambdaHeader(window, 0, baseId)
 	let hit: LambdaHeaderTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window.texts), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -1535,50 +1535,73 @@ fn decodeTypeReference(packed: FrontendTokenData, index: Int, baseId: Int) -> Re
 	return Json.decode<DetailedDeclarationTransport>(raw)
 }
 
-// Scan without copying. Extend the initial window only when the closing
-// brace and the required lookahead fit within the wider bound.
-fn wideDeclarationEnd(tokens: List<FrontendToken>, start: Int, fallback: Int) -> Int {
-	let limit = start + 512
-	let mut index = fallback
-	while index < limit && index < List.length(tokens) {
-		if tokenAt(tokens, index).text == "}" {
-			index = index + 1
-			while index < limit && index < List.length(tokens) && tokenAt(tokens, index).kind == FrontendTokenKind.NewLine {
-				index = index + 1
-			}
-			return if index + 2 <= limit || List.length(tokens) <= limit then limit else fallback
-		}
-		index = index + 1
-	}
-	return fallback
+fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, end: Int) -> FrontendTokenData {
+	let total = List.length(tokens)
+	return packFrontendTokens(tokens, start, if end < total then end else total)
 }
 
-// A lambda header or a pattern normally ends at =>. Keep the arrow
-// and the following token for lookahead. A truncated parse is retried.
-fn parserTokenWindow(tokens: List<FrontendToken>, start: Int, limit: Int, boundary: String) -> FrontendTokenData {
+// Search without copying. Delimiters are hints for the transfer only:
+// the delegate still checks syntax and incomplete windows retry in full.
+fn headerTokenWindow(tokens: List<FrontendToken>, start: Int, lambda: Bool) -> FrontendTokenData {
+	let total = List.length(tokens)
 	let mut index = start
-	let mut end = start + limit
-	while index < end && index < List.length(tokens) {
+	let mut ready = !lambda
+	let mut depth = 0
+	while index < total {
 		let token = tokenAt(tokens, index)
+		let text = token.text
 		index = index + 1
-		if boundary != "" && token.text == boundary {
-			// Declarations consume their delimiter and trailing newlines.
-			// Include the next cursor and one lookahead for completeParserWindow.
-			let mut remaining = if boundary == "=>" then 1 else 2
-			while remaining > 0 && index < end && index < List.length(tokens) {
-				let next = tokenAt(tokens, index)
-				index = index + 1
-				if boundary == "=>" || remaining == 1 || next.kind != FrontendTokenKind.NewLine {
-					remaining = remaining - 1
-				}
+		if !lambda {
+			// An arm without an arrow recovers at the next top-level
+			// newline or closing brace. Nested patterns can span lines.
+			if depth == 0 && (token.kind == FrontendTokenKind.NewLine || text == "}" || text == ",") {
+				return parserTokenWindow(tokens, start, index + 2)
 			}
-			return packFrontendTokens(tokens, start, index)
+			if text == "(" || text == "[" || text == "{" {
+				depth = depth + 1
+			}
+			if depth > 0 && (text == ")" || text == "]" || text == "}") {
+				depth = depth - 1
+			}
 		}
-		if index == end && end == start + limit && boundary == "}" {
-			end = wideDeclarationEnd(tokens, start, end)
+		if text == ")" {
+			ready = true
+		}
+		// A guard belongs to the arm, not to the pattern. Leave it
+		// to the caller, just like the body of a lambda.
+		if ready && (text == "=>" || lambda && text == "{" || !lambda && text == "if") {
+			break
+		}
+		// Bound the search when editing an unfinished header.
+		if ready && (text == "=" || text == "let" || text == "return" || text == "pub") {
+			break
 		}
 	}
-	return packFrontendTokens(tokens, start, index)
+	// The error path for a missing pattern consumes the delimiter.
+	let extra = if !lambda && (index <= start + 1 || tokenAt(tokens, index - 2).text == "|") then 2 else 1
+	return parserTokenWindow(tokens, start, index + extra)
+}
+
+// A detailed declaration consumes through at least its first closing
+// brace (records and enums) or newline, then skips trailing newlines.
+// Scan just that range. A fixed cap here would repack the whole file
+// for each wide declaration. Keep the cursor and one lookahead token.
+fn declarationTokenWindow(tokens: List<FrontendToken>, start: Int, kind: String) -> FrontendTokenData {
+	let block = kind == "RecordDeclaration" || kind == "EnumDeclaration"
+	let total = List.length(tokens)
+	let mut index = start
+	while index < total {
+		let token = tokenAt(tokens, index)
+		index = index + 1
+		let boundary = if block then token.text == "}" else token.kind == FrontendTokenKind.NewLine
+		if boundary {
+			while index < total && tokenAt(tokens, index).kind == FrontendTokenKind.NewLine {
+				index = index + 1
+			}
+			break
+		}
+	}
+	return parserTokenWindow(tokens, start, index + 2)
 }
 
 // Delegates advance monotonically and inspect at most one token beyond
@@ -1588,41 +1611,48 @@ fn completeParserWindow(start: Int, count: Int, total: Int, nextIndex: Int) -> B
 	return nextIndex > 0 && nextIndex < count && (start + count == total || nextIndex + 1 < count)
 }
 
-// Keep the optional suffix and two lookahead tokens. This is only a
-// transport bound. The delegate still owns syntax and incomplete windows retry.
+// Stop at a delimiter outside the type. This is only a transport
+// hint: no type nodes or diagnostics are constructed by the scan.
 fn typeWindowLimit(tokens: List<FrontendToken>, start: Int) -> Int {
-	let limit = 24
-	if tokenAt(tokens, start).kind != FrontendTokenKind.Identifier {
-		return limit
-	}
-	let next = tokenAt(tokens, start + 1).text
-	if next == "?" {
+	if tokenAt(tokens, start + 1).text == "?" {
 		return 4
 	}
-	if next != "<" {
-		return limit
-	}
-	let mut depth = 1
-	let mut offset = 2
-	while offset + 4 < limit && start + offset < List.length(tokens) {
-		let text = tokenAt(tokens, start + offset).text
-		if text == "<" {
+	let total = List.length(tokens)
+	let mut depth = 0
+	let mut effects = false
+	let mut index = start
+	while index < total {
+		let token = tokenAt(tokens, index)
+		let text = token.text
+		// A colon can start the next parameter after an unfinished generic.
+		// Stop here so the retry does not copy the whole signature twice.
+		if text == "=" || text == "=>" || text == "{" || text == "}" || text == ":" {
+			break
+		}
+		// In a function type, commas after uses separate effects.
+		if depth == 0 && text == "uses" {
+			effects = true
+		}
+		if depth == 0 && (!effects && text == "," || token.kind == FrontendTokenKind.NewLine) {
+			break
+		}
+		if text == "<" || text == "(" || text == "[" {
 			depth = depth + 1
 		}
-		if text == ">" {
-			depth = depth - 1
+		if text == ">" || text == ")" || text == "]" {
 			if depth == 0 {
-				return offset + 4
+				break
 			}
+			depth = depth - 1
 		}
-		offset = offset + 1
+		index = index + 1
 	}
-	return limit
+	return index - start + 2
 }
 
 fn loadTypeReference(state: CoreState, tokens: List<FrontendToken>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let window = parserTokenWindow(tokens, state.index, typeWindowLimit(tokens, state.index), "")
+	let window = parserTokenWindow(tokens, state.index, state.index + typeWindowLimit(tokens, state.index))
 	let bounded = decodeTypeReference(window, 0, baseId)
 	let hit: DetailedDeclarationTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window.texts), List.length(tokens), value.nextIndex) then Some(value) else None
@@ -2412,8 +2442,7 @@ fn decodeDetailedDeclaration(packed: FrontendTokenData, index: Int, baseId: Int,
 
 fn loadDetailedDeclaration(state: CoreState, tokens: List<FrontendToken>, kind: String, documentation: List<String>) -> Result<DetailedDeclarationTransport, List<JsonError>> {
 	let baseId = coreNodeCount(state)
-	let boundary = if kind == "RecordDeclaration" || kind == "EnumDeclaration" then "}" else "\n"
-	let window = parserTokenWindow(tokens, state.index, 64, boundary)
+	let window = declarationTokenWindow(tokens, state.index, kind)
 	let bounded = decodeDetailedDeclaration(window, 0, baseId, kind, documentation)
 	let hit: DetailedDeclarationTransport? = match bounded {
 		Ok(value) => if completeParserWindow(state.index, List.length(window.texts), List.length(tokens), value.nextIndex) then Some(value) else None
