@@ -47,6 +47,7 @@ interface RefinementBranch {
 	readonly scope: Scope;
 	readonly owner: FunctionContext;
 	readonly loopDepth: number;
+	readonly incoming: MutableReads | undefined;
 	readonly writes: BindingWrite[];
 	readonly undo: (() => void)[];
 	deferred?: MutableReads | undefined;
@@ -55,7 +56,14 @@ interface RefinementBranch {
 	jumps: boolean;
 }
 
+interface StoredLambda {
+	readonly region: NodeId;
+	readonly reads: MutableReads;
+	readonly writes: BindingWrite[];
+}
+
 interface FunctionContext {
+	latent?: StoredLambda;
 	readonly enclosing?: FunctionContext;
 	escaping?: Set<TypeId>;
 	deferred?: MutableReads | undefined;
@@ -165,6 +173,7 @@ export class TypeChecker {
 	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #capturedMutable = new Map<SymbolId, TypeId>();
+	readonly #storedLambdas = new Map<SymbolId, StoredLambda>();
 	readonly #mutableActivationRegions = new Map<SymbolId, readonly NodeId[]>();
 	#repetitionRegions: readonly NodeId[] = [];
 	readonly #namedTypes = new Map<string, TypeId>();
@@ -712,19 +721,26 @@ export class TypeChecker {
 
 	private checkBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, loop?: NodeId): RefinementBranch | undefined {
 		const parent = this.#branch;
-		const owner = this.#currentFunction;
-		const branch: RefinementBranch | undefined = owner?.typeParameters.size
-			? { scope, owner, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], returns: false, jumps: false }
-			: undefined;
-		const incoming = owner?.deferred;
-		if (branch && incoming) branch.owner.deferred = new Set(incoming);
-		this.#branch = branch;
+		this.#branch = this.beginBranch(scope, loop);
 		if (node.kind === 'BlockStatement') this.checkBlock(node, scope);
 		else this.checkStatement(node, scope);
+		return this.endBranch(parent);
+	}
+
+	private beginBranch(scope: Scope, loop?: NodeId): RefinementBranch | undefined {
+		const owner = this.#currentFunction;
+		if (!owner?.typeParameters.size) return;
+		const incoming = owner.deferred;
+		if (incoming) owner.deferred = new Set(incoming);
+		return { scope, owner, incoming, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], returns: false, jumps: false };
+	}
+
+	private endBranch(parent: RefinementBranch | undefined): RefinementBranch | undefined {
+		const branch = this.#branch;
 		this.#branch = parent;
 		if (!branch) return;
 		if (!branch.returns || branch.jumps) branch.deferred = branch.owner.deferred;
-		branch.owner.deferred = incoming;
+		branch.owner.deferred = branch.incoming;
 		if (branch.jumps && parent?.owner === branch.owner && parent.loopDepth === branch.loopDepth) parent.jumps = true;
 		if (branch.returns && !branch.jumps) {
 			// Trace the values a caller can still read before undoing this
@@ -785,6 +801,41 @@ export class TypeChecker {
 		if (this.#types.hasMutableCapture(value)) (owner.escaping ??= new Set()).add(value);
 	}
 
+	private useLambda(stored: StoredLambda, reference: A.IdentifierExpression): void {
+		const enclosing = this.#currentFunction?.latent;
+		// Outside a loop or another callback a use can end with its
+		// returning arm. Other references to the same reader stay live.
+		let region = stored.region;
+		if (stored.reads.size && this.#branch && !this.#repetitionRegions.length) {
+			region = reference.id;
+			this.#branch.readers.push(region);
+		}
+		let conflict: string | undefined;
+		for (const read of stored.reads) {
+			// A call within another stored body can itself be pending. A
+			// local from this activation is checked in that body instead.
+			if (enclosing && !read.activationRegions?.includes(enclosing.region)) read.collectSources(enclosing.reads);
+			else if (!read.specializeAcross(region)) conflict ??= read.fixedBy ?? 'a captured value';
+		}
+		if (conflict) this.diagnostics.error('L2043', `A closure or loop reads ${conflict} at an incompatible type. Annotate the mutable binding with its intended type`, reference.span);
+		for (const write of stored.writes) this.applyWrite(write);
+	}
+
+	private applyWrite(write: BindingWrite): void {
+		const captured = this.#capturedMutable.get(write.target.id);
+		if (captured !== undefined) {
+			for (let fn = this.#currentFunction; fn; fn = fn.enclosing) {
+				if (fn.deferred && !this.#types.checkDeferredWrite(captured, write.value, fn.deferred)) {
+					if (!write.diagnosed) this.diagnostics.error('L2043', `A deferred call reads ${write.target.name} at an incompatible type. Annotate the mutable binding with its intended type`, write.span);
+					write.diagnosed = true;
+					break;
+				}
+				if (fn.latent) break;
+			}
+		}
+		this.refineBinding(write);
+	}
+
 	private refineBinding(write: BindingWrite): void {
 		const { target, value, span } = write;
 		const before = target.typeId;
@@ -808,7 +859,10 @@ export class TypeChecker {
 		const captured = branch ? this.captureBinding(target, context) : this.#capturedMutable.get(target.id);
 		// Replaying a live write can expose a new conflict with a loop
 		// reader in the other arm. Report each source assignment once.
-		if (captured !== undefined && !this.#types.refineMutable(captured, refined, branch?.undo) && !write.diagnosed) {
+		// A stored lambda's outer write is checked against readers when
+		// replayed. Its local type still changes while checking its body.
+		const latent = branch?.owner.latent && branch.owner.scope.parent?.lookup(target.name) === target;
+		if (captured !== undefined && !this.#types.refineMutable(captured, refined, target.name, branch?.undo) && !latent && !write.diagnosed) {
 			write.diagnosed = true;
 			this.diagnostics.error('L2043', `A closure or loop reads ${target.name} at an incompatible type. Annotate the mutable binding with its intended type`, span);
 		}
@@ -832,13 +886,25 @@ export class TypeChecker {
 		switch (statement.kind) {
 			case 'LetStatement': {
 				const annotated = statement.annotation === undefined ? undefined : this.resolveTypeReference(statement.annotation, this.#currentFunction?.typeParameters ?? new Map());
-				const valueType = this.checkExpression(statement.value, scope, annotated);
+				let stored: StoredLambda | undefined;
+				if (this.#currentFunction?.typeParameters.size) {
+					if (statement.value.kind === 'LambdaExpression') {
+						stored = { region: statement.value.id, reads: new Set(), writes: [] };
+					} else if (!statement.mutable && statement.value.kind === 'IdentifierExpression') {
+						// A local alias keeps the same pending reads and writes. It
+						// does not give a caller access until the alias is used.
+						const source = scope.lookup(statement.value.name);
+						if (source && !source.mutable) stored = this.#storedLambdas.get(source.id);
+					}
+				}
+				const valueType = this.checkExpression(statement.value, scope, annotated, stored);
 				const expected = annotated ?? valueType;
 				if (!this.isAssignable(valueType, expected)) this.typeMismatch(valueType, expected, statement.value.span);
 				const symbol = this.#factory.create(statement.name, 'variable', expected, statement.span, { mutable: statement.mutable, declaration: statement });
 				if (!scope.define(symbol)) this.diagnostics.error('L1007', `Local name ${statement.name} shadows an existing name`, statement.span);
 				else {
 					statement.symbolId = symbol.id; statement.inferredTypeId = expected; this.#symbols.set(symbol.id, symbol);
+					if (stored && (stored.writes.length || stored.reads.size)) this.#storedLambdas.set(symbol.id, stored);
 					if (symbol.mutable) {
 						this.#mutableActivationRegions.set(symbol.id, this.#repetitionRegions);
 						// The initializer can already read other storage. Creating its
@@ -924,17 +990,7 @@ export class TypeChecker {
 					if (this.containsOpenEffect(valueType)) this.diagnostics.error('L2113', 'uses * callbacks are non-escaping and cannot be assigned', statement.span);
 					if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span);
 					else {
-						const write: BindingWrite = { target, value: valueType, span: statement.value.span };
-						const captured = this.#capturedMutable.get(target.id);
-						if (captured !== undefined) {
-							for (let fn = this.#currentFunction; fn; fn = fn.enclosing) {
-								if (!fn.deferred || this.#types.checkDeferredWrite(captured, valueType, fn.deferred)) continue;
-								write.diagnosed = true;
-								this.diagnostics.error('L2043', `A deferred call reads ${target.name} at an incompatible type. Annotate the mutable binding with its intended type`, write.span);
-								break;
-							}
-						}
-						this.refineBinding(write);
+						this.applyWrite({ target, value: valueType, span: statement.value.span });
 					}
 				}
 				break;
@@ -1012,7 +1068,7 @@ export class TypeChecker {
 		}
 	}
 
-	private checkExpression(expression: A.Expression, scope: Scope, expected?: TypeId): TypeId {
+	private checkExpression(expression: A.Expression, scope: Scope, expected?: TypeId, stored?: StoredLambda): TypeId {
 		let typeId: TypeId;
 		switch (expression.kind) {
 			case 'LiteralExpression': typeId = this.literalType(expression); break;
@@ -1027,6 +1083,10 @@ export class TypeChecker {
 						typeId = this.arena.error;
 						break;
 					}
+					// Reading a stored lambda can invoke it or let another caller
+					// retain it. Replay on every path, including uses in sibling arms.
+					const pending = this.#storedLambdas.get(symbol.id);
+					if (pending && pending !== stored) this.useLambda(pending, expression);
 					typeId = symbol.typeId;
 					const context = this.#currentFunction;
 					if (symbol.mutable && context?.typeParameters.size && (this.#loopScope?.lookup(symbol.name) === symbol
@@ -1061,7 +1121,7 @@ export class TypeChecker {
 				typeId = this.commonType([left, right], expression.span); break;
 			}
 			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected); break;
-			case 'LambdaExpression': typeId = this.checkLambda(expression, scope, expected); break;
+			case 'LambdaExpression': typeId = this.checkLambda(expression, scope, expected, undefined, stored); break;
 			case 'ParallelExpression': typeId = this.checkParallel(expression, scope); break;
 			case 'ViewExpression': this.diagnostics.error('L4300', 'view is compiler-controlled and can be used only as a direct component return', expression.span); typeId = this.arena.error; break;
 		}
@@ -2104,7 +2164,7 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#deferScope && this.#currentFunction?.deferred);
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#deferScope && this.#currentFunction?.deferred, this.#currentFunction?.latent);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId): TypeId {
@@ -2510,7 +2570,7 @@ export class TypeChecker {
 		}
 	}
 
-	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[]): TypeId {
+	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[], stored?: StoredLambda): TypeId {
 		const expectedType = expected === undefined ? undefined : this.arena.get(expected);
 		const child = new Scope(scope); const parameters: TypeId[] = [];
 		const typeParameters = this.#currentFunction?.typeParameters ?? new Map<string, TypeId>();
@@ -2530,6 +2590,13 @@ export class TypeChecker {
 		this.#repetitionRegions = [...previousRegions, expression.id];
 		const context: FunctionContext = { ...(previous === undefined ? {} : { enclosing: previous }), declaration: expression, scope: child, async: expression.async, returnTypes: [], typeParameters, effects: new Set(effects), ...(expectedResult === undefined ? {} : { returnType: expectedResult }) };
 		this.#currentFunction = context;
+		// Checking the declaration does not run the body. Keep writes
+		// local to this check until the function is invoked or escapes.
+		const parent = this.#branch;
+		if (stored) {
+			context.latent = stored;
+			this.#branch = this.beginBranch(child);
+		}
 		let result: TypeId;
 		if (expression.expressionBody) {
 			result = this.checkExpression(expression.body as A.Expression, child, expectedResult);
@@ -2540,6 +2607,10 @@ export class TypeChecker {
 			const controlFlow = analyzeControlFlow(expression.body as A.BlockStatement, this.arena);
 			if (result !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', 'Lambda does not return on every path', expression.span);
 			for (const span of controlFlow.unreachable) this.diagnostics.error('L3006', 'Unreachable statement', span);
+		}
+		if (stored) {
+			const body = this.endBranch(parent);
+			if (body) for (const write of body.writes) stored.writes.push(write);
 		}
 		this.#currentFunction = previous;
 		this.#repetitionRegions = previousRegions;

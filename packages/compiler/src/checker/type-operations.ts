@@ -14,7 +14,7 @@ export interface TypeOperationsOptions {
 // function. Other slots in the same result (e.g. Err(x)) can still be
 // inferred from a call, even when both variables have the same name.
 class CallSubstitutions extends Map<string, TypeId> {
-	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: MutableReads) { super(); }
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: MutableReads, readonly latent?: LatentReads) { super(); }
 
 	public isFixed(id: TypeId, name: string): boolean {
 		return !this.generic && this.enclosing.get(name) === id;
@@ -28,6 +28,8 @@ class CaptureBindings extends Map<TypeId, TypeId> {}
 // Mutable storage accessible through a deferred call or escaping value.
 export type MutableReads = Set<MutableSlot>;
 
+interface LatentReads { readonly region: NodeId; readonly reads: MutableReads }
+
 interface ReaderEnd {
 	readonly owner: NodeId | undefined;
 	readonly escaping: ReadonlySet<MutableSlot> | undefined;
@@ -40,7 +42,9 @@ class MutableSlot {
 	readonly #sources = new Set<MutableSlot>();
 	readonly #readers = new Set<MutableSlot>();
 	readonly #specializations = new Set<NodeId>();
-	fixed = false;
+	fixedBy: string | undefined;
+
+	public get fixed(): boolean { return this.fixedBy !== undefined; }
 
 	public constructor(readonly parameter: TypeId, private readonly endedReaders: ReadonlyMap<NodeId, ReaderEnd>, readonly activationRegions?: readonly NodeId[]) {}
 
@@ -66,7 +70,7 @@ class MutableSlot {
 		});
 		this.#sources.add(source);
 		source.#readers.add(this);
-		let valid = !source.fixed || this.markFixed(undo);
+		let valid = source.fixedBy === undefined || this.markFixed(source.fixedBy, undo);
 		// Later assignments affect a prior repeated call only if the binding
 		// survives that repetition. Existing reads still see their sources.
 		for (const region of this.#specializations) {
@@ -75,15 +79,15 @@ class MutableSlot {
 		return valid;
 	}
 
-	public markFixed(undo?: (() => void)[]): boolean {
+	public markFixed(name: string, undo?: (() => void)[]): boolean {
 		let valid = true;
 		const pending: MutableSlot[] = [this];
 		while (pending.length) {
 			const slot = pending.pop()!;
 			if (slot.specialized) valid = false;
 			if (slot.fixed) continue;
-			undo?.push(() => { slot.fixed = false; });
-			slot.fixed = true;
+			undo?.push(() => { slot.fixedBy = undefined; });
+			slot.fixedBy = name;
 			for (const reader of slot.#readers) pending.push(reader);
 		}
 		return valid;
@@ -368,14 +372,14 @@ export class TypeOperations {
 		return valid;
 	}
 
-	public refineMutable(before: TypeId, after: TypeId, undo?: (() => void)[]): boolean {
+	public refineMutable(before: TypeId, after: TypeId, name: string, undo?: (() => void)[]): boolean {
 		let valid = true;
 		this.matchVariables(before, after, (_, id, value) => {
 			const slot = this.#mutableSlots.get(id);
 			if (!slot) return;
 			const source = this.#mutableSlots.get(value);
 			if (source && !slot.read(source, undo)) valid = false;
-			if (slot.parameter === value && !slot.markFixed(undo)) valid = false;
+			if (slot.parameter === value && !slot.markFixed(name, undo)) valid = false;
 			if (slot.fixed && slot.specialized) valid = false;
 		});
 		return valid;
@@ -420,8 +424,8 @@ export class TypeOperations {
 		return current;
 	}
 
-	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: MutableReads): Map<string, TypeId> {
-		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred) : new Map();
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: MutableReads, latent?: LatentReads): Map<string, TypeId> {
+		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred, latent) : new Map();
 	}
 
 	public unify(pattern: TypeId, actual: TypeId, substitutions: Map<string, TypeId>, position: 'argument' | 'result' = 'argument'): void {
@@ -440,7 +444,10 @@ export class TypeOperations {
 					// constraint on later writes. Check the complete type here:
 					// T? can flow to Unknown?, but List<T> is invariant.
 					if (position !== 'result' || !this.isAssignable(pattern, actual)) {
-						for (const region of call.repetitionRegions) capture.specializeAcross(region);
+						for (const region of call.repetitionRegions) {
+							if (region === call.latent?.region) capture.collectSources(call.latent.reads);
+							else capture.specializeAcross(region);
+						}
 						if (call.deferred) capture.collectSources(call.deferred);
 					}
 				}

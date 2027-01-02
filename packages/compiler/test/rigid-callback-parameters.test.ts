@@ -162,6 +162,89 @@ pub fn second() -> String? => before("word")`);
 	assert.deepEqual(api.second(), api.first());
 });
 
+test('a lambda only writes its captured binding when called or made available to another reader', async () => {
+	const program = (use: string) => `fn invoke(f: fn() -> Unit) -> Unit => f()
+fn choose<T>(x: T) -> Int? {
+ let mut read = fn() => None
+ let update = fn() -> Unit {
+  read = fn() => Some(x)
+ }
+ ${use}
+ return read()
+}
+pub fn run() -> Int? => choose("text")`;
+	for (const use of [
+		'', 'let pending = fn() => update()', 'let pending = fn() -> Unit {\n update()\n }',
+		'let pending = update', 'let first = update\n let second = first',
+	]) {
+		const unused = await execute(program(use));
+		assert.deepEqual(unused.run(), { $tag: 'None', $values: [] });
+	}
+	for (const use of [
+		'discard update()', 'let alias = update\n discard alias()', 'discard invoke(update)',
+		'let first = update\n let second = first\n discard invoke(second)',
+		'let pending = fn() => update()\n discard pending()',
+		'let pending = fn() -> Unit {\n update()\n }\n discard pending()',
+	]) {
+		rejected(program(use), 'Option<T> cannot be used as Option<Int>');
+	}
+	const earlierReader = (use: string) => program(use)
+		.replace('let update', 'let fetch = fn() -> Int? => read()\n let update')
+		.replace('return read()', 'return fetch()');
+	const api = await execute(earlierReader(''));
+	assert.deepEqual(api.run(), { $tag: 'None', $values: [] });
+	rejected(earlierReader('discard update()'), 'A closure or loop reads read at an incompatible type. Annotate the mutable binding with its intended type');
+});
+
+test('a specialized reader only constrains a write when it can observe it', async () => {
+	const program = (use: string) => `fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let fetch = fn() -> Int? => f()
+ let call = fn() => fetch()
+ f = fn() => Some(x)
+ ${use}
+}
+pub fn run() -> Int? => choose("text")`;
+	const api = await execute(program('return None'));
+	assert.deepEqual(api.run(), { $tag: 'None', $values: [] });
+	for (const use of ['return fetch()', 'return call()', 'let alias = fetch\n return alias()']) {
+		rejected(program(use), 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type');
+	}
+});
+
+test('a stored reader used on a returning arm cannot observe its sibling', async () => {
+	const source = (call: string) => `fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ let fetch = fn() -> Int? => f()
+ let update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ if flag {
+  return fetch()
+ }
+ discard update()
+ ${call}
+}
+pub fn left() -> Int? => choose("text", true)
+pub fn right() -> Int? => choose("text", false)`;
+	const api = await execute(source('return None'));
+	assert.deepEqual(api.left(), { $tag: 'None', $values: [] });
+	assert.deepEqual(api.right(), api.left());
+	const conflict = 'A closure or loop reads f at an incompatible type. Annotate the mutable binding with its intended type';
+	rejected(source('return fetch()'), conflict);
+	rejected(`fn next<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let fetch = fn() -> Int? => f()
+ for i in [0, 1] {
+  if i == 1 {
+   return fetch()
+  }
+  f = fn() => Some(x)
+ }
+ return None
+}`, conflict);
+});
+
 test('only assignments on paths reaching a call fix its result type', async () => {
 	const program = (reader: string, body: string) => `fn choose<T>(x: T, flag: Bool) -> Int? {
  let mut make = fn() => None
