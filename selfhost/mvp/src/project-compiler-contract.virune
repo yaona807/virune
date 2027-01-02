@@ -2680,7 +2680,7 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 	return Ok(values)
 }
 
-fn importedAliasReference(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, name: String) -> FrontendAstNode? {
+fn importedTypeReference(nodes: List<FrontendAstNode>, declaration: FrontendAstNode, name: String) -> FrontendAstNode? {
 	if declaration.kind == "ImportDeclaration" || declaration.kind != "TypeAliasDeclaration" && hasFieldName(declarationTypeParameterNames(nodes, declaration), name) {
 		return None
 	}
@@ -2707,7 +2707,7 @@ fn usedImportedScalarAliases(sourcePath: String, modules: List<ProjectLinkModule
 				let use = projectAstNodeAt(nodes, useId)
 				// Until declared data dependencies are lowered, don't substitute
 				// aliases into record/enum fields or into another alias body.
-				let found = importedAliasReference(nodes, use, binding.name)
+				let found = importedTypeReference(nodes, use, binding.name)
 				let referenced = match found {
 					Some(_) => true
 					None => false
@@ -3189,18 +3189,20 @@ fn signatureUsesRecordName(binding: ProjectRecordImport, dependencies: List<Proj
 	return false
 }
 
-fn referencesRecordName(nodes: List<FrontendAstNode>, name: String) -> Bool {
+fn referencesRecordName(nodes: List<FrontendAstNode>, root: Int, name: String) -> Bool {
+	// Constructing a record is a value use. For types, check each declaration
+	// in its own scope so a local type parameter cannot use an import.
 	for node in nodes {
-		if node.text == name && (node.kind == "NamedTypeReference" || node.kind == "GenericTypeReference" || node.kind == "RecordExpression") {
+		if node.kind == "RecordExpression" && node.text == name {
 			return true
 		}
 	}
-	return false
+	return referencesImportedType(nodes, root, name)
 }
 
-fn referencesAliasType(nodes: List<FrontendAstNode>, root: Int, name: String) -> Bool {
+fn referencesImportedType(nodes: List<FrontendAstNode>, root: Int, name: String) -> Bool {
 	for id in projectAstNodeAt(nodes, root).children {
-		if match importedAliasReference(nodes, projectAstNodeAt(nodes, id), name) {
+		if match importedTypeReference(nodes, projectAstNodeAt(nodes, id), name) {
 			Some(_) => true
 			None => false
 		} {
@@ -3353,7 +3355,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							// a field layout from the declaring module.
 							if alias {
 								let spelling = if keepsName then definition.name else String.slice(item.text, String.length(prefix), None)
-								if !referencesAliasType(nodes, projectModule.parse.root, spelling) {
+								if !referencesImportedType(nodes, projectModule.parse.root, spelling) {
 									continue
 								}
 							}
@@ -3393,7 +3395,7 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 							boundKeys = List.append(boundKeys, key)
 						}
 						// An unused same-name import does not depend on the provider layout.
-						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, local)) {
+						if !hasFieldName(boundKeys, key) && (local != declared || owner != providerPath || String.contains(declaration.text, " public") || referencesRecordName(nodes, projectModule.parse.root, local)) {
 							if provider != owner {
 								providerFields = localRecordFieldsForPath(modules, owner, false, false, [], [], [])?
 								provider = owner
@@ -3422,12 +3424,13 @@ fn projectRecordScope(records: List<ProjectLinkExport>, modules: List<ProjectLin
 		// spelling of that declaration in this module must use that same key.
 		for binding in candidates {
 			let bound = hasFieldName(boundKeys, binding.key)
-			let used = bound || referencesRecordName(nodes, binding.localName) || signatureUsesRecordName(binding, signatureDependencies)
+			let referenced = referencesRecordName(nodes, projectModule.parse.root, binding.localName)
+			let used = bound || referenced || signatureUsesRecordName(binding, signatureDependencies)
 			if !used || isGenericRecordProvider(modules, binding.owner, binding.name) {
 				// An unused type-only import needs just its verified identity
 				// for parsing. Applied types still use their own bindings.
 				let declaration = projectAstNodeAt(nodes, binding.importId)
-				if String.contains(declaration.text, " type") && !referencesRecordName(nodes, binding.localName) {
+				if String.contains(declaration.text, " type") && !referenced {
 					validationOnly = List.append(validationOnly, binding)
 				}
 				continue

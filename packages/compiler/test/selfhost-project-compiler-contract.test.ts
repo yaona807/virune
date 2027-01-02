@@ -10732,6 +10732,40 @@ test('unused record imports still reserve their names without a field layout', a
 	});
 });
 
+test('a local type parameter shadows an otherwise unused imported record only in its declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('shadowed-ticket', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const provider = 'pub record Ticket<T> { id: T }\n';
+		const imports = 'import type { Ticket as Seat } from "./helper.virune"\n';
+		for (const local of ['record Local<Seat> { id: Seat }', 'enum Local<Seat> { Present(Seat), Missing }']) {
+			for (const use of ['', 'record Other { item: Seat<Int> }', 'record Other { item: Seat<Int, Int> }', '']) {
+				const text = imports + local + '\n' + use + '\npub fn main() -> Int => 42\n';
+				const sources = [{ path: entryPath, text }, { path: 'src/helper.virune', text: provider }];
+				const project = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(project);
+				const cold = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.equal(stable.accepted, !use.includes('Int, Int'));
+				assert.equal(cold.accepted, stable.accepted, text + JSON.stringify(cold.diagnostics));
+				assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+				if (!stable.accepted) {
+					assert.equal(cold.diagnostics[0]?.code, 'L2041');
+					assert.deepEqual(cold.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
 test('imported record type applications check the declaration arity through provider edits', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
