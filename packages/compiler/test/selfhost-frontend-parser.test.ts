@@ -199,6 +199,52 @@ test('frontend parser preserves deeply nested type nodes and missing closers acr
 	}
 });
 
+test('unfinished match arms transfer a bounded number of tokens per arm', async () => {
+	// Instrument only the copy built for this test. Counting actual transfers
+	// includes any full-input retry and avoids a timing threshold in CI.
+	const loaded = await loadFrontendParser(code => code.replace('export function packFrontendTokens(',
+		`export const transfers = [];
+		export function packFrontendTokens(tokens, start, end) {
+			transfers.push(end - start);
+			return measuredPack(tokens, start, end);
+		}
+		function measuredPack(`));
+	try {
+		const { transfers } = await import(pathToFileURL(join(loaded.root, 'frontend-model.js')).href) as { transfers: number[] };
+		const parseArms = (arms: string[]) => {
+			transfers.length = 0;
+			const source = 'pub fn f(v: Int) -> Int {\n return match v {\n' + arms.join('\n') + '\n }\n}\n';
+			return parse(loaded.module, source);
+		};
+		for (const count of [64, 128, 256]) {
+			const patterns = Array.from({ length: count }, (_, i) => '  ' + i);
+			const incomplete = parseArms(patterns);
+			assert.equal(incomplete.accepted, false);
+			assert.equal(incomplete.diagnostics.length, count);
+			assert.ok(incomplete.diagnostics.every(d => d.code === 'L0002'));
+			assert.equal(transfers.length, count);
+			assert.ok(transfers.reduce((sum, size) => sum + size, 0) <= 6 * count);
+			assert.ok(Math.max(...transfers) <= 6);
+			const alternative = parseArms(patterns.map(item => item + ' | =>'));
+			assert.equal(alternative.accepted, false);
+			assert.equal(transfers.length, count);
+			assert.ok(transfers.every(size => size <= 6));
+			const complete = parseArms(patterns.map(item => item + ' => 1'));
+			assert.deepEqual(complete.diagnostics, []);
+			assert.equal(complete.nodes.filter(node => node.kind === 'MatchArm').length, count);
+			assert.equal(transfers.length, count);
+			assert.ok(transfers.every(size => size <= 4));
+		}
+		const nested = '  Some(\n[' + Array(32).fill('1').join(',\n') + ']\n) if true => 1';
+		const multiline = parseArms([nested, nested, '  _ => 0']);
+		assert.deepEqual(multiline.diagnostics, []);
+		assert.equal(multiline.nodes.filter(node => node.kind === 'ListPattern').length, 2);
+		assert.equal(transfers.length, 3);
+	} finally {
+		await rm(loaded.root, { recursive: true, force: true });
+	}
+});
+
 test('frontend parser preserves patterns around the transport window and recovers from malformed ranges', async () => {
 	const loaded = await loadFrontendParser();
 	try {
@@ -634,7 +680,7 @@ function parse(module: FrontendParserModule, source: string): ParseResult {
 
 let frontendParserBuild: ReturnType<typeof buildProject> | undefined;
 
-async function loadFrontendParser(): Promise<{ readonly root: string; readonly module: FrontendParserModule }> {
+async function loadFrontendParser(instrument?: (code: string) => string): Promise<{ readonly root: string; readonly module: FrontendParserModule }> {
 	// The inputs are unchanged; each test still writes, checks, and loads its own copy.
 	const result = await (frontendParserBuild ??= buildProject(mvpRoot, { write: false, additionalEntries: ['src/frontend-parser.virune'] }));
 	const errors = result.diagnostics.filter(item => item.severity === 'error');
@@ -648,7 +694,7 @@ async function loadFrontendParser(): Promise<{ readonly root: string; readonly m
 		if (built.output === undefined || built.outputPath === undefined) continue;
 		const outputPath = join(root, relative(configuredOutDir, built.outputPath));
 		await mkdir(dirname(outputPath), { recursive: true });
-		await writeFile(outputPath, built.output.code);
+		await writeFile(outputPath, instrument?.(built.output.code) ?? built.output.code);
 		outputPaths.push(outputPath);
 	}
 	for (const outputPath of outputPaths.sort()) await execFileAsync(process.execPath, ['--check', outputPath]);

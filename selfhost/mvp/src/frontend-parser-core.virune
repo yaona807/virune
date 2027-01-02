@@ -1546,9 +1546,24 @@ fn headerTokenWindow(tokens: List<FrontendToken>, start: Int, lambda: Bool) -> F
 	let total = List.length(tokens)
 	let mut index = start
 	let mut ready = !lambda
+	let mut depth = 0
 	while index < total {
-		let text = tokenAt(tokens, index).text
+		let token = tokenAt(tokens, index)
+		let text = token.text
 		index = index + 1
+		if !lambda {
+			// An arm without an arrow recovers at the next top-level
+			// newline or closing brace. Nested patterns can span lines.
+			if depth == 0 && (token.kind == FrontendTokenKind.NewLine || text == "}" || text == ",") {
+				return parserTokenWindow(tokens, start, index + 2)
+			}
+			if text == "(" || text == "[" || text == "{" {
+				depth = depth + 1
+			}
+			if depth > 0 && (text == ")" || text == "]" || text == "}") {
+				depth = depth - 1
+			}
+		}
 		if text == ")" {
 			ready = true
 		}
@@ -1562,7 +1577,9 @@ fn headerTokenWindow(tokens: List<FrontendToken>, start: Int, lambda: Bool) -> F
 			break
 		}
 	}
-	return parserTokenWindow(tokens, start, index + 1)
+	// The error path for a missing pattern consumes the delimiter.
+	let extra = if !lambda && (index <= start + 1 || tokenAt(tokens, index - 2).text == "|") then 2 else 1
+	return parserTokenWindow(tokens, start, index + extra)
 }
 
 // A detailed declaration consumes through at least its first closing
