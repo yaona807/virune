@@ -856,6 +856,7 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
 	for projectModule in modules {
 		let nodes = projectModule.parse.nodes
+		let mut importedValues: List<DirectImportedBinding> = []
 		let mut pendingBindings: List<String> = []
 		let mut localTypes: List<String> = []
 		let importerScope = projectPackageScope(projectModule.path)
@@ -883,7 +884,13 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						continue
 					}
 					let kind = directProjectExportKind(exports, owner, imported)
+					let direct = DirectImportedBinding { targetPath: owner, importedName: imported, localName: localName }
 					if kind != "" {
+						// A local alias takes the place of the provider's spelling.
+						// Type-only imports also introduce names in the scope.
+						if kind == "FunctionDeclaration" || kind == "TopLevelValueDeclaration" {
+							importedValues = List.append(importedValues, direct)
+						}
 						if dataTypeDeclaration(kind) {
 							localTypes = List.append(localTypes, localName)
 						}
@@ -906,7 +913,11 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						let code = if visible then "L4018" else "L4004"
 						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic(code, message, span)))
 					} else {
-						if !hasRecordDeclaration(definitions, owner, imported) && !typeOnly {
+						let isFunction = !hasRecordDeclaration(definitions, owner, imported)
+						if isFunction {
+							importedValues = List.append(importedValues, direct)
+						}
+						if isFunction && !typeOnly {
 							bindings = List.append(bindings, PackageFunctionLink {
 								importer: projectModule.path,
 								owner: owner,
@@ -973,6 +984,9 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 		}
 		if validTypeScope {
 			diagnostics = List.concat(diagnostics, localAnnotationDiagnostics(projectModule, ids, localTypes, pendingBindings))
+		}
+		if List.isNotEmpty(importedValues) {
+			diagnostics = List.concat(diagnostics, importedBinderDiagnostics(projectModule, modules, importedValues))
 		}
 	}
 	return if List.isEmpty(diagnostics) then Ok(bindings) else Err(diagnostics)
@@ -1326,9 +1340,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 							localName: binding.localName,
 							importedName: binding.importedName,
 						}
-						let span = importedFunctionDiagnosticSpan(frontendModules, directBinding)
-						let collision = parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)
-						diagnostics = List.append(diagnostics, sourceDiagnostic(targetPath, collision))
+						diagnostics = List.append(diagnostics, importedValueCollision(frontendModules, directBinding))
 						continue
 					}
 					let parameters = projectParameterTypes(function.parameters)
@@ -2573,7 +2585,8 @@ fn matchTargetDiagnostic(modules: List<ProjectLinkModulePayload>, path: String, 
 	return sourceDiagnostic(path, parserDiagnostic(code, item.message, parserSpan(start, end)))
 }
 
-fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ParserSpan {
+fn importedValueCollision(modules: List<ProjectLinkModulePayload>, binding: DirectImportedBinding) -> ProjectCompilerDiagnosticV1 {
+	let message = "Name " + binding.localName + " is already defined"
 	for provider in modules {
 		if provider.path != binding.targetPath {
 			continue
@@ -2581,12 +2594,19 @@ fn importedFunctionDiagnosticSpan(modules: List<ProjectLinkModulePayload>, bindi
 		let nodes = provider.parse.nodes
 		for id in projectAstNodeAt(nodes, provider.parse.root).children {
 			let declaration = projectAstNodeAt(nodes, id)
-			if declaration.kind == "FunctionDeclaration" && declaration.text == binding.importedName {
-				return declarationDiagnosticSpan(provider.source, nodes, declaration)
+			if declaration.text != binding.importedName {
+				continue
+			}
+			if declaration.kind == "FunctionDeclaration" {
+				let span = declarationDiagnosticSpan(provider.source, nodes, declaration)
+				return sourceDiagnostic(provider.path, parserDiagnostic("L1005", message, span))
+			}
+			if declaration.kind == "TopLevelValueDeclaration" {
+				return bindingDiagnostic(provider, declaration, "L1005", message)
 			}
 		}
 	}
-	return fallbackSpan()
+	return sourceDiagnostic(binding.targetPath, parserDiagnostic("L1005", message, fallbackSpan()))
 }
 
 fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependencies: List<ProjectLinkDependency>, exports: List<ProjectLinkExport>, records: List<ProjectRecordImport>) -> Result<List<ImportedScalarAlias>, ProjectCompilerDiagnosticV1> {
@@ -2657,8 +2677,7 @@ fn resolvedPublicAliasImports(modules: List<ProjectLinkModulePayload>, dependenc
 		}
 		for binding in functions {
 			if hasFieldName(reserved, binding.localName) {
-				let span = importedFunctionDiagnosticSpan(modules, binding)
-				return Err(sourceDiagnostic(binding.targetPath, parserDiagnostic("L1005", "Name " + binding.localName + " is already defined", span)))
+				return Err(importedValueCollision(modules, binding))
 			}
 		}
 		values = List.concat(values, aliases)
@@ -6500,8 +6519,8 @@ fn bindingDiagnostic(projectModule: ProjectLinkModulePayload, node: FrontendAstN
 		Some(child) => projectAstNodeAt(projectModule.parse.nodes, child)
 		None => node
 	}
-	// An explicit annotation precedes the initializer in a let binding.
-	if node.kind == "LetStatement" {
+	// An explicit annotation precedes a local or top-level initializer.
+	if node.kind == "LetStatement" || node.kind == "TopLevelValueDeclaration" {
 		let nodes = projectModule.parse.nodes
 		let annotations: List<Int> = match List.get(node.children, 0) {
 			Some(binding) => projectAstNodeAt(nodes, binding).children
@@ -6530,6 +6549,35 @@ fn checkedBindingDiagnostic(modules: List<ProjectLinkModulePayload>, item: Proje
 	let start = legacyDiagnosticPosition(text, item.span.start, false)
 	let end = legacyDiagnosticPosition(text, item.span.end, item.span.end.offset > item.span.start.offset)
 	return sourceDiagnostic(path, parserDiagnostic(item.code, item.message, parserSpan(start, end)))
+}
+
+fn importedBinderDiagnostics(projectModule: ProjectLinkModulePayload, modules: List<ProjectLinkModulePayload>, values: List<DirectImportedBinding>) -> List<ProjectCompilerDiagnosticV1> {
+	let mut names: List<String> = []
+	for binding in values {
+		names = List.append(names, binding.localName)
+	}
+	let nested = moduleBinderDiagnostics(projectModule, names)
+	if List.isEmpty(nested) {
+		return nested
+	}
+	// A nested error stops lowering. Preserve the earlier value collisions
+	// that the imported-function binder and checker would otherwise report.
+	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
+	for binding in values {
+		if isGlobalBuiltinValueName(binding.localName) {
+			diagnostics = List.append(diagnostics, importedValueCollision(modules, binding))
+		}
+	}
+	let nodes = projectModule.parse.nodes
+	for id in projectAstNodeAt(nodes, projectModule.parse.root).children {
+		let declaration = projectAstNodeAt(nodes, id)
+		if declaration.kind == "FunctionDeclaration" && isGlobalBuiltinValueName(declaration.text) {
+			let span = declarationDiagnosticSpan(projectModule.source, nodes, declaration)
+			let value = parserDiagnostic("L1005", "Name " + declaration.text + " is already defined", span)
+			diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, value))
+		}
+	}
+	return List.concat(diagnostics, nested)
 }
 
 fn moduleBinderDiagnostics(projectModule: ProjectLinkModulePayload, reserved: List<String>) -> List<ProjectCompilerDiagnosticV1> {

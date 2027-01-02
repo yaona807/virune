@@ -10429,6 +10429,94 @@ test('renamed public aliases preserve provider identity through nested signature
 	});
 });
 
+test('project binders reserve imported functions and constants under their local names', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [provider, item, body, code] of [
+			['pub fn read() -> Int => 42', '{ read as value }', 'fn f(value: Int) => 1', 'L1006'],
+			['pub const read: Int = 42', '{ read as value }', 'fn f(x: Int) -> Int {\n let value = x\n return 1\n}', 'L1007'],
+			['pub fn read() -> Int => 42', '{ read }', 'fn f(x: Int) -> Int {\n for read in [1] {\n  let n = 1\n }\n return 1\n}', 'L1008'],
+			['pub fn read() -> Int => 42', '{ read as value }', 'fn f(x: Int) -> Int => match Some(1) { Some(value) => 1, None => 0 }', 'L1011'],
+			['pub const read: Int = 42', '{ read }', 'fn f(read: Int) => 1', 'L1006'],
+			['pub fn read() -> Int => 42', 'type { read as value }', 'fn f(value: Int) => 1', 'L1006'],
+			['internal fn read() -> Int => 42', '{ read as value }', 'fn f(value: Int) => 1', 'L1006'],
+			['internal fn read() -> Int => 42', 'type { read }', 'fn f(read: Int) => 1', 'L1006'],
+			['pub fn read() -> Int => 42', '{ read as value }', 'fn f(x: Int) -> Int {\n let g = fn(value: Int) => 1\n return g(x)\n}', 'L1012'],
+			['pub fn read() -> Int => 42', '{ read }', 'fn f(value: Int) => 1', undefined],
+			['pub fn read() -> Int => 42', '{ read as value }', 'fn f(read: Int) => 1', undefined],
+		] as const) {
+			const text = '// 日本語😀\r\nimport ' + item + ' from "./helper.virune"\r\n' + body + '\r\npub fn main() -> Int => f(5)\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: 'src/helper.virune', text: provider + '\n' }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), code ? [code] : [], text);
+			assert.equal(preview.accepted, stable.accepted, text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			if (code) assert.deepEqual(preview.emittedModules, [], text);
+		}
+	});
+});
+
+test('shadowing a built-in import preserves the collision at the provider declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const kernel = createSelfhostProjectKernel(module);
+		const entryPath = 'src/main.virune';
+		for (const [provider, name] of [
+			['pub fn read() -> Int => 42', 'Int'],
+			['pub fn read() -> Int => 42', 'panic'],
+			['internal fn read() -> Int => 42', 'List'],
+			['pub const read: Int = 42', 'Some'],
+		] as const) {
+			const text = `import { read as ${name} } from "./helper.virune"
+fn f(${name}: Int) -> Int => 1
+pub fn main() -> Int => f(1)
+`;
+			const request = { ...input, entryPath, sources: [
+				{ path: entryPath, text },
+				{ path: 'src/helper.virune', text: '// 宣言 😀\r\n' + provider + '\r\n' },
+			] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), ['L1005', 'L1006']);
+			assert.equal(preview.accepted, false);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('editing an import alias rechecks binder diagnostics in a warm session', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helper = { path: 'src/helper.virune', text: 'pub fn read() -> Int => 42\n' };
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		for (const alias of ['other', 'value', 'value', 'other']) {
+			const main = { path: entryPath, text: 'import { read as ' + alias + ' } from "./helper.virune"\nfn f(value: Int) => 1\npub fn main() -> Int => f(5)\n' };
+			const request = { ...input, entryPath, sources: [helper, main] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const checked = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(stable.diagnostics.map(d => d.code), alias === 'value' ? ['L1006'] : []);
+			assert.equal(preview.accepted, stable.accepted);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics);
+			assert.equal(checked.accepted, preview.accepted);
+			assert.deepEqual(checked.diagnostics, preview.diagnostics);
+			assert.deepEqual(checked.emittedModules, preview.emittedModules);
+			if (!stable.accepted) assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('local binders cannot shadow the spelling of an imported record alias', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
