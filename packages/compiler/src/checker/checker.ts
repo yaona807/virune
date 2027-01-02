@@ -28,6 +28,7 @@ import { builtinMember } from './builtin-members.js';
 import { EffectRegistry } from './effect-registry.js';
 import { GuardInputs } from './guard-inputs.js';
 import { type ListProjection, ValueOrigins } from './value-origins.js';
+import { PatternCoverage } from './pattern-coverage.js';
 import { typesInDependencyOrder, type TypeDeclaration } from './type-declarations.js';
 import { InvocationWrites, type MutableReads, type MutableSlot, TypeOperations } from './type-operations.js';
 
@@ -311,6 +312,7 @@ export class TypeChecker {
 	readonly #newtypeDeclarations = new Map<string, A.NewtypeDeclaration>();
 	readonly #effects = new EffectRegistry();
 	readonly #enumDefinitions = new Map<string, A.EnumDeclaration>();
+	readonly #patternTargets = new WeakMap<A.Pattern, TypeId>();
 	#currentFunction: FunctionContext | undefined;
 	#branch: RefinementBranch | undefined;
 	#skippedOperand = false;
@@ -3003,7 +3005,23 @@ export class TypeChecker {
 	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false): TypeId {
 		const pending = this.pendingValue();
 		const target = this.checkExpression(expression.target, scope, undefined, pending);
-		const resultTypes: TypeId[] = []; const covered = new Set<string>(); const seenPatterns = new Set<string>(); let wildcard = false;
+		const resultTypes: TypeId[] = [];
+		const members = new Map<TypeId, readonly string[]>();
+		const coverage = new PatternCoverage(pattern => {
+			const id = this.#patternTargets.get(pattern)!;
+			const cached = members.get(id);
+			if (cached) return cached;
+			const type = this.arena.get(id);
+			if (type.kind === 'option') return ['Some', 'None'];
+			if (type.kind === 'result') return ['Ok', 'Err'];
+			if (type.kind !== 'named') return [];
+			const shape = pattern.kind === 'RecordPattern' ? type.fields : this.enumDefinition(type.definitionId)?.type.variants ?? type.variants;
+			const names = [...shape?.keys() ?? []];
+			members.set(id, names);
+			return names;
+		});
+		const seen = new Set<string>();
+		let invalid: Set<string> | undefined;
 		const parent = this.#branch;
 		const branches: (RefinementBranch | undefined)[] = [];
 		const guards: { inputs: GuardInputs; writes: BindingWrite[] }[] = [];
@@ -3011,12 +3029,27 @@ export class TypeChecker {
 		const results: A.Expression[] = [];
 		const remaining = pending && expression.arms.some(arm => arm.guard) ? new GuardInputs() : undefined;
 		for (const arm of expression.arms) {
-			const child = new Scope(scope); const key = this.checkPattern(arm.pattern, target, child, pending);
+			const child = new Scope(scope);
+			const before = this.diagnostics.items.length;
+			const key = this.checkPattern(arm.pattern, target, child, pending);
 			if (pending) this.#origins.bind(arm.pattern, expression.target);
-			if (arm.guard === undefined && key === '*') wildcard = true;
-			else if (arm.guard === undefined && key !== undefined) {
-				if (seenPatterns.has(key)) this.diagnostics.error('L3002', `Unreachable duplicate pattern ${key}`, arm.pattern.span);
-				seenPatterns.add(key); covered.add(key.includes('(') ? key.slice(0, key.indexOf('(')) : key);
+			const guarded = arm.guard !== undefined;
+			// A shadowed or disallowed binding still matches every value
+			// of its declared type. Other errors can invalidate the shape.
+			const malformed = this.diagnostics.items.length !== before
+				&& this.diagnostics.items.slice(before).some(item => item.code !== 'L1011' && item.code !== 'L2075');
+			const duplicate = key !== undefined && key !== '*' && seen.has(key);
+			// An ill-typed row cannot be specialized. Remember just the outer
+			// case to avoid reporting holes inside the malformed payload.
+			if (malformed) {
+				invalid ??= new Set();
+				if (!guarded && arm.pattern.kind === 'VariantPattern') invalid.add(arm.pattern.name);
+				else if (!guarded && key === '*' && arm.pattern.kind !== 'LiteralPattern') invalid.add('*');
+			}
+			if (!guarded) {
+				if (duplicate) this.diagnostics.error('L3002', `Unreachable duplicate pattern ${key}`, arm.pattern.span);
+				if (key !== undefined) seen.add(key);
+				if (!malformed) coverage.add(arm.pattern);
 			}
 			if (remaining && !remaining.reaches(arm.pattern, !arm.guard)) {
 				resultTypes.push(this.checkArm(scope, true, () => {
@@ -3064,14 +3097,26 @@ export class TypeChecker {
 		if (stored) this.#origins.select(expression, results);
 		this.joinRefinements(branches);
 		const targetType = this.arena.get(target);
-		if (!wildcard) {
-			if (target === this.arena.bool && (!covered.has('true') || !covered.has('false'))) this.diagnostics.error('L3003', 'Bool match must cover true and false', expression.span);
+		if (!invalid?.has('*') && !coverage.exhaustive) {
+			const requireVariant = (name: string, arity: number) => {
+				if (invalid?.has(name) || !coverage.missing(name)) return;
+				if (coverage.mentions(name)) {
+					const fallback = `${name}(${Array<string>(arity).fill('_').join(', ')})`;
+					this.diagnostics.error('L3004', `Non-exhaustive match: some ${name} payloads are not covered`, expression.span, {
+						help: `Add an unguarded ${fallback} arm after the more specific patterns.`,
+					});
+				} else this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			};
+			if (target === this.arena.bool) this.diagnostics.error('L3003', 'Bool match must cover true and false', expression.span);
 			if (targetType.kind === 'named' && targetType.declarationKind === 'enum') {
 				const variants = this.enumDefinition(targetType.definitionId)?.type.variants ?? targetType.variants;
-				for (const name of variants?.keys() ?? []) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+				for (const [name, fields] of variants ?? []) requireVariant(name, fields.length);
 			}
-			if (targetType.kind === 'option') for (const name of ['Some', 'None']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
-			if (targetType.kind === 'result') for (const name of ['Ok', 'Err']) if (!covered.has(name)) this.diagnostics.error('L3004', `Non-exhaustive match: missing ${name}`, expression.span);
+			if (targetType.kind === 'option') { requireVariant('Some', 1); requireVariant('None', 0); }
+			if (targetType.kind === 'result') { requireVariant('Ok', 1); requireVariant('Err', 1); }
+			if (!invalid && (targetType.kind === 'tuple' || targetType.kind === 'list' || (targetType.kind === 'named' && targetType.declarationKind === 'record'))) {
+				this.diagnostics.error('L3004', 'Non-exhaustive match: some values are not covered', expression.span);
+			}
 			if ([this.arena.int, this.arena.string].includes(target)) this.diagnostics.error('L3005', 'Int and String matches require a wildcard arm', expression.span);
 		}
 		return this.commonType(resultTypes, expression.span);
@@ -3087,6 +3132,7 @@ export class TypeChecker {
 	}
 
 	private checkPattern(pattern: A.Pattern, target: TypeId, scope: Scope, pending?: PendingLambdas): string | undefined {
+		if (pattern.kind === 'VariantPattern' || pattern.kind === 'RecordPattern') this.#patternTargets.set(pattern, target);
 		switch (pattern.kind) {
 			case 'WildcardPattern': return '*';
 			case 'BindingPattern': {

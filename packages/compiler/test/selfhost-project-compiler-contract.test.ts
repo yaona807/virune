@@ -6602,10 +6602,13 @@ test('project boundary retains distinct type and value imports of one module', a
 		assert.equal(stable.accepted, true);
 		const preview = compileWithProjectCompilerBoundary(module, project);
 		assert.deepEqual(preview.dependencies, stable.dependencies);
-		// Lowering support is separate from transporting parser/linker evidence.
-		assert.equal(preview.accepted, false);
-		assert.equal(preview.diagnostics[0]?.code, 'L0002');
-		assert.deepEqual(preview.emittedModules, []);
+		assert.equal(preview.accepted, stable.accepted, JSON.stringify(preview.diagnostics));
+		assert.deepEqual(preview.diagnostics, []);
+		const entry = preview.emittedModules.find(item => item.sourcePath === path);
+		assert.ok(entry);
+		assert.doesNotMatch(entry.code, /\bPair\b/u);
+		const output = projectCompilerResultToKernelOutput(preview);
+		assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, 42);
 	});
 });
 
@@ -10682,6 +10685,206 @@ test('a generic parameter shadows an imported record alias without depending on 
 			if (field === 'String') assert.equal(warm.stats.reusedCheckedModules, 1);
 			assert.equal((await executeKernelOutputWithNode(project, stable)).returnValue, 42);
 			assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm))).returnValue, 42);
+		}
+	});
+});
+
+test('unused record imports still reserve their names without a field layout', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const request = (before: string, provider: string, extra = '') => ({
+			...input, entryPath, sources: [
+				{ path: entryPath, text: before + '\npub fn main() -> Int => 7\n' },
+				{ path: 'src/helper.virune', text: provider + '\n' },
+				...(extra ? [{ path: 'src/extra.virune', text: extra + '\n' }] : []),
+			],
+		});
+		const plain = 'pub record Ticket { id: Int }';
+		const ordinary = 'import { Ticket } from "./helper.virune"\n';
+		const typeOnly = 'import type { Ticket } from "./helper.virune"\n';
+		for (const declaration of [plain, 'pub record Ticket<T> { id: T }', 'pub record Ticket {}', 'pub record Ticket { id: Int , ok: Bool }']) {
+			const provider = '// 日本語 😀\r\n' + declaration;
+			for (const [text, code] of [
+				[ordinary + 'fn before(Ticket: Int) -> Int => 1', 'L1006'],
+				[ordinary + 'fn Ticket() -> Int => 2', 'L1005'],
+				[typeOnly + 'fn before() -> Int {\n let Ticket = 1\n return 2\n}', 'L1007'],
+				[typeOnly + 'record Ticket { id: Bool }', 'L1001'],
+				['import type { Ticket as Int } from "./helper.virune"', 'L1001'],
+				[typeOnly + 'import type { Ticket } from "./extra.virune"', 'L1001'],
+				[typeOnly + 'import type { read as Ticket } from "./extra.virune"', 'L1005'],
+				['import type { read as Ticket } from "./extra.virune"\n' + typeOnly, 'L1005'],
+				['import type { Ticket, Ticket as Seat } from "./helper.virune"', 'L4012'],
+			] as const) {
+				const project = request(text, provider, text.includes('extra.virune') ? provider + '\npub fn read() -> Int => 1' : '');
+				const stable = await compileWithLegacyKernel(project);
+				const preview = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(stable.diagnostics[0]?.code, code, text);
+				assert.equal(preview.accepted, false, text);
+				assert.equal(preview.diagnostics[0]?.code, code, text);
+				const stableError = stable.diagnostics[0]!;
+				const error = preview.diagnostics[0]!;
+				assert.equal(error.message, stableError.message);
+				assert.equal(error.sourcePath, stableError.sourcePath);
+				assert.deepEqual(error.span, stableError.span, text + provider);
+				assert.deepEqual(preview.emittedModules, []);
+			}
+		}
+	});
+});
+
+test('a local type parameter shadows an otherwise unused imported record only in its declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('shadowed-ticket', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const provider = 'pub record Ticket<T> { id: T }\n';
+		const imports = 'import type { Ticket as Seat } from "./helper.virune"\n';
+		for (const local of ['record Local<Seat> { id: Seat }', 'enum Local<Seat> { Present(Seat), Missing }']) {
+			for (const use of ['', 'record Other { item: Seat<Int> }', 'record Other { item: Seat<Int, Int> }', '']) {
+				const text = imports + local + '\n' + use + '\npub fn main() -> Int => 42\n';
+				const sources = [{ path: entryPath, text }, { path: 'src/helper.virune', text: provider }];
+				const project = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(project);
+				const cold = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.equal(stable.accepted, !use.includes('Int, Int'));
+				assert.equal(cold.accepted, stable.accepted, text + JSON.stringify(cold.diagnostics));
+				assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+				if (!stable.accepted) {
+					assert.equal(cold.diagnostics[0]?.code, 'L2041');
+					assert.deepEqual(cold.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('imported record type applications check the declaration arity through provider edits', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const one = 'pub record Ticket<T> { id: T }\n';
+		const two = 'pub record Ticket<T, E> { id: T, extra: E }\n';
+		const ordinary = 'import { Ticket as Seat } from "./helper.virune"\n';
+		const typeOnly = 'import type { Ticket as Seat } from "./helper.virune"\n';
+		const bodies = [
+			'fn get(p: Seat<Int>) -> Int => p.id',
+			'fn identity(p: Seat<Int>) -> Seat<Int> => p',
+			'fn inspect(p: Seat<Int>) -> Int {\n let copy: Seat<Int> = p\n return 0\n}',
+			'record Envelope { item: Seat<Int> }',
+			'enum Message { Item(List<Seat<Int>>) }',
+		];
+		for (const imports of [ordinary, typeOnly, typeOnly + ordinary]) {
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('ticket-arity', compiler.parseFrontendContract, () => undefined),
+				compiler.compileProjectCheckedV4,
+				{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+			);
+			for (const body of bodies) {
+				const text = '// 日本語 😀\r\n' + imports + body + '\npub fn main() -> Int => 7\n';
+				for (const provider of [one, two, two, one]) {
+					const sources = [{ path: entryPath, text }, { path: 'src/helper.virune', text: provider }];
+					const project = { ...input, entryPath, sources };
+					const stable = await compileWithLegacyKernel(project);
+					const cold = compileWithProjectCompilerBoundary(module, project);
+					const warm = session.compile(project);
+					assert.equal(stable.accepted, provider === one);
+					assert.equal(cold.accepted, stable.accepted, text + JSON.stringify(cold.diagnostics));
+					assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+					const arity = (ds: typeof stable.diagnostics) => ds
+						.filter(d => d.code === 'L2041').map(d => [d.message, d.sourcePath, d.span]);
+					assert.deepEqual(arity(projectCompilerResultToKernelOutput(cold).diagnostics), arity(stable.diagnostics), text);
+					if (provider === two) assert.deepEqual(cold.emittedModules, []);
+				}
+			}
+		}
+	});
+});
+
+test('ordinary record imports keep exactly one runtime binding alongside type-only imports', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const helperPath = 'src/helper.virune';
+		const provider = 'pub record Ticket { id: Int }\npub fn answer() -> Int => 42\n';
+		for (const [name, runtimeName] of [['Ticket', 'Ticket'], ['Seat', 'Seat'], ['Object', '$v_Object']] as const) {
+			const item = name === 'Ticket' ? name : 'Ticket as ' + name;
+			const ordinary = 'import { ' + item + ', answer } from "./helper.virune"\n';
+			const typeOnly = 'import type { ' + item + ' } from "./helper.virune"\n';
+			for (const imports of [ordinary, typeOnly + ordinary, ordinary + typeOnly]) {
+				const text = imports + 'pub fn main() -> Int => answer()\n';
+				const project = { ...input, entryPath, sources: [{ path: entryPath, text }, { path: helperPath, text: provider }] };
+				const stable = await compileWithLegacyKernel(project);
+				const preview = compileWithProjectCompilerBoundary(module, project);
+				assert.equal(stable.accepted, true);
+				assert.equal(preview.accepted, true, JSON.stringify(preview.diagnostics));
+				assert.deepEqual(preview.dependencies, stable.dependencies);
+				const entry = preview.emittedModules.find(item => item.sourcePath === entryPath);
+				assert.ok(entry);
+				const binding = runtimeName === 'Ticket' ? 'Ticket' : 'Ticket as ' + runtimeName;
+				assert.deepEqual(entry.code.split('\n').filter(line => line.includes('from "./helper.js"')),
+					['import { ' + binding + ', answer } from "./helper.js";']);
+				const output = projectCompilerResultToKernelOutput(preview);
+				assert.equal((await executeKernelOutputWithNode(project, output)).returnValue, 42);
+			}
+		}
+	});
+});
+
+test('type-only record imports keep identity across provider edits without checking unused layouts', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const line = 'import type { Ticket } from "./helper.virune"\n';
+		for (const imports of [line, line + line, 'import { get } from "./helper.virune"\n' + line]) {
+			const session = createCheckedProjectSession(
+				createFrontendParseSession('unused-ticket', compiler.parseFrontendContract, () => undefined),
+				compiler.compileProjectCheckedV4,
+				{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+			);
+			for (const [provider, code] of [
+				['pub record Ticket { id: Int }', undefined],
+				['pub record Ticket { id: Int, other: Bool }', undefined],
+				['pub record Ticket<T> { id: T }', undefined],
+				['record Ticket { id: Int }', 'L4004'],
+				['pub record Other { id: Int }', 'L4004'],
+				['pub record Ticket {}', undefined],
+			] as const) {
+				const text = imports + 'pub fn main() -> Int => 7\n';
+				const sources = [
+					{ path: entryPath, text },
+					{ path: 'src/helper.virune', text: provider + '\npub fn get() -> Int => 8\n' },
+				];
+				const project = { ...input, entryPath, sources };
+				const stable = await compileWithLegacyKernel(project);
+				const cold = compileWithProjectCompilerBoundary(module, project);
+				const warm = session.compile(project);
+				assert.equal(stable.diagnostics[0]?.code, code, provider);
+				assert.equal(cold.accepted, stable.accepted, JSON.stringify(cold.diagnostics));
+				assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+				if (code) {
+					assert.equal(warm.diagnostics[0]?.code, code);
+					assert.deepEqual(warm.emittedModules, []);
+					continue;
+				}
+				if (provider.includes('other: Bool')) assert.equal(warm.stats.reusedCheckedModules, 1);
+				const entry = warm.emittedModules.find(item => item.sourcePath === entryPath);
+				assert.ok(entry);
+				assert.doesNotMatch(entry.code, /\bTicket\b/u);
+				assert.equal((await executeKernelOutputWithNode(project, projectCompilerResultToKernelOutput(warm))).returnValue, 7);
+			}
 		}
 	});
 });

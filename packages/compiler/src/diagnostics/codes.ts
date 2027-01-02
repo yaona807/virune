@@ -37,7 +37,7 @@ const SPECIFIC_EXPLANATIONS: Readonly<Record<string, string>> = {
 	L2076: 'A call requires an effect that the enclosing function did not declare in its uses clause.',
 	L2097: 'A must-use value was ignored instead of being consumed or explicitly discarded.',
 	L2113: 'An open-effect uses * callback crossed a boundary where only non-escaping callbacks are permitted.',
-	L3004: 'A match expression omitted at least one enum, Option, or Result variant.',
+	L3004: 'A match expression leaves some possible values uncovered. Only unguarded arms contribute to coverage.',
 	L4002: 'Virune modules must form an acyclic dependency graph.',
 	L4006: 'A Node.js extern was used from a project that is not targeting the node platform.',
 	L4007: 'An unsafe extern must be declared inside an unsafe module.',
