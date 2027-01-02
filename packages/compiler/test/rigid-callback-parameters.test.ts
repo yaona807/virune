@@ -797,6 +797,64 @@ test('a completed read inside a stored invocation cannot observe subsequent writ
 	}
 });
 
+test('awaiting a factory stores the returned callback until it is invoked', async () => {
+	const program = (setup: string, read = 'f()') => `async fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ let make = async fn() => fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let alias = make
+ ${setup}
+ return ${read}
+}
+pub async fn run(flag: Bool) -> Int? => await choose("text", flag)`;
+	for (const take of ['let cb = await make()', 'let cb = await alias()', 'let future = make()\n let cb = await future']) {
+		const api = await execute(program(take));
+		for (const flag of [false, true]) assert.deepEqual(await api.run(flag), { $tag: 'None', $values: [] });
+		rejected(program(take + '\n discard cb()'), factoryMismatch);
+	}
+});
+
+test('a known conditional expression selects writes and returned callbacks from its live arm', async () => {
+	const setup = updateAndFetch + '\n let idle = fn() -> Bool => true\n ';
+	for (const [condition, yes, no] of [
+		['false', 'update', 'idle'], ['!false', 'idle', 'update'],
+		['flag && false', 'update', 'idle'], ['flag || true', 'idle', 'update'],
+		['(if flag then false else false)', 'update', 'idle'], ['(if true then false else flag)', 'update', 'idle'],
+	] as const) {
+		for (const call of [true, false]) {
+			const invoke = call ? '()' : '';
+			const choose = (test: string) => pendingProgram(setup + 'let selected = if ' + test + ' then ' + yes + invoke +
+				' else ' + no + invoke + (call ? '' : '\n discard selected()'));
+			await returnsNone(choose(condition));
+			rejected(choose('flag'), factoryMismatch);
+			rejected(choose(yes === 'update' ? 'true' : 'false'), factoryMismatch);
+		}
+	}
+	const mismatch = compile(pendingProgram(setup + 'let wrong: Int = if false then true else 1'));
+	assert.equal(mismatch.output, undefined);
+	assert.deepEqual(mismatch.diagnostics.map(d => [d.code, d.message]), [['L2042', 'Incompatible result types Bool and Int']]);
+	const wrong = 'fn value(n: Int) -> Int => n\n' + pendingProgram(setup + 'let ignored = if false then value(true) else 1');
+	rejected(wrong, 'Bool cannot be used as Int');
+});
+
+test('await completes the selected async call in conditional and match expressions', async () => {
+	for (const select of ['if flag then fetch() else fetch()', 'match flag { true => fetch(), false => fetch() }']) {
+		const program = (before: string, read: string) => `async fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut f = fn() => None
+ let fetch = async fn() -> Int? => f()
+ ${before}
+ f = fn() => Some(x)
+ return ${read}
+}
+pub async fn run(flag: Bool) -> Int? => await choose("text", flag)`;
+		const call = 'await (' + select + ')';
+		const api = await execute(program('let first = ' + call, 'first'));
+		for (const flag of [false, true]) assert.deepEqual(await api.run(flag), { $tag: 'None', $values: [] });
+		rejected(program('', call), incompatibleReader('f'));
+	}
+});
+
 test('a directly awaited callback has completed before the next write', async () => {
 	const program = (before: string, result: string) => `async fn choose<T>(x: T) -> Int? {
  let mut f = fn() => None

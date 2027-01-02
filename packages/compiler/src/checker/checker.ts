@@ -808,26 +808,29 @@ export class TypeChecker {
 		if (derives.includes('Json')) for (const component of components) if (!this.supportsJson(component)) { this.diagnostics.error('L2062', `${typeName} cannot derive Json because ${this.arena.display(component)} is not JSON-compatible`, span); break; }
 	}
 
-	private checkBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, loop?: NodeId): RefinementBranch | undefined {
-		const parent = this.#branch;
-		this.#branch = this.beginBranch(scope, loop);
-		if (node.kind === 'BlockStatement') this.checkBlock(node, scope);
-		else this.checkStatement(node, scope);
-		return this.endBranch(parent);
-	}
-
-	// Keep ordinary type checking in an unreachable arm. Its assignments,
-	// including a jump out of a surrounding loop, cannot affect live code.
-	private checkConditionalBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, skipped: boolean, loop?: NodeId): RefinementBranch | undefined {
-		if (!skipped) return this.checkBranch(node, scope, loop);
+	// A skipped arm still needs ordinary type checking. Its writes, jumps
+	// and callback activations must not reach the enclosing path.
+	private checkArm<T>(scope: Scope, skipped: boolean, check: () => T, loop?: NodeId): { value: T; branch: RefinementBranch | undefined } {
 		const previous = this.#skippedOperand;
 		const parent = this.#branch;
-		this.#skippedOperand = true;
-		this.#branch = undefined;
-		this.checkBranch(node, scope);
-		this.#branch = parent;
+		if (skipped) {
+			this.#skippedOperand = true;
+			this.#branch = undefined;
+		}
+		this.#branch = this.beginBranch(scope, skipped ? undefined : loop);
+		const value = check();
+		// endBranch forwards break and continue writes to its parent.
+		const branch = this.endBranch(skipped ? undefined : parent);
+		if (skipped) this.#branch = parent;
 		this.#skippedOperand = previous;
-		return undefined;
+		return { value, branch: skipped ? undefined : branch };
+	}
+
+	private checkConditionalBranch(node: A.BlockStatement | A.IfStatement, scope: Scope, skipped: boolean, loop?: NodeId): RefinementBranch | undefined {
+		return this.checkArm(scope, skipped, () => {
+			if (node.kind === 'BlockStatement') this.checkBlock(node, scope);
+			else this.checkStatement(node, scope);
+		}, loop).branch;
 	}
 
 	private beginBranch(scope: Scope, loop?: NodeId, mode: 'arm' | 'cleanup' = 'arm'): RefinementBranch | undefined {
@@ -1469,7 +1472,7 @@ export class TypeChecker {
 			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
 			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
 			case 'TryExpression': typeId = this.checkTry(expression, scope, stored); break;
-			case 'AwaitExpression': typeId = this.checkAwait(expression, scope); break;
+			case 'AwaitExpression': typeId = this.checkAwait(expression, scope, stored); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected, stored); break;
 			case 'RecordUpdateExpression': typeId = this.checkRecordUpdate(expression, scope, stored); break;
 			case 'ContextualAggregateExpression': typeId = this.checkContextualAggregate(expression, scope, expected); break;
@@ -1477,16 +1480,22 @@ export class TypeChecker {
 			case 'TupleExpression': typeId = this.arena.tuple(expression.items.map((item, i) => this.checkStoredMember(item, scope, undefined, stored, i))); break;
 			case 'ConditionalExpression': {
 				this.requireBool(this.checkExpression(expression.condition, scope, this.arena.bool), expression.condition.span);
-				const parent = this.#branch;
-				this.#branch = this.beginBranch(scope);
-				const left = this.checkExpression(expression.thenExpression, scope, expected, stored);
-				const thenBranch = this.endBranch(parent);
-				this.#branch = this.beginBranch(scope);
-				const right = this.checkExpression(expression.elseExpression, scope, expected, stored);
-				this.joinRefinements([thenBranch, this.endBranch(parent)]);
-				typeId = this.commonType([left, right], expression.span); break;
+				const known = this.knownBoolean(expression.condition);
+				const arm = (item: A.Expression, skipped: boolean) => this.checkArm(scope, skipped, () =>
+					this.checkExpression(item, scope, expected, skipped ? this.pendingValue() : stored, awaited));
+				const left = arm(expression.thenExpression, known === false);
+				const right = arm(expression.elseExpression, known === true);
+				this.joinRefinements([left.branch, right.branch]);
+				typeId = this.commonType([left.value, right.value], expression.span);
+				if (typeId === this.arena.bool) {
+					const yes = this.knownBoolean(expression.thenExpression);
+					const no = this.knownBoolean(expression.elseExpression);
+					const value = known === false ? no : yes;
+					if (value !== undefined && (known !== undefined || yes === no)) this.#logicalResults.set(expression, value);
+				}
+				break;
 			}
-			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected, stored); break;
+			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected, stored, awaited); break;
 			case 'LambdaExpression': {
 				const callback = stored && this.pendingLambda(expression.id);
 				typeId = this.checkLambda(expression, scope, expected, undefined, callback);
@@ -2742,17 +2751,9 @@ export class TypeChecker {
 		const stop = expression.operator === '||';
 		const condition = booleanOperands ? this.knownBoolean(expression.left) : undefined;
 		const skipped = condition === stop;
-		const previous = this.#skippedOperand;
-		const parent = this.#branch;
-		if (skipped) {
-			this.#skippedOperand = true;
-			this.#branch = this.beginBranch(scope);
-		}
-		const right = this.checkExpression(expression.right, scope, booleanOperands ? this.arena.bool : undefined);
-		if (skipped) {
-			this.endBranch(parent);
-			this.#skippedOperand = previous;
-		}
+		const right = skipped
+			? this.checkArm(scope, true, () => this.checkExpression(expression.right, scope, this.arena.bool)).value
+			: this.checkExpression(expression.right, scope, booleanOperands ? this.arena.bool : undefined);
 		if (booleanOperands) {
 			const value = skipped ? stop : this.knownBoolean(expression.right);
 			if (value !== undefined && (condition !== undefined || value === stop)) this.#logicalResults.set(expression, value);
@@ -2804,11 +2805,12 @@ export class TypeChecker {
 		this.diagnostics.error('L2021', `Cannot propagate ${this.arena.display(operandId)} from function returning ${this.arena.display(returnId)}`, expression.span); return this.arena.error;
 	}
 
-	private checkAwait(expression: A.AwaitExpression, scope: Scope): TypeId {
+	private checkAwait(expression: A.AwaitExpression, scope: Scope, stored?: PendingLambdas): TypeId {
 		if (!this.#currentFunction?.async) this.diagnostics.error('L2022', 'await can only be used in an async function or test', expression.span);
 		// Only the operand call has completed at this boundary. An async
 		// call nested in its arguments can still be outstanding.
-		const operandId = this.checkExpression(expression.operand, scope, undefined, undefined, true);
+		// A returned callback remains pending until its own use.
+		const operandId = this.checkExpression(expression.operand, scope, undefined, stored, true);
 		const operand = this.arena.get(operandId);
 		if (operand.kind === 'foreign') {
 			this.requireEffects(['JavaScript'], expression.span);
@@ -2908,7 +2910,7 @@ export class TypeChecker {
 		const itemTypes = expression.items.map((item, i) => this.checkStoredMember(item, scope, undefined, stored, i)); const element = this.commonType(itemTypes, expression.span); return this.arena.list(element);
 	}
 
-	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas): TypeId {
+	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false): TypeId {
 		const pending = this.pendingValue();
 		const target = this.checkExpression(expression.target, scope, undefined, pending);
 		const resultTypes: TypeId[] = []; const covered = new Set<string>(); const seenPatterns = new Set<string>(); let wildcard = false;
@@ -2944,7 +2946,7 @@ export class TypeChecker {
 			} else {
 				consumed.push(arm.pattern);
 			}
-			resultTypes.push(this.checkExpression(arm.expression, child, expected, stored));
+			resultTypes.push(this.checkExpression(arm.expression, child, expected, stored, awaited));
 			branches.push(this.endBranch(parent));
 		}
 		this.joinRefinements(branches);
