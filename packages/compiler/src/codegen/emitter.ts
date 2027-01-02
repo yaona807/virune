@@ -50,6 +50,10 @@ export class JavaScriptEmitter {
 	readonly #source: SourceFile;
 	readonly #outputFile: string;
 	readonly #symbolNames = new Map<SymbolId, string>();
+	readonly #futureResults = new Map<TypeId, boolean>();
+	#marksTasks = false;
+	#invokesTasks = false;
+	#bindsTasks = false;
 	readonly #componentParameterReads = new Map<SymbolId, string>();
 	readonly #repetitionReads = new Map<SymbolId, string>();
 	readonly #repetitionHost: RepetitionHostEmitBinding | undefined;
@@ -84,12 +88,21 @@ export class JavaScriptEmitter {
 		this.emitHeader(module);
 		for (const declaration of module.imports) this.emitImport(declaration);
 		this.emitExternImports(module.declarations);
+		// Declarations are hoisted. Register before any initializer uses them.
+		for (const declaration of module.declarations) {
+			if (declaration.kind !== 'FunctionDeclaration' || declaration.async || declaration.symbolId === undefined) continue;
+			if (this.hasTaskContext(this.#semantic.symbols.get(declaration.symbolId)?.typeId)) {
+				this.#marksTasks = true;
+				this.#writer.line(`$viruneMarkTask(${this.nameOf(declaration.symbolId, declaration.name)});`);
+			}
+		}
 		if (this.#repetitionHost !== undefined) this.#writer.line(`import * as $viruneRepetitionHostModule from ${JSON.stringify(this.#repetitionHost.moduleSpecifier)};`);
 		if (module.imports.length > 0 || module.declarations.some(item => item.kind === 'ExternDeclaration') || this.#repetitionHost !== undefined) this.#writer.line();
 		for (const declaration of declarationEmissionOrder(module.declarations)) {
 			this.emitDeclaration(declaration);
 			this.#writer.line();
 		}
+		this.emitTaskHelpers();
 		const result = this.#writer.result();
 		return { code: this.#sourceMap ? `${result.code}//# sourceMappingURL=${this.outputMapName()}\n` : result.code, map: result.map };
 	}
@@ -211,7 +224,9 @@ export class JavaScriptEmitter {
 				const name = this.nameOf(declaration.symbolId, declaration.name);
 				const visible = safeName(declaration.name);
 				const alias = prefix !== '' && name !== visible;
-				this.#writer.line(`${alias ? '' : prefix}const ${name} = ${this.expression(declaration.value)};`);
+				// Initializers and synchronous lambdas defined here have no enclosing $ctx.
+				const value = this.expression(declaration.value, 'rootTaskContext()');
+				this.#writer.line(`${alias ? '' : prefix}const ${name} = ${value};`);
 				if (alias) this.#writer.line(`export { ${name} as ${visible} };`);
 				break;
 			}
@@ -683,14 +698,17 @@ export class JavaScriptEmitter {
 	private lambdaExpression(expression: A.LambdaExpression, outerContextName: string, forceProjectedSyncExternal = false): string {
 		const parameters = expression.parameters.map(parameter => this.nameOf(parameter.symbolId, parameter.name));
 		const projectedSyncExternal = !expression.async && (forceProjectedSyncExternal || this.#semantic.interop.callableProjections?.some(item => item.nodeId === expression.id && item.descriptor.async === false) === true);
-		const ownsContext = expression.async || projectedSyncExternal;
+		const ownsContext = expression.async || projectedSyncExternal || this.hasTaskContext(expression.inferredTypeId);
 		const contextName = ownsContext ? `$lambdaCtx${this.#temporary++}` : outerContextName;
-		if (ownsContext) parameters.push(`${contextName} = rootTaskContext()`);
+		if (ownsContext) parameters.push(`${contextName} = ${expression.async || projectedSyncExternal ? 'rootTaskContext()' : outerContextName}`);
 		const lines: string[] = [`${expression.async ? 'async ' : ''}(${parameters.join(', ')}) => {`, '\ttry {'];
 		if (expression.expressionBody) lines.push(...this.inlineScope(2, () => [`\t\treturn ${this.expression(expression.body as A.Expression, contextName)};`]));
 		else lines.push(...this.inlineCallableBody(expression.body as A.BlockStatement, contextName, expression.async, 2));
 		lines.push('\t} catch ($error) {', '\t\tif (isPropagation($error)) return $error.value;', '\t\tthrow $error;', '\t}', '}');
-		return `(${lines.join('\n')})`;
+		const value = `(${lines.join('\n')})`;
+		if (expression.async || !ownsContext || projectedSyncExternal) return value;
+		this.#marksTasks = true;
+		return `$viruneMarkTask(${value})`;
 	}
 
 	private inlineCallableBody(block: A.BlockStatement, contextName: string, async: boolean, indent: number): string[] {
@@ -791,7 +809,11 @@ export class JavaScriptEmitter {
 				? `$viruneEncodeSafeFfiValue(${raw}, ${this.safeFfiBoundary(`{ kind: 'unknown' }`)})`
 				: raw;
 			const projection = this.#semantic.interop.callableProjections?.find(item => item.callNodeId === expression.id && item.argumentIndex === index);
-			return projection === undefined ? guarded : this.callableProjection(guarded, projection.descriptor);
+			if (projection !== undefined) return this.callableProjection(guarded, projection.descriptor);
+			if (!foreignInvocation && type?.kind === 'function' && !type.async && this.hasTaskContext(argument.inferredTypeId)) {
+				return this.futureFactoryArgument(expression.callee, index, guarded, contextName);
+			}
+			return guarded;
 		});
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression' && expression.callee.target.name === 'Json') {
 			if (expression.callee.field === 'parse') return `parseJson(${args[0] ?? '""'})`;
@@ -807,7 +829,13 @@ export class JavaScriptEmitter {
 		}
 		const callee = this.expression(expression.callee, contextName);
 		if (expression.foreignConstruct === true) return `new (${callee})(${args.join(', ')})`;
-		if (expression.foreignCall !== true && this.acceptsTaskContext(expression.callee)) args.push(contextName);
+		if (expression.foreignCall !== true) {
+			if (this.acceptsTaskContext(expression.callee)) args.push(contextName);
+			else if (this.mayInvokeTask(expression.callee)) {
+				this.#invokesTasks = true;
+				return `$viruneInvokeTask(${[callee, contextName, ...args].join(', ')})`;
+			}
+		}
 		if (callee === '$viruneExpect') return `(${args[0] ?? 'false'} ? ${unitExpression} : panic('Expectation failed'))`;
 		return `${callee}(${args.join(', ')})`;
 	}
@@ -1058,6 +1086,111 @@ export class JavaScriptEmitter {
 		const helper = expression.tryMode ? 'parallelTry' : 'parallel';
 		const entries = expression.entries.map(entry => `${safeName(entry.name)}: async ($child) => ${this.expression(entry.value, '$child')}`).join(', ');
 		return `${helper}(${contextName}, { ${entries} })`;
+	}
+
+	// An erased callback can come from a Virune declaration or JavaScript.
+	// Only compiler-created synchronous callables receive a hidden context.
+	private emitTaskHelpers(): void {
+		if (this.#marksTasks || this.#bindsTasks) {
+			this.#writer.line('function $viruneMarkTask($fn, $target = $fn) {');
+			this.#writer.line("\treturn ({}).constructor.defineProperty($fn, '$virune.task-context/v1', { value: $target });");
+			this.#writer.line('}');
+		}
+		if (this.#invokesTasks || this.#bindsTasks) {
+			this.#writer.line('function $viruneTaskTarget($fn) {');
+			this.#writer.line("\treturn ({}).constructor.getOwnPropertyDescriptor($fn, '$virune.task-context/v1')?.value;");
+			this.#writer.line('}');
+		}
+		if (this.#invokesTasks) {
+			this.#writer.line('function $viruneInvokeTask($fn, $ctx, ...$args) {');
+			this.#writer.line('\tconst $target = $viruneTaskTarget($fn);');
+			this.#writer.line("\treturn typeof $target === 'function' ? $target(...$args, $ctx) : $fn(...$args);");
+			this.#writer.line('}');
+		}
+		if (this.#bindsTasks) {
+			this.#writer.line('function $viruneBindTask($fn, $ctx) {');
+			this.#writer.line('\tconst $target = $viruneTaskTarget($fn);');
+			this.#writer.line("\tif (typeof $target !== 'function') return $fn;");
+			this.#writer.line('\treturn $viruneMarkTask((...$args) => $target(...$args.slice(0, $target.length), $ctx), $target);');
+			this.#writer.line('}');
+		}
+	}
+
+	private futureFactoryArgument(callee: A.Expression, index: number, value: string, contextName: string): string {
+		if (callee.inferredTypeId === undefined || this.acceptsTaskContext(callee)) return value;
+		const type = this.#semantic.arena.get(callee.inferredTypeId);
+		const parameter = type.kind === 'function' ? type.parameters[index] : undefined;
+		if (parameter === undefined || this.#semantic.arena.get(parameter).kind !== 'function') return value;
+		this.#bindsTasks = true;
+		return `$viruneBindTask(${value}, ${contextName})`;
+	}
+
+	private carriesFuture(typeId: TypeId): boolean {
+		const cached = this.#futureResults.get(typeId);
+		if (cached !== undefined) return cached;
+		// Records and enums may refer back to each other. Collect reverse
+		// edges so a carrier can reach every parent, even across a cycle.
+		const parents = new Map<TypeId, TypeId[]>([[typeId, []]]);
+		const carriers = new Set<TypeId>();
+		for (const id of parents.keys()) {
+			const known = this.#futureResults.get(id);
+			if (known !== undefined) {
+				if (known) carriers.add(id);
+				continue;
+			}
+			const add = (child: TypeId) => {
+				const users = parents.get(child);
+				if (users === undefined) parents.set(child, [id]);
+				else users.push(id);
+			};
+			const type = this.#semantic.arena.get(id);
+			switch (type.kind) {
+				case 'future': case 'typeVariable': carriers.add(id); break;
+				// A factory may start a Future before returning a closure that exposes it.
+				case 'function':
+					if (type.async) carriers.add(id);
+					else add(type.result);
+					break;
+				case 'list': case 'set': add(type.element); break;
+				case 'map': add(type.key); add(type.value); break;
+				case 'tuple': for (const item of type.items) add(item); break;
+				case 'option': add(type.value); break;
+				case 'result': add(type.value); add(type.error); break;
+				case 'named':
+					for (const arg of type.arguments) add(arg);
+					if (type.underlying !== undefined) add(type.underlying);
+					for (const field of type.fields?.values() ?? []) add(field);
+					for (const payload of type.variants?.values() ?? []) {
+						for (const item of payload) add(item);
+					}
+					break;
+			}
+		}
+		// Both Map and Set iterators visit newly added entries exactly once.
+		for (const id of carriers) {
+			for (const parent of parents.get(id) ?? []) carriers.add(parent);
+		}
+		for (const id of parents.keys()) this.#futureResults.set(id, carriers.has(id));
+		return carriers.has(typeId);
+	}
+
+	// A synchronous function may start cancellable operations even when
+	// it stores their Futures in a collection or explicitly discards them.
+	private hasTaskContext(typeId: TypeId | undefined): boolean {
+		if (typeId === undefined) return false;
+		const type = this.#semantic.arena.get(typeId);
+		if (type.kind !== 'function') return false;
+		return type.async || this.carriesFuture(type.result)
+			|| type.effects.some(effect => effect === '*' || effect === 'Task' || effect === 'Timer' || effect === 'File' || effect === 'Network');
+	}
+
+	private mayInvokeTask(callee: A.Expression): boolean {
+		const target = callee.kind === 'FieldExpression' ? callee.target : callee;
+		if (target.kind === 'IdentifierExpression' && target.symbolId !== undefined) {
+			const symbol = this.#semantic.symbols.get(target.symbolId);
+			if (symbol?.kind === 'builtin' || symbol?.kind === 'type' || symbol?.kind === 'variant') return false;
+		}
+		return this.hasTaskContext(callee.inferredTypeId);
 	}
 
 	private acceptsTaskContext(callee: A.Expression): boolean {
