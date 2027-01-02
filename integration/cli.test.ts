@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { chmod, link, mkdir, readdir, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '@virune/compiler';
@@ -471,6 +472,267 @@ test('CLI check JSON presents the same must-use fix as the API, without adding p
 	const visibility = (await checkJson()).filter(item => item.code === 'L4010' || item.code === 'L4011');
 	assert.deepEqual([...new Set(visibility.map(item => item.code))].sort(), ['L4010', 'L4011']);
 	assert.ok(visibility.every(item => item.help === null && item.fixIds.length === 0));
+});
+
+async function adapterProject(outDir: string) {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir, platform: 'node', sourceMap: true }));
+	await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+	const adapter = join(root, 'src/worker.interop.ts');
+	await writeFile(adapter, 'export function invoke(): number { return 17 }\n');
+	await writeFile(join(root, 'src/main.virune'), [
+		'import js { invoke } from "../' + outDir + '/worker.interop.mjs"',
+		'pub fn main() -> Unit uses JavaScript {',
+		'	discard invoke()',
+		'	return Unit',
+		'}',
+		'',
+	].join('\n'));
+	return { root, adapter };
+}
+
+test('CLI check resolves an adapter on a clean tree without writing it', async () => {
+	const { root } = await adapterProject('dist');
+	await runCli(['check', root]);
+	assert.ok(!(await readdir(root)).includes('dist'));
+});
+
+test('CLI stages adapters through directory aliases on cold and warm builds', async () => {
+	for (const alias of [false, true]) {
+		const { root, adapter } = await adapterProject('dist');
+		const dist = join(root, 'dist');
+		await mkdir(dist);
+		if (alias) {
+			await symlink(dist, join(root, 'out-link'), process.platform === 'win32' ? 'junction' : 'dir');
+			const main = join(root, 'src/main.virune');
+			await writeFile(main, (await readFile(main, 'utf8')).replace('../dist/', '../out-link/'));
+		}
+		await runCli(['check', root]);
+		assert.deepEqual(await readdir(dist), []);
+		await runCli(['build', root]);
+		const files = ['worker.interop.mjs', 'worker.interop.mjs.map', 'worker.interop.virune-abi.json', 'main.js', 'main.js.map'];
+		const readOutputs = () => Promise.all(files.map(file => readFile(join(dist, file))));
+		const before = await readOutputs();
+		assert.match(before[0]!.toString(), /return 17/u);
+		await promisify(execFile)(process.execPath, [join(dist, 'main.js')], { cwd: root });
+		await writeFile(adapter, 'export function replacement(): number { return 42 }\n');
+		for (const command of ['check', 'build']) {
+			await assert.rejects(runCli([command, root]), /L4201/u);
+			assert.deepEqual(await readOutputs(), before);
+		}
+		await promisify(execFile)(process.execPath, [join(dist, 'main.js')], { cwd: root });
+	}
+});
+
+test('CLI stages adapters through dangling links to planned outputs', { skip: process.platform === 'win32' }, async () => {
+	for (const kind of ['file', 'dir'] as const) {
+		const { root } = await adapterProject('dist');
+		const main = join(root, 'src/main.virune');
+		const current = await readFile(main, 'utf8');
+		const alias = kind === 'file' ? 'worker-link.mjs' : 'out-link';
+		const target = kind === 'file' ? 'dist/worker.interop.mjs' : 'dist';
+		await symlink(target, join(root, alias), kind);
+		await writeFile(main, current.replace('../dist/worker.interop.mjs', '../' + (kind === 'file' ? alias : alias + '/worker.interop.mjs')));
+		await runCli(['check', root]);
+		assert.ok(!(await readdir(root)).includes('dist'));
+		await runCli(['build', root]);
+		await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+	}
+	const { root } = await adapterProject('dist');
+	const main = join(root, 'src/main.virune');
+	await symlink('unplanned', join(root, 'out-link'), 'dir');
+	await writeFile(main, (await readFile(main, 'utf8')).replace('../dist/', '../out-link/'));
+	await assert.rejects(runCli(['check', root]), /L4201/u);
+	assert.ok(!(await readdir(root)).includes('dist'));
+});
+
+for (const secondLink of [false, true]) {
+	test('CLI stages complex aliases only when the Node loader resolves them' + (secondLink ? ' through a second link' : ''), { skip: process.platform === 'win32' }, async () => {
+		const root = await makeCliProject();
+		for (const directory of ['src/nested', 'dist/nested/deep', 'paths']) await mkdir(join(root, directory), { recursive: true });
+		await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'dist', platform: 'node' }));
+		await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+		await writeFile(join(root, 'src/nested/worker.interop.ts'), 'export function invoke(): number { return 17 }\n');
+		await symlink('../dist/nested/deep', join(root, 'paths/jump'), 'dir');
+		if (secondLink) await symlink(join(root, 'dist/nested/worker.interop.mjs'), join(root, 'dist/nested/workerAlias.mjs'), 'file');
+		await symlink('paths/jump/../' + (secondLink ? 'workerAlias.mjs' : 'worker.interop.mjs'), join(root, 'view.mjs'), 'file');
+		const main = join(root, 'src/main.virune');
+		const source = 'import js { invoke } from "../view.mjs"\npub fn main() -> Unit uses JavaScript {\n discard invoke()\n return Unit\n}\n';
+		await writeFile(main, source);
+		// Probe the actual loader using the same link, before removing the
+		// temporary output. Node's realpath changed across supported versions.
+		const output = join(root, 'dist/nested/worker.interop.mjs');
+		await writeFile(output, 'export function invoke() { return 17; }\n');
+		const probe = () => promisify(execFile)(process.execPath, ['--input-type=module', '-e', 'import { invoke } from "./view.mjs"; console.log(invoke())'], { cwd: root });
+		let loadable = true;
+		try {
+			assert.equal((await probe()).stdout.trim(), '17');
+		} catch (error) {
+			assert.match((error as { stderr: string }).stderr, /ENOENT|ERR_MODULE_NOT_FOUND/u);
+			loadable = false;
+		}
+		await unlink(output);
+		if (loadable) {
+			await runCli(['check', root]);
+			assert.ok(!(await readdir(join(root, 'dist/nested'))).includes('worker.interop.mjs'));
+			await runCli(['build', root]);
+			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+			assert.equal((await probe()).stdout.trim(), '17');
+			const before = await readFile(output);
+			await writeFile(join(root, 'src/nested/worker.interop.ts'), 'export function replacement(): number { return 42 }\n');
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			assert.deepEqual(await readFile(output), before);
+			assert.equal((await probe()).stdout.trim(), '17');
+		} else {
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			assert.ok(!(await readdir(join(root, 'dist/nested'))).includes('worker.interop.mjs'));
+			await writeFile(main, source.replace('../view.mjs', '../dist/nested/worker.interop.mjs'));
+			await runCli(['build', root]);
+			await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+			await writeFile(main, source);
+			for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4201/u);
+			await assert.rejects(probe(), /ENOENT|ERR_MODULE_NOT_FOUND/u);
+		}
+	});
+}
+
+test('CLI checks staged symlinked adapters from their Node module location', { skip: process.platform === 'win32' }, async () => {
+	const root = await makeCliProject();
+	for (const directory of ['src/nested', 'view']) await mkdir(join(root, directory), { recursive: true });
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'dist', platform: 'node' }));
+	await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+	await writeFile(join(root, 'src/nested/helper.mjs'), 'export function helper() { return "physical"; }\n');
+	await writeFile(join(root, 'src/nested/helper.d.mts'), 'export function helper(): string;\n');
+	await writeFile(join(root, 'view/helper.mjs'), 'export function helper() { return 42; }\n');
+	await writeFile(join(root, 'src/nested/worker.interop.ts'), 'import { helper } from "./helper.mjs"; export function invoke(): string { return helper(); }\n');
+	await symlink('../dist/nested/worker.interop.mjs', join(root, 'view/alias.mjs'), 'file');
+	const main = join(root, 'src/main.virune');
+	const source = 'import js { invoke } from "../view/alias.mjs"\npub fn answer() -> String uses JavaScript => invoke()\npub fn main() -> Unit uses JavaScript {\n discard answer()\n return Unit\n}\n';
+	await writeFile(main, source);
+	await runCli(['check', root]);
+	await runCli(['build', root]);
+	await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+	const before = await readFile(join(root, 'dist/main.js'));
+	await writeFile(main, source.replace('answer() -> String', 'answer() -> Float'));
+	for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L2043/u);
+	assert.deepEqual(await readFile(join(root, 'dist/main.js')), before);
+});
+
+test('CLI staged runtime format follows a file symlink rather than its alias extension', { skip: process.platform === 'win32' }, async () => {
+	const { root } = await adapterProject('dist');
+	const main = join(root, 'src/main.virune');
+	await symlink('dist/worker.interop.mjs', join(root, 'view.cjs'), 'file');
+	await writeFile(main, (await readFile(main, 'utf8')).replace('../dist/worker.interop.mjs', '../view.cjs'));
+	await runCli(['check', root]);
+	await runCli(['build', root]);
+	await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+});
+
+test('CLI refuses a named CommonJS import hidden by a staged ESM-suffix alias', { skip: process.platform === 'win32' }, async () => {
+	const root = await makeCliProject();
+	await mkdir(join(root, 'src'));
+	await writeFile(join(root, 'virune.json'), JSON.stringify({ outDir: 'dist', platform: 'node' }));
+	await writeFile(join(root, 'package.json'), JSON.stringify({ type: 'module' }));
+	await writeFile(join(root, 'src/worker.cjs'), 'module.exports = { invoke: () => 17 };\n');
+	await symlink('dist/worker.cjs', join(root, 'view.mjs'), 'file');
+	await writeFile(join(root, 'src/main.virune'), 'import js { invoke } from "../view.mjs"\npub fn main() -> Unit uses JavaScript {\n discard invoke()\n return Unit\n}\n');
+	for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /L4211/u);
+	assert.ok(!(await readdir(root)).includes('dist'));
+});
+
+test('CLI writes an aliased output only when native and Node paths agree', { skip: process.platform === 'win32' }, async () => {
+	const { root } = await adapterProject('dist');
+	for (const directory of ['dist', 'aliases', 'real/deep']) await mkdir(join(root, directory), { recursive: true });
+	const logical = join(root, 'aliases/materialized.mjs');
+	const native = join(root, 'real/materialized.mjs');
+	await writeFile(logical, 'export function invoke() { return "keep logical"; }\n');
+	await writeFile(native, 'export function invoke() { return "keep native"; }\n');
+	await symlink('../real/deep', join(root, 'aliases/jump'), 'dir');
+	await symlink('../aliases/jump/../materialized.mjs', join(root, 'dist/worker.interop.mjs'), 'file');
+	const before = [await readFile(logical), await readFile(native)];
+	const output = join(root, 'dist/worker.interop.mjs');
+	let pathsAgree = false;
+	try {
+		pathsAgree = realpathSync(output) === realpathSync.native(output);
+	} catch (error) {
+		assert.equal((error as NodeJS.ErrnoException).code, 'ENOENT');
+	}
+	if (pathsAgree) {
+		await runCli(['check', root]);
+		assert.deepEqual([await readFile(logical), await readFile(native)], before);
+		await runCli(['build', root]);
+		assert.deepEqual(await readFile(logical), before[0]);
+		assert.match(await readFile(native, 'utf8'), /return 17/u);
+		await promisify(execFile)(process.execPath, [join(root, 'dist/main.js')], { cwd: root });
+		const actual = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', 'import { invoke } from "./dist/worker.interop.mjs"; console.log(invoke())'], { cwd: root });
+		assert.equal(actual.stdout.trim(), '17');
+	} else {
+		for (const command of ['check', 'build']) await assert.rejects(runCli([command, root]), /Ambiguous planned runtime output path/u);
+		assert.deepEqual([await readFile(logical), await readFile(native)], before);
+	}
+});
+
+test('CLI stages updates through hard links to an existing adapter output', async () => {
+	const { root, adapter } = await adapterProject('dist');
+	const dist = join(root, 'dist');
+	await runCli(['build', root]);
+	const original = join(dist, 'worker.interop.mjs');
+	const alias = join(dist, 'linked.mjs');
+	await link(original, alias);
+	const main = join(root, 'src/main.virune');
+	await writeFile(main, (await readFile(main, 'utf8')).replace('worker.interop.mjs', 'linked.mjs'));
+	await runCli(['build', root]);
+	const before = await readFile(original);
+	const mainBefore = await readFile(join(dist, 'main.js'));
+	await writeFile(adapter, 'export function replacement(): number { return 42 }\n');
+	for (const command of ['check', 'build']) {
+		await assert.rejects(runCli([command, root]), /L4201/u);
+		assert.deepEqual(await readFile(original), before);
+		assert.deepEqual(await readFile(alias), before);
+		assert.deepEqual(await readFile(join(dist, 'main.js')), mainBefore);
+	}
+	await promisify(execFile)(process.execPath, [join(dist, 'main.js')], { cwd: root });
+});
+
+test('CLI refuses two planned adapter outputs that share one inode', async () => {
+	const { root } = await adapterProject('dist');
+	await writeFile(join(root, 'src/other.interop.ts'), 'export function other(): number { return 42 }\n');
+	await runCli(['build', root]);
+	const original = join(root, 'dist/worker.interop.mjs');
+	const other = join(root, 'dist/other.interop.mjs');
+	await unlink(other);
+	await link(original, other);
+	const before = await readFile(original);
+	await assert.rejects(runCli(['build', root]), /Conflicting linked runtime output paths/u);
+	assert.deepEqual(await readFile(original), before);
+	assert.deepEqual(await readFile(other), before);
+});
+
+test('a rejected CLI build preserves the previous adapter, map and ABI together', async () => {
+	const { root, adapter } = await adapterProject('src');
+	const readOutputs = () => Promise.all(['worker.interop.mjs', 'worker.interop.mjs.map', 'worker.interop.virune-abi.json', 'main.js', 'main.js.map']
+		.map(file => readFile(join(root, 'src', file), 'utf8')));
+	await runCli(['build', root]);
+	const before = await readOutputs();
+	assert.match(before[0]!, /return 17/u);
+	await writeFile(adapter, 'export function invoke(): number { return 42 }\n');
+	const other = join(root, 'src/other.virune');
+	await writeFile(other, 'pub fn bad() -> Int => "wrong"\n');
+	await assert.rejects(runCli(['build', root]), error => {
+		assert.match((error as { stderr: string }).stderr, /error\[L2043\]/u);
+		return true;
+	});
+	assert.deepEqual(await readOutputs(), before);
+	await writeFile(other, 'pub fn fixed() -> Int => 1\n');
+	// Both producers update the same in-place ownership record.
+	await writeFile(join(root, 'src/main.virune'), 'pub fn main() -> Int => 42\n');
+	await runCli(['build', root]);
+	const after = await readOutputs();
+	assert.match(after[0]!, /return 42/u);
+	assert.notEqual(after[1], before[1]);
+	assert.notEqual(after[2], before[2]);
+	assert.notEqual(after[3], before[3]);
 });
 
 async function plannedImportProject() {
