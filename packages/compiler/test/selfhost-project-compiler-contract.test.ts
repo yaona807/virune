@@ -10594,6 +10594,19 @@ test('type-only functions cannot be called, shadowed or rebound by a second impo
 				}
 			}
 		}
+		const constants = { path: 'src/constant.virune', text: 'pub const C: Int = 46\n' };
+		for (const mode of ['', 'type ']) {
+			const constant = 'import ' + mode + '{ C as item } from "./constant.virune"';
+			for (const constantFirst of [true, false]) {
+				const imports = constantFirst ? [constant, clause] : [clause, constant];
+				const use = constantFirst ? 'item' : 'item()';
+				const text = [...imports, 'pub fn main() -> Int => ' + use, ''].join('\n');
+				const { stable, preview } = await rejected(text, [helper, constants]);
+				const typeOnly = !constantFirst || mode === 'type ';
+				assert.deepEqual(stable.map(d => d.code), typeOnly ? ['L1005', 'L1012'] : ['L1005'], text);
+				assert.deepEqual(preview, stable, text);
+			}
+		}
 		// A failed import cannot change how a built-in name resolves.
 		const builtin = await rejected(clause.replace('as item', 'as List') + '\npub fn main() -> Int => List()\n');
 		assert.equal(builtin.stable[0]?.code, 'L1005');

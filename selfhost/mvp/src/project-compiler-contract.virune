@@ -926,7 +926,8 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 					}
 					// Only a visible binding can be used as a type-only import.
 					// An unavailable internal declaration has no local name.
-					if typeOnly && (kind == "FunctionDeclaration" || visible && !reexport && internalKind == "FunctionDeclaration") {
+					let typeOnlyFunction = typeOnly && (kind == "FunctionDeclaration" || visible && !reexport && internalKind == "FunctionDeclaration")
+					if typeOnlyFunction || typeOnly && kind == "TopLevelValueDeclaration" {
 						// Keep every import for duplicate diagnostics. Only the first
 						// value binding determines how subsequent references resolve.
 						let mut first = true
@@ -939,6 +940,8 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 						if first {
 							boundTypeOnlyNames = List.append(boundTypeOnlyNames, localName)
 						}
+					}
+					if typeOnlyFunction {
 						typeOnlyNames = List.append(typeOnlyNames, localName)
 						typeOnlyFunctions = List.append(typeOnlyFunctions, PackageFunctionLink {
 							importer: projectModule.path,
@@ -1074,7 +1077,10 @@ fn packageFunctionLinks(exports: List<ProjectLinkExport>, definitions: List<Proj
 			// On a collision the ordinary type import already owns the
 			// value binding. A second type-only import cannot supply one.
 			for node in nodes {
-				if node.kind == "IdentifierExpression" && hasFieldName(boundTypeOnlyNames, node.text) && !isGlobalBuiltinValueName(node.text) && !hasFieldName(ordinaryTypes, node.text) {
+				if node.kind != "IdentifierExpression" || !hasFieldName(typeOnlyNames, node.text) {
+					continue
+				}
+				if hasFieldName(boundTypeOnlyNames, node.text) && !isGlobalBuiltinValueName(node.text) && !hasFieldName(ordinaryTypes, node.text) {
 					let message = "Type-only import " + node.text + " cannot be used as a value"
 					let span = importedNameSpan(projectModule.source, node.span.start, node.text)
 					diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L1012", message, span)))
