@@ -445,6 +445,47 @@ const updateAndFetch = `let fetch = fn() -> Int? => f()
   return true
  }`;
 
+test('only paths reaching a call can retain a replaced callback', async () => {
+	const program = (branch: string) => pendingProgram(
+		'let mut update = fn() -> Unit {\n  f = fn() => Some(x)\n }\n ' + branch + '\n discard update()');
+	const reset = 'update = fn() -> Unit {}';
+	const choose = (yes: string, no: string) => 'if flag {\n  ' + yes + '\n } else {\n  ' + no + '\n }';
+	for (const branch of [
+		choose('return None', reset),
+		choose(reset, 'return None'),
+		choose('return None', choose('return None', reset)),
+		'if true { ' + reset + '\n }',
+		'if false { return None\n } else { ' + reset + '\n }',
+	]) await returnsNone(program(branch));
+	rejected(program('if flag { ' + reset + '\n }'), factoryMismatch);
+	rejected(program('if flag { ' + reset + '\n  return None\n }'), factoryMismatch);
+	rejected(program('while flag { ' + reset + '\n  break\n }'), factoryMismatch);
+	rejected(program(choose('return None', '')), factoryMismatch);
+});
+
+test('a skipped direct call cannot specialize a reader on later iterations', async () => {
+	const program = (body: string) => pendingProgram(
+		'for i in [1, 2] {\n  ' + body + '\n  f = fn() => Some(x)\n }', 'None');
+	const read = 'let n: Int? = f()';
+	await returnsNone(program('if false { ' + read + '\n }'));
+	await returnsNone(program('if true {} else { ' + read + '\n }'));
+	await returnsNone(program('let n: Int? = if true then None else f()'));
+	await returnsNone(program('let n: Int? = match flag { _ if false => f(), _ => None }'));
+	rejected(program('if flag { ' + read + '\n }'), incompatibleReader('f'));
+	rejected(program('if false { let bad: Bool = 1\n }'), 'Int cannot be used as Bool');
+});
+
+test('a skipped call contributes no deferred or captured reads', async () => {
+	const deferred = (condition: string) => deferredReader('let mut f = fn() => None',
+		'defer save(if ' + condition + ' then f() else None)\n f = fn() => Some(x)');
+	const captured = (condition: string) => pendingProgram(
+		'let read = fn() -> Int? => if ' + condition + ' then f() else None\n f = fn() => Some(x)', 'read()');
+	await returnsNone(deferred('false'));
+	await returnsNone(captured('false'));
+	rejected(deferred('flag'), 'A deferred call reads f at an incompatible type. Annotate the mutable binding with its intended type');
+	rejected(captured('flag'), incompatibleReader('f'));
+});
+
 test('a failed guard may affect another matching arm but not a disjoint pattern', async () => {
 	const choose = (arms: string) => pendingProgram(updateAndFetch, 'match flag { ' + arms + ' }');
 	for (const arms of [

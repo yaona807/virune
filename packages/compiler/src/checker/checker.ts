@@ -957,17 +957,24 @@ export class TypeChecker {
 		return branch;
 	}
 
-	private joinRefinements(branches: (RefinementBranch | undefined)[]): void {
+	// Preserve the implicit fallthrough of a missing else. A constant
+	// condition selects exactly one path, even if that path is empty.
+	private joinConditional(known: boolean | undefined, yes: RefinementBranch | undefined, no: RefinementBranch | undefined): boolean {
+		return this.joinRefinements(known === undefined ? [yes, no] : [known ? yes : no]);
+	}
+
+	private joinRefinements(branches: (RefinementBranch | undefined)[]): boolean {
 		for (const branch of branches) {
 			if (branch) for (const write of branch.writes) this.refineBinding(write);
 		}
-		// A conditional can eliminate an old callback only if every arm
-		// replaces it. Otherwise a path still sees the incoming value.
-		const first = branches[0]?.pending;
-		if (branches.length > 1 && first) for (const target of first.keys()) {
-			if (!branches.every(branch => branch?.pending?.has(target))) continue;
+		// Only paths reaching the next statement need to agree on a
+		// replacement. Escaping writes from other paths were replayed above.
+		const live = branches.some(branch => branch?.terminates) ? branches.filter(branch => !branch?.terminates) : branches;
+		const first = live[0]?.pending;
+		if (first) for (const target of first.keys()) {
+			if (!live.every(branch => branch?.pending?.has(target))) continue;
 			const next = new PendingLambdas();
-			for (const branch of branches) {
+			for (const branch of live) {
 				const value = branch?.pending?.get(target);
 				if (value) next.merge(value);
 			}
@@ -990,6 +997,7 @@ export class TypeChecker {
 			const reads = branch.owner.deferred ??= new Set();
 			for (const slot of branch.deferred) reads.add(slot);
 		}
+		return live.length === 0;
 	}
 
 	private checkLoop(statement: A.ForStatement | A.WhileStatement, scope: Scope, bodyScope = scope): void {
@@ -1006,7 +1014,7 @@ export class TypeChecker {
 		const skipped = statement.kind === 'WhileStatement' && this.knownBoolean(statement.condition) === false;
 		const body = this.checkConditionalBranch(statement.body, bodyScope, skipped, writes?.yes, statement.id);
 		this.#loopDepth--;
-		this.joinRefinements([body]);
+		this.joinRefinements([body, undefined]);
 		if (body?.jumpWrites?.length) {
 			// A break cannot feed the next iteration. A continue or a
 			// registered cleanup may still observe a jumped path's writes.
@@ -1414,8 +1422,7 @@ export class TypeChecker {
 				const thenBranch = this.checkConditionalBranch(statement.thenBlock, scope, known === false, writes?.yes);
 				const elseBranch = statement.elseBranch || writes?.no.length
 					? this.checkConditionalBranch(statement.elseBranch, scope, known === true, writes?.no) : undefined;
-				this.joinRefinements([thenBranch, elseBranch]);
-				if (thenBranch?.terminates && elseBranch?.terminates) this.recordReturn();
+				if (this.joinConditional(known, thenBranch, elseBranch)) this.recordReturn();
 				break;
 			}
 			case 'ForStatement': {
@@ -1608,7 +1615,7 @@ export class TypeChecker {
 				});
 				const left = arm(expression.thenExpression, known === false, writes?.yes);
 				const right = arm(expression.elseExpression, known === true, writes?.no);
-				if (!outcomes) this.joinRefinements([left.branch, right.branch]);
+				if (!outcomes) this.joinConditional(known, left.branch, right.branch);
 				if (stored) this.#origins.select(expression, known === false ? [expression.elseExpression]
 					: known === true ? [expression.thenExpression] : [expression.thenExpression, expression.elseExpression]);
 				typeId = this.commonType([left.value, right.value], expression.span);
@@ -2669,7 +2676,11 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#cleanup, this.#currentFunction?.latent);
+		const context = this.#currentFunction;
+		// Keep enclosing parameters fixed for diagnostics, but a dead call
+		// cannot impose reads on a loop, closure or deferred action.
+		if (this.#skippedOperand) return this.#types.callSubstitutions(parameters, context?.typeParameters, []);
+		return this.#types.callSubstitutions(parameters, context?.typeParameters, this.#repetitionRegions, this.#cleanup, context?.latent);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId, awaited = false, destination?: PendingLambdas): TypeId {
