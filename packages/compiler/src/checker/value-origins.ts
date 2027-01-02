@@ -1,6 +1,6 @@
 import type * as A from '../ast/nodes.js';
 import type { SymbolInfo } from '../binder/symbols.js';
-import type { SymbolId } from '../source.js';
+import type { NodeId, SymbolId } from '../source.js';
 
 // A constructor holds its arguments without invoking callbacks. An ordinary
 // function with the same signature need not. Keep only facts established by
@@ -17,9 +17,14 @@ export interface ListProjection {
 	readonly index: number | undefined;
 }
 
-// A number denotes a known list length. A boolean denotes the proven result of a synchronous lambda, not a
-// constant argument or a guess based on the callback's function type.
-type Origin = string | boolean | number | { list: Method } | typeof query | typeof newtype | typeof none | readonly (Origin | undefined)[];
+interface LambdaOrigin {
+	readonly lambda: NodeId;
+	readonly result: boolean | undefined;
+}
+
+// A number is a list length. A bare boolean is the common return value
+// of synchronous lambdas whose identities can differ across paths.
+type Origin = string | boolean | LambdaOrigin | number | { list: Method } | typeof query | typeof newtype | typeof none | readonly (Origin | undefined)[];
 
 export class ValueOrigins {
 	readonly #expressions = new WeakMap<A.Expression, Origin>();
@@ -95,12 +100,18 @@ export class ValueOrigins {
 		return this.#expressions.get(expression) === query;
 	}
 
-	public lambda(expression: A.LambdaExpression, result: boolean): void {
-		this.#expressions.set(expression, result);
+	public lambda(expression: A.LambdaExpression, result: boolean | undefined): void {
+		this.#expressions.set(expression, { lambda: expression.id, result });
+	}
+
+	public isLambda(callee: A.Expression, id: NodeId): boolean {
+		const value = this.#expressions.get(callee);
+		return typeof value === 'object' && 'lambda' in value && value.lambda === id;
 	}
 
 	public booleanResult(callee: A.Expression): boolean | undefined {
 		const value = this.#expressions.get(callee);
+		if (typeof value === 'object' && 'lambda' in value) return value.result;
 		return typeof value === 'boolean' ? value : undefined;
 	}
 
@@ -131,7 +142,13 @@ export class ValueOrigins {
 	public select(expression: A.Expression, arms: readonly A.Expression[]): void {
 		if (!arms.length) return;
 		const value = this.#expressions.get(arms[0]!);
-		if (value !== undefined && arms.every(arm => this.#expressions.get(arm) === value)) this.#expressions.set(expression, value);
+		if (value !== undefined && arms.every(arm => this.#expressions.get(arm) === value)) {
+			this.#expressions.set(expression, value);
+			return;
+		}
+		// Distinct callbacks can still agree on a Boolean result.
+		const result = this.booleanResult(arms[0]!);
+		if (result !== undefined && arms.every(arm => this.booleanResult(arm) === result)) this.#expressions.set(expression, result);
 	}
 
 	public constructorName(expression: A.Expression): string | undefined {

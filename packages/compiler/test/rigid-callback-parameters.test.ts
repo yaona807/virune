@@ -516,6 +516,29 @@ test('a loop entered unconditionally keeps the callback on each reachable break'
 		+ write + '\n  return None\n }\n discard update()'));
 });
 
+test('a completed call replaces the previous callback only on every returning path', async () => {
+	const reset = 'update = fn() -> Unit {}';
+	const program = (body: string, invoke = 'discard clear()', result = 'Unit', call = 'update') => pendingProgram(
+		'let mut update = fn() -> Unit {\n  f = fn() => Some(x)\n }\n let saved = update\n let clear = fn() -> ' + result
+		+ ' {\n  ' + body + '\n }\n ' + invoke + '\n discard ' + call + '()');
+	await returnsNone(program(reset));
+	await returnsNone(program(reset, 'let alias = clear\n discard alias()'));
+	await returnsNone(program(reset, 'let outer = fn() -> Unit => clear()\n discard outer()'));
+	await returnsNone(program('if flag {\n   ' + reset + '\n   return Unit\n  }\n  ' + reset));
+	await returnsNone(program('if flag {\n   ' + reset + '\n  } else {\n   ' + reset + '\n  }'));
+	rejected(program('if flag {\n   ' + reset + '\n  }'), factoryMismatch);
+	rejected(program('if flag { return Unit\n  }\n  ' + reset), factoryMismatch);
+	rejected(program('let n: Int? = if flag then None else Some(1)\n  let v = n?\n  ' + reset + '\n  return Some(v)', 'discard clear()', 'Int?'), factoryMismatch);
+	rejected(program(reset, 'let selected = if flag then clear else fn() -> Unit {}\n discard selected()'), factoryMismatch);
+	rejected(program(reset, 'if flag { discard clear()\n }'), factoryMismatch);
+	rejected(program(reset, 'defer clear()'), factoryMismatch);
+	rejected(program(reset, 'discard clear()', 'Unit', 'saved'), factoryMismatch);
+	for (const callback of ['fn() -> Unit => clear()', 'fn() -> Unit {\n  ' + reset + '\n }']) {
+		rejected(program(reset, 'let mut temp = fn() -> Unit {}\n let reader = fn() -> Unit => temp()\n temp = ' + callback), factoryMismatch);
+	}
+	rejected(program(reset + '\n  return true', 'discard flag || clear()', 'Bool'), factoryMismatch);
+});
+
 test('a skipped direct call cannot specialize a reader on later iterations', async () => {
 	const program = (body: string) => pendingProgram(
 		'for i in [1, 2] {\n  ' + body + '\n  f = fn() => Some(x)\n }', 'None');
@@ -1316,6 +1339,26 @@ pub async fn run(flag: Bool) -> Int? => await choose("text", flag)`;
 		for (const flag of [false, true]) assert.deepEqual(await api.run(flag), { $tag: 'None', $values: [] });
 		rejected(program('', call), incompatibleReader('f'));
 	}
+});
+
+test('a directly awaited replacement completes before the next callback lookup', async () => {
+	const program = (call: string) => `async fn tick() -> Unit {}
+async fn choose<T>(x: T) -> Int? {
+ let mut f = fn() => None
+ let mut update = fn() -> Unit {
+  f = fn() => Some(x)
+ }
+ let clear = async fn() -> Unit {
+  discard await tick()
+  update = fn() -> Unit {}
+ }
+ ${call}
+ return f()
+}
+pub async fn run() -> Int? => await choose("text")`;
+	const api = await execute(program('discard await clear()\n discard update()'));
+	assert.deepEqual(await api.run(), { $tag: 'None', $values: [] });
+	rejected(program('let job = clear()\n discard update()\n discard await job'), factoryMismatch);
 });
 
 test('a directly awaited callback has completed before the next write', async () => {

@@ -149,6 +149,10 @@ interface CleanupWrite {
 // Check each arm from the same incoming bindings. Only changes to
 // pre-existing storage need to be unwound before checking its sibling.
 interface RefinementBranch {
+	// Each arm keeps only its own assignments. A return also sees the
+	// prefix shared with its siblings, up to this function's entry.
+	readonly parent: RefinementBranch | undefined;
+	replaced?: Set<SymbolInfo>;
 	history: WriteHistory | undefined;
 	pending?: Map<SymbolInfo, PendingLambdas | undefined>;
 	readonly scope: Scope;
@@ -171,6 +175,7 @@ interface RefinementBranch {
 // Only a loop with a known first iteration and no back edge can use
 // its break values directly after the loop.
 interface LoopExits {
+	replaced?: Set<SymbolInfo>;
 	readonly scope: Scope;
 	readonly owner: FunctionContext;
 	readonly callbacks: Map<SymbolInfo, PendingLambdas>;
@@ -191,6 +196,7 @@ interface LoadedCallee {
 }
 
 interface StoredLambda {
+	replaced?: Set<SymbolInfo>;
 	loads?: Set<LoadedCallee>;
 	// Calling a factory makes its result available. Its caller decides
 	// which callbacks in that result may actually run.
@@ -912,8 +918,8 @@ export class TypeChecker {
 			if (incoming) owner.deferred = new Set(incoming);
 			if (incomingCleanups) owner.cleanups = incomingCleanups.map(({ write, earlier }) => ({ write, earlier: new Set(earlier) }));
 		}
-		const history = this.#branch?.owner === owner ? this.#branch.history : undefined;
-		return { scope, owner, history, incoming, incomingCleanups, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], terminates: false };
+		const parent = this.#branch?.owner === owner ? this.#branch : undefined;
+		return { scope, owner, parent, history: parent?.history, incoming, incomingCleanups, loopDepth: this.#loopDepth, writes: [], undo: [], readers: loop === undefined ? [] : [loop], terminates: false };
 	}
 
 	private endBranch(parent: RefinementBranch | undefined): RefinementBranch | undefined {
@@ -980,6 +986,9 @@ export class TypeChecker {
 		// Only paths reaching the next statement need to agree on a
 		// replacement. Escaping writes from other paths were replayed above.
 		const live = branches.some(branch => branch?.terminates) ? branches.filter(branch => !branch?.terminates) : branches;
+		if (live[0]?.replaced) for (const target of live[0].replaced) {
+			if (live.every(branch => branch?.replaced?.has(target))) this.markReplacement(target);
+		}
 		const first = live[0]?.pending;
 		if (first) for (const target of first.keys()) {
 			if (!live.every(branch => branch?.pending?.has(target))) continue;
@@ -1045,6 +1054,7 @@ export class TypeChecker {
 		// Replaying writes above keeps captures and deferred reads safe.
 		// The next call can only load a callback seen at an actual break.
 		if (exits?.reached) for (const [target, value] of exits.callbacks) this.setPending(target, value.size ? value : undefined);
+		if (exits?.replaced) for (const target of exits.replaced) this.markReplacement(target);
 		this.#loopScope = previous;
 		this.#repetitionRegions = previousRegions;
 	}
@@ -1052,10 +1062,36 @@ export class TypeChecker {
 	private recordBreak(): void {
 		const exits = this.#loopExits;
 		if (!exits || exits.owner !== this.#currentFunction || this.#skippedOperand) return;
+		if (exits.owner.latent) this.recordReplacements(exits);
 		exits.reached = true;
 		for (const [target, callbacks] of exits.callbacks) {
 			const value = this.#storedLambdas.get(target.id);
 			if (value) callbacks.merge(value);
+		}
+	}
+
+	// A captured assignment has already exposed its new value to readers.
+	// Drop the caller's old callback only if every completed path replaced it.
+	private markReplacement(target: SymbolInfo): void {
+		const owner = this.#currentFunction;
+		if (owner?.latent && this.#branch?.owner === owner && owner.scope.parent?.lookup(target.name) === target) {
+			(this.#branch.replaced ??= new Set()).add(target);
+		}
+	}
+
+	private recordReplacements(exit: StoredLambda | LoopExits | undefined = this.#currentFunction?.latent): void {
+		if (!exit || this.#skippedOperand) return;
+		if (!exit.replaced) {
+			exit.replaced = new Set();
+			for (let arm = this.#branch; arm; arm = arm.parent) {
+				if (arm.replaced) for (const target of arm.replaced) exit.replaced.add(target);
+			}
+			return;
+		}
+		for (const target of exit.replaced) {
+			let arm = this.#branch;
+			while (arm && !arm.replaced?.has(target)) arm = arm.parent;
+			if (!arm) exit.replaced.delete(target);
 		}
 	}
 
@@ -1217,6 +1253,14 @@ export class TypeChecker {
 		if (invocation) invocation.active = false;
 		for (const write of stored.writes) {
 			if (write.cleanupOf === stored.region) this.applyWrite(write);
+		}
+		// An effect-free alternative is absent from the pending set. Require
+		// the callee's identity, even if only one callback had effects.
+		if (direct && stored.replaced?.size && this.#origins.isLambda(reference, stored.region)) {
+			for (const target of stored.replaced) {
+				if (this.#storedLambdas.has(target.id)) this.setPending(target, undefined);
+				this.markReplacement(target);
+			}
 		}
 		if (stored.result.size) this.usePending(stored.result, reference, destination);
 	}
@@ -1446,6 +1490,7 @@ export class TypeChecker {
 					break;
 				}
 				const typeId = statement.value === undefined ? this.arena.unit : this.checkExpression(statement.value, scope, this.#currentFunction?.returnType, this.returnedCallbacks());
+				this.recordReplacements();
 				this.recordReturn(typeId);
 				this.#currentFunction?.returnTypes.push(typeId);
 				if (this.#currentFunction?.returnType !== undefined && !this.isAssignable(typeId, this.#currentFunction.returnType)) this.typeMismatch(typeId, this.#currentFunction.returnType, statement.span);
@@ -1516,6 +1561,7 @@ export class TypeChecker {
 					if (!this.isAssignable(valueType, target.typeId)) this.typeMismatch(valueType, target.typeId, statement.value.span);
 					else {
 						this.applyWrite({ target, value: valueType, span: statement.value.span, ...(pending?.size ? { pending } : {}) }, true);
+						this.markReplacement(target);
 					}
 				}
 				break;
@@ -1667,7 +1713,7 @@ export class TypeChecker {
 			case 'LambdaExpression': {
 				const callback = stored && this.pendingLambda(expression.id);
 				typeId = this.checkLambda(expression, scope, expected, undefined, callback);
-				if (callback && (callback.writes.length || callback.reads.size || callback.result.size)) stored!.add(callback);
+				if (callback && (callback.writes.length || callback.reads.size || callback.result.size || callback.replaced?.size)) stored!.add(callback);
 				break;
 			}
 			case 'ParallelExpression': typeId = this.checkParallel(expression, scope, stored); break;
@@ -2961,7 +3007,11 @@ export class TypeChecker {
 			if (left && !skipped) for (const write of stop ? left.no : left.yes) this.refineBinding(write);
 			return this.checkCondition(expression.right, scope, split);
 		};
-		const right = skipped || split ? this.checkArm(scope, skipped, check) : { value: check(), branch: undefined };
+		// Even outside a condition, short-circuiting may leave the original
+		// callback in place. Merge both paths before checking the next use.
+		const optional = !split && condition === undefined && this.#currentFunction?.typeParameters.size;
+		const right = skipped || split || optional ? this.checkArm(scope, skipped, check) : { value: check(), branch: undefined };
+		if (optional) this.joinRefinements([right.branch, undefined]);
 		const value = skipped ? stop : this.knownBoolean(expression.right);
 		if (value !== undefined && (condition !== undefined || value === stop)) this.#logicalResults.set(expression, value);
 		if (!outcomes) return;
@@ -3018,6 +3068,8 @@ export class TypeChecker {
 		const pending = this.pendingValue();
 		const operandId = this.checkExpression(expression.operand, scope, undefined, pending);
 		const operand = this.arena.get(operandId);
+		// None or Err can complete this invocation before the next write.
+		this.recordReplacements();
 		const returnId = this.#currentFunction?.returnType;
 		if (returnId === undefined) { this.diagnostics.error('L2020', '? requires an enclosing function with a known return type', expression.span); return this.arena.error; }
 		const returnType = this.arena.get(returnId);
@@ -3392,10 +3444,13 @@ export class TypeChecker {
 		}
 	}
 
-	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[], stored?: StoredLambda): TypeId {
+	private checkLambda(expression: A.LambdaExpression, scope: Scope, expected?: TypeId, contextualParameters?: readonly TypeId[], pending?: StoredLambda): TypeId {
 		const expectedType = expected === undefined ? undefined : this.arena.get(expected);
 		const child = new Scope(scope); const parameters: TypeId[] = [];
 		const typeParameters = this.#currentFunction?.typeParameters ?? new Map<string, TypeId>();
+		// A callback assigned to shared storage can escape unused. Check
+		// its writes in isolation, then expose only their possible effects.
+		const stored = pending ?? (typeParameters.size ? this.pendingLambda(expression.id) : undefined);
 		expression.parameters.forEach((parameter, index) => {
 			const contextual = contextualParameters?.[index];
 			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation);
@@ -3439,12 +3494,14 @@ export class TypeChecker {
 		this.finishCleanupWrites(context);
 		if (context.cleanups) context.cleanups.length = 0;
 		if (stored) {
+			if (!this.#branch?.terminates && (stored.replaced || this.#branch?.replaced)) this.recordReplacements();
+			let value: boolean | undefined;
 			if (!expression.async && context.returnTypes.length === 1) {
 				const last = expression.body.kind === 'BlockStatement' ? expression.body.statements.at(-1) : undefined;
 				const returned = expression.body.kind !== 'BlockStatement' ? expression.body : last?.kind === 'ReturnStatement' ? last.value : undefined;
-				const value = returned && this.knownBoolean(returned);
-				if (value !== undefined) this.#origins.lambda(expression, value);
+				value = returned && this.knownBoolean(returned);
 			}
+			if (stored.replaced?.size || value !== undefined) this.#origins.lambda(expression, value);
 			const body = this.endBranch(parent);
 			if (body) for (const write of body.writes) stored.writes.push(write);
 		}
@@ -3457,6 +3514,7 @@ export class TypeChecker {
 		if (expectedResult !== undefined && typeParameters.size > 0) {
 			for (const actual of context.returnTypes) resultType = this.#types.retainCaptures(resultType, actual, typeParameters);
 		}
+		if (stored && !pending) this.useLambda(stored, expression);
 		return this.arena.function(parameters, resultType, [], expression.async, effects);
 	}
 
