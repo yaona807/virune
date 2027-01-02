@@ -891,6 +891,58 @@ test('the last failed test cannot change a completed read in an earlier iteratio
 	rejected(deferred, incompatibleReader('f'));
 });
 
+test('conditional expressions used as conditions pass writes only to a possible outcome', async () => {
+	const program = (condition: string, chosen: string, after: string, loop = 'if') =>
+		pendingProgram(updateAndFetch + '\n ' + loop + ' (' + condition + ') {\n  return ' + chosen + '\n }', after);
+	for (const keyword of ['if', 'while']) {
+		for (const condition of [
+			'if flag then update() else false',
+			'if flag then false else update()',
+			'if flag && update() then true else false',
+			'if flag then (if !flag then false else update()) else false',
+			'if flag then flag && update() else false',
+			'false != (if flag then update() else false)',
+			'match flag { true => update(), false => false }',
+			'match flag { _ if flag && update() => true, _ => false }',
+			'match flag { _ if (if flag then update() else false) => true, _ => false }',
+		]) {
+			await returnsNone(program(condition, 'None', 'f()', keyword));
+			rejected(program(condition, 'f()', 'None', keyword), factoryMismatch);
+		}
+		for (const condition of [
+			'if flag then !update() else true',
+			'(if flag then update() else false) == false',
+			// A failing guard has already performed its writes.
+			'match flag { true if !update() => true, true => false, false => true }',
+		]) {
+			await returnsNone(program(condition, 'f()', 'None', keyword));
+			rejected(program(condition, 'None', 'f()', keyword), factoryMismatch);
+		}
+	}
+	rejected(program('if flag then update() else false', 'None', 'f()').replace('return true', 'return !flag'), factoryMismatch);
+	const invalid = compile(program('if flag then update() else 1', 'None', 'None'));
+	assert.equal(invalid.output, undefined);
+	assert.deepEqual(invalid.diagnostics.map(d => d.code), ['L2042', 'L2043']);
+	assert.equal(invalid.diagnostics[0]?.message, 'Incompatible result types Bool and Int');
+	rejected(program('if flag then 1 else 2', 'None', 'None'), 'Int cannot be used as Bool');
+});
+
+test('a newtype constructor stores its callback without calling it', async () => {
+	const action = 'newtype Action = fn() -> Unit\n';
+	const program = (body: string) => action + pendingProgram('let update = fn() -> Unit {\n  f = fn() => Some(x)\n }\n ' + body);
+	for (const body of [
+		'let unused = Action.create(update)',
+		'let wrap = Action.create\n let unused = wrap(update)',
+		'let unused = update |> Action.create',
+		'let unused = Action.create(fn() -> Unit {\n  f = fn() => Some(x)\n })',
+	]) await returnsNone(program(body));
+	const eager = 'fn wrap(op: fn() -> Unit) -> Action {\n op()\n return Action.create(op)\n}\n';
+	rejected(eager + program('let used = wrap(update)'), factoryMismatch);
+	const maker = 'record Maker { create: fn(fn() -> Unit) -> Action }\n';
+	rejected(eager + maker + program('let m = Maker { create: wrap }\n let used = m.create(update)'), factoryMismatch);
+	rejected(eager + program('let chooseWrap = if flag then Action.create else wrap\n let used = chooseWrap(update)'), factoryMismatch);
+});
+
 test('a false match guard skips the result but still evaluates the guard', async () => {
 	const program = (guard: string, body = 'update()') => pendingProgram(
 		updateAndFetch + '\n discard match flag { _ if ' + guard + ' => ' + body + ', _ => true }');

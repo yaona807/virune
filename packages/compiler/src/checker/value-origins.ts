@@ -7,6 +7,7 @@ import type { SymbolId } from '../source.js';
 // resolved symbols and immutable bindings, independent of the callback sets.
 const none = Symbol('None');
 const query = Symbol('collection query');
+const newtype = Symbol('newtype constructor');
 const listMethods = ['first', 'last', 'get', 'append', 'prepend', 'concat', 'reverse', 'take', 'drop'] as const;
 type Method = typeof listMethods[number];
 const operations = new Map<string, { list: Method }>(listMethods.map(list => [list, { list }]));
@@ -18,7 +19,7 @@ export interface ListProjection {
 
 // A number denotes a known list length. A boolean denotes the proven result of a synchronous lambda, not a
 // constant argument or a guess based on the callback's function type.
-type Origin = string | boolean | number | { list: Method } | typeof query | typeof none | readonly (Origin | undefined)[];
+type Origin = string | boolean | number | { list: Method } | typeof query | typeof newtype | typeof none | readonly (Origin | undefined)[];
 
 export class ValueOrigins {
 	readonly #expressions = new WeakMap<A.Expression, Origin>();
@@ -38,6 +39,14 @@ export class ValueOrigins {
 
 	public qualified(expression: A.FieldExpression): void {
 		this.#expressions.set(expression, expression.field);
+	}
+
+	public newtypeConstructor(expression: A.FieldExpression): void {
+		this.#expressions.set(expression, newtype);
+	}
+
+	public isNewtypeConstructor(expression: A.Expression): boolean {
+		return this.#expressions.get(expression) === newtype;
 	}
 
 	public builtin(expression: A.FieldExpression, namespace: string): void {

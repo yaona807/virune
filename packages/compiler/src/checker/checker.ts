@@ -1493,7 +1493,7 @@ export class TypeChecker {
 		}
 	}
 
-	private checkExpression(expression: A.Expression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false): TypeId {
+	private checkExpression(expression: A.Expression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false, outcomes?: ConditionWrites): TypeId {
 		let typeId: TypeId;
 		switch (expression.kind) {
 			case 'LiteralExpression': typeId = this.literalType(expression); break;
@@ -1531,8 +1531,8 @@ export class TypeChecker {
 			case 'CallExpression': case 'PipelineExpression': typeId = this.checkCall(expression, scope, expected, awaited, stored); break;
 			case 'FieldExpression': typeId = this.checkField(expression, scope, stored); break;
 			case 'IndexExpression': typeId = this.checkForeignIndex(expression, scope); break;
-			case 'BinaryExpression': typeId = this.checkBinary(expression, scope); break;
-			case 'UnaryExpression': typeId = this.checkUnary(expression, scope); break;
+			case 'BinaryExpression': typeId = this.checkBinary(expression, scope, outcomes); break;
+			case 'UnaryExpression': typeId = this.checkUnary(expression, scope, outcomes); break;
 			case 'TryExpression': typeId = this.checkTry(expression, scope, stored); break;
 			case 'AwaitExpression': typeId = this.checkAwait(expression, scope, stored); break;
 			case 'RecordExpression': typeId = this.checkRecord(expression, scope, expected, stored); break;
@@ -1551,11 +1551,12 @@ export class TypeChecker {
 				const known = this.knownBoolean(expression.condition);
 				const arm = (item: A.Expression, skipped: boolean, incoming?: BindingWrite[]) => this.checkArm(scope, skipped, () => {
 					if (incoming && !skipped) for (const write of incoming) this.refineBinding(write);
+					if (outcomes && !skipped) return this.checkOutcome(item, scope, expected, outcomes);
 					return this.checkExpression(item, scope, expected, skipped ? this.pendingValue() : stored, awaited);
 				});
 				const left = arm(expression.thenExpression, known === false, writes?.yes);
 				const right = arm(expression.elseExpression, known === true, writes?.no);
-				this.joinRefinements([left.branch, right.branch]);
+				if (!outcomes) this.joinRefinements([left.branch, right.branch]);
 				if (stored) this.#origins.select(expression, known === false ? [expression.elseExpression]
 					: known === true ? [expression.thenExpression] : [expression.thenExpression, expression.elseExpression]);
 				typeId = this.commonType([left.value, right.value], expression.span);
@@ -1567,7 +1568,7 @@ export class TypeChecker {
 				}
 				break;
 			}
-			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected, stored, awaited); break;
+			case 'MatchExpression': typeId = this.checkMatch(expression, scope, expected, stored, awaited, outcomes); break;
 			case 'LambdaExpression': {
 				const callback = stored && this.pendingLambda(expression.id);
 				typeId = this.checkLambda(expression, scope, expected, undefined, callback);
@@ -2686,7 +2687,10 @@ export class TypeChecker {
 		});
 		const list = destination && this.#origins.projection(expression, source);
 		if (pending?.size && !this.#origins.isQuery(expression.callee)) {
-			if (destination && variant) destination.include(variant, pending);
+			if (this.#origins.isNewtypeConstructor(expression.callee)) {
+				const wrapped = pending.member(0);
+				if (wrapped) destination?.merge(wrapped);
+			} else if (destination && variant) destination.include(variant, pending);
 			else if (destination && list) destination.projectList(list, pending);
 			else this.usePending(pending, expression, undefined);
 		}
@@ -2749,6 +2753,7 @@ export class TypeChecker {
 					expression.target.symbolId = symbol.id;
 					if (symbol.typeOnly) this.diagnostics.error('L1012', `Type-only import ${namespace} cannot be used as a value`, expression.span);
 					if (symbol.declaration !== undefined && this.#signatureOnlyNodeIds.has(symbol.declaration.id)) this.diagnostics.error('L2117', `newtype constructor ${namespace}.create is private to its declaring module`, expression.span);
+					if (stored) this.#origins.newtypeConstructor(expression);
 					return this.arena.function([named.underlying], symbol.typeId);
 				}
 				if (named.kind === 'named' && named.declarationKind === 'enum' && named.variants?.has(expression.field)) {
@@ -2813,21 +2818,27 @@ export class TypeChecker {
 	// Check each operand once, exposing the left input to the right only
 	// on the path where short-circuit evaluation reaches it.
 	private checkCondition(expression: A.Expression, scope: Scope, split = !!this.#currentFunction?.typeParameters.size): ConditionWrites | undefined {
-		if (split && expression.kind === 'UnaryExpression' && expression.operator === '!') {
-			const paths = this.checkCondition(expression.operand, scope);
-			expression.inferredTypeId = this.arena.bool;
-			return paths && { yes: paths.no, no: paths.yes };
-		}
-		if (split && expression.kind === 'BinaryExpression' && (expression.operator === '&&' || expression.operator === '||')) {
-			const paths = this.checkLogical(expression, scope, true);
-			expression.inferredTypeId = this.arena.bool;
-			return paths;
-		}
-		this.requireBool(this.checkExpression(expression, scope, this.arena.bool), expression.span);
-		return undefined;
+		const writes = split ? { yes: [], no: [] } : undefined;
+		const type = this.checkExpression(expression, scope, this.arena.bool, undefined, false, writes);
+		this.requireBool(type, expression.span);
+		return writes;
 	}
 
-	private checkLogical(expression: A.BinaryExpression, scope: Scope, split: boolean): ConditionWrites | undefined {
+	// An arm of a Boolean-valued choice contributes its writes only to
+	// outcomes that can reach the enclosing branch. Still check its type
+	// against the other arms before requiring Bool on the whole expression.
+	private checkOutcome(item: A.Expression, scope: Scope, expected: TypeId | undefined, outcomes: ConditionWrites, prior?: BindingWrite[]): TypeId {
+		const nested: ConditionWrites = { yes: [], no: [] };
+		const type = this.checkExpression(item, scope, expected, undefined, false, nested);
+		const known = this.knownBoolean(item);
+		const writes = this.#branch?.writes ?? [];
+		if (known !== false) outcomes.yes.push(...(prior ?? []), ...writes, ...nested.yes);
+		if (known !== true) outcomes.no.push(...(prior ?? []), ...writes, ...nested.no);
+		return type;
+	}
+
+	private checkLogical(expression: A.BinaryExpression, scope: Scope, outcomes?: ConditionWrites): void {
+		const split = outcomes !== undefined;
 		const left = this.checkCondition(expression.left, scope, split);
 		const stop = expression.operator === '||';
 		const condition = this.knownBoolean(expression.left);
@@ -2839,27 +2850,37 @@ export class TypeChecker {
 		const right = skipped || split ? this.checkArm(scope, skipped, check) : { value: check(), branch: undefined };
 		const value = skipped ? stop : this.knownBoolean(expression.right);
 		if (value !== undefined && (condition !== undefined || value === stop)) this.#logicalResults.set(expression, value);
-		if (!split) return;
-		const writes = (outcome: boolean) => {
-			const result: BindingWrite[] = [];
+		if (!outcomes) return;
+		const writes = (outcome: boolean, result: BindingWrite[]) => {
 			if (left && outcome === stop && (condition === undefined || condition === stop)) result.push(...(outcome ? left.yes : left.no));
 			if (!skipped && (value === undefined || value === outcome)) {
 				if (right.branch) result.push(...right.branch.writes);
 				if (right.value) result.push(...(outcome ? right.value.yes : right.value.no));
 			}
-			return result;
 		};
-		return { yes: writes(true), no: writes(false) };
+		writes(true, outcomes.yes);
+		writes(false, outcomes.no);
 	}
 
-	private checkBinary(expression: A.BinaryExpression, scope: Scope): TypeId {
+	private checkBinary(expression: A.BinaryExpression, scope: Scope, outcomes?: ConditionWrites): TypeId {
 		if (expression.operator === '&&' || expression.operator === '||') {
-			this.checkLogical(expression, scope, false);
+			this.checkLogical(expression, scope, outcomes);
 			return this.arena.bool;
 		}
-		const left = this.checkExpression(expression.left, scope);
-		const right = this.checkExpression(expression.right, scope);
-		if (['==', '!='].includes(expression.operator)) {
+		const equality = expression.operator === '==' || expression.operator === '!=';
+		let leftPath: ConditionWrites | undefined;
+		let rightPath: ConditionWrites | undefined;
+		if (outcomes && equality) {
+			// A comparison with a Boolean literal preserves or inverts the
+			// other operand's outcome. Both operands are still evaluated.
+			const path = (literal: boolean | undefined) => literal === undefined ? undefined
+				: literal === (expression.operator === '==') ? outcomes : { yes: outcomes.no, no: outcomes.yes };
+			leftPath = path(literalBool(expression.right));
+			rightPath = path(literalBool(expression.left));
+		}
+		const left = this.checkExpression(expression.left, scope, undefined, undefined, false, leftPath);
+		const right = this.checkExpression(expression.right, scope, undefined, undefined, false, rightPath);
+		if (equality) {
 			if (!this.arena.equals(left, right)) this.typeMismatch(right, left, expression.right.span);
 			else if (!this.supportsEq(left)) this.diagnostics.error('L2049', `Type ${this.arena.display(left)} does not support equality`, expression.span);
 			return this.arena.bool;
@@ -2871,8 +2892,9 @@ export class TypeChecker {
 		return left;
 	}
 
-	private checkUnary(expression: A.UnaryExpression, scope: Scope): TypeId {
-		const operand = this.checkExpression(expression.operand, scope, expression.operator === '!' ? this.arena.bool : undefined);
+	private checkUnary(expression: A.UnaryExpression, scope: Scope, outcomes?: ConditionWrites): TypeId {
+		const inverse = outcomes && expression.operator === '!' ? { yes: outcomes.no, no: outcomes.yes } : undefined;
+		const operand = this.checkExpression(expression.operand, scope, expression.operator === '!' ? this.arena.bool : undefined, undefined, false, inverse);
 		if (expression.operator === '!') { this.requireBool(operand, expression.operand.span); return this.arena.bool; }
 		if (![this.arena.int, this.arena.float, this.arena.bigint].includes(operand)) this.diagnostics.error('L2017', 'Unary minus requires a numeric value', expression.span);
 		return operand;
@@ -3008,7 +3030,7 @@ export class TypeChecker {
 		const itemTypes = expression.items.map((item, i) => this.checkStoredMember(item, scope, undefined, stored, i)); const element = this.commonType(itemTypes, expression.span); return this.arena.list(element);
 	}
 
-	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false): TypeId {
+	private checkMatch(expression: A.MatchExpression, scope: Scope, expected?: TypeId, stored?: PendingLambdas, awaited = false, outcomes?: ConditionWrites): TypeId {
 		const pending = this.pendingValue();
 		const target = this.checkExpression(expression.target, scope, undefined, pending);
 		const resultTypes: TypeId[] = [];
@@ -3072,20 +3094,25 @@ export class TypeChecker {
 					for (const write of prior.writes) this.applyWrite(write);
 				}
 			}
-			// Replayed writes are already retained by their original arms.
+			// A failed guard can feed the next result, but its writes
+			// must stay separate from the current guard's contributions.
+			const replayed = outcomes && this.#branch?.writes.length ? this.#branch.writes.slice() : undefined;
 			if (this.#branch) this.#branch.writes.length = 0;
 			if (arm.guard !== undefined) {
 				const outer = this.#checkingGuard;
 				this.#checkingGuard = true;
-				this.requireBool(this.checkExpression(arm.guard, child, this.arena.bool), arm.guard.span);
+				const paths = this.checkCondition(arm.guard, child, !!outcomes);
 				this.#checkingGuard = outer;
-				if (this.knownBoolean(arm.guard) === true) {
+				const known = this.knownBoolean(arm.guard);
+				if (known === true) {
 					remaining?.reaches(arm.pattern, true);
 					for (const prior of guards) prior.inputs.reaches(arm.pattern, true);
 					consumed.push(arm.pattern);
-				} else if (this.#branch?.writes.length) {
-					guards.push({ inputs: new GuardInputs(arm.pattern, consumed), writes: this.#branch.writes.slice() });
+				} else if (this.#branch && (this.#branch.writes.length || paths?.no.length)) {
+					const writes = this.#branch.writes.concat(paths?.no ?? []);
+					guards.push({ inputs: new GuardInputs(arm.pattern, consumed), writes });
 				}
+				if (paths && known !== false) for (const write of paths.yes) this.refineBinding(write);
 			} else {
 				consumed.push(arm.pattern);
 			}
@@ -3094,6 +3121,8 @@ export class TypeChecker {
 			if (arm.guard && this.knownBoolean(arm.guard) === false) {
 				resultTypes.push(this.checkArm(scope, true, () =>
 					this.checkExpression(arm.expression, child, expected, this.pendingValue(), awaited)).value);
+			} else if (outcomes) {
+				resultTypes.push(this.checkOutcome(arm.expression, child, expected, outcomes, replayed));
 			} else {
 				resultTypes.push(this.checkExpression(arm.expression, child, expected, stored, awaited));
 				if (stored) results.push(arm.expression);
@@ -3101,7 +3130,7 @@ export class TypeChecker {
 			branches.push(this.endBranch(parent));
 		}
 		if (stored) this.#origins.select(expression, results);
-		this.joinRefinements(branches);
+		if (!outcomes) this.joinRefinements(branches);
 		const targetType = this.arena.get(target);
 		if (!invalid?.has('*') && !coverage.exhaustive) {
 			const requireVariant = (name: string, arity: number) => {
