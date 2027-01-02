@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../src/compiler.js';
 import { parseSource } from '../src/project/project.js';
+import { ViruneParser } from '../src/syntax/parser.js';
+import { lex } from '../src/syntax/tokens.js';
 
 test('project parser reports EOF at the real end of the source', () => {
 	for (const text of [
@@ -59,4 +61,124 @@ test('expression spans and node order survive empty precedence levels between op
 	assert.deepEqual(order.map(({ span }) => text.slice(span.start.offset, span.end.offset + 1)), [
 		'10', '2', '3', '2 * 3', '4', '10 - 2 * 3', '10 - 2 * 3 + 4', 'convert', '10 - 2 * 3 + 4 |> convert',
 	]);
+});
+
+test('control blocks follow uppercase values without turning them into records', () => {
+	const lines = [
+		'// 🌤',
+		'enum Mode derives Eq { On, Off }',
+		'pub fn main() -> Int {',
+		'\tlet mode = On',
+		'\tlet Active = true',
+		'\tlet Items = [1, 2]',
+		'\tif mode == On {',
+		'\t\tif Active {} else {}',
+		'\t}',
+		'\twhile !Active {',
+		'\t\tbreak',
+		'\t}',
+		'\tfor item in Items {',
+		'\t\tdiscard item',
+		'\t}',
+		'\treturn match Active {',
+		'\t\ttrue => 42',
+		'\t\tfalse => 0',
+		'\t}',
+		'}',
+		'',
+	];
+	for (const eol of ['\n', '\r\n']) {
+		const source = { id: 1, path: 'src/main.virune', text: lines.join(eol) };
+		const parsed = parseSource(source);
+		assert.deepEqual(parsed.diagnostics, []);
+		const fn = parsed.ast?.declarations[1];
+		assert.ok(fn?.kind === 'FunctionDeclaration' && fn.body.kind === 'BlockStatement');
+		const branch = fn.body.statements[3];
+		assert.ok(branch?.kind === 'IfStatement' && branch.condition.kind === 'BinaryExpression');
+		const value = branch.condition.right;
+		assert.ok(value.kind === 'IdentifierExpression');
+		assert.equal(source.text.slice(value.span.start.offset, value.span.end.offset + 1), 'On');
+		assert.deepEqual(compileSource(source).diagnostics, []);
+	}
+});
+
+test('a view expression child following an empty control block stays a sibling', () => {
+	for (const control of ['if Ready', 'for item in items by Key']) {
+		for (const child of ['user.name', 'if flag then Empty {} else Empty {}']) {
+			const text = 'component Card() uses JavaScript {\n return view {\n '
+				+ control + ' {} { ' + child + ' }\n }\n}\n';
+			const parsed = parseSource({ id: 1, path: 'src/main.virune', text });
+			assert.deepEqual(parsed.diagnostics, [], control);
+			const component = parsed.ast?.declarations[0];
+			assert.ok(component?.kind === 'ComponentDeclaration');
+			const result = component.body.statements[0];
+			assert.ok(result?.kind === 'ReturnStatement' && result.value?.kind === 'ViewExpression');
+			assert.equal(result.value.body.children.length, 2);
+			assert.equal(result.value.body.children[1]?.kind, 'ViewExpressionChild');
+		}
+	}
+});
+
+test('an expression after an empty block can contain a match of its own', () => {
+	const text = 'fn f() -> Int {\n if Ready {} -match s { A => 1, B => 2 }\n return 42\n}\n';
+	const parsed = parseSource({ id: 1, path: 'src/main.virune', text });
+	assert.deepEqual(parsed.diagnostics, []);
+	const fn = parsed.ast?.declarations[0];
+	assert.ok(fn?.kind === 'FunctionDeclaration' && fn.body.kind === 'BlockStatement');
+	assert.deepEqual(fn.body.statements.map(s => s.kind), ['IfStatement', 'ExpressionStatement', 'ReturnStatement']);
+});
+
+test('empty record lookahead reuses nested view decisions and stops at the next possible block', () => {
+	class CountingParser extends ViruneParser {
+		reads = 0;
+		protected override LA(offset: number) {
+			this.reads++;
+			return super.LA(offset);
+		}
+	}
+	const parser = new CountingParser();
+	const reads = (text: string) => {
+		const tokens = lex(text);
+		assert.deepEqual(tokens.errors, []);
+		parser.input = [...tokens.tokens];
+		parser.reads = 0;
+		parser.module();
+		assert.deepEqual(parser.errors, []);
+		return parser.reads;
+	};
+	const nested = (n: number) => 'component Card() uses JavaScript {\n return '
+		+ 'view {\n if Ready {} { '.repeat(n) + 'title' + ' }\n }'.repeat(n) + '\n}\n';
+	const chain = (n: number) => 'fn f() -> Int {\n if ' + Array<string>(n).fill('Empty {}(x).ready').join(' && ') + ' {}\n return 1\n}\n';
+	assert.ok(reads(nested(10)) < 6 * reads(nested(5)));
+	assert.ok(reads(chain(128)) < 8 * reads(chain(32)));
+});
+
+test('record fields and nested expressions keep their own braces before a block', () => {
+	for (const statement of [
+		'if x == Unit { return 1\n}',
+		'if x == Box { n: 1 } {}',
+		'if x == Box { n } {}',
+		'if x == Box { by } {}',
+		'if x == Box { children: 1 } {}',
+		'return match Box { by: 2 } { Box { by } => by }',
+		'return view { if Empty {} { by() {} } }',
+		'if x == Box<Int> { n } {}',
+		'if Empty {} == Empty {} {}',
+		'if Empty {}.ready {}',
+		'if Empty {}(value) == Flag {}',
+		'if (fn() => Empty {})().ready {}',
+		'if read(Empty {}) && Active {}',
+		'if if useA then A else B {}',
+		'if Active {} if Ready {}',
+		'if Ready { work()\n}',
+		'if Ready { n = 1\n}',
+		'if Ready { // comment\n\tn\n}',
+		'return match Status { On => 42, Off => 0 }',
+		'return match None { Some(x) => x, None => 0 }',
+		'return match Empty {} { _ => 0 }',
+		'return view { if Active {} for item in Items by Key {} }',
+	]) {
+		const text = 'fn f() -> Int {\n\t' + statement + '\n}\n';
+		assert.deepEqual(parseSource({ id: 1, path: 'src/main.virune', text }).diagnostics, [], statement);
+	}
 });
