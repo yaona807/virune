@@ -63,6 +63,35 @@ test('a break makes the end of a non-Unit function or lambda reachable', () => {
 	}
 });
 
+test('only a reachable branch of a literal condition can break the loop', async () => {
+	for (const body of [
+		'if false {\n break\n }\n return 42',
+		'if true {\n return 42\n }\n break',
+		'if false {\n } else {\n return 42\n }\n break',
+		'if true {\n return 42\n } else {\n break\n }',
+		'if false {\n break\n } else if true {\n return 42\n } else {\n break\n }',
+	]) {
+		const text = 'pub fn main() -> Int {\n while true {\n ' + body + '\n }\n}\n';
+		const { diagnostics, output } = compile(text);
+		assert.deepEqual(diagnostics, [], text);
+		assert.ok(output);
+		const runtime = '@virune/runtime/v2/index.js';
+		const code = output.code.replaceAll(runtime, import.meta.resolve(runtime));
+		const api = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+		assert.equal(api.main(), 42);
+	}
+	for (const body of ['if true {\n break\n }', 'if false {\n return 42\n } else {\n break\n }', 'if flag {\n break\n }']) {
+		expectError('fn f(flag: Bool) -> Int {\n while true {\n ' + body + '\n }\n}\n', 'L3001', 'fn f');
+	}
+	expectError('fn f() -> Int {\n while true {\n if false {\n let value: Int = "wrong"\n }\n return 42\n }\n}\n', 'L2043', 'wrong');
+});
+
+test('literal branch handling preserves ordinary statement reachability diagnostics', () => {
+	const { diagnostics } = compile('fn f() -> Int {\n if true {\n return 42\n }\n return 0\n}\n');
+	assert.deepEqual(diagnostics, []);
+	expectError('fn f() -> Int {\n return 42\n return 0\n}\n', 'L3006', 'return 0');
+});
+
 test('the nearest loop consumes a break, and unreachable breaks cannot exit a loop', () => {
 	for (const inner of ['while true', 'for item in [1]']) {
 		expectError(`fn f() -> Int {
