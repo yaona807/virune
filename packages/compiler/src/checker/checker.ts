@@ -987,12 +987,12 @@ export class TypeChecker {
 			this.#loopScope = scope;
 			this.#repetitionRegions = [...previousRegions, statement.id];
 		}
-		if (statement.kind === 'WhileStatement') this.requireBool(this.checkExpression(statement.condition, scope, this.arena.bool), statement.condition.span);
+		const writes = statement.kind === 'WhileStatement' ? this.checkCondition(statement.condition, scope) : undefined;
 		// A loop can be skipped. If its body returns on every path, neither
 		// the body's assignments nor its readers can reach the next statement.
 		this.#loopDepth++;
 		const skipped = statement.kind === 'WhileStatement' && this.knownBoolean(statement.condition) === false;
-		const body = this.checkConditionalBranch(statement.body, bodyScope, skipped, undefined, statement.id);
+		const body = this.checkConditionalBranch(statement.body, bodyScope, skipped, writes?.yes, statement.id);
 		this.#loopDepth--;
 		this.joinRefinements([body]);
 		if (body?.jumpWrites?.length) {
@@ -1000,6 +1000,12 @@ export class TypeChecker {
 			// registered cleanup may still observe a jumped path's writes.
 			if (!body.continues && !body.deferred?.size) this.#types.endReaders([statement.id], undefined);
 			for (const write of body.jumpWrites) this.refineBinding(write);
+		}
+		if (writes?.no.length) {
+			// The final test runs after every possible back edge. Its writes
+			// cannot affect earlier iterations, but a deferred read can still run.
+			if (body && (!body.terminates || body.continues) && !body.deferred?.size) this.#types.endReaders([statement.id], undefined);
+			for (const write of writes.no) this.refineBinding(write);
 		}
 		this.#loopScope = previous;
 		this.#repetitionRegions = previousRegions;

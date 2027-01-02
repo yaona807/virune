@@ -863,6 +863,34 @@ test('short-circuit writes follow the outcome of a condition through a returning
 	rejected(choose('update() && flag', true), factoryMismatch);
 });
 
+test('while conditions send short-circuit writes to the body or the exit', async () => {
+	const loop = (condition: string, result: string, body: string, after: string) => pendingProgram(
+		updateAndFetch.replace('return true', 'return ' + result) + '\n while ' + condition + ' {\n  ' + body + '\n }', after);
+	for (const [condition, result] of [['flag || update()', 'false'], ['!(flag && update())', 'true']] as const) {
+		await returnsNone(loop(condition, result, 'return f()', 'None'));
+		rejected(loop(condition, result, 'return None', 'f()'), factoryMismatch);
+	}
+	for (const [condition, result] of [['flag && update()', 'true'], ['!(flag || update())', 'false']] as const) {
+		await returnsNone(loop(condition, result, 'return None', 'f()'));
+		rejected(loop(condition, result, 'return f()', 'None'), factoryMismatch);
+		rejected(loop(condition, result, 'break', 'f()'), factoryMismatch);
+	}
+	rejected(loop('flag || update()', '!flag', 'return f()', 'None'), factoryMismatch);
+	rejected(loop('flag && update()', '!flag', 'return None', 'f()'), factoryMismatch);
+});
+
+test('the last failed test cannot change a completed read in an earlier iteration', async () => {
+	const loop = (read: string, jump: string) => pendingProgram(updateAndFetch + '\n let mut more = flag\n while more || !update() {\n  ' +
+		read + '\n  more = false\n  ' + jump + '\n }', 'None');
+	for (const read of ['f()', 'fetch()']) {
+		await returnsNone(loop('let value: Int? = ' + read, 'continue'));
+		await returnsNone(loop('let value: Int? = ' + read, ''));
+	}
+	const deferred = deferredReader('let mut f = fn() => None', updateAndFetch +
+		'\n let mut more = flag\n while more || !update() {\n  defer save(f())\n  more = false\n  continue\n }');
+	rejected(deferred, incompatibleReader('f'));
+});
+
 test('a false match guard skips the result but still evaluates the guard', async () => {
 	const program = (guard: string, body = 'update()') => pendingProgram(
 		updateAndFetch + '\n discard match flag { _ if ' + guard + ' => ' + body + ', _ => true }');
