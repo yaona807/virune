@@ -230,19 +230,17 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 	public readonly realpath = (path: string) =>
 		this.adapterText(path) === undefined && this.source(path) === path ? ts.sys.realpath?.(path) ?? path : this.physicalPath(path) ?? path;
 
-	public get hasPlannedOutputs(): boolean {
-		return this.#sources.size > 0 || this.#adapters.size > 0;
-	}
-
 	// TypeScript may retain the lexical filename for relative imports,
 	// even with preserveSymlinks disabled. Node loads a symlinked module
 	// from its resolved location, so its own relative imports start there.
 	// Hardlinks, in contrast, retain their own distinct module pathname.
-	public resolvePlannedModule(result: ts.ResolvedModuleWithFailedLookupLocations): ts.ResolvedModuleWithFailedLookupLocations {
+	public resolveNodeModule(result: ts.ResolvedModuleWithFailedLookupLocations): ts.ResolvedModuleWithFailedLookupLocations {
 		const module = result.resolvedModule;
 		if (module === undefined) return result;
 		const path = module.resolvedFileName;
-		if (this.adapterText(path) === undefined && this.source(path) === path) return result;
+		// Keep the declaration chosen by TypeScript. Only executable JavaScript
+		// resolves its own relative imports from the Node module location.
+		if (module.extension !== ts.Extension.Js && module.extension !== ts.Extension.Mjs && module.extension !== ts.Extension.Cjs) return result;
 		const resolved = this.physicalPath(path);
 		if (resolved === undefined || canonicalFilePath(resolved) === canonicalFilePath(path)) return result;
 		const extension = resolved.endsWith('.mjs') ? ts.Extension.Mjs
@@ -268,7 +266,9 @@ class RuntimeAssetHost implements ts.ModuleResolutionHost {
 			if (this.adapterText(path) !== undefined) return this.physicalPath(path) ?? path;
 			const source = this.source(path);
 			if (source !== path) return statSync(source, { throwIfNoEntry: false })?.isFile() ? this.physicalPath(path) ?? path : undefined;
-			return statSync(source, { throwIfNoEntry: false })?.isFile() && !this.ambiguousAlias(path) ? path : undefined;
+			if (!statSync(path, { throwIfNoEntry: false })?.isFile() || this.ambiguousAlias(path)) return undefined;
+			const resolved = this.physicalPath(path);
+			return this.#resolvedRealPaths.has(path) ? resolved : undefined;
 		} catch {
 			return undefined;
 		}
@@ -1155,7 +1155,7 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 		const expression = sourceFile.statements.find(ts.isExpressionStatement)?.expression;
 		const alias = sourceFile.statements.find(ts.isTypeAliasDeclaration)?.type;
 		const resolution = ts.resolveModuleName(request.moduleSpecifier, virtualPath, workspace.compilerOptions, this.#files, undefined, undefined, ts.ModuleKind.ESNext);
-		const resolved = (request.platform === 'node' ? this.#files.resolvePlannedModule(resolution) : resolution).resolvedModule;
+		const resolved = (request.platform === 'node' ? this.#files.resolveNodeModule(resolution) : resolution).resolvedModule;
 		return { program, checker, sourceFile, workspace, ...(expression === undefined ? {} : { valueNode: expression }), ...(alias === undefined ? {} : { typeNode: alias }), ...(resolved === undefined ? {} : { resolvedModule: resolved }) };
 	}
 
@@ -1217,10 +1217,10 @@ export class TypeScriptInteropProvider implements JsInteropProvider {
 			...(ts.sys.getDirectories === undefined ? {} : { getDirectories: ts.sys.getDirectories }),
 			realpath: this.#files.realpath,
 		};
-		if (platform === 'node' && this.#files.hasPlannedOutputs) {
+		if (platform === 'node') {
 			const resolutionCache = ts.createModuleResolutionCache(this.#projectRoot, canonicalFilePath, compilerOptions);
 			host.resolveModuleNameLiterals = (literals, containingFile, redirectedReference, options, containingSourceFile) => literals.map(literal =>
-				this.#files.resolvePlannedModule(ts.resolveModuleName(literal.text, containingFile, options, host,
+				this.#files.resolveNodeModule(ts.resolveModuleName(literal.text, containingFile, options, host,
 					resolutionCache, redirectedReference, ts.getModeForUsageLocation(containingSourceFile, literal, options))));
 		}
 		const languageService = this.#createLanguageService(host);

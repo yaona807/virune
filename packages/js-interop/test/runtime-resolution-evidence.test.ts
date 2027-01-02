@@ -1,10 +1,49 @@
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { link, mkdir, realpath, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { planInteropFiles } from '../src/interop-files.js';
 import { TypeScriptInteropProvider } from '../src/index.js';
 import { fixtureRoot } from './fixture.js';
+
+test('Node resolves JavaScript re-exports from a file link at the loaded module location', { skip: process.platform === 'win32' }, async () => {
+	const root = await realpath(await fixtureRoot());
+	await mkdir(join(root, 'lib'));
+	await writeFile(join(root, 'lib/value.mjs'), 'export { read } from "./helper.mjs"\n');
+	await writeFile(join(root, 'lib/helper.mjs'), 'export function read() { return "physical" }\n');
+	await writeFile(join(root, 'src/helper.mjs'), 'export function read() { return 17 }\n');
+	await symlink('../lib/value.mjs', join(root, 'src/alias.mjs'));
+	await link(join(root, 'lib/value.mjs'), join(root, 'src/second.mjs'));
+	await writeFile(join(root, 'src/api.mjs'), 'export { read } from "./alias.mjs"\n');
+	await symlink('../lib/value.mjs', join(root, 'src/typed.mjs'));
+	await writeFile(join(root, 'src/typed.d.mts'), 'export declare function read(): "physical";\n');
+	const provider = new TypeScriptInteropProvider({ projectRoot: root });
+	try {
+		for (const [name, entry, declaration, value, type] of [
+			['alias.mjs', 'lib/value.mjs', 'lib/value.mjs', 'physical', 'string'],
+			['second.mjs', 'src/second.mjs', 'src/second.mjs', 17, 'number'],
+			['api.mjs', 'src/api.mjs', 'src/api.mjs', 'physical', 'string'],
+			['typed.mjs', 'lib/value.mjs', 'src/typed.d.mts', 'physical', '"physical"'],
+		] as const) {
+			const result = provider.resolveImport({
+				containingFile: join(root, 'src/main.virune'),
+				moduleSpecifier: './' + name,
+				kind: 'named',
+				importedName: 'read',
+				platform: 'node',
+			});
+			const actual = await import(pathToFileURL(join(root, 'src', name)).href) as { read(): unknown };
+			assert.equal(actual.read(), value);
+			assert.equal(result.type?.display, '() => ' + type);
+			assert.equal(result.type?.navigation?.declarationPath, join(root, declaration));
+			assert.equal(result.witness.runtimeEntry, entry);
+			assert.equal(result.witness.declarationEntry, declaration);
+		}
+	} finally {
+		provider.dispose();
+	}
+});
 
 test('planned runtime assets have the same type and module evidence as the copied files', async () => {
 	const root = await fixtureRoot();
