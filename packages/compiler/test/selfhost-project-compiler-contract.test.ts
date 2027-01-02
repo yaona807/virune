@@ -5004,6 +5004,71 @@ test('private tuple aliases of primitive elements lower like direct tuple types'
 	});
 });
 
+test('project bindings cannot shadow local type names or enum variants', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		for (const [type, body, code] of [
+			['record value {}', 'pub fn read(value: Int) -> Int => 42\npub fn main() -> Int => read(0)', 'L1006'],
+			['type value = Int', 'pub fn main() -> Int {\n let value = 1\n return 42\n}', 'L1007'],
+			['enum State { value, Other }', 'pub fn main() -> Int {\n let mut value = 1\n return 42\n}', 'L1007'],
+			['enum value { Ready }', 'pub fn main() -> Int {\n for value in [1, 2] {\n  let n = 1\n }\n return 42\n}', 'L1008'],
+			['pub record value<T> { item: T }', 'pub fn main() -> Int => match Some(1) { Some(value) => 42, None => 0 }', 'L1011'],
+			['record value {}', 'pub fn main() -> Int {\n let f = fn(value: Int) => 42\n return f(0)\n}', 'L1012'],
+		] as const) {
+			// The declaration is visible even when it follows the function.
+			const text = ('// 日本語😀\n' + body + '\n' + type + '\n').replaceAll('\n', '\r\n');
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), [code], text);
+			assert.equal(preview.accepted, false, text);
+			assert.deepEqual(preview.diagnostics.filter(d => d.code === code), stable.diagnostics, text);
+			assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
+test('record field names and unimported types are outside the local value scope', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const entryPath = 'src/main.virune';
+		const kernel = createSelfhostProjectKernel(module);
+		const exports = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('a'.repeat(64), exports.parseFrontendContract, () => undefined),
+			exports.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const helper = { path: 'src/util.virune', text: 'pub record value {}\npub fn read() -> Int => 42\n' };
+		const use = 'import { read } from "./util.virune"\nrecord Box { value: Int }\npub fn main() -> Int {\n let value = read()\n return value\n}\n';
+		for (const [change, readBinding] of [['', true], ['record value {}\n', true], ['record value {}\n', false], ['', true]] as const) {
+			const body = readBinding ? use : use.replace('return value', 'return read()');
+			const request = { ...input, entryPath, sources: [helper, { path: entryPath, text: body + change }] };
+			const stable = await compileWithLegacyKernel(request);
+			const preview = await kernel.compile(request);
+			const checked = projectCompilerResultToKernelOutput(session.compile(request));
+			assert.deepEqual(checked.diagnostics, preview.diagnostics);
+			assert.deepEqual(checked.emittedModules, preview.emittedModules);
+			assert.equal(checked.accepted, preview.accepted);
+			assert.equal(stable.accepted, !change);
+			assert.equal(preview.accepted, stable.accepted);
+			if (change) {
+				// Legacy continues checking references after the binding fails.
+				// The project binder stops before lowering the function.
+				assert.deepEqual(preview.diagnostics.map(d => d.code), ['L1007']);
+				assert.deepEqual(preview.diagnostics, stable.diagnostics.filter(d => d.code === 'L1007'));
+				assert.deepEqual(preview.emittedModules, []);
+			} else {
+				assert.ok(preview.emittedModules.length > 0);
+			}
+			if (!change || !readBinding) assert.deepEqual(preview.diagnostics, stable.diagnostics);
+		}
+	});
+});
+
 test('private aliases cannot shadow the project value namespace', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const entryPath = 'src/main.virune';
