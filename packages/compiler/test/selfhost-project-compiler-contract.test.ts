@@ -10607,6 +10607,33 @@ test('type-only functions cannot be called, shadowed or rebound by a second impo
 				assert.deepEqual(preview, stable, text);
 			}
 		}
+		const internal = { ...constants, text: 'internal const C: Int = 46\n' };
+		const provider = { ...helper, text: 'pub fn first() -> Int => 43\n' + helper.text };
+		const barrel = { path: 'src/bar.virune', text: 'pub import { first as ff, read as rr } from "./helper.virune"\n' };
+		for (const [ordinary, sources, value] of [
+			['import { C as item } from "./constant.virune"', [internal, helper], 'item'],
+			['import { ff as item } from "./bar.virune"', [barrel, provider], 'item()'],
+		] as const) {
+			for (const typeFirst of [false, true]) {
+				const imports = typeFirst ? [clause, ordinary] : [ordinary, clause];
+				const text = [...imports, 'pub fn main() -> Int => ' + (typeFirst ? 'item()' : value), ''].join('\n');
+				const { stable, preview } = await rejected(text, [...sources]);
+				assert.deepEqual(stable.map(d => d.code).sort(), typeFirst ? ['L1005', 'L1012'] : ['L1005'], text);
+				assert.deepEqual(preview, stable, text);
+			}
+		}
+		// A failed value import cannot displace a later type-only binding.
+		for (const [ordinary, sources] of [
+			['import { C as item } from "./constant.virune"', [{ ...constants, text: 'pub const D: Int = 46\n' }, helper]],
+			['import { C as item } from "../node_modules/kit/constant.virune"', [{ ...internal, path: 'node_modules/kit/constant.virune' }, helper]],
+			['import { ff as item } from "./bar.virune"', [{ ...barrel, text: barrel.text.replace('pub import', 'import') }, provider]],
+		] as const) {
+			const text = [ordinary, clause, 'pub fn main() -> Int => item()', ''].join('\n');
+			const { stable, preview } = await rejected(text, [...sources]);
+			assert.deepEqual(stable.map(d => d.code).sort(), ['L1012', 'L4004'], text);
+			assert.deepEqual(preview.find(d => d.code === 'L1012'), stable.find(d => d.code === 'L1012'), text);
+			assert.ok(!preview.some(d => d.code === 'L1005'), text);
+		}
 		// A failed import cannot change how a built-in name resolves.
 		const builtin = await rejected(clause.replace('as item', 'as List') + '\npub fn main() -> Int => List()\n');
 		assert.equal(builtin.stable[0]?.code, 'L1005');
