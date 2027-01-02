@@ -1224,11 +1224,12 @@ fn collectFunctionSignatureUses(nodes: List<FrontendAstNode>, function: Frontend
 	return names
 }
 
-fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> String {
+fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>, function: FrontendAstNode, imported: List<String>) -> List<String> {
 	let mut pending = if function.kind == "FunctionDeclaration" then functionSignatureTypeUses(nodes, function) else [function.text]
 	// Each nominal declaration is visited at most once. Its own type parameters
 	// hide module bindings, even when reached through a generic instantiation.
 	let mut visited: List<Int> = []
+	let mut exposed: List<String> = []
 	let mut index = 0
 	while index < List.length(pending) {
 		let name = match List.get(pending, index) {
@@ -1237,7 +1238,10 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 		}
 		index = index + 1
 		if hasFieldName(imported, name) {
-			return name
+			if !hasFieldName(exposed, name) {
+				exposed = List.append(exposed, name)
+			}
+			continue
 		}
 		for id in declarations {
 			let declaration = projectAstNodeAt(nodes, id)
@@ -1264,12 +1268,12 @@ fn signatureNominalClosure(nodes: List<FrontendAstNode>, declarations: List<Int>
 			break
 		}
 	}
-	return ""
+	return exposed
 }
 
-fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> String {
+fn exposedImportedTypes(modules: List<ProjectLinkModulePayload>, path: String, name: String, imported: List<String>) -> List<String> {
 	if List.isEmpty(imported) {
-		return ""
+		return []
 	}
 	for target in modules {
 		if target.path != path {
@@ -1284,7 +1288,7 @@ fn exposedImportedType(modules: List<ProjectLinkModulePayload>, path: String, na
 			}
 		}
 	}
-	return ""
+	return []
 }
 
 fn unavailableSignatureType(source: ParsedMvpProjectSource, importValue: MvpImport, name: String) -> ProjectCompilerDiagnosticV1 {
@@ -1430,6 +1434,7 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 	let packageLinks = functionImports.packageLinks
 	// The parsed module contains only value imports. Check the public
 	// signatures of erased functions against the current provider too.
+	let noNames: List<String> = []
 	for clause in functionImports.typeOnly {
 		if clause.importer != projectModule.path {
 			continue
@@ -1441,18 +1446,20 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 				continue
 			}
 			let exposed = match findParsedMvpSource(modules, owner) {
-				Some(target) => exposedImportedType(frontendModules, owner, binding.importedName, importedDataNames(target, records, dependencies, exports))
-				None => ""
+				Some(target) => exposedImportedTypes(frontendModules, owner, binding.importedName, importedDataNames(target, records, dependencies, exports))
+				None => noNames
 			}
-			if exposed != "" && !hasFieldName(reported, exposed) {
-				diagnostics = List.append(diagnostics, unavailableSignatureAt(projectModule, clause.firstItem, exposed))
-				reported = List.append(reported, exposed)
+			for name in exposed {
+				if !hasFieldName(reported, name) {
+					diagnostics = List.append(diagnostics, unavailableSignatureAt(projectModule, clause.firstItem, name))
+					reported = List.append(reported, name)
+				}
 			}
 		}
 	}
-	if List.isNotEmpty(diagnostics) {
-		return Err(diagnostics)
-	}
+	// A broken signature prevents checking the body, but independent
+	// imports still need their own diagnostics at their own source spans.
+	let mut hardUnavailable = List.isNotEmpty(diagnostics)
 	for importValue in projectModule.moduleValue.imports {
 		let targetPath = dependencyTargetPath(dependencies, projectModule.path, importValue.specifier)
 		let targetValue = findParsedMvpSource(modules, targetPath)
@@ -1473,7 +1480,6 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 			}
 			}
 			let mut reported: List<String> = []
-			let mut hardUnavailable = false
 			let imported = importedDataNames(target, records, dependencies, exports)
 			for binding in importValue.bindings {
 				let packageAccess = hasPackageFunctionLink(packageLinks, projectModule.path, targetPath, binding.importedName, binding.localName)
@@ -1518,20 +1524,23 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						}
 					}
 					if !internalSignatureProven {
-						let exposed = exposedImportedType(frontendModules, targetPath, function.name, imported)
-						if exposed != "" {
-							let issue = unavailableSignatureType(projectModule, importValue, exposed)
-							if !hasFieldName(reported, exposed) {
-								diagnostics = List.append(diagnostics, issue)
-								reported = List.append(reported, exposed)
+						let mut usable = true
+						for name in exposedImportedTypes(frontendModules, targetPath, function.name, imported) {
+							if !hasFieldName(reported, name) {
+								diagnostics = List.append(diagnostics, unavailableSignatureType(projectModule, importValue, name))
+								reported = List.append(reported, name)
 							}
 							// Only a direct result can be replaced without losing the
 							// shape of another component of the signature.
-							if !directImportedResult(records, targetPath, exposed, function) {
-								hardUnavailable = true
-								continue
+							if directImportedResult(records, targetPath, name, function) {
+								resultType = MvpType.ErrorType
+							} else {
+								usable = false
 							}
-							resultType = MvpType.ErrorType
+						}
+						if !usable {
+							hardUnavailable = true
+							continue
 						}
 					}
 					let mut resolvedParameters = parameters
@@ -1554,13 +1563,14 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 						let first = binding.span.start
 						let span = importedNameSpan(projectModule.text, parserPosition(first.offset, first.line, first.column), binding.importedName)
 						let message = "Module " + importValue.specifier + " does not export " + binding.importedName
-						return Err(List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4004", message, span))))
+						diagnostics = List.append(diagnostics, sourceDiagnostic(projectModule.path, parserDiagnostic("L4004", message, span)))
+						hardUnavailable = true
+						continue
 					}
 					// A local field proof cannot make an imported type part of a
 					// public record signature. Enforce the same boundary as for aliases.
 					if kind == "TypeAliasDeclaration" || kind == "RecordDeclaration" {
-						let exposed = exposedImportedType(frontendModules, targetPath, binding.importedName, imported)
-						if exposed != "" {
+						for exposed in exposedImportedTypes(frontendModules, targetPath, binding.importedName, imported) {
 							if !hasFieldName(reported, exposed) {
 								diagnostics = List.append(diagnostics, unavailableSignatureType(projectModule, importValue, exposed))
 								reported = List.append(reported, exposed)
@@ -1570,10 +1580,10 @@ fn importedSignatures(projectModule: ParsedMvpProjectSource, modules: List<Parse
 					}
 				}
 			}
-			if hardUnavailable {
-				return Err(diagnostics)
-			}
 		}
+	}
+	if hardUnavailable {
+		return Err(diagnostics)
 	}
 	return Ok(ImportedSignatures {
 		values: signatures,

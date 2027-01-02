@@ -10571,6 +10571,55 @@ test('a type-only function still exposes imported types through its public signa
 	});
 });
 
+test('unavailable signature types are reported once per root and import declaration', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('signature-roots', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Row { id: Int }\npub record Other { id: Int }\n' };
+		const helper = { path: 'src/helper.virune', text: `import { Row, Other } from "./model.virune"
+pub fn read(row: Row, x: Other) -> Int => 1
+pub fn one(row: Row) -> Int => 2
+pub fn more(x: Other) -> Int => 3
+pub fn repeated(a: Row, b: Row) -> Int => 4
+pub fn ok() -> Int => 5
+` };
+		const erased = 'import type { one as first }';
+		const ordinary = 'import { more }';
+		for (const [clauses, count] of [
+			[['import type { read as item }'], 2],
+			[[ordinary, erased], 2],
+			[[erased, ordinary], 2],
+			[['import { read }'], 2],
+			[['import type { one, repeated }'], 1],
+			[[erased, 'import type { repeated }'], 2],
+			[['import { one }', ordinary], 2],
+			[['import type { ok }'], 0],
+			[['import type { read, one, more }'], 2],
+		] as const) {
+			const imports = clauses.map(clause => clause + ' from "./helper.virune"').join('\r\n');
+			const text = '// 😀\r\n' + imports + '\r\npub fn main() -> Int => 7\r\n';
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), Array<string>(count).fill('L4011'), text);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			assert.deepEqual({ ...session.compile(request), stats: cold.stats }, cold, text);
+			const preview = projectCompilerResultToKernelOutput(cold);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			assert.equal(preview.accepted, count === 0, text);
+			if (count) assert.deepEqual(preview.emittedModules, []);
+			else assert.doesNotMatch(preview.emittedModules.find(item => item.sourcePath === entryPath)!.code, /helper\.js/u);
+		}
+	});
+});
+
 test('type-only functions cannot be called, shadowed or rebound by a second import', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
