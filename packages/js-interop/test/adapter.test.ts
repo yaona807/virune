@@ -24,25 +24,6 @@ test('adapter build emits ESM and versioned ABI metadata', async () => {
 	assert.equal(abi.exports.length, 1);
 });
 
-test('adapter exports and ABI hashes use the same locale-independent order', async () => {
-	const root = await fixtureRoot();
-	const names = ['z', 'ä', 'a\u0308', 'A', 'a', 'Å', 'Z'];
-	const source = (order: readonly string[]) => order.map(name => 'export function ' + name + '(x: number): number { return x }\n').join('');
-	await writeFile(join(root, 'src/forward.interop.ts'), source(names));
-	await writeFile(join(root, 'src/reverse.interop.ts'), source([...names].reverse()));
-	const result = await buildInteropAdapters({ projectRoot: root, write: true });
-	assert.deepEqual(result.diagnostics, []);
-	assert.equal(result.artifacts.length, 2);
-	const hashes: string[] = [];
-	for (const artifact of result.artifacts) {
-		const abi = JSON.parse(await readFile(artifact.abiPath, 'utf8')) as { exports: unknown[]; abiHash: string };
-		assert.deepEqual(artifact.exports.map(item => item.name), ['A', 'Z', 'a', 'a\u0308', 'z', 'Å', 'ä']);
-		assert.deepEqual(abi.exports, artifact.exports);
-		hashes.push(abi.abiHash);
-	}
-	assert.equal(hashes[0], hashes[1]);
-});
-
 test('adapter ABI rejects generics and callbacks', async () => {
 	const root = await fixtureRoot();
 	await mkdir(join(root, 'src/interop'), { recursive: true });

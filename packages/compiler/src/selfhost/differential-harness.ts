@@ -203,18 +203,37 @@ function normalizeSideResult(result: DifferentialSideResultV1): DifferentialSide
 	};
 }
 
+function normalizeModules(output: KernelOutputV1): KernelOutputV1['emittedModules'] {
+	const modules = output.emittedModules.map(module => ({
+		...module,
+		sourcePath: normalizeKernelPath(module.sourcePath),
+		outputPath: normalizeKernelPath(module.outputPath),
+		code: normalizeText(module.code),
+		sourceMap: normalizeSourceMap(module.sourceMap),
+	}));
+
+	// The executor takes the first matching entry and writes each module
+	// and source map in order. Only independent outputs can be sorted.
+	const sources = new Set<string>();
+	const destinations = new Set<string>();
+	for (const module of modules) {
+		if (sources.has(module.sourcePath) || destinations.has(module.outputPath)) return modules;
+		sources.add(module.sourcePath);
+		destinations.add(module.outputPath);
+		if (module.sourceMap !== '') {
+			const path = module.outputPath + '.map';
+			if (destinations.has(path)) return modules;
+			destinations.add(path);
+		}
+	}
+	return modules.sort((a, b) => compareText(a.sourcePath, b.sourcePath));
+}
+
 function normalizeOutput(output: KernelOutputV1): KernelOutputV1 {
 	return {
 		...output,
 		diagnostics: [...output.diagnostics].map(normalizeDiagnostic).sort((a, b) => compareKernelDiagnostics(a, b) || compareCanonicalJson(a, b)),
-		emittedModules: [...output.emittedModules].map(module => ({
-			...module,
-			sourcePath: normalizeKernelPath(module.sourcePath),
-			outputPath: normalizeKernelPath(module.outputPath),
-			code: normalizeText(module.code),
-			sourceMap: normalizeSourceMap(module.sourceMap),
-		})).sort((a, b) => compareText(a.sourcePath, b.sourcePath) || compareText(a.outputPath, b.outputPath)
-			|| compareText(a.code, b.code) || compareText(a.sourceMap, b.sourceMap)),
+		emittedModules: normalizeModules(output),
 		dependencies: [...output.dependencies]
 			.map(item => canonicalJson(item) as unknown as KernelOutputV1['dependencies'][number])
 			.sort(compareCanonicalJson),

@@ -173,6 +173,47 @@ test('canonical comparison preserves distinct Unicode names and breaks diagnosti
 	]);
 });
 
+test('normalization preserves write order at shared destinations and the first matching entry', async () => {
+	for (const [sourcePath, outputPath, before, after] of [
+		['src/main.virune', 'dist/main.js', 2, 1],
+		['src/other.virune', 'dist/./main.js', 2, 1],
+		['src/main.virune', 'dist/second.js', 1, 2],
+	] as const) {
+		const request = input();
+		const first = { sourcePath: request.entryPath, outputPath: 'dist/main.js', code: 'export function main() { return 1; }\n', sourceMap: '' };
+		const second = { sourcePath, outputPath, code: 'export function main() { return 2; }\n', sourceMap: '' };
+		const left = { ...output(), emittedModules: [first, second] };
+		const right = { ...output(), emittedModules: [second, first] };
+		assert.equal((await executeKernelOutputWithNode(request, left)).returnValue, before);
+		assert.equal((await executeKernelOutputWithNode(request, right)).returnValue, after);
+		const report = await runDifferentialCase({
+			fixtureId: 'ordered-emission', input: request,
+			left: { name: 'original', async compile() { return left; } },
+			right: { name: 'reversed', async compile() { return right; } },
+		});
+		assert.equal(report.status, 'failed', outputPath);
+		assert.deepEqual(report.differences.filter(d => d.path.endsWith('.code')).map(d => d.path), [
+			'$.compiler.output.emittedModules[0].code',
+			'$.compiler.output.emittedModules[1].code',
+		]);
+	}
+});
+
+test('a source map and an explicit output sharing a destination retain their write order', async () => {
+	const data = output();
+	const [other, entry] = data.emittedModules;
+	const modules = [entry!, { ...other!, outputPath: entry!.outputPath + '.map' }];
+	const kernel = (name: string, emittedModules: KernelOutputV1['emittedModules']): DifferentialKernelV1 => ({
+		name, async compile() { return { ...data, emittedModules }; },
+	});
+	const report = await runDifferentialCase({
+		fixtureId: 'map-write-order', input: input(),
+		left: kernel('original', modules), right: kernel('reversed', [...modules].reverse()),
+	});
+	assert.equal(report.status, 'failed');
+	assert.ok(report.differences.some(d => d.path.startsWith('$.compiler.output.emittedModules[')));
+});
+
 test('canonical ordering and source-map key order do not create differences', async () => {
 	const left = { name: 'left', async compile() { return output(); } } satisfies DifferentialKernelV1;
 	const right = {
