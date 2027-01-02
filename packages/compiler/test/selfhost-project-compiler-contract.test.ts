@@ -10528,6 +10528,49 @@ test('type-only function imports reserve names without emitting a runtime import
 	});
 });
 
+test('a type-only function still exposes imported types through its public signature', async () => {
+	await withGeneratedCompiler(async (module, input) => {
+		const compiler = module as GeneratedCompiler & {
+			parseFrontendContract: Parameters<typeof createFrontendParseSession>[1];
+			compileProjectCheckedV4: Parameters<typeof createCheckedProjectSession>[1];
+		};
+		const session = createCheckedProjectSession(
+			createFrontendParseSession('function-signature', compiler.parseFrontendContract, () => undefined),
+			compiler.compileProjectCheckedV4,
+			{ reuseModuleBodies: true, reuseLoweringParses: true, deltaReply: true },
+		);
+		const entryPath = 'src/main.virune';
+		const model = { path: 'src/model.virune', text: 'pub record Row { id: Int }\n' };
+		const provider = 'import { Row } from "./model.virune"\npub fn ok() -> Int => 1\n';
+		for (const [visibility, signature, imports, valid] of [
+			['pub', '() -> Int => 1', 'read', true],
+			['pub', '(row: Row) -> Int => 1', 'read', false],
+			['internal', '(row: Row) -> Int => 1', 'read', true],
+			['pub', '(row: Row) -> Int => 1', 'read', false],
+			['pub', '() -> Int => 1', 'read', true],
+			['pub', '(rows: List<Row>) -> Int => 1', 'read as alias', false],
+			['pub', '() -> Row => Row { id: 1 }', 'ok, read as alias', false],
+			['pub', '(row: Row) -> Int => 1', 'read as a, read as b', false],
+		] as const) {
+			const text = '// 記録 😀\r\nimport type { ' + imports + ' } from "./helper.virune"\r\npub fn main() -> Int => 7\r\n';
+			const helper = { path: 'src/helper.virune', text: provider + visibility + ' fn read' + signature + '\n' };
+			const request = { ...input, entryPath, sources: [{ path: entryPath, text }, helper, model] };
+			const stable = await compileWithLegacyKernel(request);
+			assert.deepEqual(stable.diagnostics.map(d => d.code), valid ? [] : ['L4011']);
+			const cold = compileWithProjectCompilerBoundary(module, request);
+			const warm = session.compile(request);
+			assert.deepEqual({ ...warm, stats: cold.stats }, cold);
+			const preview = projectCompilerResultToKernelOutput(cold);
+			assert.equal(preview.accepted, valid, text);
+			assert.deepEqual(preview.diagnostics, stable.diagnostics, text);
+			if (valid) {
+				const main = preview.emittedModules.find(item => item.sourcePath === entryPath)!;
+				assert.doesNotMatch(main.code, /helper\.js/u);
+			} else assert.deepEqual(preview.emittedModules, []);
+		}
+	});
+});
+
 test('type-only functions cannot be called, shadowed or rebound by a second import', async () => {
 	await withGeneratedCompiler(async (module, input) => {
 		const kernel = createSelfhostProjectKernel(module);
