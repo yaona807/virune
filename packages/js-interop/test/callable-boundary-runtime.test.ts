@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
@@ -83,6 +83,28 @@ test('a void bridge evaluates its call once and yields Unit under undefined shad
 	const library = await import(pathToFileURL(join(root, 'dist/library.js')).href) as { calls: number };
 	assert.equal(module.run(), true);
 	assert.equal(library.calls, 1);
+});
+
+test('an object piped after an empty control block reaches JavaScript with or without parentheses', async t => {
+	for (const condition of ['(Ready)', 'Ready']) {
+		const { root } = await buildRuntimeFixture(
+			[
+				'import js { increment, read } from "./library.js"',
+				'@jsExport',
+				'pub fn run() -> String uses JavaScript {',
+				'\tlet Ready = true',
+				'\tif ' + condition + ' {} { n: 42 } |> increment()',
+				'\treturn read()',
+				'}',
+				'',
+			].join('\n'),
+			'export declare function increment(value: { n: number }): void;\nexport declare function read(): string;\n',
+			'let count = 0;\nexport function increment(value) { count += value.n; }\nexport function read() { return String(count); }\n',
+		);
+		t.after(() => rm(root, { recursive: true, force: true }));
+		const module = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): string };
+		assert.equal(module.run(), '42', condition);
+	}
 });
 
 test('callable helper is unaffected by user-shadowable JavaScript intrinsic names', async () => {

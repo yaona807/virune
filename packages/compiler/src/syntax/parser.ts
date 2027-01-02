@@ -10,6 +10,12 @@ import {
 
 type FollowingBlock = 'statement' | 'view' | 'match' | { readonly record: IToken };
 
+// These tokens continue an expression and cannot start the next statement.
+const expressionOnly = [
+	Dot, Question, KwWith, Pipe, OrOr, AndAnd, EqualEqual, BangEqual,
+	Less, LessEqual, Greater, GreaterEqual, Plus, Star, Slash, Percent,
+];
+
 const errorProvider: IParserErrorMessageProvider = {
 	buildMismatchTokenMessage({ expected, actual }): string {
 		return `Expected ${expected.LABEL ?? expected.name}, received ${actual.image || 'end of file'}`;
@@ -360,14 +366,21 @@ export class ViruneParser extends CstParser {
 			$.OPTION3(() => $.SUBRULE($.usesClause));
 		});
 
+		// A block lambda can sit inside a condition. Its statements, including
+		// assignment targets parsed as postfix expressions, start afresh.
+		let beforeBlock: FollowingBlock | undefined;
 		$.RULE('block', () => {
-			$.CONSUME(LBrace);
-			$.MANY(() => $.CONSUME(NewLine));
-			$.MANY2(() => {
-				$.SUBRULE($.statement);
-				$.MANY3(() => $.CONSUME2(NewLine));
-			});
-			$.CONSUME(RBrace);
+			const outer = beforeBlock;
+			beforeBlock = undefined;
+			try {
+				$.CONSUME(LBrace);
+				$.MANY(() => $.CONSUME(NewLine));
+				$.MANY2(() => {
+					$.SUBRULE($.statement);
+					$.MANY3(() => $.CONSUME2(NewLine));
+				});
+				$.CONSUME(RBrace);
+			} finally { beforeBlock = outer; }
 		});
 
 		$.RULE('statement', () => {
@@ -461,9 +474,7 @@ export class ViruneParser extends CstParser {
 			$.AT_LEAST_ONE(() => $.CONSUME(NewLine));
 		});
 
-		// A block belongs to the surrounding statement or match. A nested
-		// argument or parenthesized expression has its own delimiter.
-		let beforeBlock: FollowingBlock | undefined;
+		// A nested argument or parenthesized expression has its own delimiter.
 		$.RULE('expression', (expectsBlock?: FollowingBlock) => {
 			const outer = beforeBlock;
 			beforeBlock = expectsBlock;
@@ -959,13 +970,17 @@ export class ViruneParser extends CstParser {
 					this.#recordDecisions.set(identifier, record);
 					return record;
 				}
-				// An empty record in this position must continue the
-				// expression or be followed by the enclosing block.
-				return [
-					LBrace, LParen, LBracket, Dot, Question, KwWith, Pipe, OrOr, AndAnd,
-					EqualEqual, BangEqual, Less, LessEqual, Greater, GreaterEqual,
-					Plus, Minus, Star, Slash, Percent,
-				].includes(next);
+				if (beforeBlock === 'statement' && next === LBrace) {
+					// In 'if Ready {} { n: 42 } |> send()', the second brace
+					// starts an object. Neither a property nor a trailing pipe
+					// after an empty object can be parsed as a statement.
+					let entry = first + 2;
+					while (this.LA(entry).tokenType === NewLine) entry++;
+					const token = this.LA(entry);
+					if (tokenMatcher(token, IdentifierName) && this.LA(entry + 1).tokenType === Colon) return false;
+					if (token.tokenType === RBrace && expressionOnly.includes(this.LA(entry + 1).tokenType)) return false;
+				}
+				return next === LBrace || continuation || expressionOnly.includes(next);
 			}
 			return false;
 		}

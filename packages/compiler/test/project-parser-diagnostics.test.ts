@@ -102,6 +102,50 @@ test('control blocks follow uppercase values without turning them into records',
 	}
 });
 
+test('a contextual aggregate can start a statement immediately after a control block', () => {
+	for (const control of ['if Ready', 'while Ready', 'for item in Items']) {
+		for (const object of ['{ n: 42 }', '{\n return: 42, child: Empty {},\n }', '{}']) {
+			const text = 'fn run() -> Unit {\n ' + control + ' {} ' + object + ' |> increment()\n}\n';
+			const parsed = parseSource({ id: 1, path: 'src/main.virune', text });
+			assert.deepEqual(parsed.diagnostics, [], text);
+			const fn = parsed.ast?.declarations[0];
+			assert.ok(fn?.kind === 'FunctionDeclaration' && fn.body.kind === 'BlockStatement');
+			const [branch, call] = fn.body.statements;
+			assert.ok(branch?.kind === 'IfStatement' || branch?.kind === 'WhileStatement' || branch?.kind === 'ForStatement');
+			assert.equal((branch.kind === 'ForStatement' ? branch.iterable : branch.condition).kind, 'IdentifierExpression');
+			assert.ok(call?.kind === 'ExpressionStatement' && call.expression.kind === 'PipelineExpression');
+			assert.equal(call.expression.left.kind, 'ContextualAggregateExpression');
+		}
+	}
+});
+
+test('an empty record before a real block stays in the condition', () => {
+	for (const block of ['{ return 1\n }', '{} { n: 42 } |> increment()\n', '{} (f)()\n']) {
+		const text = 'fn run() -> Int {\n if item == Empty {} ' + block + '\n return 0\n}\n';
+		const parsed = parseSource({ id: 1, path: 'src/main.virune', text });
+		assert.deepEqual(parsed.diagnostics, [], text);
+		const fn = parsed.ast?.declarations[0];
+		assert.ok(fn?.kind === 'FunctionDeclaration' && fn.body.kind === 'BlockStatement');
+		const branch = fn.body.statements[0];
+		assert.ok(branch?.kind === 'IfStatement' && branch.condition.kind === 'BinaryExpression');
+		assert.equal(branch.condition.right.kind, 'RecordExpression');
+	}
+});
+
+test('a block lambda in a condition has its own assignment targets', () => {
+	const text = 'fn run() -> Unit {\n if fn() -> Bool { E{}[x] = v\n return true\n }() {}\n}\n';
+	const parsed = parseSource({ id: 1, path: 'src/main.virune', text });
+	assert.deepEqual(parsed.diagnostics, []);
+	const fn = parsed.ast?.declarations[0];
+	assert.ok(fn?.kind === 'FunctionDeclaration' && fn.body.kind === 'BlockStatement');
+	const branch = fn.body.statements[0];
+	assert.ok(branch?.kind === 'IfStatement' && branch.condition.kind === 'CallExpression');
+	const lambda = branch.condition.callee;
+	assert.ok(lambda.kind === 'LambdaExpression' && lambda.body.kind === 'BlockStatement');
+	const target = lambda.body.statements[0];
+	assert.ok(target?.kind === 'IndexAssignmentStatement' && target.target.kind === 'RecordExpression');
+});
+
 test('a view expression child following an empty control block stays a sibling', () => {
 	for (const control of ['if Ready', 'for item in items by Key']) {
 		for (const child of ['user.name', 'if flag then Empty {} else Empty {}']) {
