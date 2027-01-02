@@ -122,6 +122,37 @@ pub fn plain() -> Box<Int> => Put(42)
 	assert.deepEqual(api.plain(), { $tag: 'Put', $values: [42] });
 });
 
+test('a captured type parameter preserves existing module type references in locals and lambdas', async () => {
+	const api = await execute(`record Value { x: Int }
+record Cell<T> { item: T }
+fn echo<T>(x: T) -> T => x
+fn read<Value>(unused: Value) -> Int => (fn(p: Value) => p.x)(Value { x: 1 })
+fn nested<Value>(unused: Value) -> Int {
+ discard echo<Value>(unused)
+ let local: Value = Value { x: 2 }
+ let copy = fn(p: Value) -> Value {
+  let cell: Cell<Value> = Cell<Value> { item: echo<Value>(p) }
+  return cell.item
+ }
+ return copy(local).x
+}
+fn capture<T>(item: T) -> T {
+ let local: T = item
+ return (fn(p: T) -> T => echo<T>(p))(local)
+}
+pub fn main() -> Int => read(10) + nested("ok") + capture(4)`);
+	assert.equal(api.main(), 7);
+	for (const body of ['let local: Value = item', 'discard (fn(p: Value) => p)(item)', 'discard apply(Value { x: 1 })']) {
+		const result = compile(`record Value { x: Int }
+fn bad<Value>(item: Value, apply: fn(Value) -> Int) -> Int {
+ ${body}
+ return 0
+}`);
+		assert.equal(result.output, undefined, body);
+		assert.ok(result.diagnostics.some(d => d.code === 'L2043'), body);
+	}
+});
+
 test('forwarding an enclosing callback through a lambda does not rebind its parameter', () => {
 	rejected(`fn bad<T>(f: fn(T) -> T) -> Int {
  let call = fn() => f(42)
@@ -461,6 +492,28 @@ test('only paths reaching a call can retain a replaced callback', async () => {
 	rejected(program('if flag { ' + reset + '\n  return None\n }'), factoryMismatch);
 	rejected(program('while flag { ' + reset + '\n  break\n }'), factoryMismatch);
 	rejected(program(choose('return None', '')), factoryMismatch);
+});
+
+test('a loop entered unconditionally keeps the callback on each reachable break', async () => {
+	const write = 'fn() -> Unit {\n  f = fn() => Some(x)\n }';
+	const reset = 'update = fn() -> Unit {}';
+	const program = (body: string, condition = 'true', call = 'update') => pendingProgram(
+		'let mut update = ' + write + '\n let saved = update\n while ' + condition + ' {\n  ' + body + '\n }\n discard ' + call + '()');
+	for (const body of [
+		reset + '\n  break',
+		'if flag {\n   ' + reset + '\n   break\n  } else {\n   ' + reset + '\n   break\n  }',
+		'if flag { return None\n  }\n  ' + reset + '\n  break',
+		reset + '\n  if flag { break\n  }\n  update = saved\n  return None',
+		'while true {\n   ' + reset + '\n   break\n  }\n  break',
+	]) await returnsNone(program(body));
+	rejected(program(reset + '\n  break', 'flag'), factoryMismatch);
+	rejected(program('if flag { break\n  }\n  ' + reset + '\n  break'), factoryMismatch);
+	rejected(program(reset + '\n  if flag { break\n  }\n  update = saved\n  break'), factoryMismatch);
+	rejected(program(reset + '\n  break', 'true', 'saved'), factoryMismatch);
+	// The break keeps the incoming callback. The other path can write
+	// before returning without changing the value at the call below.
+	await returnsNone(pendingProgram('let mut update = fn() -> Unit {}\n while true {\n  if flag { break\n  }\n  update = '
+		+ write + '\n  return None\n }\n discard update()'));
 });
 
 test('a skipped direct call cannot specialize a reader on later iterations', async () => {

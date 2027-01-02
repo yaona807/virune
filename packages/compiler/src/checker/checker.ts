@@ -168,6 +168,15 @@ interface RefinementBranch {
 	continues?: boolean;
 }
 
+// Only a loop with a known first iteration and no back edge can use
+// its break values directly after the loop.
+interface LoopExits {
+	readonly scope: Scope;
+	readonly owner: FunctionContext;
+	readonly callbacks: Map<SymbolInfo, PendingLambdas>;
+	reached: boolean;
+}
+
 // Share prefixes across reads. Only writes preceding a particular read
 // on its path can change what that read observes during one invocation.
 interface WriteHistory {
@@ -328,6 +337,7 @@ export class TypeChecker {
 	readonly #logicalResults = new WeakMap<A.Expression, boolean>();
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
+	#loopExits: LoopExits | undefined;
 	#cleanup: {
 		readonly scope: Scope;
 		observe(slot: MutableSlot): void;
@@ -1003,17 +1013,22 @@ export class TypeChecker {
 	private checkLoop(statement: A.ForStatement | A.WhileStatement, scope: Scope, bodyScope = scope): void {
 		const previous = this.#loopScope;
 		const previousRegions = this.#repetitionRegions;
-		if (this.#currentFunction?.typeParameters.size && canRepeatLoop(statement.body, this.arena)) {
+		const owner = this.#currentFunction;
+		const repeats = owner?.typeParameters.size && canRepeatLoop(statement.body, this.arena);
+		if (repeats) {
 			this.#loopScope = scope;
 			this.#repetitionRegions = [...previousRegions, statement.id];
 		}
 		const writes = statement.kind === 'WhileStatement' ? this.checkCondition(statement.condition, scope) : undefined;
-		// A loop can be skipped. If its body returns on every path, neither
-		// the body's assignments nor its readers can reach the next statement.
+		const condition = statement.kind === 'WhileStatement' ? this.knownBoolean(statement.condition) : undefined;
+		const outerExits = this.#loopExits;
+		const exits: LoopExits | undefined = condition === true && owner?.typeParameters.size && !repeats
+			? { scope, owner, callbacks: new Map(), reached: false } : undefined;
+		this.#loopExits = exits;
 		this.#loopDepth++;
-		const skipped = statement.kind === 'WhileStatement' && this.knownBoolean(statement.condition) === false;
-		const body = this.checkConditionalBranch(statement.body, bodyScope, skipped, writes?.yes, statement.id);
+		const body = this.checkConditionalBranch(statement.body, bodyScope, condition === false, writes?.yes, statement.id);
 		this.#loopDepth--;
+		this.#loopExits = outerExits;
 		this.joinRefinements([body, undefined]);
 		if (body?.jumpWrites?.length) {
 			// A break cannot feed the next iteration. A continue or a
@@ -1027,8 +1042,21 @@ export class TypeChecker {
 			if (body && (!body.terminates || body.continues) && !body.deferred?.size) this.#types.endReaders([statement.id], undefined);
 			for (const write of writes.no) this.refineBinding(write);
 		}
+		// Replaying writes above keeps captures and deferred reads safe.
+		// The next call can only load a callback seen at an actual break.
+		if (exits?.reached) for (const [target, value] of exits.callbacks) this.setPending(target, value.size ? value : undefined);
 		this.#loopScope = previous;
 		this.#repetitionRegions = previousRegions;
+	}
+
+	private recordBreak(): void {
+		const exits = this.#loopExits;
+		if (!exits || exits.owner !== this.#currentFunction || this.#skippedOperand) return;
+		exits.reached = true;
+		for (const [target, callbacks] of exits.callbacks) {
+			const value = this.#storedLambdas.get(target.id);
+			if (value) callbacks.merge(value);
+		}
 	}
 
 	private recordReturn(value?: TypeId): void {
@@ -1248,6 +1276,13 @@ export class TypeChecker {
 		const branch = this.#branch;
 		if (branch?.scope.lookup(target.name) === target) {
 			const prior = this.#storedLambdas.get(target.id);
+			const exits = this.#loopExits;
+			if (exits && exits.owner === branch.owner && !exits.callbacks.has(target) && exits.scope.lookup(target.name) === target) {
+				// Breaks before the first assignment saw the incoming value.
+				const callbacks = new PendingLambdas();
+				if (exits.reached && prior) callbacks.merge(prior);
+				exits.callbacks.set(target, callbacks);
+			}
 			branch.undo.push(() => set(prior));
 			(branch.pending ??= new Map()).set(target, next);
 		}
@@ -1380,7 +1415,7 @@ export class TypeChecker {
 	private checkStatement(statement: A.Statement, scope: Scope): void {
 		switch (statement.kind) {
 			case 'LetStatement': {
-				const annotated = statement.annotation === undefined ? undefined : this.resolveTypeReference(statement.annotation, this.#currentFunction?.typeParameters ?? new Map());
+				const annotated = statement.annotation === undefined ? undefined : this.resolveTypeReference(statement.annotation);
 				const stored = this.pendingValue();
 				const valueType = this.checkExpression(statement.value, scope, annotated, stored);
 				const expected = annotated ?? valueType;
@@ -1451,6 +1486,7 @@ export class TypeChecker {
 					this.#branch.terminates = true;
 					this.#branch.jumpWrites ??= [];
 					if (statement.kind === 'ContinueStatement') this.#branch.continues = true;
+					else this.recordBreak();
 				}
 				if (this.#loopDepth === 0) {
 					if (statement.kind === 'BreakStatement') this.diagnostics.error('L2095', 'break can be used only inside a loop', statement.span);
@@ -2727,7 +2763,7 @@ export class TypeChecker {
 			if (expression.typeArguments.length !== calleeType.typeParameters.length) this.diagnostics.error('L2046', `Expected ${calleeType.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, callSpan);
 			expression.typeArguments.forEach((argument, index) => {
 				const name = calleeType.typeParameters[index];
-				if (name !== undefined) substitutions.set(name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map()));
+				if (name !== undefined) substitutions.set(name, this.resolveTypeArgument(argument));
 			});
 		}
 		// Evaluating a callback argument does not run it. A normal call can
@@ -3032,7 +3068,7 @@ export class TypeChecker {
 			if (expression.typeArguments.length !== declaration.typeParameters.length) this.diagnostics.error('L2046', `Expected ${declaration.typeParameters.length} type arguments, received ${expression.typeArguments.length}`, expression.span);
 			expression.typeArguments.forEach((argument, index) => {
 				const parameter = declaration.typeParameters[index];
-				if (parameter !== undefined) substitutions.set(parameter.name, this.resolveTypeReference(argument, this.#currentFunction?.typeParameters ?? new Map()));
+				if (parameter !== undefined) substitutions.set(parameter.name, this.resolveTypeArgument(argument));
 			});
 		}
 		if (expected !== undefined) {
@@ -3362,12 +3398,12 @@ export class TypeChecker {
 		const typeParameters = this.#currentFunction?.typeParameters ?? new Map<string, TypeId>();
 		expression.parameters.forEach((parameter, index) => {
 			const contextual = contextualParameters?.[index];
-			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation, typeParameters);
+			const typeId = parameter.annotation === undefined ? contextual ?? (expectedType?.kind === 'function' ? expectedType.parameters[index] ?? this.arena.error : this.arena.error) : this.resolveTypeReference(parameter.annotation);
 			if (typeId === this.arena.error) this.diagnostics.error('L2035', `Cannot infer type of lambda parameter ${parameter.name}`, parameter.span);
 			const symbol = this.#factory.create(parameter.name, 'parameter', typeId, parameter.span, { declaration: expression }); if (!child.define(symbol)) this.diagnostics.error('L1012', `Lambda parameter ${parameter.name} shadows an existing name`, parameter.span); else { parameter.symbolId = symbol.id; this.#symbols.set(symbol.id, symbol); } parameters.push(typeId);
 		});
 		if (expectedType?.kind === 'function' && expression.async !== expectedType.async) this.diagnostics.error('L2083', `Lambda async mode does not match expected ${expectedType.async ? 'async ' : ''}function`, expression.span);
-		const expectedResult = expression.returnType === undefined ? expectedType?.kind === 'function' ? expectedType.result : undefined : this.resolveTypeReference(expression.returnType, typeParameters);
+		const expectedResult = expression.returnType === undefined ? expectedType?.kind === 'function' ? expectedType.result : undefined : this.resolveTypeReference(expression.returnType);
 		if (!expression.expressionBody && expectedResult === undefined) this.diagnostics.error('L2084', 'Block lambdas require a return type unless the expected function type supplies one', expression.span);
 		const effects = expression.effects.length > 0 ? expression.effects : expectedType?.kind === 'function' ? expectedType.effects : [];
 		const previous = this.#currentFunction;
@@ -3457,7 +3493,14 @@ export class TypeChecker {
 		return this.arena.future(expression.tryMode ? this.arena.result(record, commonError ?? this.arena.error) : record);
 	}
 
-	private resolveTypeReference(reference: A.TypeReferenceNode, typeParameters: ReadonlyMap<string, TypeId>): TypeId {
+	private resolveTypeArgument(reference: A.TypeReferenceNode): TypeId {
+		const context = this.#currentFunction;
+		// Explicit arguments in a named function already prefer its binder.
+		// Inside a lambda they follow the same lookup as its annotations.
+		return this.resolveTypeReference(reference, context?.declaration.kind === 'LambdaExpression' ? undefined : context?.typeParameters);
+	}
+
+	private resolveTypeReference(reference: A.TypeReferenceNode, typeParameters?: ReadonlyMap<string, TypeId>): TypeId {
 		if (reference.functionType !== undefined) {
 			const functionType = reference.functionType;
 			this.validateEffects(functionType.effects, reference.span);
@@ -3479,13 +3522,16 @@ export class TypeChecker {
 			reference.resolvedTypeId = this.arena.error;
 			return this.arena.error;
 		}
-		let typeId = binding === undefined ? typeParameters.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
+		let typeId = binding === undefined ? typeParameters?.get(reference.name) ?? this.#namedTypes.get(reference.name) : this.#namedTypes.get(binding);
 		if (binding === undefined && typeId === undefined) {
 			const imported = this.globalScope.lookup(reference.name);
 			if (imported?.typeOnly === true) {
 				const importedType = this.arena.get(imported.typeId);
 				if (importedType.kind === 'foreign') typeId = imported.typeId;
 			}
+			// Locals and lambdas previously resolved only module types. Allow
+			// captured parameters without redirecting an existing reference.
+			if (typeParameters === undefined) typeId ??= this.#currentFunction?.typeParameters.get(reference.name);
 		}
 		const args = reference.arguments.map(item => this.resolveTypeReference(item, typeParameters));
 		const unboundName = binding === undefined ? reference.name : undefined;
