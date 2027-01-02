@@ -2770,6 +2770,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 		state = directive.state
 		children = List.append(children, directive.id)
 	}
+	let mut seenDeclaration = false
 	let mut done = false
 	while !atEnd(state, tokens) && !done {
 		state = skipNewLines(state, tokens)
@@ -2787,6 +2788,10 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 				}
 			}
 			if isText(state, tokens, "import") || isText(state, tokens, "pub") && tokenAt(tokens, state.index + 1).text == "import" {
+				// Keep parsing misplaced imports so later declarations remain available for recovery.
+				if seenDeclaration {
+					state = addDiagnosticAt(state, tokens, "L0002", "Imports must precede declarations", state.index)
+				}
 				if List.length(attributeIds) > 0 {
 					state = addDiagnosticAt(state, tokens, "L0002", "Attributes cannot target an import declaration", state.index)
 				}
@@ -2801,6 +2806,7 @@ fn parseModule(lexed: FrontendLexResult) -> FrontendParseResult {
 				let declaration = parseDeclaration(state, tokens)
 				state = prependNodeChildren(declaration.state, declaration.id, attributeIds)
 				if declaration.id >= 0 {
+					seenDeclaration = true
 					children = List.append(children, declaration.id)
 				}
 			}

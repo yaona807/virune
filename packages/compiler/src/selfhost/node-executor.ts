@@ -23,7 +23,8 @@ export async function executeKernelOutputWithNode(
 			await writeFile(path, module.code, 'utf8');
 			if (module.sourceMap !== '') await writeFile(`${path}.map`, module.sourceMap, 'utf8');
 		}
-		const entry = output.emittedModules.find(module => module.sourcePath === input.entryPath);
+		const entryPath = normalizeKernelPath(input.entryPath);
+		const entry = output.emittedModules.find(module => normalizeKernelPath(module.sourcePath) === entryPath);
 		if (entry === undefined) return executionFailure('EntryOutputMissing', `No emitted module for ${input.entryPath}`, '', '', 1, null);
 		const resultPath = resolve(runtimeRoot, 'result.json');
 		const wrapperPath = resolve(runtimeRoot, 'run.mjs');
