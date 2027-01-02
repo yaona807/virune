@@ -10577,6 +10577,23 @@ test('type-only functions cannot be called, shadowed or rebound by a second impo
 			assert.deepEqual(preview[0], stable[0]);
 			assert.ok(!preview.some(d => d.code === 'L1012'));
 		}
+		const other = { path: 'src/other.virune', text: 'pub fn get() -> Int => 5\n' };
+		for (const visibility of ['pub', 'internal']) {
+			const provider = { ...helper, text: helper.text.replace('pub', visibility) };
+			for (const ordinary of [
+				'import { read as item } from "./helper.virune"',
+				'import { get as item } from "./other.virune"',
+			]) {
+				for (const typeFirst of [false, true]) {
+					const imports = typeFirst ? [clause, ordinary] : [ordinary, clause];
+					const text = [...imports, 'pub fn main() -> Int => item()', ''].join('\n');
+					const { stable, preview } = await rejected(text, [provider, other]);
+					// Diagnostics are ordered by path. The duplicate can belong to either provider.
+					assert.deepEqual(stable.map(d => d.code).sort(), typeFirst ? ['L1005', 'L1012'] : ['L1005'], text);
+					assert.deepEqual(preview, stable, text);
+				}
+			}
+		}
 		// A failed import cannot change how a built-in name resolves.
 		const builtin = await rejected(clause.replace('as item', 'as List') + '\npub fn main() -> Int => List()\n');
 		assert.equal(builtin.stable[0]?.code, 'L1005');
