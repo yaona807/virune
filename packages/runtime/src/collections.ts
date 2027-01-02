@@ -108,12 +108,26 @@ export const listFlatMap = <T, U>(values: readonly T[], mapper: (value: T) => re
 export function listZip<T, U>(left: readonly T[], right: readonly U[]): readonly (readonly [T, U])[] { const length = Math.min(left.length, right.length); return Array.from({ length }, (_, index) => [left[index] as T, right[index] as U] as const); }
 export const listEnumerate = <T>(values: readonly T[]): readonly (readonly [number, T])[] => values.map((value, index) => [index, value] as const);
 export const listUnique = <T>(values: readonly T[]): readonly T[] => [...new ViruneSet(values)];
+
+const negativeZeroKey = Symbol('-0');
+
 export function listUniqueBy<T, K>(values: readonly T[], key: (value: T) => K): readonly T[] {
-	const keys: K[] = [];
+	let scalars: Set<K | typeof negativeZeroKey> | undefined;
+	const objects: K[] = [];
 	return values.filter(value => {
 		const candidate = key(value);
-		if (keys.some(existing => viruneEquals(existing, candidate))) return false;
-		keys.push(candidate);
+		if (candidate === null || typeof candidate !== 'object') {
+			// Primitive equality is Object.is. Set uses SameValueZero, so separate the signed zeros.
+			scalars ??= new Set();
+			const size = scalars.size;
+			scalars.add(Object.is(candidate, -0) ? negativeZeroKey : candidate);
+			return scalars.size !== size;
+		}
+		// A structural comparison can stop before traversing a deep payload.
+		for (let i = 0; i < objects.length; i++) {
+			if (viruneEquals(objects[i], candidate)) return false;
+		}
+		objects.push(candidate);
 		return true;
 	});
 }

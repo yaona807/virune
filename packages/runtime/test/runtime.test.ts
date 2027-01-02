@@ -193,6 +193,35 @@ test('List.uniqueBy keeps the first value for each structural key', async () => 
 	assert.deepEqual(listUniqueBy(values, value => value.id), [values[0], values[2]]);
 });
 
+test('List.uniqueBy distinguishes signed zero and keeps one Unit or NaN key', async () => {
+	const { listUniqueBy } = await import('../src/index.js');
+	const keys = [0, -0, undefined, NaN, -0, 0, undefined, NaN, 1, 1n, '1', true, 1n, true];
+	const rows = keys.map((key, index) => ({ key, index }));
+	const visits: number[] = [];
+	const result = listUniqueBy(rows, row => {
+		visits.push(row.index);
+		return row.key;
+	});
+	assert.deepEqual(visits, rows.map(row => row.index));
+	assert.deepEqual(result.map(row => row.index), [0, 1, 2, 3, 8, 9, 10, 11]);
+});
+
+test('List.uniqueBy preserves the first row for equal, separately allocated aggregate keys', async () => {
+	const { listUniqueBy } = await import('../src/index.js');
+	const rows = Array.from({ length: 256 }, (_, i) => ({ account: i % 64, visit: i }));
+	const result = listUniqueBy(rows, row => ({ id: row.account, flags: [true, false] }));
+	assert.deepEqual(result, rows.slice(0, 64));
+	result.forEach((row, i) => assert.equal(row, rows[i]));
+});
+
+test('List.uniqueBy can distinguish keys without traversing their entire payload', async () => {
+	const { listUniqueBy } = await import('../src/index.js');
+	let payload: unknown = undefined;
+	for (let index = 0; index < 12_000; index++) payload = [payload];
+	const rows = Array.from({ length: 128 }, (_, index) => index);
+	assert.deepEqual(listUniqueBy(rows, id => [id, payload]), rows);
+});
+
 test('FFI validation rejects unsafe integers', () => {
 	assert.throws(() => validateFfiValue(Number.MAX_SAFE_INTEGER + 1, { kind: 'int' }), /does not match int/);
 });
