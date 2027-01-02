@@ -115,6 +115,14 @@ interface Discovery {
 	readonly resolvedImports: ReadonlyMap<A.ImportDeclaration, string>;
 }
 
+// The diagnostic presentation layer copies the result but retains its module array.
+const resolvedProjectImports = new WeakMap<ProjectBuildResult['modules'], ReadonlyMap<A.ImportDeclaration, string>>();
+
+/** Use this build's actual import resolution, including type-only imports and package exports. */
+export function projectImportTarget(result: ProjectBuildResult, declaration: A.ImportDeclaration): string | undefined {
+	return resolvedProjectImports.get(result.modules)?.get(declaration);
+}
+
 const runtimeDependencies = new WeakMap<BuiltModule, readonly string[]>();
 const repetitionSites = new WeakMap<ParsedModule, readonly A.ViewRepetition[]>();
 const leafInterfaces = new WeakMap<ParsedModule, ModuleInterface>();
@@ -775,6 +783,7 @@ export async function buildProject(
 		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
 		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
 	if (transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery)) cache?.publish();
+	resolvedProjectImports.set(modules, resolvedImports);
 	const result: ProjectBuildResult = { root, config, modules, diagnostics, stats: mutableStats };
 	if ((options as BuildProjectOptions & { readonly [outputPlanKey]?: boolean })[outputPlanKey]) {
 		Object.defineProperty(result, outputPlanKey, { value: () => planProjectOutputs(result) });
@@ -1235,6 +1244,7 @@ function buildImportModel(
 		}
 
 		const internalFunctions: Array<{ readonly item: A.ImportItem; readonly exported: ExportEntry }> = [];
+		let unavailable: Set<string> | undefined;
 		for (const [originPath, group] of groups) {
 			const explicitAliases = new Map<string, string>();
 			const valueTypes = new Set<string>();
@@ -1260,6 +1270,10 @@ function buildImportModel(
 			const requiredTypes = collectTypeClosure(group.module, roots, name => {
 				// A failed lookup in the owner must not fall back to the caller's scope.
 				rename.set(name, null);
+				// Multiple signatures and nested fields can reach the same name.
+				// Keep each owner's failed binding, but report it once at this import.
+				if (unavailable?.has(name)) return;
+				(unavailable ??= new Set()).add(name);
 				diagnostics.error('L4011', `Public signature refers to imported or unavailable type ${name}; re-exported signature types are not supported in Virune 1.0`, importDeclaration.span);
 			});
 			const hasUnavailable = rename.size > 0;

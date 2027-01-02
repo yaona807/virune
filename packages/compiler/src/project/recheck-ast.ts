@@ -1,5 +1,5 @@
 import type { ModuleNode } from '../ast/nodes.js';
-import { recordDeclarationSpanOf, setRecordDeclarationSpan, setSyntaxStart, syntaxStartOf } from '../syntax/syntax-metadata.js';
+import { recordDeclarationSpanOf, setRecordDeclarationSpan, setSyntaxNameSpan, setSyntaxStart, syntaxNameSpanOf, syntaxStartOf } from '../syntax/syntax-metadata.js';
 
 // The checker writes these optional fields on the parsed nodes. A second
 // check need not visit the same branches or establish the same evidence.
@@ -19,6 +19,8 @@ function copySyntax<T>(value: T): T {
 	}
 	const start = syntaxStartOf(value);
 	if (start !== undefined) setSyntaxStart(copy, start);
+	const nameSpan = syntaxNameSpanOf(value);
+	if (nameSpan !== undefined) setSyntaxNameSpan(copy, nameSpan);
 	return copy as T;
 }
 

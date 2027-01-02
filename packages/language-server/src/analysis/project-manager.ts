@@ -375,6 +375,7 @@ export class ProjectManager {
 		}
 		const promise = this.#createSemanticIndex({
 			root: analysis.core.root,
+			result: analysis.core.result,
 			modulesByPath: analysis.core.modulesByPath,
 			sourcesById: analysis.core.sourcesById,
 		});
