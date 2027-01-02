@@ -56,7 +56,7 @@ export interface SymbolOccurrence {
 	/** Lexical extent of a local declaration, in AST traversal order. */
 	readonly bindingScope?: { readonly start: number; readonly block: { readonly end: number } };
 	readonly typeParameters?: ReadonlySet<string>;
-	readonly syntax?: 'recordConstructor' | 'patternBinding' | 'bareVariant';
+	readonly syntax?: 'recordConstructor' | 'patternBinding' | 'bareVariant' | 'patternHead' | 'patternField';
 	readonly importedFrom?: string;
 	readonly aliased?: boolean;
 }
@@ -493,9 +493,7 @@ function walkSemanticAst(
 				if (block && role === 'declaration' && (symbol.kind === 'variable' || symbol.kind === 'parameter')) {
 					bindingScope = { start: ++position, block: inner ?? block };
 				}
-				const syntax = kind === 'RecordExpression' ? 'recordConstructor'
-					: kind === 'BindingPattern' ? 'patternBinding'
-						: kind === 'VariantPattern' && value.span.end.offset - value.span.start.offset + 1 === value.name.length ? 'bareVariant' : undefined;
+				const syntax = occurrenceSyntax(kind, value.span, value.name);
 				const label = parent === undefined ? undefined : syntaxNameSpanOf(parent);
 				occurrences.push({
 					symbolKey: key,
@@ -626,6 +624,7 @@ function indexRecordEntries(
 			name: entry.name,
 			...(containerKey === undefined ? {} : { containerKey }),
 			...(shorthand ? { shorthand: true } : {}),
+			...(value.kind === 'RecordPattern' ? { syntax: 'patternField' } : {}),
 		});
 	}
 }
@@ -661,6 +660,16 @@ function definitionIdForSymbol(semantic: SemanticModel, symbolId: SymbolId): str
 	if (symbol === undefined) return undefined;
 	const type = semantic.arena.get(symbol.typeId);
 	return type.kind === 'named' ? type.definitionId : undefined;
+}
+
+function occurrenceSyntax(kind: unknown, span: SourceSpan, name: string): SymbolOccurrence['syntax'] {
+	switch (kind) {
+		case 'RecordExpression': return 'recordConstructor';
+		case 'BindingPattern': return 'patternBinding';
+		case 'RecordPattern': return 'patternHead';
+		case 'VariantPattern': return span.end.offset - span.start.offset + 1 === name.length ? 'bareVariant' : 'patternHead';
+		default: return undefined;
+	}
 }
 
 function occurrenceRole(value: Record<string, unknown>, parent: Record<string, unknown> | undefined): OccurrenceRole {

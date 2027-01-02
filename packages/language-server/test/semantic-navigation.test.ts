@@ -191,6 +191,55 @@ pub fn main() -> Int => read(make(3)) + make(4).x
 		text.replace('Box { x } => x', 'Box { x: item } => item'));
 });
 
+test('field rename preserves uppercase bindings without introducing a variant pattern', async () => {
+	const text = `pub record Box { Large: Int }
+fn read(v: Box) -> Int => match v { Box { Large } => Large }
+pub fn main() -> Int => read(Box { Large: 1 })
+`;
+	const uri = filePathToUri(join(tmpdir(), 'virune-pattern-field.virune'));
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	const snapshot = await new ProjectManager({ getOpenDocuments: () => [document] }).analyze(uri);
+	assert.ok(snapshot);
+	assert.deepEqual(snapshot.result.diagnostics.filter(d => d.severity === 'error'), []);
+	for (const needle of ['Large: Int', 'Large: 1']) {
+		const position = document.positionAt(text.indexOf(needle));
+		assert.equal(renameAt(snapshot, uri, position, 'smaller'), undefined);
+		assert.equal(prepareRenameAt(snapshot, uri, position), undefined);
+	}
+	const explicit = text.replace('Large } => Large', 'Large: item } => item');
+	assert.equal(await applyCheckedRename(text, 'Large }\npub', 'item'), explicit);
+	assert.equal(await applyCheckedRename(explicit, 'Large: Int', 'smaller'), explicit.replaceAll('Large', 'smaller'));
+});
+
+test('a record pattern head needs a plain identifier even when renamed from a type annotation', async () => {
+	const text = `pub record Box { v: Int }
+pub fn read(p: Box) -> Int => match p { Box { v } => v }
+`;
+	const uri = filePathToUri(join(tmpdir(), 'virune-pattern-head.virune'));
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	const snapshot = await new ProjectManager({ getOpenDocuments: () => [document] }).analyze(uri);
+	assert.ok(snapshot);
+	for (const needle of ['Box { v:', 'Box)', 'Box { v }']) {
+		const position = document.positionAt(text.indexOf(needle));
+		for (const next of ['by', 'children']) assert.equal(renameAt(snapshot, uri, position, next), undefined);
+		assert.equal(await applyCheckedRename(text, needle, 'crate'), text.replaceAll('Box', 'crate'));
+	}
+	assert.equal(await applyCheckedRename(text, 'v: Int', 'by'),
+		text.replace('v: Int', 'by: Int').replace('v } => v', 'by: v } => v'));
+});
+
+test('a payload variant pattern also requires a plain identifier', async () => {
+	const text = `pub enum Shape { Tag(Int) }
+pub fn read(p: Shape) -> Int => match p { Tag(n) => n }
+`;
+	const uri = filePathToUri(join(tmpdir(), 'virune-variant-name.virune'));
+	const document = TextDocument.create(uri, 'virune', 1, text);
+	const snapshot = await new ProjectManager({ getOpenDocuments: () => [document] }).analyze(uri);
+	assert.ok(snapshot);
+	assert.equal(renameAt(snapshot, uri, document.positionAt(text.indexOf('Tag(')), 'children'), undefined);
+	assert.equal(await applyCheckedRename(text, 'Tag(n)', 'Item'), text.replaceAll('Tag', 'Item'));
+});
+
 test('field rename targets the selected member even when the receiver repeats the label', async () => {
 	const text = `record Inner { x: Int }
 record Outer { x: Inner }

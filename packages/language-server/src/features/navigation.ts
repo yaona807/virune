@@ -70,6 +70,10 @@ function renameTarget(snapshot: AnalysisSnapshot, uri: string, position: Positio
 	const hit = snapshot.index.symbolAt(uri, position);
 	if (hit === undefined || hit.symbol.external || hit.symbol.kind === 'builtin') return undefined;
 	const references = renameReferences(snapshot, hit.symbol, hit.occurrence);
+	// In a record pattern, { Large } binds Large. Expanding the field
+	// to { renamed: Large } would parse Large as a nullary variant.
+	if (hit.symbol.kind === 'field' && /^[A-Z]/u.test(hit.occurrence.name)
+		&& references.some(item => item.syntax === 'patternField' && item.shorthand)) return undefined;
 	// Keep dependency definitions navigable. Only a project-local alias may
 	// be renamed independently of its installed provider.
 	for (const target of new Set(references.map(item => item.uri))) {
@@ -92,6 +96,9 @@ export function renameAt(snapshot: AnalysisSnapshot, uri: string, position: Posi
 	const hit = renameTarget(snapshot, uri, position);
 	if (hit === undefined) return undefined;
 	const { references } = hit;
+	// The lookahead for Name { ... } and Name(...) in patterns requires
+	// the Identifier token itself. Contextual words work in other positions.
+	if (token.tokenType.name !== 'Identifier' && references.some(item => item.syntax === 'patternHead')) return undefined;
 	// The parser distinguishes record construction and bare variants
 	// from bindings by the first letter of the identifier.
 	const uppercase = /^[A-Z]/u.test(newName);
