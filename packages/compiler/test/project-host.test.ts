@@ -55,6 +55,42 @@ test('buildProject analyzes unsaved imported modules supplied by a ProjectHost',
 	});
 });
 
+test('each unavailable public type is diagnosed once per import across direct and indirect uses', async () => {
+	await withProject(async root => {
+		const entry = join(root, 'src/main.virune');
+		const model = join(root, 'src/model.virune');
+		const api = join(root, 'src/api.virune');
+		await writeFile(model, 'pub record Row { id: Int }\npub record Other { id: Int }\n');
+		await writeFile(api, `import { Row, Other } from "./model.virune"
+pub record Pair { row: Row, other: Other }
+pub fn read(p: Pair) -> Int => 1
+pub fn more(x: Other) -> Int => 2
+pub fn ok() -> Int => 3
+`);
+		const cache = new ProjectBuildCache();
+		for (const [names, expected] of [
+			[['read, more'], ['1:Other', '1:Row']],
+			[['more', 'read'], ['1:Other', '2:Other', '2:Row']],
+			[['ok'], []],
+			[['more, read'], ['1:Other', '1:Row']],
+		] as const) {
+			const imports = names.map(items => 'import type { ' + items + ' } from "./api.virune"').join('\n');
+			await writeFile(entry, imports + '\npub fn main() -> Int => 7\n');
+			const cold = await buildProject(root, { write: false });
+			const warm = await buildProject(root, { write: false, incrementalCache: cache });
+			assert.deepEqual(warm.diagnostics, cold.diagnostics);
+			const reported = cold.diagnostics.map(d => {
+				assert.equal(d.code, 'L4011');
+				return d.span.start.line + ':' + /type (\w+);/u.exec(d.message)?.[1];
+			});
+			assert.deepEqual(reported.sort(), expected, imports);
+			const caller = cold.modules.find(item => item.source.path === entry);
+			assert.ok(caller?.semantic);
+			assert.equal(caller.output !== undefined, expected.length === 0);
+		}
+	});
+});
+
 for (const [code, imported, provider] of [
 	['L4004', 'import { absent }', 'pub fn value() -> Int => 42'],
 	['L4011', 'import type { Key }', 'pub type Key = Missing'],
