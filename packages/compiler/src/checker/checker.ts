@@ -175,7 +175,14 @@ interface WriteHistory {
 	readonly prior: WriteHistory | undefined;
 }
 
+interface LoadedCallee {
+	readonly target: SymbolInfo;
+	readonly storage: TypeId;
+	readonly value: TypeId;
+}
+
 interface StoredLambda {
+	loads?: Set<LoadedCallee>;
 	// Calling a factory makes its result available. Its caller decides
 	// which callbacks in that result may actually run.
 	readonly result: PendingLambdas;
@@ -301,6 +308,7 @@ export class TypeChecker {
 	}>();
 	readonly #symbols = new Map<SymbolId, SymbolInfo>();
 	readonly #capturedMutable = new Map<SymbolId, TypeId>();
+	readonly #capturedCallees = new Map<TypeId, SymbolInfo>();
 	readonly #storedLambdas = new Map<SymbolId, PendingLambdas>();
 	readonly #origins = new ValueOrigins();
 	readonly #mutableActivationRegions = new Map<SymbolId, readonly NodeId[]>();
@@ -320,7 +328,11 @@ export class TypeChecker {
 	readonly #logicalResults = new WeakMap<A.Expression, boolean>();
 	#loopDepth = 0;
 	#loopScope: Scope | undefined;
-	#cleanup: { readonly scope: Scope; readonly reads: MutableReads } | undefined;
+	#cleanup: {
+		readonly scope: Scope;
+		observe(slot: MutableSlot): void;
+		after(history: WriteHistory | undefined, reads: MutableReads): void;
+	} | undefined;
 	#currentComponentChildrenSlots = 0;
 	readonly #signatureOnlyNodeIds: ReadonlySet<number>;
 	readonly #typeOnlyNodeIds: ReadonlySet<number>;
@@ -1075,6 +1087,7 @@ export class TypeChecker {
 				const conflict = writes.conflict(active);
 				if (conflict) return conflict;
 			}
+			this.#cleanup?.after(history, reads);
 			if (enclosing) {
 				let combined = this.#branch?.history;
 				for (let step: WriteHistory | undefined = history; step; step = step.prior) {
@@ -1112,7 +1125,21 @@ export class TypeChecker {
 			region = reference.id;
 			this.#branch.readers.push(region);
 		}
-		let conflict = stored.conflict ?? this.checkObservations(stored, enclosing);
+		// Load from the caller's state before replaying this invocation's
+		// writes. A repeated or escaped callback can also see later writes.
+		let conflict = stored.conflict;
+		if (stored.loads) {
+			const repeated = !direct || !!this.#cleanup || this.#repetitionRegions.some(id => id !== enclosing?.region);
+			for (const load of stored.loads) {
+				const { target, storage, value } = load;
+				const source = repeated ? storage : target.typeId;
+				if (!this.#types.refineMutable(value, source, target.name, this.#branch?.undo)) conflict ??= target.name;
+				if (enclosing && this.#currentFunction?.scope.parent?.lookup(target.name) === target) {
+					(enclosing.loads ??= new Set()).add(load);
+				}
+			}
+		}
+		conflict ??= this.checkObservations(stored, enclosing);
 		for (const read of stored.reads) {
 			// A returned or forwarded reader can still run after this call.
 			const escapes = !direct || stored.escapingReads?.has(read);
@@ -1141,7 +1168,7 @@ export class TypeChecker {
 			}
 			if (this.#cleanup) {
 				if (read.fixed && read.activationRegions) conflict ??= read.fixedBy;
-				read.collectSources(this.#cleanup.reads);
+				this.#cleanup.observe(read);
 			}
 		}
 		if (conflict && enclosing) enclosing.conflict ??= conflict;
@@ -1240,7 +1267,7 @@ export class TypeChecker {
 		if (branch) branch.writes.push(write);
 		if (prior !== next) this.setPending(target, next);
 		if (before === refined) return;
-		if (branch?.owner.latent) branch.history = { write, prior: branch.history };
+		if (branch && (branch.owner.latent || this.#cleanup)) branch.history = { write, prior: branch.history };
 		// A callback can save a local reader outside several enclosing
 		// lambdas. Returning from those lambdas does not end its lifetime.
 		for (let fn: FunctionContext | undefined = context; fn?.declaration.kind === 'LambdaExpression'; fn = fn.enclosing) {
@@ -1271,6 +1298,7 @@ export class TypeChecker {
 		if (prior !== undefined) return prior;
 		const captured = this.#types.captureMutable(symbol.typeId, context.typeParameters, this.#mutableActivationRegions.get(symbol.id) ?? []);
 		this.#capturedMutable.set(symbol.id, captured);
+		if (captured !== symbol.typeId && this.arena.get(captured).kind === 'function') this.#capturedCallees.set(captured, symbol);
 		return captured;
 	}
 
@@ -1299,7 +1327,28 @@ export class TypeChecker {
 		const previous = this.#cleanup;
 		const parent = this.#branch;
 		const reads: MutableReads = new Set();
-		this.#cleanup = { scope, reads };
+		// A later assignment can redirect a read to storage written by an
+		// earlier argument of this same deferred call. Keep the prefix at
+		// each read, including writes inside invoked callbacks.
+		const following = new Map<BindingWrite, MutableReads>();
+		const after = (history: WriteHistory | undefined, observed: MutableReads) => {
+			for (let step = history; step && step !== parent?.history; step = step.prior) {
+				let slots = following.get(step.write);
+				if (!slots) following.set(step.write, slots = new Set());
+				for (const read of observed) slots.add(read);
+			}
+		};
+		this.#cleanup = {
+			scope, after,
+			observe: slot => {
+				const history = this.#branch?.history;
+				if (!history || history === parent?.history) return slot.collectSources(reads);
+				const observed: MutableReads = new Set();
+				slot.collectSources(observed);
+				for (const read of observed) reads.add(read);
+				after(history, observed);
+			},
+		};
 		this.#branch = this.beginBranch(scope, undefined, 'cleanup');
 		const result = this.checkExpression(expression, scope);
 		this.#cleanup = previous;
@@ -1311,7 +1360,10 @@ export class TypeChecker {
 		// The cleanup stack runs in reverse registration order. Keep the
 		// writes within one expression in their original order.
 		for (let i = body.writes.length - 1; i >= 0; i--) {
-			(owner.cleanups ??= []).push({ write: body.writes[i]!, earlier: new Set(earlier) });
+			const write = body.writes[i]!;
+			const affected = new Set(earlier);
+			for (const read of following.get(write) ?? []) affected.add(read);
+			(owner.cleanups ??= []).push({ write, earlier: affected });
 		}
 		for (const read of reads) earlier.add(read);
 		return result;
@@ -2617,7 +2669,7 @@ export class TypeChecker {
 	}
 
 	private callSubstitutions(parameters: readonly string[]): Map<string, TypeId> {
-		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#cleanup?.reads, this.#currentFunction?.latent);
+		return this.#types.callSubstitutions(parameters, this.#currentFunction?.typeParameters, this.#repetitionRegions, this.#cleanup, this.#currentFunction?.latent);
 	}
 
 	private checkCall(source: A.CallExpression | A.PipelineExpression, scope: Scope, expected?: TypeId, awaited = false, destination?: PendingLambdas): TypeId {
@@ -2653,6 +2705,11 @@ export class TypeChecker {
 			if (pipelineTarget !== undefined) this.diagnostics.error('L2018', `Pipeline target expects ${calleeType.parameters.length} arguments`, callSpan);
 			else this.diagnostics.error('L2013', `Expected ${calleeType.parameters.length} arguments, received ${expression.arguments.length}`, callSpan);
 		}
+		const context = this.#currentFunction;
+		// Deferred calls and another iteration can load after a replacement.
+		const target = context?.latent && !this.#cleanup && this.#repetitionRegions.length === 1 && expression.arguments.length
+			? this.#capturedCallees.get(calleeTypeId) : undefined;
+		const loaded = target?.typeId;
 		const substitutions = this.callSubstitutions(calleeType.typeParameters);
 		const argumentTypes: TypeId[] = [];
 		if (expression.typeArguments.length > 0) {
@@ -2708,8 +2765,18 @@ export class TypeChecker {
 		}
 		const known = this.#origins.booleanResult(expression.callee);
 		if (known !== undefined && !calleeType.async) this.#logicalResults.set(source, known);
-		if (expected !== undefined) this.#types.unify(calleeType.result, expected, substitutions, 'result');
-		const result = this.substitute(calleeType.result, substitutions);
+		let returnType = calleeType.result;
+		if (context?.latent && target && loaded !== undefined && loaded !== target.typeId) {
+			// The function value was loaded before evaluating the arguments.
+			// Its own captures still see their effects, but replacing the
+			// binding cannot retroactively replace this callee.
+			const value = this.#types.captureMutable(loaded, context.typeParameters, this.#mutableActivationRegions.get(target.id) ?? []);
+			(context.latent.loads ??= new Set()).add({ target, storage: calleeTypeId, value });
+			const type = this.arena.get(value);
+			if (type.kind === 'function') returnType = type.result;
+		}
+		if (expected !== undefined) this.#types.unify(returnType, expected, substitutions, 'result');
+		const result = this.substitute(returnType, substitutions);
 		if (expression.callee.kind === 'FieldExpression' && expression.callee.target.kind === 'IdentifierExpression' && expression.callee.target.name === 'Json') {
 			const resultType = this.arena.get(result);
 			const jsonTarget = expression.callee.field === 'decode' && resultType.kind === 'result' ? resultType.value : expression.callee.field === 'encode' ? argumentTypes[0] : undefined;

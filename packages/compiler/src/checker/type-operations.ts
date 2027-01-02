@@ -14,7 +14,7 @@ export interface TypeOperationsOptions {
 // function. Other slots in the same result (e.g. Err(x)) can still be
 // inferred from a call, even when both variables have the same name.
 class CallSubstitutions extends Map<string, TypeId> {
-	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: MutableReads, readonly latent?: LatentReads) { super(); }
+	constructor(readonly enclosing: ReadonlyMap<string, TypeId>, readonly generic: boolean, readonly repetitionRegions: readonly NodeId[], readonly deferred?: ReadObserver, readonly latent?: LatentReads) { super(); }
 
 	public isFixed(id: TypeId, name: string): boolean {
 		return !this.generic && this.enclosing.get(name) === id;
@@ -25,10 +25,19 @@ class CallSubstitutions extends Map<string, TypeId> {
 // unrelated generic parameter in the same type has the same spelling.
 class CaptureBindings extends Map<TypeId, TypeId> {}
 
+// A single chain cannot revisit a shared node. Start a traversal cache
+// only when the type has multiple children to follow.
+function branches(type: Type): boolean {
+	return type.kind === 'tuple' || type.kind === 'map' || type.kind === 'result'
+		|| (type.kind === 'function' && type.parameters.length > 0)
+		|| (type.kind === 'named' && type.arguments.length > 0);
+}
+
 // Mutable storage accessible through a deferred call or escaping value.
 export type MutableReads = Set<MutableSlot>;
 
-interface LatentReads { readonly region: NodeId; observe(slot: MutableSlot): void }
+interface ReadObserver { observe(slot: MutableSlot): void }
+interface LatentReads extends ReadObserver { readonly region: NodeId }
 
 // A direct call may have several alternative callees at the same AST
 // node. Their repeated reads have distinct lifetimes within that call.
@@ -474,7 +483,7 @@ export class TypeOperations {
 		return current;
 	}
 
-	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: MutableReads, latent?: LatentReads): Map<string, TypeId> {
+	public callSubstitutions(declared: readonly string[], enclosing: ReadonlyMap<string, TypeId> | undefined, repetitionRegions: readonly NodeId[], deferred?: ReadObserver, latent?: LatentReads): Map<string, TypeId> {
 		return enclosing?.size ? new CallSubstitutions(enclosing, declared.length > 0, repetitionRegions, deferred, latent) : new Map();
 	}
 
@@ -498,7 +507,7 @@ export class TypeOperations {
 							if (region === call.latent?.region) call.latent.observe(capture);
 							else capture.specializeAcross(region);
 						}
-						if (call.deferred) capture.collectSources(call.deferred);
+						call.deferred?.observe(capture);
 					}
 				}
 			}
@@ -511,22 +520,28 @@ export class TypeOperations {
 		});
 	}
 
-	private matchVariables(pattern: TypeId, actual: TypeId, visit: (name: string, slot: TypeId, value: TypeId) => void): void {
+	private matchVariables(pattern: TypeId, actual: TypeId, visit: (name: string, slot: TypeId, value: TypeId) => void, seen?: Map<TypeId, Set<TypeId>>): void {
+		// The same pattern can meet different actual types. Once a path
+		// branches, its descendants may be shared even along unary chains.
+		const prior = seen?.get(pattern);
+		if (prior?.has(actual)) return;
 		const patternType = this.#arena.get(pattern);
-		const actualType = this.#arena.get(actual);
+		if (prior) prior.add(actual);
+		else if (seen || branches(patternType)) (seen ??= new Map()).set(pattern, new Set([actual]));
+		const actualType = pattern === actual ? patternType : this.#arena.get(actual);
 		if (patternType.kind === 'typeVariable') { visit(patternType.name, pattern, actual); return; }
-		if (patternType.kind === 'list' && actualType.kind === 'list') this.matchVariables(patternType.element, actualType.element, visit);
-		else if (patternType.kind === 'set' && actualType.kind === 'set') this.matchVariables(patternType.element, actualType.element, visit);
-		else if (patternType.kind === 'map' && actualType.kind === 'map') { this.matchVariables(patternType.key, actualType.key, visit); this.matchVariables(patternType.value, actualType.value, visit); }
-		else if (patternType.kind === 'tuple' && actualType.kind === 'tuple' && patternType.items.length === actualType.items.length) patternType.items.forEach((item, index) => this.matchVariables(item, actualType.items[index]!, visit));
-		else if (patternType.kind === 'option' && actualType.kind === 'option') this.matchVariables(patternType.value, actualType.value, visit);
-		else if (patternType.kind === 'result' && actualType.kind === 'result') { this.matchVariables(patternType.value, actualType.value, visit); this.matchVariables(patternType.error, actualType.error, visit); }
-		else if (patternType.kind === 'future' && actualType.kind === 'future') this.matchVariables(patternType.value, actualType.value, visit);
+		if (patternType.kind === 'list' && actualType.kind === 'list') this.matchVariables(patternType.element, actualType.element, visit, seen);
+		else if (patternType.kind === 'set' && actualType.kind === 'set') this.matchVariables(patternType.element, actualType.element, visit, seen);
+		else if (patternType.kind === 'map' && actualType.kind === 'map') { this.matchVariables(patternType.key, actualType.key, visit, seen); this.matchVariables(patternType.value, actualType.value, visit, seen); }
+		else if (patternType.kind === 'tuple' && actualType.kind === 'tuple' && patternType.items.length === actualType.items.length) patternType.items.forEach((item, index) => this.matchVariables(item, actualType.items[index]!, visit, seen));
+		else if (patternType.kind === 'option' && actualType.kind === 'option') this.matchVariables(patternType.value, actualType.value, visit, seen);
+		else if (patternType.kind === 'result' && actualType.kind === 'result') { this.matchVariables(patternType.value, actualType.value, visit, seen); this.matchVariables(patternType.error, actualType.error, visit, seen); }
+		else if (patternType.kind === 'future' && actualType.kind === 'future') this.matchVariables(patternType.value, actualType.value, visit, seen);
 		else if (patternType.kind === 'function' && actualType.kind === 'function' && patternType.parameters.length === actualType.parameters.length) {
-			patternType.parameters.forEach((item, index) => this.matchVariables(item, actualType.parameters[index]!, visit));
-			this.matchVariables(patternType.result, actualType.result, visit);
+			patternType.parameters.forEach((item, index) => this.matchVariables(item, actualType.parameters[index]!, visit, seen));
+			this.matchVariables(patternType.result, actualType.result, visit, seen);
 		}
-		else if (patternType.kind === 'named' && actualType.kind === 'named' && patternType.definitionId === actualType.definitionId && patternType.arguments.length === actualType.arguments.length) patternType.arguments.forEach((item, index) => this.matchVariables(item, actualType.arguments[index]!, visit));
+		else if (patternType.kind === 'named' && actualType.kind === 'named' && patternType.definitionId === actualType.definitionId && patternType.arguments.length === actualType.arguments.length) patternType.arguments.forEach((item, index) => this.matchVariables(item, actualType.arguments[index]!, visit, seen));
 	}
 
 	/** Apply a nominal declaration without copying its transitive member graph. */
@@ -561,7 +576,22 @@ export class TypeOperations {
 
 	public substitute(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId> | CaptureBindings): TypeId {
 		if (substitutions.size === 0) return typeId;
+		return this.substituteIn(typeId, substitutions);
+	}
+
+	private substituteIn(typeId: TypeId, substitutions: ReadonlyMap<string, TypeId> | CaptureBindings, memo?: Map<TypeId, TypeId>): TypeId {
+		const cached = memo?.get(typeId);
+		if (cached !== undefined) return cached;
 		const type = this.#arena.get(typeId);
+		// Bindings and capture state can change between calls. Keep this
+		// map private to one substitution, including nested member types.
+		if (!memo && branches(type)) memo = new Map();
+		const result = this.substituteNode(typeId, type, substitutions, memo);
+		memo?.set(typeId, result);
+		return result;
+	}
+
+	private substituteNode(typeId: TypeId, type: Type, substitutions: ReadonlyMap<string, TypeId> | CaptureBindings, memo: Map<TypeId, TypeId> | undefined): TypeId {
 		if (type.kind === 'typeVariable') {
 			if (substitutions instanceof CaptureBindings) return substitutions.get(typeId) ?? typeId;
 			if (substitutions instanceof CallSubstitutions && substitutions.isFixed(typeId, type.name)) return typeId;
@@ -569,31 +599,31 @@ export class TypeOperations {
 			if (capture?.fixed) return capture.parameter;
 			return substitutions.get(type.name) ?? typeId;
 		}
-		if (type.kind === 'list') return this.#arena.list(this.substitute(type.element, substitutions));
-		if (type.kind === 'set') return this.#arena.set(this.substitute(type.element, substitutions));
-		if (type.kind === 'map') return this.#arena.map(this.substitute(type.key, substitutions), this.substitute(type.value, substitutions));
-		if (type.kind === 'tuple') return this.#arena.tuple(type.items.map(item => this.substitute(item, substitutions)));
-		if (type.kind === 'option') return this.#arena.option(this.substitute(type.value, substitutions));
-		if (type.kind === 'result') return this.#arena.result(this.substitute(type.value, substitutions), this.substitute(type.error, substitutions));
-		if (type.kind === 'future') return this.#arena.future(this.substitute(type.value, substitutions));
-		if (type.kind === 'function') return this.#arena.function(type.parameters.map(item => this.substitute(item, substitutions)), this.substitute(type.result, substitutions), type.typeParameters, type.async, type.effects);
+		if (type.kind === 'list') return this.#arena.list(this.substituteIn(type.element, substitutions, memo));
+		if (type.kind === 'set') return this.#arena.set(this.substituteIn(type.element, substitutions, memo));
+		if (type.kind === 'map') return this.#arena.map(this.substituteIn(type.key, substitutions, memo), this.substituteIn(type.value, substitutions, memo));
+		if (type.kind === 'tuple') return this.#arena.tuple(type.items.map(item => this.substituteIn(item, substitutions, memo)));
+		if (type.kind === 'option') return this.#arena.option(this.substituteIn(type.value, substitutions, memo));
+		if (type.kind === 'result') return this.#arena.result(this.substituteIn(type.value, substitutions, memo), this.substituteIn(type.error, substitutions, memo));
+		if (type.kind === 'future') return this.#arena.future(this.substituteIn(type.value, substitutions, memo));
+		if (type.kind === 'function') return this.#arena.function(type.parameters.map(item => this.substituteIn(item, substitutions, memo)), this.substituteIn(type.result, substitutions, memo), type.typeParameters, type.async, type.effects);
 		// Only open arguments can be specialized in the current scope. Closed
 		// members belong to their own declaration and may lead back to it.
 		if (type.kind !== 'named' || !type.arguments.some(item => this.containsTypeVariable(item))) return typeId;
-		const args = type.arguments.map(item => this.substitute(item, substitutions));
+		const args = type.arguments.map(item => this.substituteIn(item, substitutions, memo));
 		const applied = this.#appliedNamed.get(typeId);
 		if (applied !== undefined) {
-			const bindings = new Map([...applied.substitutions].map(([name, value]) => [name, this.substitute(value, substitutions)]));
+			const bindings = new Map([...applied.substitutions].map(([name, value]) => [name, this.substituteIn(value, substitutions, memo)]));
 			return this.applyNamed(applied.base, args, bindings, true);
 		}
 		return this.#arena.namedInstance(type, args, {
 			...(type.fields === undefined ? {} : {
-				fields: new Map([...type.fields].map(([name, field]) => [name, this.substitute(field, substitutions)])),
+				fields: new Map([...type.fields].map(([name, field]) => [name, this.substituteIn(field, substitutions, memo)])),
 			}),
 			...(type.variants === undefined ? {} : {
-				variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substitute(value, substitutions))])),
+				variants: new Map([...type.variants].map(([name, values]) => [name, values.map(value => this.substituteIn(value, substitutions, memo))])),
 			}),
-			...(type.underlying === undefined ? {} : { underlying: this.substitute(type.underlying, substitutions) }),
+			...(type.underlying === undefined ? {} : { underlying: this.substituteIn(type.underlying, substitutions, memo) }),
 		});
 	}
 }

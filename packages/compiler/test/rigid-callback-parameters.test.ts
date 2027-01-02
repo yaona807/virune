@@ -1,6 +1,72 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { TypeChecker } from '../src/checker/checker.js';
+import { TypeOperations } from '../src/checker/type-operations.js';
 import { compileSource } from '../src/compiler.js';
+import { parseSource } from '../src/project/project.js';
+
+function countTypeLookups(checker: TypeChecker, check: () => void): number {
+	const { arena } = checker;
+	const get = arena.get.bind(arena);
+	let count = 0;
+	arena.get = id => {
+		count++;
+		return get(id);
+	};
+	check();
+	return count;
+}
+
+test('capturing a shared tuple visits the type graph without expanding every path', () => {
+	const reads = (depth: number) => {
+		const lines = ['fn run<T>(x: T) -> Int {', ' let p0 = fn() => None'];
+		for (let i = 1; i <= depth; i++) lines.push(` let p${i} = (p${i - 1}, p${i - 1})`);
+		lines.push(` let mut value = p${depth}`, ' let unused = fn() => value', ' return 1', '}');
+		const parsed = parseSource({ id: 1, path: 'shared.virune', text: lines.join('\n') + '\n' });
+		const { ast } = parsed;
+		assert.ok(ast);
+		assert.deepEqual(parsed.diagnostics, []);
+		const checker = new TypeChecker();
+		return countTypeLookups(checker, () => {
+			assert.deepEqual(checker.check(ast).diagnostics.items, []);
+		});
+	};
+	const small = reads(6);
+	const large = reads(12);
+	assert.ok(small > 0 && large < small * 4, `type lookups grew from ${small} to ${large}`);
+});
+
+test('a shared pattern must still match different actual types at each use', () => {
+	const checker = new TypeChecker();
+	const { arena } = checker;
+	const types = new TypeOperations(checker);
+	const parameter = arena.variable('T');
+	const slot = types.captureMutable(arena.option(arena.variable('T')), new Map([['T', parameter]]), []);
+	const substitution = new Map([['T', arena.int]]);
+	assert.equal(types.substitute(slot, substitution), arena.option(arena.int));
+	const before = arena.tuple([slot, slot]);
+	const after = arena.tuple([arena.option(arena.int), arena.option(parameter)]);
+	assert.equal(types.refineMutable(before, after, 'pair'), true);
+	assert.equal(types.substitute(slot, substitution), arena.option(parameter));
+});
+
+test('shared chains below a branch are traversed once per type pair', () => {
+	const reads = (depth: number) => {
+		const checker = new TypeChecker();
+		const { arena } = checker;
+		const types = new TypeOperations(checker);
+		const parameter = arena.variable('T');
+		let child = arena.variable('T');
+		for (let i = 0; i < depth; i++) child = arena.option(child);
+		const tuple = arena.tuple(Array.from({ length: depth }, () => child));
+		return countTypeLookups(checker, () => {
+			assert.notEqual(types.captureMutable(tuple, new Map([['T', parameter]]), []), tuple);
+		});
+	};
+	const small = reads(12);
+	const large = reads(48);
+	assert.ok(small > 0 && large < small * 6, `type lookups grew from ${small} to ${large}`);
+});
 
 const compile = (text: string) => compileSource({ id: 1, path: 'callbacks.virune', text: text + '\n' }, { sourceMap: false });
 
@@ -488,6 +554,88 @@ test('propagation projects a success value before a callback can run', async () 
 		const select = (name: string) => program(bound + '\n discard match pair { (a, b) => ' + name + '() }');
 		await returnsNone(select('a'));
 		rejected(select('b'), incompatibleReader('f'));
+	}
+});
+
+test('a call loads its captured function before argument assignments', async () => {
+	const program = (call: string, before = '', result = 'take()', initial = 'None', extra = '') =>
+		`fn choose<T>(x: T, flag: Bool) -> Int? {
+ let mut g = fn() => None
+ let mut f = fn(v: Unit) => ${initial}
+ let update = fn() -> Unit {
+  f = fn(v: Unit) => Some(x)
+  ${extra}
+ }
+ let take = ${call}
+ ${before}
+ return ${result}
+}
+pub fn run(flag: Bool) -> Int? => choose("text", flag)`;
+	for (const call of ['fn() => f(update())', 'fn() -> Int? => f(update())', 'fn() => update() |> f']) {
+		await returnsNone(program(call));
+		await returnsNone(program(call, 'let nested = fn() => take()', 'nested()'));
+		await returnsNone(program(call, '', 'take()', 'g()'));
+		for (const invalid of [
+			program(call, 'discard update()'),
+			program(call, 'discard take()'),
+			program(call, 'discard take()', 'f(update())'),
+			program(call, '', 'take()', 'g()', 'g = fn() => Some(x)'),
+			program(call, 'f = fn(v: Unit) => g()', 'take()', 'None', 'g = fn() => Some(x)'),
+		]) {
+			const checked = compile(invalid);
+			assert.equal(checked.output, undefined, invalid);
+			assert.ok(checked.diagnostics.some(d => d.code === 'L2043'), invalid);
+		}
+	}
+});
+
+test('a later iteration and a deferred invocation can load a replacement', () => {
+	const setup = `let mut f = fn(v: Unit) => None
+ let update = fn() -> Unit {
+  f = fn(v: Unit) => Some(x)
+ }
+ let take = fn() => f(update())`;
+	for (const read of ['f(update())', 'take()']) {
+		for (const body of [
+			`for i in [1, 2] {
+   save(${read})
+  }`,
+			`defer save(${read})
+  discard update()`,
+		]) {
+			const source = deferredReader(setup, `let runBoth = fn() -> Unit {
+  ${body}
+ }
+ discard runBoth()`);
+			const checked = compile(source);
+			assert.equal(checked.output, undefined, source);
+			assert.ok(checked.diagnostics.some(d => d.code === 'L2043'), source);
+		}
+	}
+});
+
+test('a forwarded deferred read observes only earlier writes in the same expression', async () => {
+	const setup = `let mut g = fn() => None
+ let mut f = fn(v: Unit) => None
+ let update = fn() -> Unit {
+  g = fn() => Some(x)
+ }
+ let take = fn() -> Int? => f(update())
+ let redirect = fn() -> Unit {
+  f = fn(v: Unit) => g()
+ }
+ let idle = fn() -> Unit { }
+ let before = fn(v: Int?, ignored: Unit) -> Unit {
+  save(v)
+ }`;
+	for (const link of ['discard redirect()', 'defer redirect()']) {
+		for (const call of ['save(f(update()))', 'save(take())']) {
+			const source = deferredReader(setup, `defer ${call}\n ${link}`);
+			const checked = compile(source);
+			assert.equal(checked.output, undefined, source);
+			assert.deepEqual(checked.diagnostics.map(d => d.code), ['L2043']);
+		}
+		await returnsNone(deferredReader(setup, `defer before(f(idle()), update())\n ${link}`));
 	}
 });
 
