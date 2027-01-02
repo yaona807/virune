@@ -371,6 +371,37 @@ test('implicit enum dependencies do not bind constructors in the caller', async 
 	});
 });
 
+test('nested constructor coverage follows imported signature changes during incremental checking', async () => {
+	await withProject(async root => {
+		const { IncrementalProjectBuilder } = await import('../src/project/incremental.js');
+		const builder = new IncrementalProjectBuilder();
+		await writeFile(join(root, 'src/bridge.virune'), [
+			'import { make, Packet, Status } from "./model.virune"',
+			'internal fn read() -> Packet<Status> => make()',
+			'',
+		].join('\n'));
+		await writeFile(join(root, 'src/main.virune'), [
+			'import { read } from "./bridge.virune"',
+			'enum Other { Open, Closed }',
+			'pub fn main() -> Int => match read() { Data(Open) => 0, Data(Closed) => 42, Empty => 3 }',
+			'',
+		].join('\n'));
+		for (const extra of ['', ', Later', '']) {
+			await writeFile(join(root, 'src/model.virune'), [
+				`pub enum Status { Open, Closed${extra} }`,
+				'pub enum Packet<T> { Data(T), Empty }',
+				'pub fn make() -> Packet<Status> => Data(Closed)',
+				'',
+			].join('\n'));
+			const fresh = await buildProject(root, { write: false });
+			const warm = await builder.build(root, { write: false });
+			assert.deepEqual(errorCodes(fresh), extra ? ['L3004'] : []);
+			assert.deepEqual(warm.diagnostics, fresh.diagnostics);
+			assert.deepEqual(warm.modules.map(item => item.output?.code), fresh.modules.map(item => item.output?.code));
+		}
+	});
+});
+
 test('explicit enum imports retain their constructor visibility', async () => {
 	await withProject(async root => {
 		await writeFile(join(root, 'src/model.virune'), 'pub enum Packet { Data(Int) }\n', 'utf8');
