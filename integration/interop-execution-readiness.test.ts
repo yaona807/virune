@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { makeCliProject, runCli } from './cli-test-helpers.js';
@@ -158,6 +158,20 @@ test('CLI test ignores pending runtime resolution in matching files that are not
 	await writeFile(join(root, 'src/unused.test.virune'), interopUnused());
 
 	await runCli(['test', root]);
+});
+
+test('CLI run accepts a linked workspace package with a resolved Node entry', { skip: process.platform === 'win32' }, async () => {
+	const root = await makeCliProject();
+	await configureProject(root, 'node');
+	const name = 'demo-local-workspace';
+	const pkg = join(root, 'packages/demo');
+	await mkdir(pkg, { recursive: true });
+	await mkdir(join(root, 'node_modules'), { recursive: true });
+	await writeFile(join(pkg, 'package.json'), JSON.stringify({ name, version: '1.0.0', type: 'module', exports: './index.mjs' }));
+	await writeFile(join(pkg, 'index.mjs'), 'export function load() { console.log("workspace loaded"); return "ok"; }\n');
+	await symlink('../packages/demo', join(root, 'node_modules', name), 'dir');
+	await writeFile(join(root, 'src/main.virune'), interopMain().replace('./library.js', name));
+	assert.match((await runCli(['run', root])).stdout, /workspace loaded/u);
 });
 
 test('CLI run preserves direct execution when Node runtime resolution is discharged', async () => {

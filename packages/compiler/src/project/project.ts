@@ -1,5 +1,5 @@
 import { EOF } from 'chevrotain';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import type * as A from '../ast/nodes.js';
@@ -20,6 +20,7 @@ import { unsafeModifierSpanOf, type LocatedFunctionDeclaration } from '../syntax
 import { lex, type LexResult } from '../syntax/tokens.js';
 import type { JsInteropProvider } from '../interop/types.js';
 import type { FileId, SourceFile, SourceSpan } from '../source.js';
+import { planGeneratedFiles, type GeneratedFile } from './generated-files.js';
 import { ImportOrigins, refreshImports, rememberImports } from './import-locations.js';
 import { syntaxForRecheck } from './recheck-ast.js';
 
@@ -127,6 +128,7 @@ const beginBuild = Symbol.for('virune.project-cache.begin-build.v1');
 // Provider handles belong to one checked interop model. Their lifetime is
 // process-local and must stay out of deterministic fingerprints and output.
 const interopScopeKey = Symbol.for('@virune/js-interop/checked-cache-scope/v1');
+const outputPlanKey = Symbol.for('@virune/compiler/project-output-plan/v1');
 const interopScopes = new WeakMap<SemanticModel['interop'], symbol | undefined>();
 
 function interopProviderScope(provider: JsInteropProvider): symbol | undefined {
@@ -672,10 +674,7 @@ export async function buildProject(
 			builtByPath.set(path, cached.built);
 			for (const diagnostic of cached.importDiagnostics) projectDiagnostics.add(diagnostic);
 			if (cached.built.semantic !== undefined) mutableStats.reusedCheckedModules++;
-			if (cached.built.output !== undefined) {
-				mutableStats.reusedEmittedModules++;
-				if (write && cached.built.outputPath !== undefined) await writeEmitOutput(cached.built.outputPath, cached.built.output, config.sourceMap);
-			}
+			if (cached.built.output !== undefined) mutableStats.reusedEmittedModules++;
 			cache?.retain(cached);
 			continue;
 		}
@@ -750,7 +749,6 @@ export async function buildProject(
 					...(links === undefined ? {} : { nativeLinks: links }),
 				});
 				mutableStats.emittedModules++;
-				if (write) await writeEmitOutput(outputPath, output, config.sourceMap);
 			}
 			built = { ...parsed, ast, semantic, ...(output === undefined ? {} : { output }), ...(outputPath === undefined ? {} : { outputPath }), diagnostics };
 		}
@@ -767,13 +765,24 @@ export async function buildProject(
 	}
 	const modules = order.map(path => builtByPath.get(path) ?? parsedByPath.get(path)!).filter((item): item is BuiltModule => item !== undefined);
 	const diagnostics = [...projectDiagnostics.items, ...modules.flatMap(item => item.diagnostics)];
+	if (write) {
+		const outputs = await planProjectOutputs({ root, modules, config });
+		if (outputs.diagnostics.length) diagnostics.push(...outputs.diagnostics);
+		else await outputs.write();
+	}
 	mutableStats.invalidatedModules = cache?.prune(new Set(order)) ?? 0;
 	options.onProfile?.({ configMs: configured - started, discoveryMs: discovered - configured,
 		interfacesMs: interfaced - discovered, checkEmitMs: performance.now() - interfaced, sourceReads, dfsVisits,
 		builtInterfaces: moduleInterfaces.size - reusedInterfaces, reusedInterfaces });
 	if (transaction?.commit(host, inputs, readFailed ? undefined : snapshot?.token, discovery)) cache?.publish();
-	return { root, config, modules, diagnostics, stats: mutableStats };
+	const result: ProjectBuildResult = { root, config, modules, diagnostics, stats: mutableStats };
+	if ((options as BuildProjectOptions & { readonly [outputPlanKey]?: boolean })[outputPlanKey]) {
+		Object.defineProperty(result, outputPlanKey, { value: () => planProjectOutputs(result) });
+	}
+	return result;
 }
+
+Object.defineProperty(buildProject, outputPlanKey, { value: true });
 
 function diagnosticSourcesUnchanged(diagnostic: Diagnostic, sources: ReadonlySet<FileId>): boolean {
 	return sources.has(diagnostic.span.fileId)
@@ -820,10 +829,16 @@ function hasLocalInterface(module: A.ModuleNode): boolean {
 		&& !module.declarations.some(item => item.kind === 'FunctionDeclaration' && item.internal === true);
 }
 
+// Interface fingerprints are part of the incremental build identity.
+// Order both the export names and the fields of each signature by code unit.
+function compareEntryNames([left]: [string, unknown], [right]: [string, unknown]): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
 function moduleInterfaceHash(path: string, moduleInterface: ModuleInterface | undefined, resolveSignature: InternalSignatureResolver, reexportTypes: WeakMap<ExportEntry, string>): string {
 	if (moduleInterface === undefined) return contentHash('missing');
 	const entries = [...moduleInterface.exports.entries()]
-		.sort(([left], [right]) => left.localeCompare(right))
+		.sort(compareEntryNames)
 		.map(([name, entry]) => {
 			const signature = { name, visibility: entry.visibility, originPath: entry.originPath, declaration: canonicalAst(publicSignatureAst(entry.declaration)) };
 			if (entry.visibility === 'public' && entry.originPath !== path) {
@@ -901,17 +916,32 @@ function canonicalAst(value: unknown): unknown {
 	if (Array.isArray(value)) return value.map(canonicalAst);
 	if (value === null || typeof value !== 'object') return value;
 	const result: Record<string, unknown> = {};
-	for (const [key, child] of Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right))) {
+	for (const [key, child] of Object.entries(value as Record<string, unknown>).sort(compareEntryNames)) {
 		if (['id', 'span', 'documentation', 'symbolId', 'inferredTypeId', 'resolvedTypeId'].includes(key)) continue;
 		result[key] = canonicalAst(child);
 	}
 	return result;
 }
 
-async function writeEmitOutput(outputPath: string, output: EmitResult, sourceMap: boolean): Promise<void> {
-	await mkdir(dirname(outputPath), { recursive: true });
-	await writeFile(outputPath, output.code, 'utf8');
-	if (sourceMap) await writeFile(`${outputPath}.map`, output.map, 'utf8');
+/** Check destinations before the driver copies any runtime assets. */
+async function planProjectOutputs({ root, modules, config }: Pick<ProjectBuildResult, 'root' | 'modules' | 'config'>) {
+	const files: Array<GeneratedFile & { source: SourceFile }> = [];
+	for (const { source, outputPath, output } of modules) {
+		if (outputPath === undefined || output === undefined) continue;
+		files.push({ source, sourcePath: source.path, path: outputPath, text: output.code });
+		if (config.sourceMap) files.push({ source, sourcePath: source.path, path: outputPath + '.map', text: output.map });
+	}
+	const sourceRoot = resolve(root, config.sourceDir);
+	const outputRoot = resolve(root, config.outDir);
+	const inPlace = relative(sourceRoot, outputRoot) === '';
+	const parent = !inPlace && isWithin(outputRoot, sourceRoot);
+	const plan = await planGeneratedFiles(root, files, file => inPlace || (parent && isWithin(sourceRoot, file.path)));
+	const diagnostics: Diagnostic[] = plan.conflicts.map(({ source, path }) => ({
+		code: 'L4022', severity: 'error', span: spanAt(source.id, 0, 0, 1, 1),
+		message: `Cannot overwrite ${relative(root, path)} inside the source directory`,
+		help: 'Choose a separate outDir or move the existing file before rebuilding.',
+	}));
+	return { diagnostics, write: plan.write };
 }
 
 /**

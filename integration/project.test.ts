@@ -241,6 +241,54 @@ test('sourceMap false removes map output and sourceMappingURL', async () => {
 	await assert.rejects(readFile(join(root, 'dist/main.js.map'), 'utf8'));
 });
 
+test('module initializers can use later enum values, factories and namespaces', async () => {
+	const source = `pub enum First { Initial }
+let head: Status = Pending
+let second: Status = Status.Failed(7)
+let build = Status.Failed
+let saved: Envelope = Envelope.Wrap(head)
+pub enum Status { Pending, Failed(Int) }
+let next: Status = build(9)
+pub enum Envelope { Wrap(Status) }
+pub fn values() -> (Status, Status, Envelope, Status) => (head, second, saved, next)
+`;
+	const root = await project({ 'main.virune': source });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	const [head, second, saved, next] = api.values();
+	assert.equal(head, api.Status.Pending);
+	assert.equal(head.$type, 'project:src/main.virune#Status');
+	assert.deepEqual(second, { $tag: 'Failed', $values: [7] });
+	assert.equal(saved.$type, 'project:src/main.virune#Envelope');
+	assert.equal(saved.$values[0], head);
+	assert.deepEqual(next, { $tag: 'Failed', $values: [9] });
+	const js = await readFile(join(root, 'dist/main.js'), 'utf8');
+	const map = new TraceMap(await readFile(join(root, 'dist/main.js.map'), 'utf8'));
+	for (const [marker, declaration] of [['// enum Status', 'pub enum Status'], ['// enum Envelope', 'pub enum Envelope'], ['const head =', 'let head:']] as const) {
+		const line = js.split('\n').findIndex(item => item.startsWith(marker)) + 1;
+		assert.ok(line > 0);
+		const position = originalPositionFor(map, { line, column: 0 });
+		assert.equal(position.line, source.split('\n').findIndex(item => item.startsWith(declaration)) + 1, marker);
+	}
+	const repeat = await buildProject(root, false);
+	assert.equal(repeat.modules[0]!.output?.code, js);
+	assert.equal(repeat.modules[0]!.output?.map, result.modules[0]!.output?.map);
+});
+
+test('a private enum can initialize module values without reordering those values', async () => {
+	const root = await project({ 'main.virune': `let initial = Kind.On
+let copy = initial
+enum Kind { On, Off }
+pub fn flag() -> Bool => match copy { On => true, Off => false }
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.flag(), true);
+	assert.deepEqual(Object.keys(api), ['flag']);
+});
+
 test('public enums expose qualified variants across modules', async () => {
 	const root = await project({
 		'domain.virune': 'pub enum Status {\n\tPending\n\tFailed(String)\n}\n',
@@ -551,6 +599,38 @@ test('sync functions propagate the caller task context to futures they create', 
 	assert.match(js, /load\(\$ctx\)/u);
 });
 
+test('a List.map callback can create a Future without the array index becoming its task context', async () => {
+	const root = await project({
+		'main.virune': `
+async fn identity(n: Int) -> Int => n
+
+async fn load(n: Int) -> Int {
+	let result = await parallel {
+		value: identity(n),
+	}
+	return result.value
+}
+
+fn work(n: Int) {
+	return load(n)
+}
+
+pub async fn run() -> Int {
+	let jobs = List.map([42], work)
+	let first = match List.first(jobs) {
+		Some(job) => job
+		None => load(0)
+	}
+	return await first
+}
+`,
+	});
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href) as { run(): Promise<number> };
+	assert.equal(await api.run(), 42);
+});
+
 test('public function signatures retain transitive nominal types without explicit imports', async () => {
 	const root = await project({
 		'domain.virune': 'pub record User {\n\tname: String\n}\n\npub fn userName(user: User) -> String {\n\treturn user.name\n}\n',
@@ -678,4 +758,20 @@ test('binary file APIs round-trip Bytes through paths and handles', async () => 
 	assert.deepEqual(errors(result), []);
 	const module = await import(`${pathToFileURL(join(root, 'dist/main.js')).href}?test=${Date.now()}`) as { roundTrip(path: string): Promise<{ $tag: string; $values: readonly unknown[] }> };
 	assert.deepEqual(await module.roundTrip(output), { $tag: 'Ok', $values: ['566972756e65'] });
+});
+
+test('hoisting enums does not read a later Object source binding', async () => {
+	const root = await project({ 'main.virune': `record Mock { freeze: fn(Unknown) -> Unknown }
+let Object = Mock { freeze: fn(x: Unknown) -> Unknown => x }
+pub enum Kind { On, Off }
+pub fn flag() -> Bool => match Kind.On { On => true, Off => false }
+pub fn fromObject() -> Unknown => Object.freeze("kept")
+` });
+	const result = await buildProject(root, true);
+	assert.deepEqual(errors(result), []);
+	const api = await import(pathToFileURL(join(root, 'dist/main.js')).href);
+	assert.equal(api.flag(), true);
+	assert.equal(api.fromObject(), 'kept');
+	assert.equal(Object.isFrozen(api.Kind), true);
+	assert.equal(Object.isFrozen(api.Kind.On), true);
 });

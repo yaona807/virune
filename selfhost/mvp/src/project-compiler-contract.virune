@@ -7,7 +7,7 @@
 import { publicPrefixAt } from "./project-linker.virune"
 import { FfiPlacementIssue, unsafeModulePlacement, unsafeExternPlacement } from "./frontend-ffi.virune"
 import { knownEffect } from "./frontend-effect-checker.virune"
-import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities, builtinSupportsDerivedEq } from "./checker.virune"
+import { MvpLocalRecordField, MvpDeclaredVariant, MvpNominalDeclaration, MvpVisibleTypeArity, checkMvpJson, checkProjectRecordsWithTypeArities, checkProjectRecordsWithInferredImports, builtinSupportsDerivedEq } from "./checker.virune"
 import { emitMvpProjectJson, moduleBindingName, nativeJsExportBinding, recordMetadataBindingName, runtimeImportLine, safeName } from "./emitter.virune"
 import { parseFrontendCore } from "./frontend-parser-core.virune"
 import { validMustUseTarget } from "./frontend-must-use.virune"
@@ -3997,11 +3997,50 @@ fn checkerTypeArities(arities: List<(String, Int)>) -> List<MvpVisibleTypeArity>
 	return facts
 }
 
-fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>, validationTypeArities: List<(String, Int)>) -> Result<String, List<JsonError>> {
-	if List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(validationTypeArities) {
+// An imported function can return an inferred value to its caller or
+// receive one as an argument or callback. Follow value imports both
+// ways, including through forwarding modules. Type-only edges carry no values.
+fn privateResultComponent(sources: List<ParsedMvpProjectSource>, dependencies: List<ProjectLinkDependency>) -> List<String> {
+	let mut pending: List<String> = []
+	for source in sources {
+		for item in source.moduleValue.functions {
+			if item.returnType == MvpType.ErrorType {
+				pending = List.append(pending, source.path)
+				break
+			}
+		}
+	}
+	let mut index = 0
+	while index < List.length(pending) {
+		let current = match List.get(pending, index) {
+			Some(value) => value
+			None => ""
+		}
+		index = index + 1
+		for dependency in dependencies {
+			if dependency.sourceKind != "virune" || dependency.typeOnly {
+				continue
+			}
+			let provider = optionText(dependency.resolvedPath)
+			let next = if current == provider then dependency.modulePath else if current == dependency.modulePath then provider else ""
+			if next != "" && !hasFieldName(pending, next) {
+				pending = List.append(pending, next)
+			}
+		}
+	}
+	return pending
+}
+
+fn recordCheckKey(externalJson: String, aliases: List<MvpLocalTypeAlias>, fields: List<MvpLocalRecordField>, emptyApplications: List<String>, validationTypeArities: List<(String, Int)>, inferredDependency: Bool) -> Result<String, List<JsonError>> {
+	if !inferredDependency && List.isEmpty(fields) && List.isEmpty(emptyApplications) && List.isEmpty(validationTypeArities) {
 		return Ok(externalJson)
 	}
 	let mut witnesses: List<String> = [externalJson]
+	// Either side of an import can start inferring a private result.
+	// The check and any associated emitted body must then be revalidated.
+	if inferredDependency {
+		witnesses = List.append(witnesses, "explicit-option:v1")
+	}
 	if List.isNotEmpty(emptyApplications) {
 		witnesses = List.append(witnesses, "empty:" + Json.encode<List<String>>(emptyApplications)?)
 	}
@@ -4129,7 +4168,9 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 	let mut reusedCheckedModules = 0
 	let mut checks: List<ProjectCheckPacketV1> = []
 	let mut bodies: List<ProjectBodyPacketV1> = []
+	let inferencePaths = privateResultComponent(parsedSources, dependencies)
 	for source in parsedSources {
+		let inferredDependency = hasFieldName(inferencePaths, source.path)
 		let declaredRecords = projectRecordNames(frontendModules, source.path)
 		let imported = importedSignatures(source, parsedSources, frontendModules, dependencies, exports, recordScope, packageLinks, declaredRecords)
 		let noImportErrors: List<ProjectCompilerDiagnosticV1> = []
@@ -4245,7 +4286,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		let localFields = localRecordFieldsForPath(frontendModules, source.path, true, true, importedTypes, recordAliases, recordScopeAliases(checkedImports, source.path))?
 		let fields = List.concat(importedFields, localFields)
 		let emptyApplications = emptyRecordApplications(frontendModules, source.path, recordScope)
-		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications, validationTypeScopeReceipt(source.moduleValue, validationTypeArities))? else externalJson
+		let checkKey = if cache.checkEnabled then recordCheckKey(externalJson, recordAliases, fields, emptyApplications, validationTypeScopeReceipt(source.moduleValue, validationTypeArities), inferredDependency)? else externalJson
 		// Compare supplied lowering evidence even when a public alias was
 		// removed. Preserve older check reuse without that evidence only
 		// when the current project has no public aliases.
@@ -4278,7 +4319,7 @@ fn lowerProjectSources(records: List<ProjectLinkExport>, sources: List<ProjectCo
 		}
 		let checkedJson = match cached {
 			Some(value) => value
-			None => checkProjectRecordsWithTypeArities(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, checkerTypeArities(validationTypeArities), true)?
+			None => checkProjectRecordsWithInferredImports(source.parsedEncoded, externalJson, fields, localNominalDeclarations(frontendModules, source.path), emptyApplications, checkerTypeArities(validationTypeArities), true, inferredDependency)?
 		}
 		if cache.checkEnabled {
 			checks = List.append(checks, ProjectCheckPacketV1 {
@@ -6542,11 +6583,17 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 	let nodes = projectModule.parse.nodes
 	let declarations = projectAstNodeAt(nodes, projectModule.parse.root).children
 	let mut dataValueNames = importedNames
+	let mut binderNames = importedNames
 	let mut valueNames: List<String> = []
 	for id in declarations {
 		let declaration = projectAstNodeAt(nodes, id)
 		if declaration.kind == "RecordDeclaration" || declaration.kind == "EnumDeclaration" || declaration.kind == "TypeAliasDeclaration" && hasPublicAlias(exports, projectModule.path, declaration.text) {
 			dataValueNames = List.append(dataValueNames, declaration.text)
+		}
+		// Even types whose module collisions are checked separately
+		// occupy a name in the enclosing scope of every function.
+		if dataTypeDeclaration(declaration.kind) {
+			binderNames = List.append(binderNames, declaration.text)
 		}
 	}
 	let mut diagnostics: List<ProjectCompilerDiagnosticV1> = []
@@ -6599,9 +6646,9 @@ fn moduleValueBindingDiagnostics(projectModule: ProjectLinkModulePayload, export
 			}
 		}
 	}
-	// All top-level values are visible before body checking, including
-	// functions declared after a binding that would shadow their name.
-	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, List.concat(importedNames, valueNames)))
+	// Register the whole module before checking nested bindings.
+	let reserved = List.concat(binderNames, List.concat(valueNames, moduleNames))
+	return List.concat(diagnostics, moduleBinderDiagnostics(projectModule, reserved))
 }
 
 fn predeclaredProjectTypeName(name: String) -> Bool {

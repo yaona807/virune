@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, relative, resolve } from 'node:path';
+import { lstat, mkdir, readFile, readdir, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
-import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
+import { parseArgs } from 'node:util';
+import { buildProject, compileSource, diagnosticCategory, diagnosticCategoryDescription, diagnosticsToJson, explainDiagnosticCode, externalExecutionReadiness, loadConfig, projectRuntimeModuleClosure, renderDiagnostic, validateEntryPoint, zeroSpan, type BuiltModule, type Diagnostic, type ProjectBuildResult, type SourceFile } from '@virune/compiler/experimental';
 import { formatSource } from '@virune/formatter';
-import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider } from '@virune/js-interop';
+import { buildInteropAdapters, copyInteropRuntimeAssets, createInteropAdapterTemplate, TypeScriptInteropProvider, type TypeScriptInteropProviderOptions } from '@virune/js-interop';
 import { generateBindings } from './bind.js';
 import { createApiSnapshot } from './api.js';
 import { buildGeneratedProjectPackageManifest } from './init-manifest.js';
@@ -13,6 +14,9 @@ import { buildGeneratedProjectPackageManifest } from './init-manifest.js';
 class InteropAdapterBuildError extends Error {
 	public constructor(readonly diagnostics: readonly string[]) { super('TypeScript interop adapter validation failed'); }
 }
+
+const interopPlanKey = Symbol.for('@virune/js-interop/build-plan/v1');
+const outputPlanKey = Symbol.for('@virune/compiler/project-output-plan/v1');
 
 const VERSION = '1.1.0';
 const args = process.argv.slice(2);
@@ -55,18 +59,76 @@ async function initProject(root: string): Promise<void> {
 
 function ignoreExisting(error: unknown): void { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
 
-async function prepareInteropAdapters(root: string, write: boolean) {
-	const config = await loadConfig(root);
-	const result = await buildInteropAdapters({ projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir, write });
-	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
-	if (write) await copyInteropRuntimeAssets({ projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir });
-	return result;
+interface InteropBuildPlan {
+	readonly providerOptions: TypeScriptInteropProviderOptions;
+	readonly outputConflict: (path: string) => string | undefined;
+	readonly copyRuntimeAssets: () => Promise<unknown>;
+	readonly writeAdapters?: () => Promise<void>;
 }
 
-async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]) {
-	await prepareInteropAdapters(root, write);
-	const jsInteropProvider = new TypeScriptInteropProvider({ projectRoot: root });
-	return buildProject(root, { write, additionalEntries, jsInteropProvider });
+async function prepareInteropAdapters(root: string, write: boolean, mode: 'standalone' | 'project' = 'standalone') {
+	const config = await loadConfig(root);
+	const paths = { projectRoot: root, sourceDir: config.sourceDir, outDir: config.outDir };
+	const compilerPlan = (buildProject as typeof buildProject & { readonly [outputPlanKey]?: boolean })[outputPlanKey];
+	const adapterPlan = (buildInteropAdapters as typeof buildInteropAdapters & { readonly [interopPlanKey]?: boolean })[interopPlanKey];
+	if (write && (!compilerPlan || !adapterPlan)) {
+		const sourceFromOutput = relative(resolve(root, config.outDir), resolve(root, config.sourceDir));
+		const shared = sourceFromOutput === '' || (!isAbsolute(sourceFromOutput) && sourceFromOutput !== '..' && !sourceFromOutput.startsWith('..' + sep));
+		if (shared) throw new InteropAdapterBuildError(['An in-place or parent output directory requires matching compiler and JS-interop build protection. Choose a separate outDir or update both packages.']);
+		console.error('warning: mixed compiler and JS-interop versions do not provide all build-output protections.');
+	}
+	const options = { ...paths, write, [interopPlanKey]: mode === 'project' ? 'project' : true };
+	const result = await buildInteropAdapters(options);
+	if (result.diagnostics.length > 0) throw new InteropAdapterBuildError(result.diagnostics);
+	const plan = (result as typeof result & { readonly [interopPlanKey]?: InteropBuildPlan })[interopPlanKey];
+	return { ...result, paths, plan };
+}
+
+async function buildViruneProject(root: string, write: boolean, additionalEntries: readonly string[]): Promise<ProjectBuildResult> {
+	const { paths, plan } = await prepareInteropAdapters(root, write, 'project');
+	if (plan === undefined) {
+		// Older JS-interop packages do not supply a plan. Keep the original
+		// CLI behavior for those explicitly mixed installations.
+		if (write) await copyInteropRuntimeAssets(paths);
+		return buildProject(root, { write, additionalEntries, jsInteropProvider: new TypeScriptInteropProvider({ projectRoot: root }) });
+	}
+	const jsInteropProvider = new TypeScriptInteropProvider(plan.providerOptions);
+	const options = { write: false, additionalEntries, jsInteropProvider, [outputPlanKey]: true };
+	const result = await buildProject(root, options);
+	// Compare actual emit paths, including JSX and custom output directories.
+	// An extern reference alone can legitimately target a generated module.
+	const conflicts: Diagnostic[] = [];
+	for (const { source, outputPath } of result.modules) {
+		if (outputPath === undefined) continue;
+		const conflict = plan.outputConflict(outputPath);
+		if (conflict !== undefined) conflicts.push({
+			code: 'L4021', severity: 'error', span: zeroSpan(source.id),
+			message: `Cannot emit ${relative(root, outputPath)} because ${conflict}`,
+			help: 'Choose a separate outDir or rename the conflicting module or asset and update its imports.',
+		});
+	}
+	if (conflicts.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...conflicts] };
+	interface OutputPlan { readonly diagnostics: readonly Diagnostic[]; readonly write: () => Promise<void> }
+	const outputPlan = (result as ProjectBuildResult & { readonly [outputPlanKey]?: () => Promise<OutputPlan> })[outputPlanKey];
+	if (outputPlan === undefined) {
+		// The old compiler cannot preflight generated files. Do not publish
+		// only half of a rejected project, or assume its protection exists.
+		if (!write || result.diagnostics.some(item => item.severity === 'error')) return result;
+		await plan.copyRuntimeAssets();
+		await plan.writeAdapters?.();
+		return buildProject(root, { write: true, additionalEntries, jsInteropProvider });
+	}
+	const outputs = await outputPlan();
+	if (outputs.diagnostics.length > 0) return { ...result, diagnostics: [...result.diagnostics, ...outputs.diagnostics] };
+	// Do not emit modules from a rejected build without their runtime
+	// assets. It would replace a previously usable module with one whose
+	// imports are missing, even though both sets were planned together.
+	if (write && !result.diagnostics.some(item => item.severity === 'error')) {
+		await plan.copyRuntimeAssets();
+		await outputs.write();
+		await plan.writeAdapters?.();
+	}
+	return result;
 }
 
 function requireDirectExecutionReadiness(modules: readonly BuiltModule[]): boolean {
@@ -201,11 +263,21 @@ async function collectViruneFiles(path: string): Promise<string[]> {
 }
 
 async function bindCommand(commandArgs: readonly string[]): Promise<number> {
-	const input = commandArgs.find(argument => !argument.startsWith('--'));
-	if (input === undefined) { console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]'); return 2; }
-	const valueAfter = (name: string): string | undefined => { const index = commandArgs.indexOf(name); return index < 0 ? undefined : commandArgs[index + 1]; };
-	const output = valueAfter('--out');
-	const moduleSpecifier = valueAfter('--module');
+	const usage = () => {
+		console.error('Usage: virune bind <package-or-d.ts> [--out path] [--module specifier]');
+		return 2;
+	};
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, module: { type: 'string', multiple: true } },
+		});
+	} catch { return usage(); }
+	const { positionals: [input, ...extra], values: { out = [], module = [] } } = parsed;
+	if (!input || extra.length || out.length > 1 || module.length > 1 || out[0] === '' || module[0] === '') return usage();
+	const [output] = out;
+	const [moduleSpecifier] = module;
 	const result = await generateBindings({ cwd: process.cwd(), input, ...(output === undefined ? {} : { output }), ...(moduleSpecifier === undefined ? {} : { moduleSpecifier }) });
 	console.log(`Generated ${result.generatedFunctions} function binding(s) and ${result.generatedRecords} record binding(s) in ${result.outputPath} (${result.unknownMappings} Unknown fallback(s))`);
 	for (const warning of result.warnings) console.warn(`warning: ${warning}`);
@@ -229,6 +301,7 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 	const root = resolve(commandArgs[1] ?? '.');
 	try {
 		const result = await prepareInteropAdapters(root, subcommand === 'build');
+		if (subcommand === 'build') await copyInteropRuntimeAssets(result.paths);
 		console.log(`${subcommand === 'build' ? 'Built' : 'Checked'} ${result.files.length} TypeScript interop adapter(s).`);
 		return 0;
 	} catch (error) {
@@ -239,29 +312,119 @@ async function interopCommand(commandArgs: readonly string[]): Promise<number> {
 }
 
 async function apiCommand(commandArgs: readonly string[]): Promise<number> {
-	const valueAfter = (name: string): string | undefined => {
-		const index = commandArgs.indexOf(name);
-		return index < 0 ? undefined : commandArgs[index + 1];
+	const usage = () => {
+		console.error('Usage: virune api [project] [--out path] [--check]');
+		return 2;
 	};
-	const positional: string[] = [];
-	for (let index = 0; index < commandArgs.length; index++) {
-		const argument = commandArgs[index]!;
-		if (argument === '--out') { index++; continue; }
-		if (argument.startsWith('--')) continue;
-		positional.push(argument);
-	}
-	const root = resolve(positional[0] ?? '.');
-	const output = valueAfter('--out');
-	const check = commandArgs.includes('--check');
+	let parsed;
+	try {
+		parsed = parseArgs({
+			args: [...commandArgs], allowPositionals: true,
+			options: { out: { type: 'string', multiple: true }, check: { type: 'boolean' } },
+		});
+	} catch { return usage(); }
+	const { positionals, values: { out = [], check = false } } = parsed;
+	if (positionals.length > 1 || out.length > 1 || out[0] === '') return usage();
+	const root = resolve(positionals[0] ?? '.');
+	const [output] = out;
 	const result = await createApiSnapshot({ root, ...(output === undefined ? {} : { output }), check });
 	console.log(`${check ? 'Checked' : 'Wrote'} public API snapshot ${result.path}`);
 	return 0;
 }
 
+function withinPath(parent: string, path: string): boolean {
+	const local = relative(parent, path);
+	return local === '' || (!isAbsolute(local) && local !== '..' && !local.startsWith('..' + sep));
+}
+
+// Keep the resolved prefix of a configured path even when an entry or
+// source directory has not been created yet. Broken links are ambiguous.
+async function cleanInputPaths(path: string): Promise<{ paths: string[]; exists: boolean }> {
+	let existing = path;
+	for (;;) {
+		try { await lstat(existing); break; }
+		catch (error) {
+			const parent = dirname(existing);
+			if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === existing) throw error;
+			existing = parent;
+		}
+	}
+	const paths = [resolve(await realpath(existing), relative(existing, path))];
+	// realpath alone loses intermediate links. Keep each directory needed
+	// to reach the input, including the directories of link targets.
+	const pending = [existing];
+	const seen = new Set<string>();
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		const parent = dirname(current);
+		if (parent === current || seen.has(current)) continue;
+		seen.add(current);
+		pending.push(parent);
+		const directory = await realpath(parent);
+		paths.push(directory);
+		const component = join(directory, basename(current));
+		if ((await lstat(component)).isSymbolicLink()) {
+			const target = await readlink(component);
+			// A link can traverse a directory before leaving it via "..".
+			// Preserve that dependency instead of normalizing the target.
+			pending.push(isAbsolute(target) ? target : directory + sep + target);
+		}
+	}
+	return { paths, exists: existing === path };
+}
+
+// Never follow directory symlinks while inspecting what rm would remove.
+// A nested output can otherwise contain an input other than the entry.
+async function containsCleanProtectedInput(directory: string): Promise<boolean> {
+	const pending = [directory];
+	while (pending.length > 0) {
+		const current = pending.pop()!;
+		for (const entry of await readdir(current, { withFileTypes: true })) {
+			const name = entry.name.toLowerCase();
+			if (name === '.git' || name === 'virune.json' || name.endsWith('.virune') || name.endsWith('.interop.ts')) return true;
+			if (entry.isDirectory() && !entry.isSymbolicLink()) pending.push(join(current, entry.name));
+		}
+	}
+	return false;
+}
+
 async function cleanProject(root: string): Promise<void> {
-	let outDir = 'dist';
-	try { const config = JSON.parse(await readFile(join(root, 'virune.json'), 'utf8')) as { outDir?: string }; outDir = config.outDir ?? outDir; } catch {}
-	await Promise.all([rm(resolve(root, outDir), { recursive: true, force: true }), rm(join(root, '.virune-cache'), { recursive: true, force: true })]);
+	const config = await loadConfig(root);
+	const output = resolve(root, config.outDir);
+	const cache = resolve(root, '.virune-cache');
+	const source = resolve(root, config.sourceDir);
+	const entry = resolve(root, config.entry);
+	const settings = resolve(root, 'virune.json');
+	const [realRoot, realSource, realEntry, realSettings] = await Promise.all([
+		realpath(root), cleanInputPaths(source), cleanInputPaths(entry), cleanInputPaths(settings),
+	]);
+	// loadConfig also supplies defaults in a directory unrelated to Virune.
+	// Only a configured project or a real default entry identifies a project.
+	if (!realSettings.exists && (!realEntry.exists || !(await stat(entry)).isFile())) {
+		throw new Error('Cannot clean without virune.json or the default entry ' + config.entry);
+	}
+	const inputs = [source, entry, settings];
+	const realInputs = [...realSource.paths, ...realEntry.paths, ...realSettings.paths];
+	// Validate *both* destinations before deleting either. A clean must
+	// never recursively remove a source directory, its parent, or a path
+	// outside the project. Reject aliased output directories as well.
+	for (const destination of [output, cache]) {
+		const unsafe = () => new Error(`Cannot clean unsafe output directory ${relative(root, destination) || '.'}. Choose a dedicated outDir inside the project.`);
+		if (relative(root, destination) === '' || !withinPath(root, destination)
+			|| relative(root, destination).split(sep).some(part => part.toLowerCase() === '.git')
+			|| inputs.some(input => withinPath(destination, input))) throw unsafe();
+		let info;
+		try { info = await lstat(destination); }
+		catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+		if (info === undefined) continue;
+		if (!info.isDirectory() || info.isSymbolicLink()) throw unsafe();
+		const real = await realpath(destination);
+		if (!withinPath(realRoot, real) || relative(realRoot, real) === ''
+			|| relative(resolve(realRoot, relative(root, destination)), real) !== ''
+			|| realInputs.some(input => withinPath(real, input))
+			|| await containsCleanProtectedInput(real)) throw unsafe();
+	}
+	await Promise.all([rm(output, { recursive: true, force: true }), rm(cache, { recursive: true, force: true })]);
 	console.log('Removed Virune build artifacts.');
 }
 

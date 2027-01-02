@@ -2714,7 +2714,12 @@ export class TypeChecker {
 			result = this.checkExpression(expression.body as A.Expression, child, expectedResult);
 			context.returnTypes.push(result);
 		} else {
+			// A break or continue in a callback can only target a loop
+			// in that callback, even if the callback is created inside a loop.
+			const previousLoopDepth = this.#loopDepth;
+			this.#loopDepth = 0;
 			this.checkBlock(expression.body as A.BlockStatement, child);
+			this.#loopDepth = previousLoopDepth;
 			result = expectedResult ?? this.commonType(context.returnTypes, expression.span);
 			const controlFlow = analyzeControlFlow(expression.body as A.BlockStatement, this.arena);
 			if (result !== this.arena.unit && !controlFlow.alwaysTerminates) this.diagnostics.error('L3001', 'Lambda does not return on every path', expression.span);

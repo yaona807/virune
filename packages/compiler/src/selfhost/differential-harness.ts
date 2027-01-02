@@ -1,4 +1,6 @@
 import {
+	compareKernelDiagnostics,
+	compareText,
 	normalizeKernelPath,
 	validateKernelInput,
 	validateKernelOutput,
@@ -152,7 +154,7 @@ export async function runDifferentialCorpus({
 }): Promise<DifferentialCorpusReportV1> {
 	const identifiers = new Set<string>();
 	const reports: DifferentialCaseReportV1[] = [];
-	for (const fixture of [...fixtures].sort((a, b) => a.id.localeCompare(b.id))) {
+	for (const fixture of [...fixtures].sort((a, b) => compareText(a.id, b.id))) {
 		if (identifiers.has(fixture.id)) throw new DifferentialPolicyError(`duplicate fixture id ${fixture.id}`);
 		identifiers.add(fixture.id);
 		reports.push(await runDifferentialCase({
@@ -201,23 +203,43 @@ function normalizeSideResult(result: DifferentialSideResultV1): DifferentialSide
 	};
 }
 
+function normalizeModules(output: KernelOutputV1): KernelOutputV1['emittedModules'] {
+	const modules = output.emittedModules.map(module => ({
+		...module,
+		sourcePath: normalizeKernelPath(module.sourcePath),
+		outputPath: normalizeKernelPath(module.outputPath),
+		code: normalizeText(module.code),
+		sourceMap: normalizeSourceMap(module.sourceMap),
+	}));
+
+	// The executor takes the first matching entry and writes each module
+	// and source map in order. Only independent outputs can be sorted.
+	const sources = new Set<string>();
+	const destinations = new Set<string>();
+	for (const module of modules) {
+		if (sources.has(module.sourcePath) || destinations.has(module.outputPath)) return modules;
+		sources.add(module.sourcePath);
+		destinations.add(module.outputPath);
+		if (module.sourceMap !== '') {
+			const path = module.outputPath + '.map';
+			if (destinations.has(path)) return modules;
+			destinations.add(path);
+		}
+	}
+	return modules.sort((a, b) => compareText(a.sourcePath, b.sourcePath));
+}
+
 function normalizeOutput(output: KernelOutputV1): KernelOutputV1 {
 	return {
 		...output,
-		diagnostics: [...output.diagnostics].map(normalizeDiagnostic).sort((a, b) => diagnosticKey(a).localeCompare(diagnosticKey(b))),
-		emittedModules: [...output.emittedModules].map(module => ({
-			...module,
-			sourcePath: normalizeKernelPath(module.sourcePath),
-			outputPath: normalizeKernelPath(module.outputPath),
-			code: normalizeText(module.code),
-			sourceMap: normalizeSourceMap(module.sourceMap),
-		})).sort((a, b) => `${a.sourcePath}\0${a.outputPath}`.localeCompare(`${b.sourcePath}\0${b.outputPath}`)),
+		diagnostics: [...output.diagnostics].map(normalizeDiagnostic).sort((a, b) => compareKernelDiagnostics(a, b) || compareCanonicalJson(a, b)),
+		emittedModules: normalizeModules(output),
 		dependencies: [...output.dependencies]
 			.map(item => canonicalJson(item) as unknown as KernelOutputV1['dependencies'][number])
-			.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+			.sort(compareCanonicalJson),
 		exportedSymbols: [...output.exportedSymbols]
 			.map(item => canonicalJson(item) as unknown as KernelOutputV1['exportedSymbols'][number])
-			.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
+			.sort(compareCanonicalJson),
 		stats: canonicalJson(output.stats) as unknown as KernelOutputV1['stats'],
 	};
 }
@@ -227,12 +249,12 @@ function normalizeDiagnostic(diagnostic: KernelDiagnosticV1): KernelDiagnosticV1
 		? undefined
 		: [...diagnostic.related]
 			.map(item => canonicalJson(item) as unknown as KernelRelatedDiagnosticV1)
-			.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+			.sort(compareCanonicalJson);
 	const fixes = diagnostic.fixes === undefined
 		? undefined
 		: [...diagnostic.fixes]
 			.map(item => canonicalJson(item) as unknown as KernelDiagnosticFixV1)
-			.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+			.sort(compareCanonicalJson);
 	return canonicalJson({
 		...diagnostic,
 		message: normalizeText(diagnostic.message),
@@ -242,8 +264,10 @@ function normalizeDiagnostic(diagnostic: KernelDiagnosticV1): KernelDiagnosticV1
 	}) as unknown as KernelDiagnosticV1;
 }
 
-function diagnosticKey(diagnostic: KernelDiagnosticV1): string {
-	return [diagnostic.sourcePath ?? '', String(diagnostic.span.start.offset).padStart(12, '0'), diagnostic.code, diagnostic.severity, diagnostic.message].join('\0');
+// Object keys have already been normalized. Include all remaining fields
+// when two diagnostics have the same location, code, and message.
+function compareCanonicalJson(a: unknown, b: unknown): number {
+	return compareText(JSON.stringify(a), JSON.stringify(b));
 }
 
 function normalizeSourceMap(value: string): string {

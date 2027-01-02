@@ -113,10 +113,15 @@ export interface KernelDiagnosticV1 {
 	readonly cause?: KernelDiagnosticCauseV1;
 }
 
+// Canonical kernel data uses UTF-16 code unit order, independent of
+// host collation and of the order in which the caller read the files.
+export function compareText(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
+
 // Converting half-open project offsets can collapse distinct ranges to the
 // same token. Compare only after conversion so the code breaks those ties.
 export function compareKernelDiagnostics(left: KernelDiagnosticV1, right: KernelDiagnosticV1): number {
-	const compareText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 	return compareText(left.sourcePath ?? '', right.sourcePath ?? '')
 		|| left.span.start.offset - right.span.start.offset
 		|| left.span.end.offset - right.span.end.offset
@@ -222,7 +227,7 @@ export function validateKernelInput(value: unknown): KernelInputV1 {
 		languageVersion: KERNEL_LANGUAGE_VERSION,
 		platform,
 		entryPath,
-		sources: [...sources].sort((left, right) => left.path.localeCompare(right.path)),
+		sources: [...sources].sort((left, right) => compareText(left.path, right.path)),
 		interopManifest,
 		emit,
 	};
@@ -281,7 +286,7 @@ function validateInteropManifest(value: unknown, path: string, platform: KernelP
 		if (specifiers.has(module.specifier)) throw new KernelContractError(`${path}.modules`, `duplicate specifier ${module.specifier}`);
 		specifiers.add(module.specifier);
 	}
-	return { version: KERNEL_INTEROP_MANIFEST_VERSION, modules: [...modules].sort((left, right) => left.specifier.localeCompare(right.specifier)) };
+	return { version: KERNEL_INTEROP_MANIFEST_VERSION, modules: [...modules].sort((left, right) => compareText(left.specifier, right.specifier)) };
 }
 
 function validateInteropMetadata(value: unknown, path: string, specifier: string, platform: KernelPlatform): KernelInteropMetadataV1 {
@@ -309,11 +314,8 @@ function validateInteropImports(value: unknown, path: string): readonly KernelIn
 		if (hasImportedName) throw new KernelContractError(`${importPath}.importedName`, `importedName is not allowed for ${kind} imports`);
 		return { kind };
 	});
-	const canonical = [...imports].sort((left, right) => {
-		const kind = left.kind.localeCompare(right.kind);
-		if (kind !== 0) return kind;
-		return (left.importedName ?? '').localeCompare(right.importedName ?? '');
-	});
+	const canonical = [...imports].sort((left, right) => compareText(left.kind, right.kind)
+		|| compareText(left.importedName ?? '', right.importedName ?? ''));
 	const seen = new Set<string>();
 	for (const entry of canonical) {
 		const key = `${entry.kind}\0${entry.importedName ?? ''}`;
